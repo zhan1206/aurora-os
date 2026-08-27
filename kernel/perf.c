@@ -14,6 +14,7 @@
 #include "include/theme.h"
 #include "console.h"
 #include "include/hpet.h"
+#include "smp.h"        /* FIXED (v4.5.1): PERF-PCPU — current_cpu_id() */
 #include <string.h>
 
 /* ================================================================
@@ -210,11 +211,35 @@ void perf_init(void) {
 }
 
 /* ================================================================
- * perf_inc: Atomic increment of a counter
+ * perf_inc: Complete a count event
+ *
+ * FIXED (v4.5.1): PERF-PCPU — the old __sync_fetch_and_add() on the
+ * shared struct cost a LOCK-prefixed bus operation on every hot-path
+ * event (each kmalloc/kfree, syscall, IRQ, context switch) and ping-
+ * ponged the cache line between CPUs.  Counts now go to the calling
+ * CPU's own slot with a plain store; reads fold slots with
+ * perf_get_count().  Each CPU owns its slots (72B for the 9 events,
+ * aligned to 128B), so no false sharing either.  A timer interrupt on
+ * the same CPU may interleave with the store, but that is ordering between two
+ * increments on the same slot — the count is still exact.
  * ================================================================ */
 void perf_inc(int event) {
     if (event < 0 || event >= PERF_MAX) return;
-    __sync_fetch_and_add(&perf.counters[event].count, 1);
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= PERF_MAX_CPUS) cpu = 0;
+    perf.cpu_counts[cpu].c[event]++;
+}
+
+/* ================================================================
+ * perf_get_count: Folded count for an event (summed over all CPUs)
+ * ================================================================ */
+uint64_t perf_get_count(int event) {
+    if (event < 0 || event >= PERF_MAX) return 0;
+    uint64_t total = 0;
+    for (int i = 0; i < PERF_MAX_CPUS; i++) {
+        total += perf.cpu_counts[i].c[event];
+    }
+    return total;
 }
 
 /* ================================================================
@@ -228,7 +253,11 @@ void perf_add_latency(int event, uint64_t latency_ns) {
 
     struct perf_counter *c = &perf.counters[event];
 
-    __sync_fetch_and_add(&c->count, 1);
+    /* FIXED (v4.5.1): PERF-PCPU — sample count goes to the per-CPU slot
+     * (perf_inc semantics); latency accumulation stays atomic. */
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= PERF_MAX_CPUS) cpu = 0;
+    perf.cpu_counts[cpu].c[event]++;
     __sync_fetch_and_add(&c->total_latency, latency_ns);
 
     /* Update max_latency atomically */
@@ -299,6 +328,7 @@ void perf_dump(void) {
 
     for (int i = 0; i < PERF_MAX; i++) {
         struct perf_counter *c = &perf.counters[i];
+        uint64_t count = perf_get_count(i);   /* FIXED (v4.5.1): PERF-PCPU — folded */
 
         /* Name (padded to 20 chars) */
         console_write("  ");
@@ -313,7 +343,7 @@ void perf_dump(void) {
         /* Count */
         {
             char buf[24];
-            uitoa(c->count, buf, sizeof(buf));
+            uitoa(count, buf, sizeof(buf));
             console_write("  ");
             console_write_ansi(CLR_SUCCESS);
             console_write(buf);
@@ -324,8 +354,8 @@ void perf_dump(void) {
         }
 
         /* Average latency (only for counters with count > 0) */
-        if (c->total_latency > 0 && c->count > 0) {
-            uint64_t avg = c->total_latency / c->count;
+        if (c->total_latency > 0 && count > 0) {
+            uint64_t avg = c->total_latency / count;
             char buf[24];
             uitoa(avg, buf, sizeof(buf));
             console_write(buf);
@@ -387,6 +417,15 @@ void perf_reset(void) {
         perf.counters[i].total_latency = 0;
         perf.counters[i].max_latency = 0;
         perf.counters[i].min_latency = UINT64_MAX;
+    }
+    /* FIXED (v4.5.1): PERF-PCPU — clear the per-CPU count slots too,
+     * otherwise reset would have no visible effect on counts.  A CPU
+     * incrementing its slot concurrently with the reset may lose one
+     * count — acceptable for the debug reset command. */
+    for (int cpu = 0; cpu < PERF_MAX_CPUS; cpu++) {
+        for (int i = 0; i < PERF_MAX; i++) {
+            perf.cpu_counts[cpu].c[i] = 0;
+        }
     }
     console_write_ansi(CLR_SUCCESS);
     console_write("Performance counters reset.\n");

@@ -160,7 +160,10 @@
 #define SYS_clock_gettime 228
 #define SYS_clock_getres 229
 #define SYS_tgkill       234
-#define SYS_openat       257
+/* FIXED (v4.5.0): ABI-COLLISION — Linux's openat is 257, but AuroraOS
+ * assigns 257 to SYS_getenv (custom, see kernel/syscall.h).  Do NOT
+ * define SYS_openat here: user code must use SYS_getenv for 257. */
+#define SYS_getenv       257
 #define SYS_mkdirat      258
 #define SYS_mknodat      259
 #define SYS_fchownat     260

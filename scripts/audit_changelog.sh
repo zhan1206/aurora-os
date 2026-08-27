@@ -9,6 +9,11 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 echo "=== Auditing CHANGELOG.md ==="
 
+# FIXED (v4.5.0): P3-QA-EXIT — the script always exited 0 even when it
+# printed FAIL/WARN, so CI's "QA gate" enforced nothing.  Track real
+# discrepancies and exit non-zero when any are found.
+ISSUES=0
+
 # Check if CHANGELOG exists
 if [ ! -f "$PROJECT_ROOT/CHANGELOG.md" ]; then
     echo "FAIL: CHANGELOG.md not found!"
@@ -37,7 +42,8 @@ if [ -f "$SELFTEST_FILE" ]; then
     # Check if CHANGELOG mentions the correct test count
     if grep -q "60+" "$PROJECT_ROOT/CHANGELOG.md" 2>/dev/null; then
         if [ "$TEST_COUNT" -lt 60 ]; then
-            echo "  WARN: CHANGELOG claims 60+ tests but only $TEST_COUNT test_ functions found!"
+            echo "  FAIL: CHANGELOG claims 60+ tests but only $TEST_COUNT test_ functions found!"
+            ISSUES=1
         else
             echo "  OK: CHANGELOG test count claim matches ($TEST_COUNT >= 60)"
         fi
@@ -51,9 +57,15 @@ if [ -f "$README_FILE" ]; then
     if [ -n "$README_TESTS" ] && [ -n "$TEST_COUNT" ]; then
         echo "  README badge: tests-${README_TESTS}+, actual: $TEST_COUNT"
         if [ "$TEST_COUNT" -lt "$README_TESTS" ]; then
-            echo "  WARN: README badge claims ${README_TESTS}+ but only $TEST_COUNT test_ functions found!"
+            echo "  FAIL: README badge claims ${README_TESTS}+ but only $TEST_COUNT test_ functions found!"
+            ISSUES=1
         fi
     fi
+fi
+
+if [ "$ISSUES" -ne 0 ]; then
+    echo "FAIL: CHANGELOG audit found discrepancies."
+    exit 1
 fi
 
 echo "PASS: CHANGELOG audit complete."

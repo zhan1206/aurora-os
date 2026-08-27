@@ -27,6 +27,8 @@
 #define PTE_PRESENT    0x001ULL
 #define PTE_RW         0x002ULL
 #define PTE_USER       0x004ULL
+#define PTE_ACCESSED   0x020ULL  /* FIXED (v4.5.1): shared with pagetable.c */
+#define PTE_DIRTY      0x040ULL  /* FIXED (v4.5.1): dirty bit (leaf PTEs) */
 #define PTE_PS         0x080ULL  /* Page Size (2MB in PD, 1GB in PDPT) */
 #define PTE_NX         (1ULL << 63)
 
@@ -124,9 +126,11 @@ int user_page_present(uint64_t vaddr);
 /*
  * pf_handler_c: Page fault handler with COW support.
  * @error_code: CPU error code from #PF exception.
+ * @fault_rip:  faulting instruction pointer (FIXED v4.5.0: P1-PF-RIP).
+ * @fault_rsp:  stack pointer at fault time (caller-RA probe).
  * Called from arch/x86_64/pf_handler.S.
  */
-void pf_handler_c(uint64_t error_code);
+void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp);
 
 /*
  * FIXED (v4.1.4): VMA management for guard page protection.
@@ -136,12 +140,20 @@ struct vm_area;
 struct task_struct;
 /* Register a VMA for a task.  Returns 0 on success, -1 on failure. */
 int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_t flags);
+/* FIXED (v4.5.1): PERF-BRK — idempotent brk-heap registration (see
+ * pagetable.c): extends the existing heap VMA in place instead of
+ * prepending a duplicate on every brk()/sbrk() call. */
+int vma_register_brk(struct task_struct *task, uint64_t new_end, uint64_t flags);
 /* Free all VMAs for a task (called on task exit). */
 void vma_free_all(struct task_struct *task);
 /* Deep-copy all VMAs from parent to child (called on fork). */
 int vma_clone(struct task_struct *parent, struct task_struct *child);
 /* Check if an address falls within any registered VMA.  (BUG 4.8) */
 int vma_find(struct task_struct *task, uint64_t addr);
+/* FIXED (v4.5.0): P1-VMA-WRITE — permission flags of the VMA covering addr (0 if none). */
+uint64_t vma_flags_at(struct task_struct *task, uint64_t addr);
+/* FIXED (v4.5.0): P2-GUARD-PAGE — unmap the linker-reserved stack guard page. */
+void guard_page_unmap(void);
 
 /*
  * exec_elf: Load an ELF executable and create a new process.

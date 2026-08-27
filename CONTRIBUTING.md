@@ -70,7 +70,7 @@
    - 描述：为现有模块添加更多的自测试用例
    - 涉及模块：`kernel/selftest.c`
    - 预计时间：1-3 小时
-   - 参考：现有的 26 项自测试  /* FIXED (v4.2.8): DOC-TEST-COUNT */
+   - 参考：现有的 40 组自测试  /* FIXED (v4.5.0): DOC-TEST-COUNT */
 
 5. **文档翻译与改进** (`good first issue`)
    - 难度：入门
@@ -137,7 +137,7 @@ sudo ln -sf /usr/bin/x86_64-linux-gnu-ld /usr/local/bin/x86_64-elf-ld
 
 ```bash
 git clone https://github.com/zhan1206/aurora-os.git
-cd AuroraOS
+cd aurora-os
 ```
 
 ### 构建与运行
@@ -258,7 +258,7 @@ Closes #42
    make iso && make run
    ```
 
-   确认内核自测试全部通过（26/26 PASS）。  /* FIXED (v4.2.8): DOC-TEST-COUNT */
+   确认内核自测试全部通过（40 组测试函数）。  /* FIXED (v4.5.0): DOC-TEST-COUNT — 26→40 */
 
 4. **提交代码** 遵循[提交规范](#提交规范)
 
@@ -290,7 +290,7 @@ Closes #42
 
 ### 内核自测试
 
-所有 PR 必须确保内核自测试（26 项）全部通过：  /* FIXED (v4.2.8): DOC-TEST-COUNT */
+所有 PR 必须确保内核自测试（40 组测试函数）全部通过：  /* FIXED (v4.5.0): DOC-TEST-COUNT — 26→40 */
 
 ```
 ======== Kernel Self-Test ========
@@ -421,12 +421,12 @@ GitHub Actions 在每次 push 和 PR 时自动执行构建验证。详见 [.gith
 
 ```
 AuroraOS/
-├── kernel/              # 内核源码（30+ C 文件）
+├── kernel/              # 内核源码（74 个 C 文件 + 71 个头文件） /* FIXED (v4.5.0): DOC-COUNTS */
 │   ├── include/         # 公共头文件
 │   ├── mem.c/h          # 内存管理（伙伴系统 + Slab）
 │   ├── pagetable.c/h    # 四级页表 + COW
-│   ├── sched.c/h        # 进程调度器
-│   ├── syscall.c/h      # 系统调用（22 个）
+│   ├── sched.c/h        # 进程调度器（vruntime 红黑树）
+│   ├── syscall.c/h      # 系统调用（111 个） /* FIXED (v4.5.0): DOC-COUNTS */
 │   ├── signal.c/h       # POSIX 信号
 │   ├── vfs.c/h          # 虚拟文件系统
 │   ├── console.c/h      # VGA 终端

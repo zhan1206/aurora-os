@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 #include "sched.h"
+#include "mcs_lock.h"
 
 /* ================================================================
  * Constants
@@ -27,58 +28,6 @@
 
 /* GDT entry count for per-CPU GDT (same layout as global GDT) */
 #define PERCPU_GDT_ENTRIES  7              /* null, kcode, kdata, ucode, udata, tss_lo, tss_hi */
-
-/* ================================================================
- * Per-CPU data structure
- * ================================================================ */
-
-struct cpu_data {
-    struct cpu_data *self;              /* FIXED (v4.3.9): BOOT-02 — pointer to self at GS:0 */
-    int cpu_id;                          /* logical CPU number (0..MAX_CPUS-1) */
-    int lapic_id;                        /* local APIC ID from hardware */
-    struct task_struct *current_task;    /* currently running task on this CPU */
-    uint64_t tsc_freq;                   /* TSC frequency in Hz */
-    int online;                          /* 1 = CPU is online, 0 = not yet */
-    uint64_t gdt[PERCPU_GDT_ENTRIES];   /* per-CPU GDT (TSS descriptor differs) */
-    uint8_t tss[104];                    /* per-CPU TSS (IST stack pointers) */
-    uint64_t kernel_stack;               /* kernel stack pointer for syscall entry */
-    uint64_t user_rsp_save;              /* saved user RSP during syscall */
-};
-
-/* ================================================================
- * Per-CPU data arrays
- * ================================================================ */
-
-extern struct cpu_data cpu_data[MAX_CPUS];
-extern int num_cpus;
-
-/* ================================================================
- * Get current CPU's data structure (fast access via LAPIC ID)
- * ================================================================ */
-
-static inline struct cpu_data *this_cpu(void) {
-    /* On each CPU, we store a pointer to that CPU's cpu_data entry
-     * in the GS segment base. The entry code sets this up. */
-    struct cpu_data *ptr;
-    asm volatile ("mov %%gs:0, %0" : "=r"(ptr));
-    return ptr;
-}
-
-/*
- * current_cpu_id: Return the logical CPU ID of the current processor.
- * Returns 0 (BSP) before SMP initialization is complete.
- *
- * FIXED (v4.1.6): Moved from sched.c static inline to smp.h so it is
- * visible to all kernel files.  Previously pit_handler.c had an
- * implicit declaration warning.  (BUG 6.5)
- */
-static inline int current_cpu_id(void) {
-    /* Before SMP init, GS base is 0 (set by syscall_init).
-     * Reading %%gs:0 would dereference address 0, potentially
-     * causing a page fault. Return 0 (BSP) until SMP is ready. */
-    if (!smp_sched_ready) return 0;
-    return this_cpu()->cpu_id;
-}
 
 /* ================================================================
  * SMP API
@@ -149,42 +98,13 @@ void smp_tlb_shootdown_all(void);
  *   [ ] New syscall numbers appended to end of enum (never reused)
  * ================================================================ */
 
-#ifndef SPINLOCK_T_DEFINED
-#define SPINLOCK_T_DEFINED
-typedef struct spinlock {
-    volatile uint32_t locked;
-} spinlock_t;
-#endif /* SPINLOCK_T_DEFINED */
-
-/* Initialize a spinlock */
-static inline void spin_init(spinlock_t *lock) {
-    lock->locked = 0;
-}
-
-/* Acquire spinlock with atomic test-and-set + pause */
-static inline void spin_lock(spinlock_t *lock) {
-    while (1) {
-        /* Atomically test and set: if locked was 0, set to 1 and break */
-        uint32_t old = 0;
-        uint32_t new = 1;
-        asm volatile (
-            "lock cmpxchgl %2, %1"
-            : "=a"(old), "+m"(lock->locked)
-            : "r"(new), "0"(old)
-            : "memory"
-        );
-        if (old == 0) break;
-        /* Spin with PAUSE to reduce bus contention */
-        asm volatile ("pause" ::: "memory");
-    }
-}
-
-/* Release spinlock */
-static inline void spin_unlock(spinlock_t *lock) {
-    asm volatile ("movl $0, %0" : "=m"(lock->locked) : : "memory");
-}
-
 /*
+ * NOTE: spinlock_t / spin_lock / spin_unlock / spin_init live in
+ * mcs_lock.h (MCS-001, v4.5.1), included at the top of this file so
+ * the lock machinery is shared with low-level allocators that cannot
+ * include sched.h.  The ticket lock below is kept as a documented
+ * alternative; the MCS lock is the default for all spin_lock users.
+ *
  * irq_save / irq_restore: Save and restore the interrupt flag (IF).
  * Used to protect spinlock critical sections that may be accessed
  * from both interrupt and non-interrupt context (e.g., run queue lock).

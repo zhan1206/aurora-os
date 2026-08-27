@@ -35,13 +35,21 @@ gdt_start:
      *   Base=0, Limit=0xFFFFF, G=1, P=1, DPL=0, type=0x2, W=1 */
     .quad 0x00AF92000000FFFF
 
-    /* Entry 3: User code (64-bit, DPL=3)
+    /* Entry 3: User data (64-bit, DPL=3)
+     *   Same as kernel data but DPL=3
+     *
+     * FIXED (v4.5.1): P0-SYSRET-SWAP — user data must sit 8 bytes BELOW
+     * user code in the GDT: SYSRET loads SS=(STAR[63:48]+8)|3 and
+     * CS=(STAR[63:48]+16)|3.  With STAR[63:48]=0x10 that gives
+     * SS=0x1B (this entry) and CS=0x23 (next entry).  The old layout
+     * (code at 0x18, data at 0x20) made SYSRET load CS=0x23=data and
+     * SS=0x1B=code, so the first iretq after a user-mode interrupt
+     * faulted with #GP(0x20). */
+    .quad 0x00AFF2000000FFFF
+
+    /* Entry 4: User code (64-bit, DPL=3)
      *   Same as kernel code but DPL=3 */
     .quad 0x00AFFA000000FFFF
-
-    /* Entry 4: User data (64-bit, DPL=3)
-     *   Same as kernel data but DPL=3 */
-    .quad 0x00AFF2000000FFFF
 
     /*
      * Entry 5: TSS descriptor (16 bytes in long mode)

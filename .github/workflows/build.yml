@@ -249,14 +249,17 @@ jobs:
       - name: Build userspace programs
         run: |
           echo "::group::Build userspace"
-          make -C userspace -f Makefile
+          # FIXED (v4.5.0): CI-EMBED — build hello AND shell (the embed
+          # step below needs userspace/shell; the old `make -f Makefile`
+          # only produced hello, so the shell embed step failed or was a
+          # no-op).
+          make -C userspace -f Makefile.user all
           echo "::endgroup::"
 
       - name: Embed userspace binaries
         run: |
           echo "::group::Embed binaries"
-          python3 scripts/embed_binary.py userspace/hello kernel/embedded_files.c
-          python3 scripts/embed_binary.py userspace/shell kernel/embedded_files.c
+          python3 scripts/embed_binary.py userspace/hello userspace/shell kernel/embedded_files.c
           echo "::endgroup::"
 
       # ── Build Kernel ────────────────────────────────────────────
@@ -305,10 +308,12 @@ jobs:
         run: |
           SOURCE_DATE_EPOCH=0 make clean
           SOURCE_DATE_EPOCH=0 make -j$(nproc)
-          cp kernel.elf kernel.elf.1
+          # FIXED (v4.5.0): CI-REPRO — the kernel ELF lives in build/,
+          # not the repo root (Makefile: KERNEL := build/kernel.elf).
+          cp build/kernel.elf kernel.elf.1
           SOURCE_DATE_EPOCH=0 make clean
           SOURCE_DATE_EPOCH=0 make -j$(nproc)
-          cp kernel.elf kernel.elf.2
+          cp build/kernel.elf kernel.elf.2
           if cmp kernel.elf.1 kernel.elf.2; then
             echo "PASS: Byte-equal reproducible build"
           else
@@ -380,7 +385,7 @@ jobs:
         with:
           name: build-${{ matrix.build-type }}
           path: |
-            kernel.elf
+            build/kernel.elf
             os.iso
             qemu_serial.log
             clang-tidy.log
@@ -584,14 +589,17 @@ jobs:
       - name: Build userspace programs
         run: |
           echo "::group::Build userspace"
-          make -C userspace -f Makefile
+          # FIXED (v4.5.0): CI-EMBED — build hello AND shell (the embed
+          # step below needs userspace/shell; the old `make -f Makefile`
+          # only produced hello, so the shell embed step failed or was a
+          # no-op).
+          make -C userspace -f Makefile.user all
           echo "::endgroup::"
 
       - name: Embed userspace binaries
         run: |
           echo "::group::Embed binaries"
-          python3 scripts/embed_binary.py userspace/hello kernel/embedded_files.c
-          python3 scripts/embed_binary.py userspace/shell kernel/embedded_files.c
+          python3 scripts/embed_binary.py userspace/hello userspace/shell kernel/embedded_files.c
           echo "::endgroup::"
 
       # ── Build Kernel + ISO ──────────────────────────────────────

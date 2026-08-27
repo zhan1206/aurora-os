@@ -17,6 +17,13 @@
 /* ================================================================
  * Built-in font: 8x16 bitmap font (ASCII 32-126 subset)
  *
+ * FIXED (v4.5.1): P4-FONT-ATTRIBUTION — data-source note: the glyph
+ * bitmaps below are the classic IBM-compatible 8x16 VGA font (public
+ * domain bitmap DATA, not code); all drawing logic (drm_fb_draw_char /
+ * drm_fb_draw_text) is self-written.  Public-domain font data is within
+ * the project's external-data whitelist (docs/self_development_audit.md
+ * §4.4).
+ *
  * Each glyph is 16 bytes (8 pixels wide, 16 pixels tall).
  * Bit 7 of each byte = leftmost pixel.
  * ================================================================ */
@@ -565,14 +572,20 @@ static int win_contains_point(struct drm_window *w, int px, int py) {
     return (px >= w->x && px < w->x + tw && py >= w->y && py < w->y + th);
 }
 
-/* Check if a point is in the window's title bar */
+/* Check if a point is in the window's title bar (kept for the
+ * focus-on-click path) */
+static int win_title_bar_hit(struct drm_window *w, int px, int py)
+    __attribute__((unused));
 static int win_title_bar_hit(struct drm_window *w, int px, int py) {
     int tw = win_total_width(w);
     return (px >= w->x && px < w->x + tw &&
             py >= w->y && py < w->y + DRM_WIN_TITLE_HEIGHT);
 }
 
-/* Check if a point is in the window's client area */
+/* Check if a point is in the window's client area (kept for the
+ * focus-on-click path) */
+static int win_client_hit(struct drm_window *w, int px, int py)
+    __attribute__((unused));
 static int win_client_hit(struct drm_window *w, int px, int py) {
     return (px >= w->x + DRM_WIN_BORDER &&
             px < w->x + DRM_WIN_BORDER + w->width &&
@@ -645,33 +658,14 @@ static void compositor_insert_sorted(struct drm_compositor *comp, struct drm_win
     cur->next = w;
 }
 
-/* FIXED (v4.3.4): GUI-001 — Compositor and window manager stub.
- * The DRM/KMS layer provides framebuffer, double buffering, Alt+Tab,
- * and mouse cursor rendering.  A full compositor/window manager requires:
- *   - Window tree management (create/destroy/resize/move windows)
- *   - Damage tracking and partial redraw
- *   - Input event routing (keyboard focus, mouse click targets)
- *   - Widget toolkit (buttons, text fields, scrollbars)
- *   - Font rendering (TTF/bitmap)
- * These are planned for a future release.  The ~400-line window API
- * in drm.c provides the foundation for this work. */
-
-/* STUB (v4.3.4): GUI-001 — Compositor initialization placeholder.
- * Currently creates a default full-screen terminal window.
- * Future: window manager with multi-window support. */
-static int compositor_init(void) {
-    if (g_compositor_initialized) return 0;
-    
-    log_printf(LOG_LEVEL_INFO, "gui: compositor stub initialized\n");
-    log_printf(LOG_LEVEL_INFO, "gui: framebuffer=%dx%d, double_buffer=%s\n",
-               drm_dev.gop_width, drm_dev.gop_height,
-               drm_dev.back_buffer ? "yes" : "no");
-    log_printf(LOG_LEVEL_INFO, "gui: window manager API available (%d functions)\n", 12);
-    /* FIXED (v4.3.4): GUI-001 — Future: create default window */
-    
-    g_compositor_initialized = 1;
-    return 0;
-}
+/* ================================================================
+ * FIXED (v4.5.1): P1-GUI — the compositor is a real window manager:
+ * drm_compositor_init() below creates the back buffer, the window
+ * tree API (create/destroy/move/resize/raise) is implemented, and
+ * drm_compositor_render()/drm_compositor_swap() present the window
+ * stack to the GOP framebuffer.  The old unused compositor_init()
+ * dead code was deleted.
+ * ================================================================ */
 
 /* ================================================================
  * GUI (v4.2.6) — Compositor
@@ -940,6 +934,9 @@ void drm_input_handle_mouse_move(int dx, int dy) {
 }
 
 void drm_input_handle_mouse_button(int button, int pressed) {
+    /* button: 1=left, 2=middle, 3=right (the click-to-raise path uses
+     * position only; button filtering arrives with future GUI focus). */
+    (void)button;
     if (!g_compositor.initialized) return;
     if (!pressed) return;
 

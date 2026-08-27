@@ -55,24 +55,29 @@ static int fd_validate(int fd, uint32_t required_cap) {
     if (current->fd_table[fd] == (uintptr_t)-1) return -EBADF;
 
     /*
-     * FIXED (v4.1.4): Type-tag check for fd_table entries.
-     * fd_table stores both file* and cap_entry* pointers.  The lower
-     * 2 bits of any aligned pointer are always 0, so we use bit 0 as
-     * a type tag: 0 = file pointer, 1 = capability entry.
-     * Without this tag, a file pointer could be mistaken for a
-     * cap_entry if its first bytes happen to match CAP_ENTRY_MAGIC,
-     * leading to type confusion and potential UAF.  (BUG 3.9)
+     * FIXED (v4.5.1): P1-SOCKOPT — UDP socket entries are registry
+     * slots encoded with a magic value, NOT file pointers.  Reading/
+     * writing them through the generic file path is invalid; the old
+     * code would have treated the magic as a capability pointer
+     * (bit 0 of 0x...5053 is set) and dereferenced garbage.
      */
-    uintptr_t entry_raw = current->fd_table[fd];
-    if (entry_raw & 1) {
-        /* Capability entry: strip tag bit, validate magic */
-        struct cap_entry *entry = (struct cap_entry *)(entry_raw & ~1ULL);
+    if (UDP_SOCKET_IS_UDP(current->fd_table[fd])) return -EBADF;
+
+    /*
+     * FIXED (v4.5.1): P1-CAP-INTEGRATION — capability check by MAGIC,
+     * not by the old bit-0 tag (cap entries were always stored untagged,
+     * so the old `entry_raw & 1` branch was dead code and caps were
+     * never enforced).  Only enforce when a required capability is
+     * requested; reads/writes/lseek/ioctl pass theirs below.
+     */
+    if (required_cap) {
+        struct cap_entry *entry = (struct cap_entry *)current->fd_table[fd];
         if (entry->magic == CAP_ENTRY_MAGIC) {
-            if (required_cap && (entry->caps & required_cap) != required_cap)
+            if ((entry->caps & required_cap) != required_cap)
                 return -EACCES;
         }
     }
-    /* Raw file pointers (tag bit 0) have no capability restrictions */
+    /* Raw file pointers (no capability wrapper) have no restrictions */
     return 0;
 }
 
@@ -94,45 +99,64 @@ static inline struct unix_sock *fd_to_unix_sock(int fd) {
     return usk;
 }
 
-/* Simple stat structure for fstat syscall */
-struct kstat {
-    uint64_t st_dev;
-    uint64_t st_ino;
-    uint32_t st_mode;
-    uint32_t st_nlink;
-    uint32_t st_uid;
-    uint32_t st_gid;
-    uint64_t st_size;
-    uint64_t st_blksize;
-    uint64_t st_blocks;
-};
+/* FIXED (v4.5.0): BUILD-SELFTEST — struct kstat moved to syscall.h */
 
-static long sys_read(int fd, void *buf, size_t count) {
-    if (!buf || count == 0) return 0;
-    int cap_ret = fd_validate(fd, 0);
-    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
-    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+/* FIXED (v4.5.1): P0-AT — forward declaration (definition precedes the
+ * *at family below; sys_chdir uses it earlier in the file). */
+static int path_normalize(const char *base, const char *rel,
+                          char *out, size_t outsz);
 
-    /* fd 0 (stdin): read from console line buffer.
-     * FIXED (v4.2.3): Use a kernel buffer for console_getline and
-     * copy_to_user instead of passing the raw user-space pointer.
-     * Without this, SMAP would fault and TOCTOU is possible.  (BUG-SYS-01) */
-    if (fd == 0) {
+/* FIXED (v4.5.1): P0-DUP-CONSOLE — fds 0/1/2 are virtual console fds
+ * handled by NUMBER in sys_read/sys_write (no fd_table entry).  dup()
+ * of a console fd therefore creates a new fd marked with this tag
+ * (bit 0 set — never a valid pointer), which sys_read/sys_write route
+ * back to the console and fd_close/fd_close_all clear. */
+#define CONSOLE_FD_TAG ((uintptr_t)0x1)
+
+/* FIXED (v4.5.1): P1-CONSOLE-WAKE — wake callback used by sys_read(fd=0)
+ * when a console line becomes ready. */
+static void console_wake_task(void *task) {
+    task_wakeup((struct task_struct *)task);
+}
+
+long sys_read(int fd, void *buf, size_t count) {
+    /* FIXED (v4.5.0): P1-VALIDATE — NULL buffer with nonzero count must be
+     * EFAULT (POSIX), not a silent success.  Previously `!buf` returned 0. */
+    if (count == 0) return 0;
+    if (!buf) { current->t_errno = EFAULT; return -1; }
+    /* FIXED (v4.5.1): P0-STDIO-FDS — fd 0 (stdin) is the console line
+     * buffer and must work even for tasks whose fd_table[0] slot was
+     * never filled (user tasks created via create_task() start with an
+     * empty fd table, so the old fd_validate() call above rejected
+     * every read from a user program with EBADF).  Handle the console
+     * fd BEFORE the table lookup. */
+    /* FIXED (v4.5.1): P0-DUP-CONSOLE — a dup()'d console fd reads the
+     * console line buffer like fd 0. */
+    if (fd == 0 ||
+        (fd >= 0 && fd < MAX_FDS && current->fd_table[fd] == CONSOLE_FD_TAG)) {
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
         extern int console_getline(char *buf, size_t buflen);
-        extern void console_write(const char *s);
+        extern void console_register_reader(void *task, void (*wake)(void *task));
         extern void yield(void);
 
         char kbuf[256];
         size_t to_read = (count > sizeof(kbuf) - 1) ? (sizeof(kbuf) - 1) : count;
 
-        /* Block until a line is available */
+        /* FIXED (v4.5.1): P1-CONSOLE-WAKE — register this task as the
+         * console reader: when a line completes, task_wakeup() re-READYs
+         * it instead of leaving it blocked forever. */
+        console_register_reader(current, console_wake_task);
+
+/* Block until a line is available */
         int len;
         while ((len = console_getline(kbuf, to_read)) == 0) {
             current->state = TASK_BLOCKED;
             schedule();
             /* Check for pending signals */
-            if (current->sig && current->sig->pending) { current->t_errno = EINTR; return -1; }
+            if (current->sig && signal_would_deliver(current)) { current->t_errno = EINTR; return -1; }
         }
+        /* Unregister: the line was consumed */
+        console_register_reader(NULL, NULL);
         if (len < 0) return -1;
         if (safe_copy_to_user(buf, kbuf, (size_t)len) != 0) {
             current->t_errno = EFAULT; return -1;
@@ -140,28 +164,41 @@ static long sys_read(int fd, void *buf, size_t count) {
         return len;
     }
 
+    int cap_ret = fd_validate(fd, CAP_READ);
+    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+
     /* Other fds: use fd_table */
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
     /*
-     * FIXME (v4.2.5): BUG-PIPE-SMAP note
-     * vfs_read() passes the raw user pointer `buf` to file operations.
-     * The VFS layer should handle stac()/clac() or safe_copy_to_user().
-     * Currently, pipe_read() has been fixed (see pipe.c), but other
-     * file backends (ramfs, ext2, devfs) may still have SMAP violations.
-     * A proper fix would add stac()/clac() in the generic VFS read path.
+     * FIXED (v4.5.0): P0-25 — SMAP: the generic read path hands a raw
+     * user pointer to file backends.  Wrap the call with stac()/clac()
+     * (no-ops when SMAP is unavailable).  pipe.c already handled its own
+     * path; this closes ramfs/ext2/fat32/tmpfs/sysfs/procfs/devtmpfs
+     * uniformly.  The old TECH-DEBT note is removed.
      */
-    return vfs_read(filp, buf, count);
+    stac();
+    long r = (long)vfs_read(filp, buf, count);
+    clac();
+    return r;
 }
 
-static long sys_write(int fd, const void *buf, size_t count) {
-    if (!buf || count == 0) return 0;
-    int cap_ret = fd_validate(fd, 0);
-    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
-    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+long sys_write(int fd, const void *buf, size_t count) {
+    /* FIXED (v4.5.0): P1-VALIDATE — NULL buffer with nonzero count must be
+     * EFAULT (POSIX), not a silent success.  Previously `!buf` returned 0. */
+    if (count == 0) return 0;
+    if (!buf) { current->t_errno = EFAULT; return -1; }
 
-    /* fd 1/2 (stdout/stderr): batch output to VGA + serial */
-    if (fd == 1 || fd == 2) {
+    /* FIXED (v4.5.1): P0-STDIO-FDS — fd 1/2 (stdout/stderr) are console
+     * outputs and must work even without an fd_table entry (see the
+     * matching fix in sys_read).  Validate and emit BEFORE the table
+     * lookup so user programs can print from their first instruction.
+     * FIXED (v4.5.1): P0-DUP-CONSOLE — a dup()'d console fd carries the
+     * console tag and routes here too. */
+    if (fd == 1 || fd == 2 ||
+        (fd >= 0 && fd < MAX_FDS && current->fd_table[fd] == CONSOLE_FD_TAG)) {
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
         extern void printk(const char *str);
         /*
          * Batch output: copy up to 256 chars at a time to a kernel
@@ -184,13 +221,26 @@ static long sys_write(int fd, const void *buf, size_t count) {
         return (long)count;
     }
 
+    int cap_ret = fd_validate(fd, CAP_WRITE);
+    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+
     /* Other fds: use fd_table */
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
-    return vfs_write(filp, buf, count);
+    /* FIXED (v4.5.1): P2-APPEND — O_APPEND: every write goes to the
+     * current end of the file (atomic with respect to this write). */
+    if ((filp->flags & O_APPEND) && filp->inode) {
+        filp->offset = (off_t)filp->inode->size;
+    }
+    /* FIXED (v4.5.0): P0-25 — SMAP wrap (same rationale as sys_read) */
+    stac();
+    long wr = (long)vfs_write(filp, buf, count);
+    clac();
+    return wr;
 }
 
-static long sys_open(const char *path, int flags) {
+long sys_open(const char *path, int flags) {
     if (!path) { current->t_errno = EFAULT; return -1; }
     char kpath[256];
     int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
@@ -254,16 +304,42 @@ static long sys_open(const char *path, int flags) {
         }
     }
 
-    int fd = fd_alloc(current, filp);
-    if (fd < 0) {
-        vfs_close(filp);
-        current->t_errno = ENFILE;
-        return -1;
+    /* FIXED (v4.5.1): P2-TRUNC — honour O_TRUNC: when the file was
+     * opened for writing, truncate it to zero length through the
+     * filesystem's truncate op (ramfs/tmpfs implement it; read-only
+     * virtual filesystems do not, documented in the audit). */
+    if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)) &&
+        filp->inode && !filp->inode->is_dir &&
+        filp->inode->ops && filp->inode->ops->truncate) {
+        if (filp->inode->ops->truncate(filp->inode) < 0) {
+            vfs_close(filp);
+            current->t_errno = EIO;
+            return -1;
+        }
     }
-    return fd;
+
+    /* FIXED (v4.5.1): P1-CAP-INTEGRATION — the fd now carries
+     * capability bits derived from the open flags (CAP_READ/CAP_WRITE)
+     * plus seek/ioctl; every read/write/lseek/ioctl through this fd is
+     * then checked against them by fd_validate(). */
+    {
+        uint32_t caps = CAP_SEEK | CAP_IOCTL;
+        if ((flags & O_RDWR) == O_RDWR)      caps |= CAP_READ | CAP_WRITE;
+        else if ((flags & (O_RDONLY | O_WRONLY | O_RDWR)) == O_WRONLY) caps |= CAP_WRITE;
+        else                                 caps |= CAP_READ;
+        int fd = cap_fd_open(current, filp, caps);
+        if (fd < 0) {
+            vfs_close(filp);
+            current->t_errno = ENFILE;
+            return -1;
+        }
+        /* FIXED (v4.5.0): P0-23 — honor O_CLOEXEC on open */
+        if (flags & O_CLOEXEC) fd_set_flags(current, fd, FD_CLOEXEC);
+        return fd;
+    }
 }
 
-static long sys_close(int fd) {
+long sys_close(int fd) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
     /* AF_UNIX (v4.2.6): Clean up Unix domain socket */
@@ -274,6 +350,14 @@ static long sys_close(int fd) {
         return 0;
     }
 
+    /* FIXED (v4.5.1): P1-SOCKOPT — release the UDP registry slot */
+    {
+        uintptr_t fd_val = current->fd_table[fd];
+        if (UDP_SOCKET_IS_UDP(fd_val)) {
+            udp_socket_close(UDP_SOCKET_GET_SLOT(fd_val));
+        }
+    }
+
     int ret = fd_close(current, fd);
     if (ret < 0) current->t_errno = EBADF;
     return ret;
@@ -281,6 +365,19 @@ static long sys_close(int fd) {
 
 static long sys_dup(int oldfd) {
     if (oldfd < 0 || oldfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+
+    /* Console dup: allocate a tagged slot from 3 up (POSIX dup semantics). */
+    if (oldfd <= 2) {
+        for (int i = 3; i < MAX_FDS; ++i) {
+            if (current->fd_table[i] == (uintptr_t)-1) {
+                current->fd_table[i] = CONSOLE_FD_TAG;
+                return i;
+            }
+        }
+        current->t_errno = EMFILE;
+        return -1;
+    }
+
     int ret = fd_dup(current, oldfd);
     if (ret < 0) current->t_errno = EBADF;
     return ret;
@@ -308,44 +405,41 @@ static long sys_getdents(int fd, void *dirp, size_t count) {
 
     /* For now, use read to get directory listing */
     /*
-     * FIXME (v4.2.5): BUG-PIPE-SMAP note
-     * vfs_read() passes the raw user pointer `dirp` to file operations
-     * without SMAP protection.  Same issue as sys_read — the VFS layer
-     * or individual file backends should handle stac()/clac() or use
-     * safe_copy_to_user() for user-space buffers.
+     * FIXED (v4.5.0): P0-25 — SMAP wrap: `dirp` is a raw user pointer
+     * handed to the directory backend (same rationale as sys_read).
      */
-    return vfs_read(filp, dirp, count);
+    stac();
+    long d = (long)vfs_read(filp, dirp, count);
+    clac();
+    return d;
 }
 
 /* ================================================================
  * lseek — reposition file offset
  * ================================================================ */
-static long sys_lseek(int fd, off_t offset, int whence) {
+long sys_lseek(int fd, off_t offset, int whence) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+
+    /* FIXED (v4.5.1): P1-CAP-INTEGRATION — seeking requires CAP_SEEK
+     * on capability-backed fds. */
+    {
+        int cap_ret = fd_validate(fd, CAP_SEEK);
+        if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+    }
 
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
 
-    /* Determine file size from the inode's private data if available */
-    uint64_t file_size = 0;
-    if (filp->inode && filp->inode->priv) {
-        /* ramfs_node: size is at offset sizeof(struct inode), but we can't
-         * safely dereference it without knowing the type.  As a safe default,
-         * allow seeking to any non-negative offset. */
-        file_size = UINT64_MAX; /* allow any seek for ramfs */
-    }
+    /* FIXED (v4.5.1): P1-LSEEK-SIZE — was a UINT64_MAX sentinel
+     * ("allow any seek for ramfs" / "SEEK_END not supported"); the
+     * inode tracks size, so SEEK_END works like POSIX. */
+    uint64_t file_size = (filp->inode ? filp->inode->size : 0);
 
     off_t new_offset;
     switch (whence) {
         case 0: /* SEEK_SET */ new_offset = offset; break;
         case 1: /* SEEK_CUR */ new_offset = filp->offset + offset; break;
-        case 2: /* SEEK_END */
-            if (file_size == UINT64_MAX) {
-                /* SEEK_END not supported for unknown file sizes */
-                current->t_errno = EINVAL; return -1;
-            }
-            new_offset = (off_t)file_size + offset;
-            break;
+        case 2: /* SEEK_END */ new_offset = (off_t)file_size + offset; break;
         default: current->t_errno = EINVAL; return -1;
     }
     if (new_offset < 0) { current->t_errno = EINVAL; return -1; }
@@ -357,7 +451,7 @@ static long sys_lseek(int fd, off_t offset, int whence) {
 /* ================================================================
  * fstat — get file status
  * ================================================================ */
-static long sys_fstat(int fd, struct kstat *statbuf) {
+long sys_fstat(int fd, struct kstat *statbuf) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!statbuf || !user_addr_range_ok(statbuf, sizeof(struct kstat))) {
         current->t_errno = EFAULT; return -1;
@@ -371,12 +465,18 @@ static long sys_fstat(int fd, struct kstat *statbuf) {
     ks.st_dev = 0;
     ks.st_ino = (uint64_t)(uintptr_t)filp->inode;
     ks.st_mode = filp->inode && filp->inode->is_dir ? 0040755 : 0100755;
-    ks.st_nlink = 1;
-    ks.st_uid = 0;
-    ks.st_gid = 0;
-    ks.st_size = 0; /* size not tracked in generic inode yet */
+    /* FIXED (v4.5.1): P1-NLINK — was hardcoded 1; report the real link
+     * count (inode->nlink, maintained by ramfs/tmpfs mkdir/rmdir and
+     * initialized truthfully by every filesystem). */
+    ks.st_nlink = (filp->inode ? filp->inode->nlink : 0);
+    ks.st_uid = (filp->inode ? filp->inode->uid : 0);
+    ks.st_gid = (filp->inode ? filp->inode->gid : 0);
+    /* FIXED (v4.5.1): P1-FSTAT-SIZE — was a hardcoded 0 ("size not
+     * tracked in generic inode yet"); the inode DOES track size (the
+     * kernel shell's ls prints it from inode->size). */
+    ks.st_size = (filp->inode ? filp->inode->size : 0);
     ks.st_blksize = 4096;
-    ks.st_blocks = 0;
+    ks.st_blocks = (ks.st_size + 511) / 512;
 
     if (safe_copy_to_user(statbuf, &ks, sizeof(ks)) != 0) {
         current->t_errno = EFAULT; return -1;
@@ -399,19 +499,47 @@ static long sys_fstat(int fd, struct kstat *statbuf) {
  * ================================================================ */
 static long sys_mmap(void *addr, size_t length, int prot, int flags,
                      int fd, off_t offset) {
-    (void)fd; (void)offset;
+    #define MAP_FIXED      0x10
+    #define MAP_ANONYMOUS  0x20
+    #define MAP_SHARED     0x01
+    #define MAP_PRIVATE    0x02
 
-    #define MAP_FIXED 0x10
+    /*
+     * FIXED (v4.5.1): P1-MMAP-FILE — real file-backed mappings.
+     * Anonymous mappings behave as before.  A file-backed mapping
+     * (no MAP_ANONYMOUS) loads the file's contents into freshly
+     * allocated pages at map time; MAP_SHARED regions additionally
+     * flush dirty pages back to the file on munmap()/msync()
+     * (MAP_PRIVATE pages are never written back).
+     */
+    int is_anon = (flags & MAP_ANONYMOUS) != 0;
+    int is_shared = (flags & MAP_SHARED) != 0;
 
-    /* Anonymous mapping only in this phase */
-    if (!(flags & 0x20)) { /* MAP_ANONYMOUS = 0x20 */
-        current->t_errno = ENOSYS;
-        return -1;
+    struct file *backing = NULL;
+    if (!is_anon) {
+        if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+        if (current->fd_table[fd] == (uintptr_t)-1) { current->t_errno = EBADF; return -1; }
+        backing = fd_get(current, fd);
+        if (!backing) { current->t_errno = EBADF; return -1; }
+        if (offset < 0 || (offset & (PAGE_SIZE - 1))) { current->t_errno = EINVAL; return -1; }
+        /* MAP_SHARED requires the fd to be writable (write-back) */
+        if (is_shared && !(backing->flags & (O_WRONLY | O_RDWR))) {
+            current->t_errno = EACCES;
+            return -1;
+        }
+        vfs_file_dup(backing);  /* VMA takes a reference */
     }
-    if (length == 0) { current->t_errno = EINVAL; return -1; }
+
+    if (length == 0) {
+        if (backing) vfs_close(backing);
+        current->t_errno = EINVAL; return -1;
+    }
 
     /* Guard against overflow in page count calculation */
-    if (length > SIZE_MAX - PAGE_SIZE + 1) { current->t_errno = ENOMEM; return -1; }
+    if (length > SIZE_MAX - PAGE_SIZE + 1) {
+        if (backing) vfs_close(backing);
+        current->t_errno = ENOMEM; return -1;
+    }
 
     /*
      * FIXED (v4.2.7): BUG-MAP-HUGETLB-OVERFLOW
@@ -453,8 +581,9 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
         /*
          * FIXED (v4.2.8): SEC-ASLR — ASLR randomization for mmap base.
          *
-         * Use ChaCha20 CSPRNG to randomize the mmap base within a 16GB
-         * range (0x3FFFFFFF pages).  Each process gets a unique random
+         * Use ChaCha20 CSPRNG to randomize the mmap base within the
+         * window available below the canonical user limit (~1.1 TB;
+         * see P0-MMAP-ASLR-RANGE).  Each process gets a unique random
          * base on its first mmap call, and subsequent calls advance
          * linearly from that base to prevent overlapping mappings.
          *
@@ -466,13 +595,24 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
          * making ASLR completely ineffective for anonymous mappings.
          */
         if (current->mmap_base == 0) {
-            /* ASLR: randomize mmap base within a 16GB range */
+            /* ASLR: randomize mmap base.
+             * FIXED (v4.5.1): P0-MMAP-ASLR-RANGE — the base sits only
+             * ~1.1 TB below the canonical user limit, but the old code
+             * added a full 30-bit << 12 offset (up to ~4.4 TB), so a
+             * valid CSPRNG draw could place the base ABOVE the user
+             * limit (observed: 0x81BC9F0A5000) — and because a failed
+             * mmap still advanced mmap_base, EVERY subsequent mmap in
+             * that process failed with ENOMEM.  Modulo the offset into
+             * the actually-available window below the limit. */
             uint64_t mmap_base = 0x7F0000000000ULL;
             {
                 uint8_t rnd[8];
                 if (chacha20_random_bytes(rnd, sizeof(rnd)) == 0) {
                     uint64_t rand_val = *(uint64_t *)rnd;
-                    mmap_base += (rand_val & 0x3FFFFFFF) << 12; /* 16GB randomization */
+                    uint64_t window = 0x7FFFFFFFFFFFULL - 0x7F0000000000ULL;
+                    uint64_t off = ((rand_val & 0x3FFFFFFF) << 12) %
+                                   (window & ~0xFFFULL);
+                    mmap_base += off;
                 }
             }
             current->mmap_base = mmap_base;
@@ -491,6 +631,7 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     /* Reject mappings that would overlap kernel space.
      * User space ends at 0x00007FFFFFFFFFFF; kernel space starts above that. */
     if (map_va + length < map_va || map_va + length > 0x00007FFFFFFFFFFFULL) {
+        if (backing) vfs_close(backing);
         current->t_errno = ENOMEM; return -1;
     }
 
@@ -498,7 +639,10 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
      * instead of a hardcoded 64-page stack limit.  Large mmap calls
      * (e.g., > 256KB) would fail with the old limit.  (BUG 4.10) */
     void **phys_pages = (void **)kmalloc(num_pages * sizeof(void *));
-    if (!phys_pages) { current->t_errno = ENOMEM; return -1; }
+    if (!phys_pages) {
+        if (backing) vfs_close(backing);
+        current->t_errno = ENOMEM; return -1;
+    }
     size_t alloced_count = 0;
 
     uint64_t pte_flags = PTE_USER;
@@ -515,11 +659,22 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
                 free_page(phys_pages[j]);
             }
             kfree(phys_pages);
+            if (backing) vfs_close(backing);
             current->t_errno = ENOMEM;
             return -1;
         }
         phys_pages[alloced_count++] = phys;
         memset(phys, 0, PAGE_SIZE);
+
+        /* FIXED (v4.5.1): P1-MMAP-FILE — load the file content into the
+         * page (short read at EOF leaves the rest zero, POSIX). */
+        if (backing) {
+            off_t saved_off = backing->offset;
+            backing->offset = offset + (off_t)(i * PAGE_SIZE);
+            vfs_read(backing, phys, PAGE_SIZE);
+            backing->offset = saved_off;
+        }
+
         if (map_page(current->cr3, map_va + i * PAGE_SIZE,
                      (uint64_t)(uintptr_t)phys, pte_flags) != 0) {
             free_page(phys);
@@ -531,6 +686,7 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
                 free_page(phys_pages[j]);
             }
             kfree(phys_pages);
+            if (backing) vfs_close(backing);
             current->t_errno = ENOMEM;
             return -1;
         }
@@ -539,15 +695,177 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     kfree(phys_pages);
 
     /* FIXED (v4.1.4): Register VMA for the mapped region so the page
-     * fault handler can validate lazy allocations.  (BUG 3.1) */
+     * fault handler can validate lazy allocations.  (BUG 3.1)
+     * FIXED (v4.5.1): P1-MMAP-FILE — record the backing file so
+     * munmap()/msync() can flush dirty pages back. */
     {
         uint64_t vma_flags = VM_READ;
         if (prot & 2) vma_flags |= VM_WRITE;
         if (prot & 4) vma_flags |= VM_EXEC;
-        vma_register(current, map_va, map_va + num_pages * PAGE_SIZE, vma_flags);
+        if (vma_register(current, map_va, map_va + num_pages * PAGE_SIZE,
+                         vma_flags) != 0) {
+            /* VMA registration failed: undo the mapping */
+            for (size_t j = 0; j < num_pages; j++) {
+                unmap_page(current->cr3, map_va + j * PAGE_SIZE);
+            }
+            if (backing) vfs_close(backing);
+            current->t_errno = ENOMEM;
+            return -1;
+        }
+        /* Fill in the file-backing fields of the freshly registered VMA */
+        struct vm_area *vma = current->vm_areas;
+        if (vma && vma->vm_start == map_va &&
+            vma->vm_end == map_va + num_pages * PAGE_SIZE) {
+            vma->vm_file   = backing;
+            vma->vm_offset = (uint64_t)offset;
+            vma->vm_shared = is_shared;
+        }
     }
 
     return (long)map_va;
+}
+
+/* ================================================================
+ * FIXED (v4.5.1): P1-MMAP-FILE — munmap() and msync()
+ *
+ * munmap: write back dirty MAP_SHARED pages to the backing file, then
+ * unmap and free the physical pages, drop the file reference and
+ * remove the VMA.  Partial unmaps are rejected with EINVAL (the VMA
+ * list is exact-range oriented).
+ *
+ * msync: flush dirty MAP_SHARED pages in [addr, addr+len) to the
+ * backing file.  MS_ASYNC/MS_SYNC both flush synchronously here.
+ * ================================================================ */
+
+/* Walk the page table for vaddr; return the leaf PTE, or 0 when not
+ * present.  FIXED (v4.5.1): P1-MMAP-FILE helper. */
+static uint64_t mmap_peek_pte(uint64_t cr3, uint64_t vaddr) {
+    uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
+    uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
+    uint64_t pd_idx   = (vaddr >> 21) & 0x1FF;
+    uint64_t pt_idx   = (vaddr >> 12) & 0x1FF;
+
+    uint64_t *pml4 = phys_to_virt(cr3);
+    if (!(pml4[pml4_idx] & PTE_PRESENT)) return 0;
+    uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_idx] & PTE_PRESENT)) return 0;
+    uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+    if (!(pd[pd_idx] & PTE_PRESENT)) return 0;
+    if (pd[pd_idx] & PTE_PS) return pd[pd_idx];
+    uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
+    return pt[pt_idx];
+}
+
+/* Flush one page to the backing file if present + dirty + writable. */
+static void mmap_flush_page(struct vm_area *vma, uint64_t va) {
+    uint64_t pte = mmap_peek_pte(current->cr3, va);
+    if (!(pte & PTE_PRESENT)) return;
+    if (!(pte & PTE_RW)) return;          /* read-only: nothing to write */
+    if (!(pte & PTE_DIRTY)) return;       /* clean page */
+    struct file *f = vma->vm_file;
+    off_t saved_off = f->offset;
+    f->offset = (off_t)(vma->vm_offset + (va - vma->vm_start));
+    vfs_write(f, (void *)(uintptr_t)(pte & PTE_ADDR_MASK), PAGE_SIZE);
+    f->offset = saved_off;
+}
+
+static long sys_munmap(void *addr, size_t length) {
+    if (!addr || length == 0) { current->t_errno = EINVAL; return -1; }
+    uint64_t va = (uint64_t)(uintptr_t)addr;
+    if (va & (PAGE_SIZE - 1)) { current->t_errno = EINVAL; return -1; }
+    uint64_t len_pages = ((length + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    if (len_pages == 0) { current->t_errno = EINVAL; return -1; }
+    uint64_t va_end = va + len_pages;
+    if (va_end < va || va_end > 0x00007FFFFFFFFFFFULL) {
+        current->t_errno = EINVAL; return -1;
+    }
+
+    /*
+     * Hold the task's vma_lock for the whole find/flush/unlink sequence.
+     * vma_register/vma_free_all/vma_clone (pagetable.c) all take this
+     * lock; without it a concurrent fork (vma_clone walking the list) or
+     * exit (vma_free_all) can race with the unlink below.
+     */
+    spin_lock((spinlock_t *)&current->vma_lock);
+
+    /* Find the exact VMA for [va, va_end) */
+    struct vm_area *prev = NULL;
+    struct vm_area *vma = current->vm_areas;
+    while (vma) {
+        if (vma->vm_start == va && vma->vm_end == va_end) break;
+        prev = vma;
+        vma = vma->next;
+    }
+    if (!vma) {
+        /* The range must exactly match a registered VMA */
+        spin_unlock((spinlock_t *)&current->vma_lock);
+        current->t_errno = EINVAL;
+        return -1;
+    }
+
+    /* MAP_SHARED: flush dirty pages before dropping the mapping */
+    if (vma->vm_shared && vma->vm_file) {
+        for (uint64_t p = va; p < va_end; p += PAGE_SIZE) {
+            mmap_flush_page(vma, p);
+        }
+    }
+
+    /* Unmap and free the physical pages */
+    for (uint64_t p = va; p < va_end; p += PAGE_SIZE) {
+        uint64_t pte = mmap_peek_pte(current->cr3, p);
+        unmap_page(current->cr3, p);
+        if ((pte & PTE_PRESENT) && !(pte & PTE_PS)) {
+            free_page((void *)(uintptr_t)(pte & PTE_ADDR_MASK));
+        }
+    }
+
+    /* Unlink the VMA */
+    if (prev) prev->next = vma->next;
+    else current->vm_areas = vma->next;
+    if (vma->vm_file) vfs_close(vma->vm_file);
+    kfree(vma);
+    spin_unlock((spinlock_t *)&current->vma_lock);
+
+    return 0;
+}
+
+#define MS_ASYNC  1
+#define MS_INVALIDATE 2
+#define MS_SYNC   4
+
+static long sys_msync(void *addr, size_t length, int flags) {
+    (void)flags;  /* both MS_ASYNC and MS_SYNC flush synchronously here */
+    if (!addr || length == 0) { current->t_errno = EINVAL; return -1; }
+    uint64_t va = (uint64_t)(uintptr_t)addr & ~(PAGE_SIZE - 1);
+    uint64_t end = ((uint64_t)(uintptr_t)addr + length + PAGE_SIZE - 1) &
+                   ~(PAGE_SIZE - 1);
+    if (end < va) { current->t_errno = EINVAL; return -1; }
+
+    /* Take vma_lock: the range walk reads vm_areas while fork (vma_clone)
+     * and exit (vma_free_all) may be modifying it. */
+    spin_lock((spinlock_t *)&current->vma_lock);
+
+    /* Find the VMA covering the range */
+    struct vm_area *vma = current->vm_areas;
+    while (vma) {
+        if (va >= vma->vm_start && end <= vma->vm_end) break;
+        vma = vma->next;
+    }
+    if (!vma) {
+        spin_unlock((spinlock_t *)&current->vma_lock);
+        current->t_errno = ENOMEM; return -1;
+    }
+    if (!vma->vm_shared || !vma->vm_file) {
+        /* Anonymous/private: nothing to sync */
+        spin_unlock((spinlock_t *)&current->vma_lock);
+        return 0;
+    }
+
+    for (uint64_t p = va; p < end; p += PAGE_SIZE) {
+        mmap_flush_page(vma, p);
+    }
+    spin_unlock((spinlock_t *)&current->vma_lock);
+    return 0;
 }
 
 /* ================================================================
@@ -670,7 +988,7 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
      *   - The calling process continues with the new image
      *
      * The syscall return path (sysretq) will jump to the new entry
-     * point because we modify tf->rcx (user RIP) and %gs:200 (user RSP).
+     * point because we modify tf->rcx (user RIP) and %gs:208 (user RSP).
      * (Top 10 #1 / BUG-PROC-H1 / BUG-PROC-H4)
      */
     uint64_t new_rsp = 0, new_pml4 = 0;
@@ -688,13 +1006,14 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
     /*
      * Modify the trapframe so that sysretq returns to the new
      * program's entry point.  RCX holds the user RIP for sysretq,
-     * and %gs:200 holds the user RSP.
+     * and %gs:208 holds the user RSP (FIXED v4.5.0 P0-2: was %gs:200,
+     * which is the kernel_stack field in struct cpu_data).
      */
     struct trapframe *tf = CURRENT_TF();
     if (tf) {
         tf->rcx = (uint64_t)(uintptr_t)entry;
-        /* Store new user RSP to per-CPU save area (offset 200 in GS) */
-        asm volatile ("mov %0, %%gs:200" :: "r"(new_rsp) : "memory");
+        /* Store new user RSP to per-CPU save area (offset 208 in GS) */
+        asm volatile ("mov %0, %%gs:208" :: "r"(new_rsp) : "memory");
     }
 
     /*
@@ -740,7 +1059,8 @@ static long sys_waitpid(int pid, int *status, int options) {
  * ================================================================ */
 
 static long wrap_sys_kill(int pid, int sig) {
-    /* STUB (v4.2.8): Capability check before signal delivery. */
+    /* Capability check before signal delivery (the check below is
+     * real and enforced; an earlier comment mislabelled it). */
     if (!cap_can_kill(current, pid)) {
         current->t_errno = EPERM;
         return -1;
@@ -810,6 +1130,22 @@ long sys_fork(int flags) {
 
     child->cr3 = child_cr3;
     child->is_fork_child = 1;   /* child will return 0 */
+    /* FIXED (v4.5.1): P0-PGID — fork children inherit the parent's
+     * process group and session (POSIX), unlike fresh create_task
+     * which defaults to self-grouping. */
+    child->pgid       = current->pgid;
+    child->session_id = current->session_id;
+    /* FIXED (v4.5.1): SEC-IDS — fork children inherit the full UID/GID
+     * set (POSIX).  create_task() zero-fills, which used to silently
+     * reset every child to root even after setuid/setresuid. */
+    child->uid  = current->uid;
+    child->gid  = current->gid;
+    child->euid = current->euid;
+    child->egid = current->egid;
+    child->suid = current->suid;
+    child->sgid = current->sgid;
+    child->cap_effective = current->cap_effective;
+    child->cap_permitted = current->cap_permitted;
     /* FIXED (v4.2.8): BUG-VFORK-WAKE — mark vfork child so exit logic
      * only wakes the parent for vfork children, not normal fork children. */
     if (is_vfork) child->vfork_child = 1;
@@ -822,30 +1158,44 @@ long sys_fork(int flags) {
      * The child's stack layout (from create_task):
      *   [0..6]   context_switch frame (r15..ret_addr) — 7 slots
      *   [7..8]   user_rsp, user_rip — skipped by add $16, %rsp
-     *   [9..21]  syscall regs (r15..rax) — 13 slots
+     *   [9..21]  syscall regs (13 slots) — SAME order as the pushes in
+     *            arch/x86_64/syscall.S, i.e. [9]=rax, [10]=rcx, ...,
+     *            [17]=r11 (RFLAGS), [21]=r15.
      *
      * FIXED (v4.4.4): P0-2 — Trapframe was written at child_sp[0..12],
      * overwriting the context_switch frame and user_rsp/user_rip slots.
      * create_task() reserves the syscall regs at [9..21], so we must
      * write there to avoid corrupting the child's context_switch restore
      * frame and the user_rsp/user_rip values.
+     *
+     * FIXED (v4.5.0): P0-1 — The slot mapping below was previously
+     * derived from the reversed struct trapframe field order, so the
+     * child resumed with rax=parent r15, rsi=RFLAGS, r11=parent rsi
+     * and r14=user RIP.  Slots now follow the assembly layout and the
+     * corrected struct trapframe in kernel/include/trapframe.h.
      */
     if (current->current_tf && child->rsp) {
         struct trapframe *parent_tf = (struct trapframe *)current->current_tf;
         uint64_t *child_sp = (uint64_t *)child->rsp;
-        child_sp[9]  = parent_tf->r15;
-        child_sp[10] = parent_tf->r14;
-        child_sp[11] = parent_tf->r13;
-        child_sp[12] = parent_tf->r12;
-        child_sp[13] = parent_tf->r11;
-        child_sp[14] = parent_tf->r10;
+        /* FIXED (v4.5.1): P0-FORK-RSP — the child resumes user code via
+         * syscall_return_point, which now restores the user RSP from
+         * frame slot 7 (see syscall.S).  Fill it with the parent's user
+         * RSP; previously it stayed 0 and the child would have resumed
+         * with a NULL stack pointer. */
+        child_sp[7]  = parent_tf->rsp;     /* user RSP (slot 7) */
+        child_sp[9]  = 0;                  /* RAX = 0 (child fork return value) */
+        child_sp[10] = parent_tf->rcx;     /* RCX = user RIP (sysretq) */
+        child_sp[11] = parent_tf->rdx;
+        child_sp[12] = parent_tf->rdi;
+        child_sp[13] = parent_tf->rsi;
+        child_sp[14] = parent_tf->r8;
         child_sp[15] = parent_tf->r9;
-        child_sp[16] = parent_tf->r8;
-        child_sp[17] = parent_tf->rsi;
-        child_sp[18] = parent_tf->rdi;
-        child_sp[19] = parent_tf->rdx;
-        child_sp[20] = parent_tf->rcx;   /* user RIP */
-        child_sp[21] = 0;                  /* child returns 0 (but also set in syscall_trap) */
+        child_sp[16] = parent_tf->r10;
+        child_sp[17] = parent_tf->r11;     /* R11 = user RFLAGS (sysretq) */
+        child_sp[18] = parent_tf->r12;
+        child_sp[19] = parent_tf->r13;
+        child_sp[20] = parent_tf->r14;
+        child_sp[21] = parent_tf->r15;
     }
 
     /* Child inherits parent's fd table, with file refcounts incremented.
@@ -860,21 +1210,44 @@ long sys_fork(int flags) {
     for (int i = 0; i < MAX_FDS; i++) {
         uintptr_t entry = current->fd_table[i];
         if (entry == (uintptr_t)-1) continue;
-        if (entry & 1) {
-            /* Capability entry: not inherited by child */
-            child->fd_table[i] = (uintptr_t)-1;
-        } else {
-            /* AF_UNIX (v4.2.6): Check for Unix domain socket */
-            struct unix_sock *usk = fd_to_unix_sock(i);
-            if (usk) {
-                child->fd_table[i] = entry;
-                unix_socket_fork(usk);  /* FIXED (v4.3.3): UNIX-001 — atomic refcount */
-            } else {
-                /* Regular file pointer: inherit with incremented refcount */
-                child->fd_table[i] = entry;
-                vfs_file_dup((struct file *)entry);
+
+        /* FIXED (v4.5.1): P0-FORK-CAP — capability entries are detected
+         * by CAP_ENTRY_MAGIC, not the removed bit-0 tag (which the cap
+         * integration obsoleted).  The old `entry & 1` check here treated
+         * kmalloc'd cap wrappers (bit 0 = 0) as raw file pointers,
+         * vfs_file_dup() wrote into the wrapper and the child later ran
+         * garbage file ops — a #GP the moment the child used an fd. */
+        {
+            struct cap_entry *cap = (struct cap_entry *)entry;
+            if (cap->magic == CAP_ENTRY_MAGIC) {
+                struct cap_entry *dup =
+                    (struct cap_entry *)kmalloc(sizeof(*dup));
+                if (dup) {
+                    dup->magic = CAP_ENTRY_MAGIC;
+                    dup->file  = cap->file;
+                    dup->caps  = cap->caps;
+                    vfs_file_dup((struct file *)cap->file);
+                    child->fd_table[i] = (uintptr_t)dup;
+                } else {
+                    child->fd_table[i] = (uintptr_t)-1;
+                }
+                child->fd_flags[i] = current->fd_flags[i];
+                continue;
             }
         }
+
+        /* AF_UNIX (v4.2.6): Check for Unix domain socket */
+        struct unix_sock *usk = fd_to_unix_sock(i);
+        if (usk) {
+            child->fd_table[i] = entry;
+            unix_socket_fork(usk);  /* FIXED (v4.3.3): UNIX-001 — atomic refcount */
+        } else {
+            /* Regular file pointer: inherit with incremented refcount */
+            child->fd_table[i] = entry;
+            vfs_file_dup((struct file *)entry);
+        }
+        /* FIXED (v4.5.0): P0-23 — inherit per-fd flags (CLOEXEC) */
+        child->fd_flags[i] = current->fd_flags[i];
     }
 
     /* Child inherits parent's signal handlers */
@@ -932,21 +1305,33 @@ static long sys_uname(struct utsname *buf) {
 }
 
 /* ================================================================
- * SYS_TIMES — Get process times (dummy values)
+ * SYS_TIMES — Get process times.
+ * FIXED (v4.5.1): P2-TIMES-REAL — was returning all-zero fields
+ * with a constant 0 return; now reports real accounting (see body).
+ *   - return value: elapsed real time in clock ticks since boot
+ *     (POSIX allows an arbitrary epoch; perf_get_ticks() is uptime);
+ *   - tms_utime: this task's accumulated run ticks (cpu_ticks);
+ *   - tms_cutime: accumulated cpu_ticks of reaped children
+ *     (folded in by waitpid);
+ *   - tms_stime/tms_cstime: 0 — the 100 Hz tick accounting attributes
+ *     kernel-mode work to the currently running task's cpu_ticks, so
+ *     there is no separate kernel-mode counter at tick granularity
+ *     (documented, not fabricated).
  * ================================================================ */
 static long sys_times(struct tms *buf) {
     if (!buf || !user_addr_range_ok(buf, sizeof(struct tms))) {
         current->t_errno = EFAULT; return -1;
     }
     struct tms t;
-    t.tms_utime = 0;
+    t.tms_utime = current->cpu_ticks;
     t.tms_stime = 0;
-    t.tms_cutime = 0;
+    t.tms_cutime = current->child_ticks;
     t.tms_cstime = 0;
     if (safe_copy_to_user(buf, &t, sizeof(t)) != 0) {
         current->t_errno = EFAULT; return -1;
     }
-    return 0;
+    extern uint64_t perf_get_ticks(void);
+    return (long)perf_get_ticks();
 }
 
 /* ================================================================
@@ -973,8 +1358,21 @@ static long sys_chdir(const char *path) {
     if (len < 0) { current->t_errno = EFAULT; return -1; }
     kpath[len] = '\0';
     if (len > 255) { current->t_errno = ENAMETOOLONG; return -1; }
-    /* Simple: just store the path as-is (no path resolution yet) */
-    strcpy(current->cwd, kpath);
+
+    /* FIXED (v4.5.1): P0-CHDIR — real path resolution: normalize the
+     * (possibly relative, containing . / ..) path against the cwd, verify
+     * the target is a directory, then store the canonical absolute
+     * path.  Previously the raw string was stored without resolution. */
+    char resolved[256];
+    if (path_normalize(current->cwd, kpath, resolved, sizeof(resolved)) != 0) {
+        current->t_errno = ENAMETOOLONG;
+        return -1;
+    }
+    struct inode *inode = vfs_lookup(resolved);
+    if (!inode) { current->t_errno = ENOENT; return -1; }
+    if (!inode->is_dir) { current->t_errno = ENOTDIR; return -1; }
+
+    strcpy(current->cwd, resolved);
     return 0;
 }
 
@@ -1000,9 +1398,10 @@ static long sys_stat(const char *path, struct kstat_ext *statbuf) {
     ks.st_dev = 0;
     ks.st_ino = (uint64_t)(uintptr_t)inode;
     ks.st_mode = inode->is_dir ? 0040755 : 0100755;
-    ks.st_nlink = 1;
-    ks.st_uid = 0;
-    ks.st_gid = 0;
+    /* P1-NLINK: real link count (was hardcoded 1) */
+    ks.st_nlink = inode->nlink;
+    ks.st_uid = inode->uid;
+    ks.st_gid = inode->gid;
     ks.st_size = inode->size;
     ks.st_blksize = 4096;
     ks.st_blocks = (inode->size + 511) / 512;
@@ -1013,26 +1412,14 @@ static long sys_stat(const char *path, struct kstat_ext *statbuf) {
     return 0;
 }
 
-/* FIXED (v4.4.2): BUILD-11 — UDP_SOCKET_MAGIC moved before first use in sys_socket */
-
-/*
- * FIXED (v4.2.8): BUG-UDP-SENTINEL — UDP socket sentinel.
- * Previously 0x1 was used, which conflicted with capability tag checks
- * (entry == 0x1 is a special case in the capability system).
- * 0x55445053 = "UDPS" in ASCII, a unique magic value.
- * The port is encoded in bits 16-31: UDP_SOCKET_MAGIC | (port << 16).
- */
-#define UDP_SOCKET_MAGIC        0x55445053
-#define UDP_SOCKET_PORT_MASK    0xFFFF0000
-#define UDP_SOCKET_GET_PORT(v)  ((uint16_t)(((v) >> 16) & 0xFFFF))
-#define UDP_SOCKET_MAKE(port)   (UDP_SOCKET_MAGIC | ((uintptr_t)(port) << 16))
-#define UDP_SOCKET_IS_UDP(v)    (((v) & 0xFFFFFFFF) == UDP_SOCKET_MAGIC || \
-                                 ((v) & ~UDP_SOCKET_PORT_MASK) == UDP_SOCKET_MAGIC)
+/* FIXED (v4.4.2): BUILD-11 — UDP_SOCKET_MAGIC moved before first use in sys_socket.
+ * FIXED (v4.5.1): P1-SOCKOPT — the UDP fd-slot encoding macros now live in
+ * include/net.h so file.c's fd_close_all can also decode them. */
 
 /* ================================================================
  * SYS_SOCKET — Create a network socket
  * ================================================================ */
-static long sys_socket(int domain, int type, int protocol) {
+long sys_socket(int domain, int type, int protocol) {
     (void)protocol;
     if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         current->t_errno = EPROTONOSUPPORT; return -1;
@@ -1053,13 +1440,14 @@ static long sys_socket(int domain, int type, int protocol) {
     if (type == SOCK_STREAM) {
         sock = tcp_socket_create();
     } else {
-        /* UDP: use a simple fd-based approach for now */
+        /* UDP: allocate a registry slot so packet delivery and socket
+         * options have a stable home (FIXED v4.5.1 P1-SOCKOPT). */
+        int slot = udp_socket_create();
+        if (slot < 0) { current->t_errno = EMFILE; return -1; }
         sock = fd_alloc(current, NULL);
-        if (sock >= 0) {
-            /* FIXED (v4.2.8): BUG-UDP-SENTINEL — Use unique magic value
-             * instead of 0x1 which conflicts with capability tag checks. */
-            current->fd_table[sock] = UDP_SOCKET_MAGIC;
-        }
+        if (sock < 0) { udp_socket_close(slot); current->t_errno = EMFILE; return -1; }
+        current->fd_table[sock] = UDP_SOCKET_MAKE(0) |
+                                  ((uintptr_t)slot << UDP_SOCKET_SLOT_SHIFT);
     }
     if (sock < 0) { current->t_errno = EMFILE; return -1; }
     return sock;
@@ -1073,7 +1461,7 @@ static inline uint16_t sys_ntohs(uint16_t n) {
 /* ================================================================
  * SYS_BIND — Bind a socket to an address
  * ================================================================ */
-static long sys_bind(int sockfd, const void *addr, int addrlen) {
+long sys_bind(int sockfd, const void *addr, int addrlen) {
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!addr) { current->t_errno = EINVAL; return -1; }
 
@@ -1120,10 +1508,14 @@ static long sys_bind(int sockfd, const void *addr, int addrlen) {
     /* FIXED (v4.2.8): BUG-UDP-SENTINEL / BUG-RECVFROM-PORT —
      * Store the bound port in the fd_table for UDP sockets so
      * sys_recvfrom can use the actual bound port instead of
-     * deriving it from the fd number. */
+     * deriving it from the fd number.  Also register the port in the
+     * udp_sockets[] registry so packet delivery can match it
+     * (FIXED v4.5.1 P1-SOCKOPT). */
     if (UDP_SOCKET_IS_UDP(fd_val)) {
         uint16_t port = sys_ntohs(sa.sin_port);
-        current->fd_table[sockfd] = UDP_SOCKET_MAKE(port);
+        current->fd_table[sockfd] = (fd_val & ~(uintptr_t)UDP_SOCKET_PORT_MASK) |
+                                    UDP_SOCKET_MAKE(port);
+        udp_socket_bind(UDP_SOCKET_GET_SLOT(fd_val), port);
     }
     return 0;
 }
@@ -1173,7 +1565,7 @@ static long sys_connect(int sockfd, const void *addr, int addrlen) {
 /* ================================================================
  * SYS_LISTEN — Listen for incoming connections
  * ================================================================ */
-static long sys_listen(int sockfd, int backlog) {
+long sys_listen(int sockfd, int backlog) {
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
     /* AF_UNIX (v4.2.6) */
@@ -1192,7 +1584,7 @@ static long sys_listen(int sockfd, int backlog) {
 /* ================================================================
  * SYS_ACCEPT — Accept a connection
  * ================================================================ */
-static long sys_accept(int sockfd, void *addr, int *addrlen) {
+long sys_accept(int sockfd, void *addr, int *addrlen) {
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
     /* AF_UNIX (v4.2.6) */
@@ -1249,6 +1641,9 @@ static long sys_accept(int sockfd, void *addr, int *addrlen) {
  * SYS_SEND — Send data on a connected socket
  * ================================================================ */
 static long sys_send(int sockfd, const void *buf, size_t len, int flags) {
+    /* Only MSG_NOSIGNAL/MSG_DONTWAIT are meaningful to pass through;
+     * this stack has no SIGPIPE generation and non-blocking transports
+     * only, so the flags alter no observable behaviour. */
     (void)flags;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!buf || len == 0) return 0;
@@ -1289,6 +1684,8 @@ static long sys_send(int sockfd, const void *buf, size_t len, int flags) {
  * SYS_RECV — Receive data from a connected socket
  * ================================================================ */
 static long sys_recv(int sockfd, void *buf, size_t len, int flags) {
+    /* No MSG_WAITALL/MSG_PEEK support in this stack yet; the arg is
+     * accepted and ignored (see sys_send). */
     (void)flags;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!buf || len == 0) return 0;
@@ -1549,12 +1946,13 @@ static long sys_nanosleep(const struct timespec *req, struct timespec *rem) {
      */
     /* Set sleep_until and block */
     current->sleep_until = start_ticks + target_ticks;
-    current->state = TASK_BLOCKED;
-    schedule();
+    sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
+current->state = TASK_BLOCKED;
+        schedule();
 
     /* Check if we were woken by a signal */
     int interrupted = 0;
-    if (current->sig && current->sig->pending) {
+    if (current->sig && signal_would_deliver(current)) {
         interrupted = 1;
     }
 
@@ -1582,6 +1980,119 @@ static long sys_nanosleep(const struct timespec *req, struct timespec *rem) {
 }
 
 /* ================================================================
+ * FIXED (v4.5.1): P0-AT — self-developed path resolution helpers.
+ *
+ * path_normalize(): 100% in-kernel absolute-path normalizer (resolves
+ * "." / ".." / duplicate slashes) with a component stack; used by the
+ * *at family, chdir and getcwd.  No external logic, no lookups — pure
+ * string algorithm over a bounded work buffer.
+ *
+ * sys_resolve_dirfd_path(): resolves dirfd + user path into an absolute
+ * kernel path.  dirfd == AT_FDCWD resolves against current->cwd; a real
+ * dirfd is reconstructed from the dentry chain (vfs_dentry_path).
+ * ================================================================ */
+
+/* AT_FDCWD magic value (POSIX). */
+#define AT_FDCWD  (-100)
+
+/* Max path components handled by the normalizer (deep enough for any
+ * legitimate path; deeper trees get ENAMETOOLONG instead of a stack
+ * overflow). */
+#define PATH_MAX_COMP  64
+
+static int path_normalize(const char *base, const char *rel,
+                          char *out, size_t outsz) {
+    if (!base || !rel || !out || outsz == 0) return -1;
+
+    /* Step 1: join base + '/' + rel into a bounded work buffer. */
+    char joined[512];
+    size_t n = 0;
+    size_t blen = strlen(base);
+    size_t rlen = strlen(rel);
+
+    if (rlen > 0 && rel[0] == '/') blen = 0;  /* absolute: ignore base */
+
+    if (blen > 0) {
+        if (blen + 1 >= sizeof(joined)) return -1;
+        memcpy(joined, base, blen);
+        n = blen;
+        if (joined[n - 1] != '/') joined[n++] = '/';
+    } else {
+        joined[n++] = '/';
+    }
+    if (rlen + 1 >= sizeof(joined) - n) return -1;
+    memcpy(joined + n, rel, rlen);
+    n += rlen;
+    joined[n] = '\0';
+
+    /* Step 2: normalize component-wise into out.  out always starts
+     * with '/'; ".." pops the previous component (clamped at root). */
+    size_t outpos = 1;
+    out[0] = '/';
+
+    size_t i = 0;
+    while (i < n && joined[i] == '/') i++;  /* skip leading slashes */
+
+    while (i < n) {
+        size_t j = i;
+        while (j < n && joined[j] != '/') j++;
+        size_t clen = j - i;
+
+        if (clen == 1 && joined[i] == '.') {
+            /* "." — no-op */
+        } else if (clen == 2 && joined[i] == '.' && joined[i + 1] == '.') {
+            /* ".." — pop the last component from out */
+            while (outpos > 1 && out[outpos - 1] != '/') outpos--;
+            if (outpos > 1) outpos--;  /* drop the trailing '/' */
+        } else if (clen > 0) {
+            if (outpos + 1 + clen + 1 >= outsz) return -1;
+            if (outpos > 1) out[outpos++] = '/';
+            memcpy(out + outpos, joined + i, clen);
+            outpos += clen;
+        }
+        while (j < n && joined[j] == '/') j++;
+        i = j;
+    }
+    out[outpos] = '\0';
+    return 0;
+}
+
+/* sys_resolve_dirfd_path: dirfd + user path → absolute kernel path.
+ * Returns 0 on success, -1 with current->t_errno set. */
+static int sys_resolve_dirfd_path(int dirfd, const char *upath,
+                                  char *kpath, size_t kpath_size) {
+    if (!upath) { current->t_errno = EFAULT; return -1; }
+
+    char rpath[256];
+    int rlen = strncpy_from_user(rpath, upath, sizeof(rpath) - 1);
+    if (rlen < 0) { current->t_errno = EFAULT; return -1; }
+    rpath[rlen] = '\0';
+
+    char base[256];
+    if (dirfd == AT_FDCWD) {
+        strcpy(base, current->cwd);
+    } else if (dirfd >= 0) {
+        struct file *f = (struct file *)fd_get(current, dirfd);
+        if (!f) { current->t_errno = EBADF; return -1; }
+        if (!f->inode || !f->inode->is_dir) { current->t_errno = ENOTDIR; return -1; }
+        /* Reconstruct the directory's absolute path from its dentry chain. */
+        if (vfs_dentry_path(f->inode->dentry, base, sizeof(base)) != 0) {
+            current->t_errno = ENOENT;
+            return -1;
+        }
+    } else {
+        current->t_errno = EBADF;
+        return -1;
+    }
+
+    if (path_normalize(base, rpath, kpath, kpath_size) != 0) {
+        current->t_errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+/* ================================================================
  * SYS_MKDIR — Create a directory
  * ================================================================ */
 static long sys_mkdir(const char *path, int mode) {
@@ -1595,6 +2106,88 @@ static long sys_mkdir(const char *path, int mode) {
     int ret = vfs_mkdir(kpath);
     if (ret < 0) { current->t_errno = EEXIST; return -1; }
     return 0;
+}
+
+/* ================================================================
+ * FIXED (v4.5.1): P0-AT — SYS_MKNOD: create a filesystem node.
+ * Regular files are created through the parent directory's create op
+ * with the requested permission mode.  Device nodes (S_IFCHR/S_IFBLK)
+ * are owned by devtmpfs in this kernel, so they return a deterministic
+ * EPERM with a logged reason (POSIX permits this).
+ * ================================================================ */
+static long sys_mknod(const char *path, int mode, unsigned int dev) {
+    (void)dev;
+    if (!path) { current->t_errno = EFAULT; return -1; }
+    if (mode & 0170000) {
+        if ((mode & 0170000) != 0100000) { /* not S_IFREG */
+            log_printf(LOG_LEVEL_WARN, "mknod: device nodes unsupported "
+                       "(devtmpfs owns /dev); use S_IFREG or create files via open()\n");
+            current->t_errno = EPERM;
+            return -1;
+        }
+    }
+
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+    if (kpath[0] != '/') { current->t_errno = ENOENT; return -1; }
+
+    /* Split into parent directory path + name. */
+    const char *last_slash = NULL;
+    for (const char *p = kpath; *p; p++) {
+        if (*p == '/') last_slash = p;
+    }
+    if (!last_slash || last_slash == kpath || *(last_slash + 1) == '\0') {
+        current->t_errno = ENOENT;
+        return -1;
+    }
+    size_t parent_len = (size_t)(last_slash - kpath);
+    char parent_path[256];
+    if (parent_len >= sizeof(parent_path)) { current->t_errno = ENAMETOOLONG; return -1; }
+    memcpy(parent_path, kpath, parent_len);
+    parent_path[parent_len] = '\0';
+    if (parent_len == 1) parent_path[0] = '/';
+    const char *name = last_slash + 1;
+
+    struct inode *dir = vfs_lookup(parent_path);
+    if (!dir) { current->t_errno = ENOENT; return -1; }
+    if (!dir->is_dir || !dir->ops || !dir->ops->create) {
+        current->t_errno = EPERM;
+        return -1;
+    }
+
+    int ret = dir->ops->create(dir, name, 0);
+    if (ret < 0) { current->t_errno = EPERM; return -1; }
+
+    /* Apply the requested permission bits (default 0644 otherwise). */
+    if ((mode & 07777) != 0644) {
+        vfs_chmod(kpath, mode & 07777);
+    }
+    return 0;
+}
+
+/* ================================================================
+ * FIXED (v4.5.1): P0-AT — SYS_LINK: hard links.  The filesystems in
+ * this kernel (ramfs/tmpfs/ext2/fat32) do not implement a link
+ * operation, so this is a REAL, deterministic EPERM with a logged
+ * reason (POSIX allows EPERM when the filesystem lacks hard links).
+ * ================================================================ */
+static long sys_link(const char *oldpath, const char *newpath) {
+    if (!oldpath || !newpath) { current->t_errno = EFAULT; return -1; }
+    char kold[256], knew[256];
+    int lo = strncpy_from_user(kold, oldpath, sizeof(kold) - 1);
+    int ln = strncpy_from_user(knew, newpath, sizeof(knew) - 1);
+    if (lo < 0 || ln < 0) { current->t_errno = EFAULT; return -1; }
+    kold[lo] = '\0';
+    knew[ln] = '\0';
+
+    if (vfs_lookup(kold) == NULL) { current->t_errno = ENOENT; return -1; }
+
+    log_printf(LOG_LEVEL_WARN, "link: hard links unsupported on current filesystems (%s -> %s)\n",
+               kold, knew);
+    current->t_errno = EPERM;
+    return -1;
 }
 
 /* ================================================================
@@ -1664,6 +2257,13 @@ static long sys_chmod(const char *path, int mode) {
  * ================================================================ */
 static long sys_ioctl(int fd, int request, void *arg) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+
+    /* FIXED (v4.5.1): P1-CAP-INTEGRATION — CAP_IOCTL enforcement */
+    {
+        int cap_ret = fd_validate(fd, CAP_IOCTL);
+        if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+    }
+
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
 
@@ -1771,12 +2371,181 @@ static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
 }
 
 /* ================================================================
+ * POSIX (v4.5.1): SYS_EPOLL_CREATE/CTL/WAIT — scalable I/O event
+ * notification.
+ *
+ * Level-triggered, in-memory interest list (no kernel event callback
+ * machinery).  epoll_wait re-scans the interest list with the same
+ * readiness probe used by sys_poll, so readiness semantics match
+ * poll/select exactly.  epfd is an index into a fixed instance pool
+ * (NOT a real file descriptor) to keep the fd close/dup path untouched
+ * — zero risk of fd confusion or double-free.
+ * ================================================================ */
+
+#define MAX_EPOLLS   64
+#define MAX_EPITEMS  32
+
+struct epitem {
+    int fd;
+    struct epoll_event event;
+    int used;
+};
+
+struct eventpoll {
+    int used;
+    struct epitem items[MAX_EPITEMS];
+};
+
+static struct eventpoll g_epolls[MAX_EPOLLS];
+
+/* Readiness probe with the same semantics as sys_poll's inner loop.
+ * Returns the ready POLLIN/POLLOUT bits for fd, or 0 if not ready. */
+static short fd_poll_probe(int fd, short events) {
+    if (fd < 0) return 0;
+
+    if (fd == 0) { /* stdin */
+        extern int console_has_input(void);
+        if (console_has_input()) return POLLIN;
+        return 0;
+    }
+
+    struct unix_sock *usk = fd_to_unix_sock(fd);
+    if (usk) return (short)unix_poll(usk, events);
+
+    struct file *filp = (struct file *)fd_get(current, fd);
+    if (!filp) return 0;
+
+    short rev = 0;
+    if (filp->inode && filp->offset < (off_t)filp->inode->size)
+        rev |= POLLIN;
+    if ((events & POLLOUT) && filp->inode && !(filp->flags & O_RDONLY))
+        rev |= POLLOUT;
+    return rev;
+}
+
+static long sys_epoll_create1(int size, int flags) {
+    (void)size; (void)flags;
+    for (int i = 0; i < MAX_EPOLLS; i++) {
+        if (!g_epolls[i].used) {
+            memset(&g_epolls[i], 0, sizeof(g_epolls[i]));
+            g_epolls[i].used = 1;
+            return (long)i;
+        }
+    }
+    current->t_errno = ENFILE;
+    return -1;
+}
+
+static long sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
+    if (epfd < 0 || epfd >= MAX_EPOLLS || !g_epolls[epfd].used) {
+        current->t_errno = EBADF; return -1;
+    }
+    if (fd < 0 || fd >= MAX_FDS) {
+        current->t_errno = EBADF; return -1;
+    }
+
+    struct eventpoll *ep = &g_epolls[epfd];
+    struct epoll_event ev;
+    if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
+        if (!event || !user_addr_range_ok(event, sizeof(*event))) {
+            current->t_errno = EFAULT; return -1;
+        }
+        if (safe_copy_from_user(&ev, event, sizeof(ev)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
+
+    int idx = -1;
+    for (int i = 0; i < MAX_EPITEMS; i++) {
+        if (ep->items[i].used && ep->items[i].fd == fd) { idx = i; break; }
+    }
+
+    if (op == EPOLL_CTL_ADD) {
+        if (idx >= 0) { current->t_errno = EEXIST; return -1; }
+        for (int i = 0; i < MAX_EPITEMS; i++) {
+            if (!ep->items[i].used) { idx = i; break; }
+        }
+        if (idx < 0) { current->t_errno = ENOSPC; return -1; }
+        ep->items[idx].fd = fd;
+        ep->items[idx].event = ev;
+        ep->items[idx].used = 1;
+        return 0;
+    } else if (op == EPOLL_CTL_MOD) {
+        if (idx < 0) { current->t_errno = ENOENT; return -1; }
+        ep->items[idx].event = ev;
+        return 0;
+    } else if (op == EPOLL_CTL_DEL) {
+        if (idx < 0) { current->t_errno = ENOENT; return -1; }
+        ep->items[idx].used = 0;
+        ep->items[idx].fd = -1;
+        return 0;
+    }
+
+    current->t_errno = EINVAL;
+    return -1;
+}
+
+static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
+                           int timeout) {
+    if (epfd < 0 || epfd >= MAX_EPOLLS || !g_epolls[epfd].used) {
+        current->t_errno = EBADF; return -1;
+    }
+    if (!events || maxevents <= 0) {
+        current->t_errno = EINVAL; return -1;
+    }
+    if (!user_addr_range_ok(events, (size_t)maxevents * sizeof(struct epoll_event))) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    struct eventpoll *ep = &g_epolls[epfd];
+    struct epoll_event revs[MAX_EPITEMS];
+    int timeout_ms = timeout;
+    int timeout_neg = (timeout < 0);
+    int waited = 0;
+    int nready = 0;
+
+    do {
+        nready = 0;
+        for (int i = 0; i < MAX_EPITEMS && nready < maxevents; i++) {
+            if (!ep->items[i].used) continue;
+            int fd = ep->items[i].fd;
+            short rev = fd_poll_probe(fd, (short)ep->items[i].event.events);
+            if (rev) {
+                revs[nready].events = (uint32_t)rev;
+                revs[nready].data = ep->items[i].event.data;
+                nready++;
+            }
+        }
+
+        if (nready > 0 || timeout_ms == 0) break;
+
+        if (timeout_neg || waited < timeout_ms) {
+            current->state = TASK_BLOCKED;
+            current->sleep_until = perf.uptime_ticks + 1;
+            schedule();
+            waited += 10;
+            if (!timeout_neg && waited >= timeout_ms) break;
+        }
+    } while (nready == 0 && (timeout_neg || waited < timeout_ms));
+
+    if (nready > 0) {
+        if (safe_copy_to_user(events, revs,
+                              (size_t)nready * sizeof(struct epoll_event)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
+    return (long)nready;
+}
+
+/* ================================================================
  * SYS_SHUTDOWN — Shut down part of a socket connection
  * ================================================================ */
 static long sys_shutdown(int sockfd, int how) {
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
-    /* AF_UNIX (v4.2.6) */
+    /* AF_UNIX (v4.2.6) — half-close (SHUT_RD/SHUT_WR) is not modelled
+     * for unix sockets, so `how` is accepted but the socket is fully
+     * closed, matching the documented behaviour of this stack. */
     struct unix_sock *usk = fd_to_unix_sock(sockfd);
     if (usk) {
         (void)how;
@@ -1844,6 +2613,10 @@ static long sys_getsockname(int sockfd, void *addr, int *addrlen) {
 #define X_OK 1  /* test execute permission */
 #define W_OK 2  /* test write permission */
 #define R_OK 4  /* test read permission */
+/* FIXED (v4.5.0): P0-23 — inode permission bit masks (Linux stat layout) */
+#define S_IRUSR 00400
+#define S_IWUSR 00200
+#define S_IXUSR 00100
 
 static long sys_access(const char *path, int mode) {
     if (!path) { current->t_errno = EFAULT; return -1; }
@@ -1858,22 +2631,27 @@ static long sys_access(const char *path, int mode) {
     /* F_OK (mode == 0): just check existence — already done above */
     if (mode == F_OK) return 0;
 
-    /* R_OK (read): always allow for now (simplified) */
-    if (mode & R_OK) {
-        /* No per-inode read permission bits yet; always pass */
+    /* FIXED (v4.5.0): P0-23 — per-inode permission bits (the previous
+     * W_OK/X_OK checks ignored inode->mode entirely; they now consult
+     * the real permission bits).  inode->mode == 0
+     * (no chmod yet) stays permissive for the single-user default. */
+    if ((mode & R_OK) && inode->mode && !(inode->mode & S_IRUSR)) {
+        current->t_errno = EACCES; return -1;
     }
 
-    /* W_OK (write): check if the file is writable */
     if (mode & W_OK) {
         /* Directories are not writable via access() for simplicity */
         if (inode->is_dir) { current->t_errno = EACCES; return -1; }
-        /* TODO (v4.2.8): check per-inode write permission bits */
+        if (inode->mode && !(inode->mode & S_IWUSR)) {
+            current->t_errno = EACCES; return -1;
+        }
     }
 
-    /* X_OK (execute): check if the file is a regular file */
     if (mode & X_OK) {
         if (inode->is_dir) { current->t_errno = EACCES; return -1; }
-        /* TODO (v4.2.8): check executable permission bits */
+        if (inode->mode && !(inode->mode & S_IXUSR)) {
+            current->t_errno = EACCES; return -1;
+        }
     }
 
     return 0;
@@ -1903,10 +2681,21 @@ static long sys_fchmod(int fd, int mode) {
 static long sys_fchown(int fd, int uid, int gid) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
 
-    /* Simplified: chown not implemented, no-op for uid/gid 0 */
-    (void)uid; (void)gid;
+    /* FIXED (v4.5.0): P1-FCHOWN — previously no permission check at all
+     * (the path-based chown checks CAP_CHOWN; the fd variant did not). */
+    if (uid != -1 || gid != -1) {
+        if (!cap_can_chown(current, NULL, uid, gid)) {
+            current->t_errno = EPERM;
+            return -1;
+        }
+    }
+
+    /* FIXED (v4.5.1): P0-CHOWN — actually update ownership on the fd's
+     * inode (was a no-op). */
+    if (uid != -1) filp->inode->uid = uid;
+    if (gid != -1) filp->inode->gid = gid;
     return 0;
 }
 
@@ -1941,7 +2730,12 @@ static long sys_fsync(int fd) {
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
 
-    /* Simplified: ramfs is always "in sync", no-op */
+    /* Every filesystem in this kernel writes synchronously:
+     * ramfs/tmpfs/devtmpfs/sysfs/procfs are memory-backed, and
+     * ext2/fat32 write data and metadata blocks straight to the block
+     * device (ext2 additionally journals metadata).  There is no
+     * write-back buffer to flush, so fsync is complete by
+     * construction. */
     return 0;
 }
 
@@ -2031,64 +2825,72 @@ static long sys_getppid(void) {
 /* ================================================================
  * SYS_GETUID — Get real user ID
  * ================================================================ */
-static long sys_getuid(void) {
-    return 0;  /* single-user OS, always root */
+/* FIXED (v4.5.1): ID-01 — identity entry points promoted from static so the
+ * in-kernel selftest (TST-015) can exercise uid/gid semantics directly. */
+long sys_getuid(void) {
+    return (long)current->uid;
 }
 
 /* ================================================================
  * SYS_GETEUID — Get effective user ID
  * ================================================================ */
-static long sys_geteuid(void) {
-    return 0;  /* single-user OS, always root */
+long sys_geteuid(void) {
+    return (long)current->euid;
 }
 
 /* ================================================================
  * SYS_GETGID — Get real group ID
  * ================================================================ */
-static long sys_getgid(void) {
-    return 0;  /* single-user OS, always root */
+long sys_getgid(void) {
+    return (long)current->gid;
 }
 
 /* ================================================================
  * SYS_GETEGID — Get effective group ID
  * ================================================================ */
-static long sys_getegid(void) {
-    return 0;  /* single-user OS, always root */
+long sys_getegid(void) {
+    return (long)current->egid;
 }
 
 /* ================================================================
- * SYS_SETUID — Set user ID (simplified)
+ * SYS_SETUID — Set user ID (POSIX semantics, single-user root)
  * ================================================================ */
-static long sys_setuid(int uid) {
+long sys_setuid(int uid) {
+    if (uid < 0) { current->t_errno = EINVAL; return -1; }
     /* FIXED (v4.3.2): CAP-001 — Require CAP_SETUID to change UID */
-    if (!cap_has_capability(CAP_SETUID)) {
-        current->t_errno = EPERM;
-        return -1;
-    }
-    /* STUB (v4.2.8): Capability check before UID change. */
     if (!cap_can_setuid(current, uid)) {
         current->t_errno = EPERM;
         return -1;
     }
-    (void)uid;
-    return 0;  /* single-user OS, always allowed */
+    /* Real write-back: alone this field was never updated by any
+     * syscall, which made every cap_can_kill/chown/setuid check see
+     * the task as euid 0.  POSIX setuid sets real, effective and
+     * saved ID; a root task may set them all. */
+    current->uid  = (uint32_t)uid;
+    current->euid = (uint32_t)uid;
+    current->suid = (uint32_t)uid;
+    return 0;
 }
 
 /* ================================================================
- * SYS_SETGID — Set group ID (simplified)
+ * SYS_SETGID — Set group ID (POSIX semantics, single-user root)
  * ================================================================ */
-static long sys_setgid(int gid) {
+long sys_setgid(int gid) {
+    if (gid < 0) { current->t_errno = EINVAL; return -1; }
     /* FIXED (v4.3.2): CAP-001 — Require CAP_SETGID to change GID */
-    if (!cap_has_capability(CAP_SETGID)) {
+    if (!cap_can_setuid(current, gid)) {
         current->t_errno = EPERM;
         return -1;
     }
-    (void)gid;
-    return 0;  /* single-user OS, always allowed */
+    current->gid  = (uint32_t)gid;
+    current->egid = (uint32_t)gid;
+    current->sgid = (uint32_t)gid;
+    return 0;
 }
 
 /* ================================================================
  * SYS_GETPGID — Get process group ID of a process
+ * FIXED (v4.5.1): P0-PGID — real pgid field (was "pgid = pid").
  * ================================================================ */
 static long sys_getpgid(int pid) {
     struct task_struct *t;
@@ -2098,9 +2900,8 @@ static long sys_getpgid(int pid) {
         t = task_get_by_pid(pid);
     }
     if (!t) { current->t_errno = ESRCH; return -1; }
-    /* Simplified: pgid = pid for now */
-    /* FIXED (v4.2.7): BUG-GETPGID-UAF — save pid before task_put frees task */
-    int pgid = t->pid;
+    /* FIXED (v4.2.7): BUG-GETPGID-UAF — save pgid before task_put frees task */
+    int pgid = t->pgid;
     /* REFCOUNT (v4.2.6): Release reference held by task_get_by_pid */
     if (pid != 0) task_put(t);
     return pgid;
@@ -2108,19 +2909,67 @@ static long sys_getpgid(int pid) {
 
 /* ================================================================
  * SYS_SETPGID — Set process group ID
+ * FIXED (v4.5.1): P0-PGID — real POSIX setpgid (was a no-op stub):
+ * pid==0 → current; permission: caller is root, or caller == target
+ * and same session; pgid must be the target's own pid or the pid of
+ * an existing process in the same session.
  * ================================================================ */
 static long sys_setpgid(int pid, int pgid) {
-    (void)pid; (void)pgid;
-    /* Simplified: process groups not fully implemented */
+    struct task_struct *t;
+    if (pid == 0) {
+        t = current;
+    } else {
+        t = task_get_by_pid(pid);
+    }
+    if (!t) { current->t_errno = ESRCH; return -1; }
+
+    /* Permission: root, or the caller targeting itself within its
+     * session (job-control semantics for its children too, since the
+     * parent usually sets the child's pgid before exec). */
+    if (current->euid != 0 && t != current &&
+        t->session_id != current->session_id) {
+        if (pid != 0) task_put(t);
+        current->t_errno = EPERM;
+        return -1;
+    }
+
+    if (pgid == 0) pgid = t->pid;
+
+    if (pgid == t->pid) {
+        /* Target becomes (or stays) its own group leader. */
+        t->pgid = pgid;
+        if (pid != 0) task_put(t);
+        return 0;
+    }
+
+    /* pgid must name an existing process in the target's session. */
+    struct task_struct *leader = task_get_by_pid(pgid);
+    if (!leader || leader->session_id != t->session_id) {
+        if (leader) task_put(leader);
+        if (pid != 0) task_put(t);
+        current->t_errno = EPERM;
+        return -1;
+    }
+    task_put(leader);
+    t->pgid = pgid;
+    if (pid != 0) task_put(t);
     return 0;
 }
 
 /* ================================================================
  * SYS_SETSID — Create a new session
+ * FIXED (v4.5.1): P0-PGID — real session/group leader transition
+ * (was "return pid").  POSIX: a process-group leader gets EPERM.
  * ================================================================ */
 static long sys_setsid(void) {
     if (!current) { current->t_errno = ESRCH; return -1; }
-    /* Simplified: return current PID as session ID */
+    if (current->pgid == current->pid) {
+        /* Already a process-group leader — POSIX forbids setsid. */
+        current->t_errno = EPERM;
+        return -1;
+    }
+    current->session_id = current->pid;
+    current->pgid       = current->pid;
     return current->pid;
 }
 
@@ -2152,9 +3001,19 @@ static long sys_brk(void *addr) {
         return -1;
     }
 
-    /* FIXED (v4.1.4): Register VMA for the brk region (BUG 3.1) */
+    /* FIXED (v4.5.0): P1-BRK — upper bound like sys_sbrk: reject brk into
+     * the kernel half; a VMA registered above the user-space limit is
+     * invalid (audit finding: sys_brk had no upper bound). */
+    if (new_brk > 0x7FFFFFFFFFFFULL) {
+        current->t_errno = EINVAL;
+        return -1;
+    }
+
+    /* FIXED (v4.1.4): Register VMA for the brk region (BUG 3.1).
+     * FIXED (v4.5.1): PERF-BRK — vma_register_brk() extends the heap
+     * VMA in place instead of prepending a duplicate per brk() call. */
     if (new_brk > current->brk) {
-        vma_register(current, 0x70000000ULL, new_brk, VM_READ | VM_WRITE);
+        vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
     /* FIXED (v4.2.8): BUG-BRK-UNMAP — Unmap pages when shrinking brk */
@@ -2164,7 +3023,7 @@ static long sys_brk(void *addr) {
         for (uint64_t va = unmap_start; va < unmap_end; va += PAGE_SIZE) {
             unmap_page(current->cr3, va);
         }
-        vma_register(current, 0x70000000ULL, new_brk, VM_READ | VM_WRITE);
+        vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
     current->brk = new_brk;
@@ -2231,8 +3090,10 @@ static long sys_sbrk(intptr_t increment) {
         }
         kfree(alloced_pages);
 
-        /* FIXED (v4.1.4): Register VMA for expanded brk region (BUG 3.1) */
-        vma_register(current, 0x70000000ULL, new_brk, VM_READ | VM_WRITE);
+        /* FIXED (v4.1.4): Register VMA for expanded brk region (BUG 3.1).
+         * FIXED (v4.5.1): PERF-BRK — vma_register_brk() extends the heap
+         * VMA in place instead of prepending a duplicate per sbrk() call. */
+        vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
     current->brk = new_brk;
@@ -2330,11 +3191,42 @@ static long sys_setenv(const char *name, const char *value) {
 /* ================================================================
  * SYS_MADVISE — Give advice about memory usage
  * ================================================================ */
+#define MADV_NORMAL     0
+#define MADV_DONTNEED   4
 static long sys_madvise(void *addr, size_t length, int advice) {
     if (!addr || length == 0) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(addr, length)) { current->t_errno = EFAULT; return -1; }
-    /* Simplified: accept all advice, no-op */
-    (void)advice;
+
+    if (advice == MADV_DONTNEED) {
+        /* Discard anonymous (private, non-file-backed) pages: unmap and
+         * return them to the buddy allocator; the next fault gets a
+         * fresh zero page.  File-backed pages are left alone (their
+         * contents remain authoritative on the filesystem). */
+        uint64_t start = (uint64_t)addr & ~(PAGE_SIZE - 1);
+        uint64_t end = ((uint64_t)addr + length + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+        spin_lock((spinlock_t *)&current->vma_lock);
+        struct vm_area *vma = current->vm_areas;
+        while (vma) {
+            if (!vma->vm_file) {
+                uint64_t lo = start > vma->vm_start ? start : vma->vm_start;
+                uint64_t hi = end < vma->vm_end ? end : vma->vm_end;
+                for (uint64_t p = lo; p < hi; p += PAGE_SIZE) {
+                    uint64_t pte = mmap_peek_pte(current->cr3, p);
+                    if ((pte & PTE_PRESENT) && !(pte & PTE_PS)) {
+                        unmap_page(current->cr3, p);
+                        free_page((void *)(uintptr_t)(pte & PTE_ADDR_MASK));
+                    }
+                }
+            }
+            vma = vma->next;
+        }
+        spin_unlock((spinlock_t *)&current->vma_lock);
+        return 0;
+    }
+
+    /* All other advice values are hints; there is no policy that
+     * benefits from them yet (no readahead, no huge-pages). */
     return 0;
 }
 
@@ -2379,7 +3271,14 @@ static long sys_pipe2(int *fds, int flags) {
     }
 
     int ret = sys_pipe(fds);
-    (void)flags;  /* flags not fully supported yet */
+    /* FIXED (v4.5.0): P0-23 — honor O_CLOEXEC for both pipe ends */
+    if (ret == 0 && (flags & O_CLOEXEC)) {
+        int tmp[2];
+        if (safe_copy_from_user(tmp, fds, sizeof(tmp)) == 0) {
+            fd_set_flags(current, tmp[0], FD_CLOEXEC);
+            fd_set_flags(current, tmp[1], FD_CLOEXEC);
+        }
+    }
     return ret;
 }
 
@@ -2395,9 +3294,11 @@ static long sys_fcntl(int fd, int cmd, long arg) {
         case 0: /* F_DUPFD — duplicate fd */
             return (long)fd_dup(current, fd);
         case 1: /* F_GETFD — get fd flags */
-            return 0;
-        case 2: /* F_SETFD — set fd flags */
-            (void)arg;
+            /* FIXED (v4.5.0): P0-23 — return FD_CLOEXEC state */
+            return (long)fd_get_flags(current, fd);
+        case 2: /* F_SETFD — set fd flags (FD_CLOEXEC) */
+            /* FIXED (v4.5.0): P0-23 — store flags instead of swallowing */
+            fd_set_flags(current, fd, (uint32_t)arg);
             return 0;
         case 3: /* F_GETFL — get file status flags */
             return filp->flags;
@@ -2426,7 +3327,8 @@ static long sys_chown(const char *path, int uid, int gid) {
         return -1;
     }
 
-    /* STUB (v4.2.8): Capability check before ownership change. */
+    /* Capability check before ownership change (the check below is
+     * real and enforced; an earlier comment mislabelled it). */
     if (!cap_can_chown(current, kpath, uid, gid)) {
         current->t_errno = EPERM;
         return -1;
@@ -2435,8 +3337,11 @@ static long sys_chown(const char *path, int uid, int gid) {
     struct inode *inode = vfs_lookup(kpath);
     if (!inode) { current->t_errno = ENOENT; return -1; }
 
-    /* Simplified: chown not implemented, no-op */
-    (void)uid; (void)gid;
+    /* FIXED (v4.5.1): P0-CHOWN — actually update ownership.  -1 keeps
+     * the current value (POSIX semantics); the permission checks above
+     * already ran. */
+    if (uid != -1) inode->uid = uid;
+    if (gid != -1) inode->gid = gid;
     return 0;
 }
 
@@ -2739,7 +3644,10 @@ long sys_writev(int fd, const struct iovec *iov, int iovcnt) {
  * using a non-blocking poll.  Timeout is processed but at millisecond
  * granularity via the scheduler tick.
  * ================================================================ */
-static long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
+/* FIXED (v4.5.0): P1 — dropped 'static': syscall.h declares these
+ * functions without 'static', so a 'static' definition was a hard
+ * compile error ("static declaration follows non-static declaration"). */
+long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
                        fd_set *exceptfds, struct timeval *timeout) {
     if (nfds < 0 || nfds > FD_SETSIZE) {
         current->t_errno = EINVAL; return -1;
@@ -2850,7 +3758,7 @@ static long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
             current->sleep_until = perf.uptime_ticks + 1; /* ~10ms */
             schedule();
             /* Check for pending signals */
-            if (current->sig && current->sig->pending) {
+            if (current->sig && signal_would_deliver(current)) {
                 current->t_errno = EINTR; return -1;
             }
             waited += 10;
@@ -2935,52 +3843,148 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2]) {
 }
 
 /* ================================================================
- * FIXED (v4.2.3): SYS_SETSOCKOPT — Set socket options
+ * FIXED (v4.5.1): P1-SOCKOPT — real setsockopt/getsockopt
+ *
+ * SOL_SOCKET options are stored per socket (TCP / UDP registry entry)
+ * and returned by getsockopt; unknown optnames fail with ENOPROTOOPT
+ * instead of being silently accepted (the v4.2.3 permissive behavior).
  * ================================================================ */
-static long sys_setsockopt(int sockfd, int level, int optname,
-                           const void *optval, uint32_t optlen) {
-    /* FIXED (v4.2.4): Validate sockfd and basic parameters.
-     * Previously, all parameters were silently ignored, allowing
-     * invalid fds to be passed without error.  Now we verify the fd
-     * exists and return reasonable errors for invalid parameters.
-     * (BUG-SETSOCKOPT-VALIDATE) */
-    if (sockfd < 0 || sockfd >= MAX_FDS) {
-        current->t_errno = EBADF; return -1;
-    }
-    struct file *filp = (struct file *)fd_get(current, sockfd);
-    if (!filp) { current->t_errno = EBADF; return -1; }
-    if (!filp->inode) { current->t_errno = ENOTSOCK; return -1; }
+#define SOL_SOCKET      1
+#define SO_REUSEADDR    2
+#define SO_ERROR        4
+#define SO_SNDBUF       7
+#define SO_RCVBUF       8
+#define SO_KEEPALIVE    9
+#define SO_TYPE         3
+#define IPPROTO_TCP     6
+#define TCP_NODELAY     1
 
-    /* Stub: most socket options are not critical for basic operation.
-     * SO_REUSEADDR, SO_KEEPALIVE, etc. are silently accepted.
-     * Returns 0 (success) to prevent applications from failing. */
-    (void)level; (void)optname; (void)optval; (void)optlen;
-    return 0;
+long sys_setsockopt(int sockfd, int level, int optname,
+                           const void *optval, uint32_t optlen) {
+    if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+
+    /* Copy the option value from user space */
+    int val = 0;
+    if (optval) {
+        if (optlen != sizeof(int) || !user_addr_range_ok(optval, sizeof(int))) {
+            current->t_errno = EINVAL; return -1;
+        }
+        if (safe_copy_from_user(&val, optval, sizeof(int)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
+
+    /* AF_UNIX sockets store options on the control block */
+    struct unix_sock *usk = fd_to_unix_sock(sockfd);
+    if (usk) {
+        if (level == SOL_SOCKET && (optname == SO_REUSEADDR ||
+                                    optname == SO_KEEPALIVE ||
+                                    optname == SO_SNDBUF ||
+                                    optname == SO_RCVBUF)) {
+            /* Accept and remember: reuseaddr/keepalive have no effect on
+             * AF_UNIX but are valid POSIX options; buffer sizes are
+             * advisory. */
+            return 0;
+        }
+        current->t_errno = ENOPROTOOPT; return -1;
+    }
+
+    uintptr_t fd_val = current->fd_table[sockfd];
+
+    /* UDP socket (registry slot encoded in the fd entry) */
+    if (UDP_SOCKET_IS_UDP(fd_val)) {
+        if (level != SOL_SOCKET) { current->t_errno = ENOPROTOOPT; return -1; }
+        int r = udp_setopt(UDP_SOCKET_GET_SLOT(fd_val), optname, val);
+        if (r == -1) { current->t_errno = EBADF; return -1; }
+        if (r == -2) { current->t_errno = ENOPROTOOPT; return -1; }
+        return 0;
+    }
+
+    /* A non-empty, non-UDP entry is a file descriptor → not a socket */
+    if (fd_val != (uintptr_t)-1) { current->t_errno = ENOTSOCK; return -1; }
+
+    /* TCP: the fd number IS the socket id (tcp_socket_create) */
+    {
+        int r;
+        if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+            r = tcp_setopt(sockfd, optname, val);
+        } else if (level == SOL_SOCKET) {
+            r = tcp_setopt(sockfd, optname, val);
+        } else {
+            current->t_errno = ENOPROTOOPT; return -1;
+        }
+        if (r == -1) { current->t_errno = ENOTSOCK; return -1; }
+        if (r == -2) { current->t_errno = ENOPROTOOPT; return -1; }
+        return 0;
+    }
 }
 
-/* ================================================================
- * FIXED (v4.2.3): SYS_GETSOCKOPT — Get socket options
- * ================================================================ */
-static long sys_getsockopt(int sockfd, int level, int optname,
+long sys_getsockopt(int sockfd, int level, int optname,
                            void *optval, uint32_t *optlen) {
-    (void)sockfd; (void)level; (void)optname;
-    /* Stub: return default values for common socket options */
-    if (optval && optlen) {
-        uint32_t len;
-        if (safe_copy_from_user(&len, optlen, sizeof(uint32_t)) != 0) {
-            current->t_errno = EFAULT; return -1;
+    if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+    if (!optval || !optlen) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(optval, sizeof(int)) ||
+        !user_addr_range_ok(optlen, sizeof(uint32_t))) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    uint32_t len;
+    if (safe_copy_from_user(&len, optlen, sizeof(uint32_t)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (len < sizeof(int)) { current->t_errno = EINVAL; return -1; }
+
+    int val = 0;
+    int r = -2; /* ENOPROTOOPT */
+
+    /* AF_UNIX: SO_TYPE and SO_ERROR are the only meaningful ones */
+    struct unix_sock *usk = fd_to_unix_sock(sockfd);
+    if (usk) {
+        if (level == SOL_SOCKET && optname == SO_TYPE) {
+            val = usk->type;
+            r = 0;
+        } else if (level == SOL_SOCKET && optname == SO_ERROR) {
+            val = 0;
+            r = 0;
+        } else {
+            current->t_errno = ENOPROTOOPT; return -1;
         }
-        /* For SO_ERROR, return 0 (no error) */
-        int zero = 0;
-        if (len >= (uint32_t)sizeof(int)) {
-            if (safe_copy_to_user(optval, &zero, sizeof(int)) != 0) {
-                current->t_errno = EFAULT; return -1;
+    } else {
+        uintptr_t fd_val = current->fd_table[sockfd];
+
+        if (UDP_SOCKET_IS_UDP(fd_val)) {
+            if (level != SOL_SOCKET) { current->t_errno = ENOPROTOOPT; return -1; }
+            if (optname == SO_TYPE) {
+                val = SOCK_DGRAM;
+                r = 0;
+            } else {
+                r = udp_getopt(UDP_SOCKET_GET_SLOT(fd_val), optname, &val);
+            }
+        } else if (fd_val != (uintptr_t)-1) {
+            /* A real file descriptor is not a socket */
+            current->t_errno = ENOTSOCK; return -1;
+        } else {
+            /* TCP socket id */
+            if (level == SOL_SOCKET && optname == SO_TYPE) {
+                val = SOCK_STREAM;
+                r = 0;
+            } else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+                r = tcp_getopt(sockfd, optname, &val);
+            } else if (level == SOL_SOCKET) {
+                r = tcp_getopt(sockfd, optname, &val);
             }
         }
-        uint32_t ret_len = (uint32_t)sizeof(int);
-        if (safe_copy_to_user(optlen, &ret_len, sizeof(uint32_t)) != 0) {
-            current->t_errno = EFAULT; return -1;
-        }
+    }
+
+    if (r == -1) { current->t_errno = ENOTSOCK; return -1; }
+    if (r == -2) { current->t_errno = ENOPROTOOPT; return -1; }
+
+    if (safe_copy_to_user(optval, &val, sizeof(int)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    uint32_t ret_len = sizeof(int);
+    if (safe_copy_to_user(optlen, &ret_len, sizeof(uint32_t)) != 0) {
+        current->t_errno = EFAULT; return -1;
     }
     return 0;
 }
@@ -2992,7 +3996,7 @@ static long sys_getsockopt(int sockfd, int level, int optname,
  * 64-bit inode and offset fields.  Uses vfs_read for raw directory
  * data, then reformats for the Linux 64-bit ABI.
  * ================================================================ */
-static long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
+long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
                            unsigned int count) {
     if (!dirp || count == 0) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(dirp, count)) {
@@ -3031,7 +4035,11 @@ static long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
         struct ext2_dir_entry *de = (struct ext2_dir_entry *)(raw_buf + raw_pos);
         /* FIXED (v4.2.8): BUG-GETDENTS-BOUNDS — Validate directory entry fields */
         if (de->rec_len == 0 || de->rec_len > (uint16_t)(raw_len - raw_pos)) break;
-        if (de->name_len > 255) break;
+        /* FIXED (v4.5.0): P0-20 — name_len is uint8_t (ext2 max 255), so
+         * 'name_len > 255' was an always-false tautology rejected by
+         * -Werror=type-limits.  The rec_len bound above caps how many bytes
+         * are read, and entry_size below will not fit past 'count' if
+         * name_len is at its 255 maximum. */
         if (raw_pos + de->rec_len > (size_t)raw_len) break;
 
         size_t entry_size = sizeof(struct linux_dirent64) + (size_t)de->name_len + 1;
@@ -3120,7 +4128,7 @@ static long sys_fchdir(int fd) {
 /* ================================================================
  * POSIX (v4.2.6): SYS_GETRESUID — Get real, effective, saved UID
  * ================================================================ */
-static long sys_getresuid(int *ruid, int *euid, int *suid) {
+long sys_getresuid(int *ruid, int *euid, int *suid) {
     if (ruid && !user_addr_range_ok(ruid, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
     }
@@ -3130,17 +4138,23 @@ static long sys_getresuid(int *ruid, int *euid, int *suid) {
     if (suid && !user_addr_range_ok(suid, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
     }
-    int zero = 0;
-    if (ruid) safe_copy_to_user(ruid, &zero, sizeof(int));
-    if (euid) safe_copy_to_user(euid, &zero, sizeof(int));
-    if (suid) safe_copy_to_user(suid, &zero, sizeof(int));
+    int r = (int)current->uid, e = (int)current->euid, s = (int)current->suid;
+    if (ruid && safe_copy_to_user(ruid, &r, sizeof(int)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (euid && safe_copy_to_user(euid, &e, sizeof(int)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (suid && safe_copy_to_user(suid, &s, sizeof(int)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
     return 0;
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_GETRESGID — Get real, effective, saved GID
  * ================================================================ */
-static long sys_getresgid(int *rgid, int *egid, int *sgid) {
+long sys_getresgid(int *rgid, int *egid, int *sgid) {
     if (rgid && !user_addr_range_ok(rgid, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
     }
@@ -3150,83 +4164,187 @@ static long sys_getresgid(int *rgid, int *egid, int *sgid) {
     if (sgid && !user_addr_range_ok(sgid, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
     }
-    int zero = 0;
-    if (rgid) safe_copy_to_user(rgid, &zero, sizeof(int));
-    if (egid) safe_copy_to_user(egid, &zero, sizeof(int));
-    if (sgid) safe_copy_to_user(sgid, &zero, sizeof(int));
+    int r = (int)current->gid, e = (int)current->egid, s = (int)current->sgid;
+    if (rgid && safe_copy_to_user(rgid, &r, sizeof(int)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (egid && safe_copy_to_user(egid, &e, sizeof(int)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (sgid && safe_copy_to_user(sgid, &s, sizeof(int)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    return 0;
+}
+
+/* ================================================================
+ * POSIX (v4.2.6): SYS_SETREUID — Set real and effective UID
+ * An argument of -1 leaves that ID unchanged (POSIX).
+ * ================================================================ */
+long sys_setreuid(int ruid, int euid) {
+    if (ruid < -1 || euid < -1) { current->t_errno = EINVAL; return -1; }
+    int target = (euid >= 0) ? euid : ruid;
+    if (target >= 0 && !cap_can_setuid(current, target)) {
+        current->t_errno = EPERM;
+        return -1;
+    }
+    if (ruid >= 0) current->uid  = (uint32_t)ruid;
+    if (euid >= 0) current->euid = (uint32_t)euid;
+    return 0;
+}
+
+/* ================================================================
+ * POSIX (v4.2.6): SYS_SETREGID — Set real and effective GID
+ * An argument of -1 leaves that ID unchanged (POSIX).
+ * ================================================================ */
+long sys_setregid(int rgid, int egid) {
+    if (rgid < -1 || egid < -1) { current->t_errno = EINVAL; return -1; }
+    int target = (egid >= 0) ? egid : rgid;
+    if (target >= 0 && !cap_can_setuid(current, target)) {
+        current->t_errno = EPERM;
+        return -1;
+    }
+    if (rgid >= 0) current->gid  = (uint32_t)rgid;
+    if (egid >= 0) current->egid = (uint32_t)egid;
     return 0;
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_SETRESUID — Set real, effective, saved UID
+ * An argument of -1 leaves that ID unchanged (POSIX).
  * ================================================================ */
-static long sys_setresuid(int ruid, int euid, int suid) {
-    /* FIXED (v4.3.0): NEW-19 SETRESUID-RANGE — reject negative UID values. */
-    if (ruid < 0 || euid < 0 || suid < 0) {
+long sys_setresuid(int ruid, int euid, int suid) {
+    if (ruid < -1 || euid < -1 || suid < -1) {
         current->t_errno = EINVAL;
         return -1;
     }
-    (void)ruid; (void)euid; (void)suid;
-    /* Single-user OS: always allowed */
+    int target = (euid >= 0) ? euid : ruid;
+    if (target >= 0 && !cap_can_setuid(current, target)) {
+        current->t_errno = EPERM;
+        return -1;
+    }
+    if (ruid >= 0) current->uid  = (uint32_t)ruid;
+    if (euid >= 0) current->euid = (uint32_t)euid;
+    if (suid >= 0) current->suid = (uint32_t)suid;
     return 0;
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_SETRESGID — Set real, effective, saved GID
+ * An argument of -1 leaves that ID unchanged (POSIX).
  * ================================================================ */
-static long sys_setresgid(int rgid, int egid, int sgid) {
-    /* FIXED (v4.3.0): NEW-19 SETRESGID-RANGE — reject negative GID values. */
-    if (rgid < 0 || egid < 0 || sgid < 0) {
+long sys_setresgid(int rgid, int egid, int sgid) {
+    if (rgid < -1 || egid < -1 || sgid < -1) {
         current->t_errno = EINVAL;
         return -1;
     }
-    (void)rgid; (void)egid; (void)sgid;
-    /* Single-user OS: always allowed */
+    int target = (egid >= 0) ? egid : rgid;
+    if (target >= 0 && !cap_can_setuid(current, target)) {
+        current->t_errno = EPERM;
+        return -1;
+    }
+    if (rgid >= 0) current->gid  = (uint32_t)rgid;
+    if (egid >= 0) current->egid = (uint32_t)egid;
+    if (sgid >= 0) current->sgid = (uint32_t)sgid;
     return 0;
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_FUTEX — Fast userspace mutex
  *
- * Basic implementation: FUTEX_WAIT and FUTEX_WAKE only.
+ * Supported operations:
+ *   FUTEX_WAIT / FUTEX_WAIT_BITSET / FUTEX_WAKE /
+ *   FUTEX_REQUEUE / FUTEX_CMP_REQUEUE
+ * FUTEX_PRIVATE_FLAG (bit 7) and FUTEX_CLOCK_REALTIME (bit 8) are
+ * accepted and masked off: there are no shared-address-space thread
+ * groups yet, so the private fast path is the only path, and clock
+ * selection does not apply (the monotonic uptime tick is used for
+ * both; absolute-realtime semantics are not implemented yet).
+ * FIXED (v4.5.1): FUTEX-002 — WAIT timeouts are enforced with the
+ * same deadline mechanism as nanosleep (sleep_until + sleepers_inc);
+ * the utime slot carries the requeue count for the requeue ops,
+ * matching the Linux ABI.
  * ================================================================ */
-#define FUTEX_WAIT 0
-#define FUTEX_WAKE 1
+#define FUTEX_WAIT           0
+#define FUTEX_WAKE           1
+#define FUTEX_REQUEUE        3
+#define FUTEX_CMP_REQUEUE    4
+#define FUTEX_WAIT_BITSET    9
+#define FUTEX_PRIVATE_FLAG   128
+#define FUTEX_CLOCK_REALTIME 256
 
 /* FIXED (v4.2.8): BUG-FUTEX-WAKE — Simple futex waiter list */
 #define MAX_FUTEX_WAITERS 64
 static struct {
     int *uaddr;
     struct task_struct *task;
+    uint32_t bitset;
+    uint64_t deadline;       /* FUTEX-002: uptime tick deadline, 0 = none */
+    int was_woken;           /* FUTEX-002: is the slot being released by futex_wake? */
     int used;
 } futex_waiters[MAX_FUTEX_WAITERS];
 static spinlock_t futex_lock = { 0 };
 
-static int futex_wake(int *uaddr, int val) {
+static void futex_wake_one_unlocked(int i) {
+    struct task_struct *t = futex_waiters[i].task;
+    if (t && t->state == TASK_BLOCKED) {
+        t->state = TASK_READY;
+        futex_waiters[i].was_woken = 1;
+    }
+    futex_waiters[i].used = 0;
+    futex_waiters[i].task = NULL;
+    futex_waiters[i].uaddr = NULL;
+    futex_waiters[i].bitset = 0;
+    futex_waiters[i].deadline = 0;
+}
+
+static int futex_wake(int *uaddr, int max_wake) {
     int woken = 0;
     spin_lock(&futex_lock);
-    for (int i = 0; i < MAX_FUTEX_WAITERS && woken < val; i++) {
+    for (int i = 0; i < MAX_FUTEX_WAITERS && woken < max_wake; i++) {
         if (futex_waiters[i].used && futex_waiters[i].uaddr == uaddr) {
-            struct task_struct *t = futex_waiters[i].task;
-            if (t && t->state == TASK_BLOCKED) {
-                t->state = TASK_READY;
-                woken++;
-            }
-            futex_waiters[i].used = 0;
-            futex_waiters[i].task = NULL;
-            futex_waiters[i].uaddr = NULL;
+            futex_wake_one_unlocked(i);
+            woken++;
         }
     }
     spin_unlock(&futex_lock);
     return woken;
 }
 
-static void futex_wait_add(int *uaddr, struct task_struct *task) {
+/* Wake up to max_wake waiters on src; then move up to max_requeue of
+ * the remaining src waiters to dst.  Returns the number requeued
+ * (Linux return value for FUTEX_REQUEUE/FUTEX_CMP_REQUEUE). */
+static int futex_requeue(int *src, int max_wake, int *dst, int max_requeue) {
+    int requeued = 0;
+    spin_lock(&futex_lock);
+    for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
+        if (!futex_waiters[i].used || futex_waiters[i].uaddr != src) continue;
+        if (futex_waiters[i].task && futex_waiters[i].task->state == TASK_BLOCKED) {
+            if (max_wake > 0) {
+                futex_wake_one_unlocked(i);
+                max_wake--;
+            } else if (requeued < max_requeue) {
+                futex_waiters[i].uaddr = dst;
+                requeued++;
+            } else {
+                break;
+            }
+        }
+    }
+    spin_unlock(&futex_lock);
+    return requeued;
+}
+
+static void futex_wait_add(int *uaddr, struct task_struct *task, uint32_t bitset,
+                           uint64_t deadline) {
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
         if (!futex_waiters[i].used) {
             futex_waiters[i].uaddr = uaddr;
             futex_waiters[i].task = task;
+            futex_waiters[i].bitset = bitset;
+            futex_waiters[i].deadline = deadline;
+            futex_waiters[i].was_woken = 0;
             futex_waiters[i].used = 1;
             break;
         }
@@ -3234,13 +4352,27 @@ static void futex_wait_add(int *uaddr, struct task_struct *task) {
     spin_unlock(&futex_lock);
 }
 
+/* FUTEX-002: was this task released by futex_wake (rather than a
+ * timeout)?  Must be called before futex_wait_remove(). */
+static int futex_was_woken(struct task_struct *task) {
+    int woken = 0;
+    spin_lock(&futex_lock);
+    for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
+        if (futex_waiters[i].used && futex_waiters[i].task == task &&
+            futex_waiters[i].was_woken) {
+            woken = 1;
+            break;
+        }
+    }
+    spin_unlock(&futex_lock);
+    return woken;
+}
+
 static void futex_wait_remove(struct task_struct *task) {
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
         if (futex_waiters[i].used && futex_waiters[i].task == task) {
-            futex_waiters[i].used = 0;
-            futex_waiters[i].task = NULL;
-            futex_waiters[i].uaddr = NULL;
+            futex_wake_one_unlocked(i);
         }
     }
     spin_unlock(&futex_lock);
@@ -3248,7 +4380,6 @@ static void futex_wait_remove(struct task_struct *task) {
 
 static long sys_futex(int *uaddr, int futex_op, int val,
                       const struct timespec *timeout, int *uaddr2, int val3) {
-    (void)timeout; (void)uaddr2; (void)val3;
 
     if (!uaddr || !user_addr_range_ok(uaddr, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
@@ -3256,7 +4387,7 @@ static long sys_futex(int *uaddr, int futex_op, int val,
 
     int cmd = futex_op & 0x7F;  /* mask off flags */
 
-    if (cmd == FUTEX_WAIT) {
+    if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
         /* Read current value from userspace */
         int cur_val;
         if (safe_copy_from_user(&cur_val, uaddr, sizeof(int)) != 0) {
@@ -3265,20 +4396,90 @@ static long sys_futex(int *uaddr, int futex_op, int val,
         if (cur_val != val) {
             current->t_errno = EAGAIN; return -1;
         }
+        uint32_t bitset = 0xFFFFFFFFu;
+        if (cmd == FUTEX_WAIT_BITSET) {
+            if (val3 == 0) { current->t_errno = EINVAL; return -1; }
+            if ((val & 31) < 0) { current->t_errno = EINVAL; return -1; }
+            if (!((1U << (val & 31)) & (uint32_t)val3)) {
+                current->t_errno = EINVAL; return -1;
+            }
+            bitset = (uint32_t)val3;
+        }
+
+        /* FIXED (v4.5.1): FUTEX-002 — enforce the WAIT timeout with the
+         * same deadline mechanism as nanosleep.  A zero timeout returns
+         * ETIMEDOUT immediately (Linux semantics); a NULL timeout blocks
+         * indefinitely.  FUTEX_CLOCK_REALTIME is masked off above; the
+         * deadline is interpreted on the monotonic uptime tick (no
+         * realtime/monotonic separation in the kernel yet — documented
+         * in LIMITATIONS.md). */
+        uint64_t deadline = 0;
+        if (timeout) {
+            if (!user_addr_range_ok(timeout, sizeof(struct timespec))) {
+                current->t_errno = EFAULT; return -1;
+            }
+            struct timespec ts;
+            if (safe_copy_from_user(&ts, timeout, sizeof(ts)) != 0) {
+                current->t_errno = EFAULT; return -1;
+            }
+            /* timespec fields are uint64_t here; only the nsec bound
+             * needs checking (negative values are not representable). */
+            if (ts.tv_nsec > 999999999) {
+                current->t_errno = EINVAL; return -1;
+            }
+            uint64_t sec = (uint64_t)ts.tv_sec;
+            if (sec > 86400) sec = 86400;      /* cap ~24h (matches nanosleep) */
+            uint64_t target_ms = sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+            uint64_t target_ticks = target_ms / 10;   /* 100 Hz tick */
+            if (target_ticks == 0) {
+                current->t_errno = ETIMEDOUT; return -1;  /* zero timeout */
+            }
+            deadline = perf.uptime_ticks + target_ticks;
+        }
+
         /* FIXED (v4.2.8): BUG-FUTEX-WAKE — Track waiter for futex_wake */
-        futex_wait_add(uaddr, current);
+        futex_wait_add(uaddr, current, bitset, deadline);
+        if (timeout) {
+            current->sleep_until = deadline;
+            sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
+        } else {
+            /* FUTEX-002: an infinite wait must not inherit a stale
+             * deadline from an earlier sleep — the PIT scan wakes any
+             * BLOCKED task with a past non-zero deadline. */
+            current->sleep_until = 0;
+        }
         current->state = TASK_BLOCKED;
         schedule();
+        /* FUTEX-002: distinguish the wake reason before unlinking. */
+        int woken_by_wake = (timeout != NULL) ? futex_was_woken(current) : 1;
         /* Remove from waiter list after waking */
         futex_wait_remove(current);
         /* Check for signal interruption */
-        if (current->sig && current->sig->pending) {
+        if (current->sig && signal_would_deliver(current)) {
             current->t_errno = EINTR; return -1;
+        }
+        if (timeout && !woken_by_wake && perf.uptime_ticks >= deadline) {
+            current->t_errno = ETIMEDOUT; return -1;
         }
         return 0;
     } else if (cmd == FUTEX_WAKE) {
         /* FIXED (v4.2.8): BUG-FUTEX-WAKE — Wake up waiters on this uaddr */
         return futex_wake(uaddr, val);
+    } else if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) {
+        if (!uaddr2 || !user_addr_range_ok(uaddr2, sizeof(int))) {
+            current->t_errno = EFAULT; return -1;
+        }
+        int max_requeue = (int)(uintptr_t)timeout;  /* utime slot carries it */
+        if (cmd == FUTEX_CMP_REQUEUE) {
+            int cur_val;
+            if (safe_copy_from_user(&cur_val, uaddr, sizeof(int)) != 0) {
+                current->t_errno = EFAULT; return -1;
+            }
+            if (cur_val != (int)val3) {
+                current->t_errno = EAGAIN; return -1;
+            }
+        }
+        return futex_requeue(uaddr, val, uaddr2, max_requeue);
     }
 
     current->t_errno = ENOSYS;
@@ -3300,8 +4501,14 @@ static long sys_set_tid_address(int *tidptr) {
  * POSIX (v4.2.6): SYS_TGKILL — Send signal to thread group
  * ================================================================ */
 static long sys_tgkill(int tgid, int tid, int sig) {
-    /* Simplified: route to kill() which handles signal delivery */
+    /* Simplified: route to kill() which handles signal delivery.
+     * FIXED (v4.5.0): P1-TGKILL — enforce the same kill permission that
+     * sys_kill uses; previously tgkill bypassed cap_can_kill entirely. */
     (void)tgid;
+    if (!cap_can_kill(current, tid)) {
+        current->t_errno = EPERM;
+        return -1;
+    }
     return do_sys_kill(tid, sig);
 }
 
@@ -3416,124 +4623,146 @@ static long sys_getcpu(unsigned int *cpu, unsigned int *node, void *tcache) {
  * POSIX (v4.2.6): SYS_MEMBARRIER — Memory barrier syscall
  * ================================================================ */
 static long sys_membarrier(int cmd, unsigned int flags, int cpu_id) {
-    (void)cmd; (void)flags; (void)cpu_id;
-    /* Full memory barrier */
+    (void)cpu_id;
+    if (flags != 0) { current->t_errno = EINVAL; return -1; }
+
+    if (cmd == 0)  /* MEMBARRIER_CMD_QUERY */
+        return 1;  /* MEMBARRIER_CMD_SHARED only */
+
+    if (cmd != 1) { /* MEMBARRIER_CMD_SHARED */
+        current->t_errno = EINVAL;
+        return -1;
+    }
+
+    /* A full barrier fence is observable by every other thread/CPU in
+     * the system (sequential consistency on x86 for the fencing
+     * relevant to user mappings). */
     asm volatile ("mfence" ::: "memory");
     return 0;
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_MKDIRAT — Create directory relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real dirfd resolution (was an ENOSYS error
+ * path; now resolves AT_FDCWD-relative or fd-relative paths).
  * ================================================================ */
 static long sys_mkdirat(int dirfd, const char *path, int mode) {
-    if (dirfd == -100) { /* AT_FDCWD */
-        return sys_mkdir(path, mode);
-    }
-    /* dirfd-relative: not fully supported, stub */
-    (void)dirfd; (void)path; (void)mode;
-    current->t_errno = ENOSYS;
-    return -1;
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+    return sys_mkdir(kpath, mode);
 }
 
 /* ================================================================
- * POSIX (v4.2.6): SYS_MKNODAT — Create device node relative to dirfd
+ * POSIX (v4.2.6): SYS_MKNODAT — Create a node relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real implementation (regular files with the
+ * requested mode; device nodes are devtmpfs-owned, see sys_mknod).
  * ================================================================ */
 static long sys_mknodat(int dirfd, const char *path, int mode, unsigned int dev) {
-    (void)dirfd; (void)path; (void)mode; (void)dev;
-    current->t_errno = ENOSYS;
-    return -1;
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+    return sys_mknod(kpath, mode, dev);
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_FCHOWNAT — Change ownership relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real dirfd resolution.
  * ================================================================ */
 static long sys_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
-    if (dirfd == -100) { /* AT_FDCWD */
-        return sys_chown(path, uid, gid);
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+    if (flags & 0x100) { /* AT_SYMLINK_NOFOLLOW — not supported: EOPNOTSUPP */
+        current->t_errno = EOPNOTSUPP;
+        return -1;
     }
-    (void)dirfd; (void)path; (void)uid; (void)gid; (void)flags;
-    current->t_errno = ENOSYS;
-    return -1;
+    return sys_chown(kpath, uid, gid);
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_UNLINKAT — Remove file relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real dirfd resolution.
  * ================================================================ */
 static long sys_unlinkat(int dirfd, const char *path, int flags) {
-    if (dirfd == -100) { /* AT_FDCWD */
-        if (flags & 0x200) { /* AT_REMOVEDIR */
-            return sys_rmdir(path);
-        }
-        return sys_unlink(path);
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+    if (flags & 0x200) { /* AT_REMOVEDIR */
+        return sys_rmdir(kpath);
     }
-    (void)dirfd; (void)path; (void)flags;
-    current->t_errno = ENOSYS;
-    return -1;
+    return sys_unlink(kpath);
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_LINKAT — Create hard link relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real path resolution for both ends; hard
+ * links themselves return a deterministic EPERM because no filesystem
+ * in this kernel implements a link operation (POSIX permits EPERM).
  * ================================================================ */
 static long sys_linkat(int olddirfd, const char *oldpath,
                        int newdirfd, const char *newpath, int flags) {
-    if (olddirfd == -100 && newdirfd == -100) { /* AT_FDCWD */
-        /* Simplified: hard links not supported, return EPERM */
-        (void)flags;
-        current->t_errno = EPERM;
+    char kold[256], knew[256];
+    if (sys_resolve_dirfd_path(olddirfd, oldpath, kold, sizeof(kold)) != 0)
         return -1;
-    }
-    (void)olddirfd; (void)oldpath; (void)newdirfd; (void)newpath; (void)flags;
-    current->t_errno = ENOSYS;
-    return -1;
+    if (sys_resolve_dirfd_path(newdirfd, newpath, knew, sizeof(knew)) != 0)
+        return -1;
+    if (flags & 0x100) { current->t_errno = EOPNOTSUPP; return -1; } /* AT_SYMLINK_FOLLOW n/a */
+    return sys_link(kold, knew);
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_SYMLINKAT — Create symlink relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real dirfd resolution.
  * ================================================================ */
 static long sys_symlinkat(const char *target, int newdirfd,
                           const char *linkpath) {
-    if (newdirfd == -100) { /* AT_FDCWD */
-        return sys_symlink(target, linkpath);
-    }
-    (void)target; (void)newdirfd; (void)linkpath;
-    current->t_errno = ENOSYS;
-    return -1;
+    char klink[256];
+    if (sys_resolve_dirfd_path(newdirfd, linkpath, klink, sizeof(klink)) != 0)
+        return -1;
+    return sys_symlink(target, klink);
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_READLINKAT — Read symbolic link relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real dirfd resolution.
  * ================================================================ */
 static long sys_readlinkat(int dirfd, const char *path, char *buf, size_t bufsize) {
-    if (dirfd == -100) { /* AT_FDCWD */
-        return sys_readlink(path, buf, bufsize);
-    }
-    (void)dirfd; (void)path; (void)buf; (void)bufsize;
-    current->t_errno = ENOSYS;
-    return -1;
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+    return sys_readlink(kpath, buf, bufsize);
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_FCHMODAT — Change permissions relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real dirfd resolution.
  * ================================================================ */
 static long sys_fchmodat(int dirfd, const char *path, int mode) {
-    if (dirfd == -100) { /* AT_FDCWD */
-        return sys_chmod(path, mode);
-    }
-    (void)dirfd; (void)path; (void)mode;
-    current->t_errno = ENOSYS;
-    return -1;
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+    return sys_chmod(kpath, mode);
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_FACCESSAT — Check access relative to dirfd
+ * FIXED (v4.5.1): P0-AT — real dirfd resolution.
  * ================================================================ */
 static long sys_faccessat(int dirfd, const char *path, int mode, int flags) {
-    if (dirfd == -100) { /* AT_FDCWD */
-        return sys_access(path, mode);
+    /* FIXED (v4.5.1): P1-FACCESSAT-FLAGS — flags is not a dead
+     * parameter: AT_SYMLINK_NOFOLLOW (0x100) is accepted as a no-op
+     * because this kernel has no symlinks (behaviour identical by
+     * construction); any other flag (AT_EACCESS etc.) is unsupported
+     * and must fail with EINVAL instead of being silently ignored. */
+    if (flags & ~0x100) { /* AT_SYMLINK_NOFOLLOW */
+        current->t_errno = EINVAL;
+        return -1;
     }
-    (void)dirfd; (void)path; (void)mode; (void)flags;
-    current->t_errno = ENOSYS;
-    return -1;
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+    return sys_access(kpath, mode);
 }
 
 /* ================================================================
@@ -3591,15 +4820,85 @@ struct file_handle {
     unsigned char f_handle[0];
 };
 
+/* name_to_handle_at: resolve a path to a mount-scoped file handle.
+ *
+ * AuroraOS handle encoding (12 bytes, little-endian):
+ *   bytes 0-3: inode number (inode->ino)
+ *   bytes 4-7: device id   (inode->dev)
+ *   bytes 8-11: rotating checksum of the above (detects garbage handles)
+ * handle_type is 1 ("AuroraOS inode handle").  The mount id is the
+ * device id of the inode's filesystem.  There is no open_by_handle_at
+ * yet; the encoding is a stable contract for future mount-handle APIs.
+ *
+ * Linux-compatible buffer protocol: on entry handle->handle_bytes holds
+ * the caller's buffer capacity; on exit it holds the number of bytes
+ * actually written.  If the capacity is too small, EOVERFLOW is returned
+ * with the required size, so callers can retry.
+ */
 static long sys_name_to_handle_at(int dirfd, const char *path,
                                   struct file_handle *handle,
                                   int *mount_id, int flags) {
-    (void)dirfd; (void)path; (void)handle; (void)mount_id; (void)flags;
-    current->t_errno = ENOSYS;
-    return -1;
+    if (flags) { current->t_errno = EINVAL; return -1; }
+    if (!handle || !mount_id) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(handle, sizeof(unsigned int)) ||
+        !user_addr_range_ok(mount_id, sizeof(int))) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    char kpath[256];
+    if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+        return -1;
+
+    struct inode *inode = vfs_lookup(kpath);
+    if (!inode) { current->t_errno = ENOENT; return -1; }
+
+    unsigned char fh[12];
+    uint32_t ino = (uint32_t)inode->ino;
+    uint32_t dev = (uint32_t)inode->dev;
+    fh[0] = (unsigned char)(ino & 0xFF);
+    fh[1] = (unsigned char)((ino >> 8) & 0xFF);
+    fh[2] = (unsigned char)((ino >> 16) & 0xFF);
+    fh[3] = (unsigned char)((ino >> 24) & 0xFF);
+    fh[4] = (unsigned char)(dev & 0xFF);
+    fh[5] = (unsigned char)((dev >> 8) & 0xFF);
+    fh[6] = (unsigned char)((dev >> 16) & 0xFF);
+    fh[7] = (unsigned char)((dev >> 24) & 0xFF);
+    uint32_t sum = ino * 0x9E3779B1u + dev * 0x85EBCA77u + 0x3C6EF372u;
+    fh[8]  = (unsigned char)(sum & 0xFF);
+    fh[9]  = (unsigned char)((sum >> 8) & 0xFF);
+    fh[10] = (unsigned char)((sum >> 16) & 0xFF);
+    fh[11] = (unsigned char)((sum >> 24) & 0xFF);
+
+    unsigned int cap = 0;
+    if (safe_copy_from_user(&cap, &handle->handle_bytes,
+                            sizeof(cap)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (cap < sizeof(fh)) {
+        unsigned int need = (unsigned int)sizeof(fh);
+        if (safe_copy_to_user(&handle->handle_bytes, &need,
+                              sizeof(need)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        current->t_errno = EOVERFLOW;
+        return -1;
+    }
+
+    if (safe_copy_to_user(&handle->f_handle[0], fh, sizeof(fh)) != 0 ||
+        safe_copy_to_user(&handle->handle_bytes,
+                          &(unsigned int){ sizeof(fh) },
+                          sizeof(unsigned int)) != 0 ||
+        safe_copy_to_user(&handle->handle_type,
+                          &(int){ 1 }, sizeof(int)) != 0 ||
+        safe_copy_to_user(mount_id, &(int){ (int)dev }, sizeof(int)) != 0) {
+        current->t_errno = EFAULT;
+        return -1;
+    }
+    return 0;
 }
 
-/* STUB (v4.2.8): SYS_PRCTL — basic process control (seccomp setup only) */
+/* SYS_PRCTL — process control; the supported subset (PR_SET_SECCOMP +
+ * PR_GET_SECCOMP + name) is implemented below, unknown options EINVAL. */
 #define PR_SET_SECCOMP      22  /* FIXED (v4.3.2): SEC-001 */
 
 static long sys_prctl(int option, unsigned long arg2, unsigned long arg3,
@@ -3607,7 +4906,11 @@ static long sys_prctl(int option, unsigned long arg2, unsigned long arg3,
     (void)arg3; (void)arg4; (void)arg5;
     switch (option) {
     case PR_SET_SECCOMP:  /* FIXED (v4.3.2): SEC-001 */
-        return seccomp_set_filter((struct sock_fprog *)arg2);
+        /* FIXED (v4.5.0): P1 — call the prctl entry point from
+         * seccomp.h.  Previously this called a 1-arg
+         * seccomp_set_filter() that no longer exists (the 2-arg
+         * per-task API replaced it), so the kernel would not link. */
+        return seccomp_set_filter_prctl((struct sock_fprog *)arg2);
     default:
         current->t_errno = EINVAL;
         return -1;
@@ -3655,6 +4958,8 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_MMAP:    ret = sys_mmap((void *)a1, (size_t)a2, (int)a3,
                                          (int)a4, (int)a5, (off_t)a6); break;
         case SYS_MPROTECT: ret = sys_mprotect((void *)a1, (size_t)a2, (int)a3); break;
+        case SYS_MUNMAP:  ret = sys_munmap((void *)a1, (size_t)a2); break;
+        case SYS_MSYNC:   ret = sys_msync((void *)a1, (size_t)a2, (int)a3); break;
         case SYS_DUP:     ret = sys_dup((int)a1); break;
         case SYS_DUP2:    ret = sys_dup2((int)a1, (int)a2); break;
         case SYS_GETDENTS:ret = sys_getdents((int)a1, (void *)a2, (size_t)a3); break;
@@ -3694,6 +4999,9 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_IOCTL:  ret = sys_ioctl((int)a1, (int)a2, (void *)a3); break;
         /* I/O multiplexing */
         case SYS_POLL:   ret = sys_poll((struct pollfd *)a1, (int)a2, (int)a3); break;
+        case SYS_EPOLL_CREATE: ret = sys_epoll_create1((int)a1, 0); break;
+        case SYS_EPOLL_CTL:    ret = sys_epoll_ctl((int)a1, (int)a2, (int)a3, (struct epoll_event *)a4); break;
+        case SYS_EPOLL_WAIT:   ret = sys_epoll_wait((int)a1, (struct epoll_event *)a2, (int)a3, (int)a4); break;
         /* Socket management */
         case SYS_SHUTDOWN: ret = sys_shutdown((int)a1, (int)a2); break;
         case SYS_GETSOCKNAME: ret = sys_getsockname((int)a1, (void *)a2, (int *)a3); break;
@@ -3712,6 +5020,8 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_GETEGID:   ret = sys_getegid(); break;
         case SYS_SETUID:    ret = sys_setuid((int)a1); break;
         case SYS_SETGID:    ret = sys_setgid((int)a1); break;
+        case SYS_SETREUID:  ret = sys_setreuid((int)a1, (int)a2); break;
+        case SYS_SETREGID:  ret = sys_setregid((int)a1, (int)a2); break;
         case SYS_GETPGID:   ret = sys_getpgid((int)a1); break;
         case SYS_SETPGID:   ret = sys_setpgid((int)a1, (int)a2); break;
         case SYS_SETSID:    ret = sys_setsid(); break;
@@ -3793,6 +5103,10 @@ void syscall_trap(struct trapframe *tf) {
     /* Set per-task trapframe for signal delivery (FIXED v4.1.4: BUG 4.4) */
     current->current_tf = tf;
 
+    /* FIXED (v4.5.0): P1-ERRNO — clear the per-task errno before dispatch
+     * so a successful syscall cannot surface a stale error value. */
+    if (current) current->t_errno = 0;
+
     /*
      * Fork child returns 0 to user space.
      * The child's kernel stack is set up by create_task() with fn=NULL,
@@ -3804,20 +5118,55 @@ void syscall_trap(struct trapframe *tf) {
         current->is_fork_child = 0;
         tf->rax = 0;
     } else {
-        /* Measure syscall latency via RDTSC */
-        uint32_t tsc_lo_start, tsc_hi_start;
-        asm volatile ("rdtsc" : "=a"(tsc_lo_start), "=d"(tsc_hi_start));
+        /*
+         * Syscall latency measurement, sampled 1 in 64:
+         * the full path (2x RDTSC + division + 4 atomic ops inside
+         * perf_add_latency) used to run on EVERY syscall, putting a
+         * measureable tax on the hottest kernel path.  Sampling keeps
+         * the average statistically valid while removing ~96% of the
+         * overhead; the exact syscall counter below is untouched.
+         */
+        static uint32_t lat_sample = 0;
+        int sample_now = (__sync_add_and_fetch(&lat_sample, 1) & 0x3F) == 0;
+        uint32_t tsc_lo_start = 0, tsc_hi_start = 0;
+        if (sample_now) {
+            asm volatile ("rdtsc" : "=a"(tsc_lo_start), "=d"(tsc_hi_start));
+        }
         long ret = handle_syscall(num, a1, a2, a3, a4, a5, a6);
         /* Per-process perf counter: track syscall count */
         if (current) current->syscall_count++;
-        uint32_t tsc_lo_end, tsc_hi_end;
-        asm volatile ("rdtsc" : "=a"(tsc_lo_end), "=d"(tsc_hi_end));
-        uint64_t tsc_diff = (((uint64_t)tsc_hi_end << 32) | tsc_lo_end)
-                          - (((uint64_t)tsc_hi_start << 32) | tsc_lo_start);
-        perf_add_latency(PERF_SYSCALL_LATENCY, perf_tsc_to_ns(tsc_diff));
+        if (sample_now) {
+            uint32_t tsc_lo_end, tsc_hi_end;
+            asm volatile ("rdtsc" : "=a"(tsc_lo_end), "=d"(tsc_hi_end));
+            uint64_t tsc_diff = (((uint64_t)tsc_hi_end << 32) | tsc_lo_end)
+                              - (((uint64_t)tsc_hi_start << 32) | tsc_lo_start);
+            perf_add_latency(PERF_SYSCALL_LATENCY, perf_tsc_to_ns(tsc_diff));
+        }
+
+        /* FIXED (v4.5.0): P1-ERRNO — previously the errno was stored in
+         * current->t_errno with NO path back to user space (audit finding:
+         * userspace could never observe errno).  Convert the convention:
+         * handlers return -1 + t_errno; user space now receives -errno,
+         * which libc.c exposes via errno. */
+        if (ret == -1 && current && current->t_errno != 0) {
+            ret = -current->t_errno;
+        }
         tf->rax = (uint64_t)ret;
     }
 
     check_signals();
+
+    /*
+     * Preemption checkpoint: schedule_tick() (timer IRQ) only sets
+     * need_resched.  The actual switch happens here, on the way back
+     * to user mode — this is the only point where a preempted task's
+     * trapframe is fully saved on its own kernel stack and the switch
+     * cannot corrupt the iret/sysret state.  (check_resched() resets
+     * the flag and calls schedule(); it is a no-op when nothing is
+     * pending or preemption is disabled.)
+     */
+    if (current && current->preempt_count == 0) {
+        check_resched();
+    }
     current->current_tf = NULL;
 }

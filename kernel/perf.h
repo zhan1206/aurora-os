@@ -51,11 +51,27 @@ struct perf_counter {
 /* ================================================================
  * Perf global statistics
  * ================================================================ */
+/* FIXED (v4.5.1): PERF-PCPU — hot paths (kmalloc/kfree, syscall entry,
+ * IRQ dispatch, scheduling) used to call perf_inc() which did a
+ * LOCK-prefixed __sync_fetch_and_add on a shared cache line — a
+ * serialization point on SMP.  Counts now live in per-CPU slots that
+ * are written with plain stores (no contention); reads fold the slots
+ * via perf_get_count().  Latency fields (total/min/max) keep atomic
+ * updates since they are compared/updated, not just accumulated.
+ * PERF_MAX_CPUS must match MAX_CPUS in smp.h. */
+#define PERF_MAX_CPUS 8
+
 struct perf_stats {
-    struct perf_counter counters[PERF_MAX];
     uint64_t boot_time;       /* TSC value at boot */
     uint64_t uptime_ticks;    /* cached uptime (updated by timer) */
+    struct perf_counter counters[PERF_MAX];
     struct irq_counter irq_counts[IRQ_MAX_VECTORS];  /* per-IRQ vector counts */
+    /* per-CPU count slots; PERF_MAX (9) entries x 8 bytes = 72 bytes,
+     * padded by the 64-byte alignment to a 128-byte row per CPU, so CPUs
+     * never share a cache line while incrementing. */
+    struct __attribute__((aligned(64))) {
+        uint64_t c[PERF_MAX];
+    } cpu_counts[PERF_MAX_CPUS];
 };
 
 /* ================================================================
@@ -64,6 +80,9 @@ struct perf_stats {
 void perf_init(void);
 void perf_inc(int event);
 void perf_add_latency(int event, uint64_t latency_ns);
+/* FIXED (v4.5.1): PERF-PCPU — folded (summed across CPUs) count.  Counts
+ * are accumulated in per-CPU slots; this returns the total. */
+uint64_t perf_get_count(int event);
 void perf_dump(void);
 void perf_reset(void);
 uint64_t perf_get_ticks(void);

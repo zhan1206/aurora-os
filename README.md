@@ -3,16 +3,37 @@
 [![CI Build](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml/badge.svg)](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 <!-- FIXED (v4.3.0): DOC-README-COUNT -->
-[![Lines of Code](https://img.shields.io/badge/code-~88,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-60+-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.4.5-blue)](CHANGELOG.md)
+[![Lines of Code](https://img.shields.io/badge/code-~62,000%20lines-blue)](kernel/)
+[![Self Tests](https://img.shields.io/badge/tests-40+-brightgreen)](kernel/selftest.c)
+[![Version](https://img.shields.io/badge/version-v4.5.1-blue)](CHANGELOG.md)
 
-**100%自研实现** | 无 Linux 内核代码 | 参考 Minix/Linux/CoolPotOS 设计理念  /* FIXED (v4.2.8): DOC-100% SELF-DEVELOPED */
+**独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范  /* FIXED (v4.2.8): DOC-100% SELF-DEVELOPED */
 
 > <!-- FIXED (v4.3.6): DOC-HONEST — 模块签名已升级为ECDSA P-256，SMP/TCP不再是骨架 -->
-> **注意**: 本项目为 hobby OS，部分功能为框架实现。完整限制列表见 [LIMITATIONS.md](LIMITATIONS.md)。
+> **注意**: 本项目为 hobby OS，用于学习/研究。部分子系统为简化实现。完整限制列表见 [LIMITATIONS.md](LIMITATIONS.md)。
 
-一个完全从零构建的 x86_64 hobby 操作系统，涵盖引导、分页、进程管理、系统调用、VFS、信号、管道等核心子系统。
+一个从零编写的 x86_64 hobby 操作系统，涵盖引导、分页、进程管理、系统调用、VFS、信号、管道、动态链接等核心子系统。
+
+---
+
+## 项目状态声明
+
+这是一个用于学习/研究目的的自研操作系统项目。
+
+**当前实现状态**：
+- [x] 已实现：Multiboot 引导 + UEFI 桥接入口；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、ASLR）；VRFair 公平调度（红黑树 vruntime）+ 五状态进程模型 + fork/waitpid；SYSENTER/SYSCALL 系统调用机制（115 个编号）；/* FIXED (v4.5.1): DOC-SYSCALL-COUNT — 111→115（SYS_SETREUID/SYS_SETREGID/… 枚举齐备） */VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读取；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块签名（自研 ECDSA P-256）；内核自检（40+ 组）+ 用户态 syscall_test（39 断言）
+- [ ] 待完善：磁盘持久化文件系统写入（ext2 创建/目录写入）；SMP 多核；TCP 生产级实现；GUI 图形界面；USB 外设（键盘/鼠标之外）
+- [ ] 未实现：完整 UEFI 引导链（运行期服务）；swap；网络 socket 到真实网卡的端到端数据通路验证
+
+**已知限制**：
+- 当前仅在 x86_64 上完整可用，QEMU 实测；riscv64/aarch64/loongarch64 为 bootstrap-only 端口（构建诚实报错、运行明确停机）
+- 根文件系统为 RamFS（内存文件系统），重启后数据不持久
+- TCP 栈为 16 连接、固定缓冲的简化实现；网络路径依赖 QEMU 网络后端
+- 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
+- 无交换分区（swap），物理内存耗尽将触发 OOM
+
+**自研声明**：
+本项目内核代码（引导、内存管理、进程调度、文件系统、驱动程序、libc、Shell、动态链接器）均为独立编写，未直接复制 Linux/FreeBSD/Minix/xv6 等开源操作系统的源代码实现（血统审计见 docs/self_development_audit.md）。硬件初始化参考了 Intel SDM / AMD64 APM 等公开规范；构建使用外部工具链（GCC/LD/GRUB2/QEMU），工具链不属于项目代码。
 
 ---
 
@@ -25,6 +46,8 @@
 - [架构概览](#架构概览)
 - [核心特性](#核心特性)
 - [Shell 命令参考](#shell-命令参考)
+- [配置手册](docs/configuration.md)  <!-- FIXED (v4.5.1): DOC-CONFIG -->
+- [按模块完成度表](docs/completion_status.md)  <!-- FIXED (v4.5.1): DOC-COMPLETION → 第四阶段交付物 -->
 - [常见问题 (FAQ)](#常见问题-faq)
 - [项目结构](#项目结构)
 - [测试](#测试)
@@ -41,7 +64,7 @@ sudo apt install -y build-essential xorriso grub-pc-bin mtools qemu-system-x86
 
 # 2. 构建并运行
 git clone https://github.com/zhan1206/aurora-os.git
-cd AuroraOS
+cd aurora-os
 make iso
 make run
 ```
@@ -106,7 +129,7 @@ sudo ln -sf /usr/bin/x86_64-linux-gnu-ld /usr/local/bin/x86_64-elf-ld
 
 # 构建项目
 git clone https://github.com/zhan1206/aurora-os.git
-cd AuroraOS
+cd aurora-os
 make        # Release 构建
 make iso    # 生成 ISO 镜像
 ```
@@ -140,7 +163,7 @@ brew install x86_64-elf-gcc x86_64-elf-binutils qemu xorriso mtools make
 
 # 构建项目
 git clone https://github.com/zhan1206/aurora-os.git
-cd AuroraOS
+cd aurora-os
 make iso
 ```
 
@@ -163,8 +186,8 @@ make help     # 显示帮助信息
 # 构建 Docker 镜像
 docker build -t aurora-os .
 
-# 运行构建并提取 ISO 产物
-docker run --rm -v $(pwd)/output:/output aurora-os
+# 运行构建（将当前目录挂载为容器工作区，ISO 产物输出到 ./iso/）
+docker run --rm -v $(pwd):/aurora-os aurora-os
 ```
 
 ---
@@ -213,18 +236,18 @@ x86_64-elf-gdb build/kernel.elf \
 
 ```
 AuroraOS
-├── kernel/           # 内核源码（69 个 C 文件，64 个头文件，2 个汇编）
+├── kernel/           # 内核源码（75 个 C 文件，72 个头文件，2 个汇编）
 │   ├── entry.S       # Multiboot1 入口 + 32→64 位模式自切换
 │   ├── mem.c/h       # 伙伴系统物理页分配器 + Slab 内核堆
 │   ├── pagetable.c/h # x86_64 四级页表 + COW 写时复制
 │   ├── sched.c/h     # VRFair 调度器（CFS/EEVDF 启发式）+ 进程树 + 五状态机
-│   ├── syscall.c/h   # 110 个系统调用 + 6 参数 ABI
-│   ├── signal.c/h    # POSIX 信号框架（5 种信号）
+│   ├── syscall.c/h   # 115 个系统调用 + 6 参数 ABI
+│   ├── signal.c/h    # 信号：18 种宏 + 用户态 handler + sigreturn
 │   ├── vfs.c/h       # VFS 层 + dentry 缓存 + LRU 驱逐
 │   ├── console.c/h   # VGA 文本模式 + ANSI + 行编辑
 │   ├── keyboard.c    # PS/2 键盘驱动 + E0 键处理
-│   ├── selftest.c    # 内核自测试（26 组）
-│   ├── acpi.c/h      # ACPI 表解析 + DSDT \_S5 关机支持（v4.2.7）
+│   ├── selftest.c    # 内核自测试（40+ 组）
+│   ├── acpi.c/h      # ACPI 表解析 + DSDT _S5 关机支持（v4.2.7）
 │   ├── kgdb.c/h      # KGDB 内核调试器 + GDB RSP 协议（v4.2.7）
 │   ├── usb/          # USB 子系统（xHCI 驱动 + USB 核心 + HID）（v4.2.7）
 │   └── include/      # 公共头文件（user_access.h 等）
@@ -232,8 +255,14 @@ AuroraOS
 │   ├── x86_64/        # x86_64 架构汇编（10 个文件）
 │   ├── riscv64/       # RISC-V 64 架构（Sv39 页表 + SBI + 上下文切换）
 │   ├── aarch64/       # ARM64 架构（TTBR 页表 + GIC + 上下文切换）
-│   └── loongarch64/   # LoongArch 64 架构（CSR + TLB + 上下文切换）
+│   └── loongarch64/   # LoongArch（CSR + TLB + 上下文切换）
 ├── userspace/        # 用户态程序
+├── user/             # 静态测试程序
+├── modules/          # 可加载内核模块
+├── tools/            # 辅助工具
+├── boot/             # UEFI 引导（efi_main.c）
+├── build/            # 构建产物目录
+├── iso/              # ISO 输出目录
 ├── docs/             # 设计文档 + API 文档 + 调试报告
 ├── scripts/          # 构建辅助脚本
 └── Makefile          # 构建系统
@@ -254,13 +283,13 @@ AuroraOS
 
 ### 进程管理
 - **五状态模型**: RUNNING → READY → BLOCKED → ZOMBIE → DEAD
-- **VRFair 调度器**: CFS/EEVDF 启发式调度，基于 vruntime 公平调度
+- **vruntime 公平调度器**: 最小 vruntime 优先（红黑树就绪队列）+ 优先级加权 /* FIXED (v4.5.0): DOC-SCHED — 代码实现是 min-vruntime 优先，不是 CFS/EEVDF */
 - **进程树**: 父子进程链表 + init 收养孤儿
 - **阻塞 waitpid**: 真正阻塞等待，子进程退出时唤醒父进程
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
 - **SMP 支持**: 多核 CPU 支持，per-CPU 运行队列，AP 核参与调度 + 任务窃取负载均衡 /* FIXED (v4.3.6): DOC-SMP — AP cores now participate in scheduling via ap_idle_loop + smp_steal_task (v4.3.4) */
 
-### 系统调用（110 个）
+### 系统调用（115 个）
 
 | 类别 | 系统调用 |
 |------|----------|
@@ -273,7 +302,7 @@ AuroraOS
 | 文件系统 | `mkdir`, `rmdir`, `unlink`, `rename`, `chmod`, `stat`, `link`, `mknod`, `symlink`, `readlink`, `*at` 系列 |
 | 网络 | `socket`, `bind`, `connect`, `listen`, `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `socketpair`, `getpeername` |
 | 时间 | `gettimeofday`, `nanosleep`, `times`, `clock_gettime` |
-| 设备控制 | `ioctl`, `mount`, `umount` |
+| 设备控制 | `ioctl` |  /* FIXED (v4.5.0): DOC-MOUNT — mount/umount 系统调用不存在，挂载仅发生在启动期 (fs.c/main.c) */ |
 | 电源管理 | `acpi_shutdown`, `acpi_reboot` (v4.2.7) |
 
 详见 [docs/api.md](docs/api.md)。
@@ -281,7 +310,7 @@ AuroraOS
 ### 文件系统
 - **VFS 层**: 统一文件系统接口，dentry 缓存 + LRU 回收
 - **RamFS**: 内存文件系统（读/写/创建/目录操作）
-- **EXT2**: 持久化文件系统（基本读/写/目录操作 + 日志 + fsck）
+- **EXT2**: 持久化文件系统（读/写/遍历 + 日志 + fsck；create/mkdir 尚未接入目录 ops） /* FIXED (v4.5.0): DOC-EXT2 */
 - **devtmpfs**: 设备文件系统（受 CoolPotOS 启发）
   - `/dev/null` - 数据黑洞
   - `/dev/zero` - 零字节源
@@ -289,7 +318,9 @@ AuroraOS
   - `/dev/tty` - 当前终端
   - `/dev/random` - 硬件随机数（RDRAND，阻塞）
   - `/dev/urandom` - 硬件随机数（RDRAND，非阻塞）
-  /* FIXED (v4.2.9): DOC-DEV-USB — /dev/usb/ device nodes are planned but not yet created by the USB subsystem */
+  /* FIXED (v4.5.0): DOC-DEV-USB — /dev/usb/kbd0 与 /dev/usb/mouse0 设备节点自
+  * v4.3.2 起由 devtmpfs 创建；自 v4.5.0 起 read 从 HID 事件队列取数（hid_poll
+  * 在空闲循环轮询 xHCI 事件环），此前 read 恒返回 0 */
 - **procfs**: 虚拟文件系统（受 CoolPotOS 启发）
   - `/proc/cpuinfo` - CPU 信息
   - `/proc/meminfo` - 内存统计
@@ -306,7 +337,7 @@ AuroraOS
 - **管道**: 匿名管道，环形缓冲区（4096 字节）
 
 ### 网络栈 <!-- FIXED (v4.3.1): DOC-HONEST -->
-- **TCP/IP 协议栈**: TCP/UDP/ARP/DHCP/DNS/ICMP 完整实现，含 SACK + NewReno 拥塞控制 /* FIXED (v4.3.6): DOC-TCPIP — SACK (v4.3.4 TCP-002) + NewReno congestion control (v4.3.4 TCP-003) implemented */
+- **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + SACK + NewReno 拥塞控制；TCP 为 16 连接、固定缓冲的简化实现（见 LIMITATIONS.md） /* FIXED (v4.3.6): DOC-TCPIP — SACK (v4.3.4) + NewReno (v4.3.4) 已实现 */
   - ARP（地址解析协议）
   - IPv4（互联网协议）
   - ICMP（互联网控制消息协议，含 ping 支持）
@@ -315,23 +346,23 @@ AuroraOS
 - **Socket API**: 11 个 Berkeley 风格 socket 系统调用
 - **VirtIO 网络驱动**: 支持 QEMU VirtIO 网络设备
 
-### 信号 <!-- FIXED (v4.3.1): DOC-HONEST — 框架级实现 -->
-- **信号类型**: SIGINT(2), SIGKILL(9), SIGSEGV(11), SIGTERM(15), SIGCHLD(17) (框架)
+### 信号 <!-- FIXED (v4.3.1): DOC-HONEST -->
+- **信号类型**: 18 种信号宏定义（SIGINT/SIGKILL/SIGSEGV/SIGTERM/SIGCHLD 等） /* FIXED (v4.5.0): DOC-SIGNAL */
 - **用户态 handler**: sigframe 压栈 + 跳板代码 + sigreturn 恢复
-- **默认动作**: 终止/忽略/核心转储
+- **默认动作**: 终止/忽略
 
-### 安全机制 <!-- FIXED (v4.3.1): DOC-HONEST — 部分为框架/占位实现 -->
-- **ASLR**: 栈随机化（已启用）；mmap 随机化（已实现，未接入 sys_mmap 调用路径）
+### 安全机制 <!-- FIXED (v4.3.1): DOC-HONEST — 均为真实实现（见条目注释） -->
+- **ASLR**: 栈随机化 + mmap 基址随机化（均已接入 sys_exec/sys_mmap 真实调用路径，ChaCha20 CSPRNG） /* FIXED (v4.5.1): DOC-MMAP-ASLR — 旧注"未接入 sys_mmap"已过期 */
 - **Stack Protector**: 栈溢出保护（canary 检查）
 - **SMAP/SMEP**: 内核访问/执行用户空间内存保护（已启用，CR4.SMEP/CR4.SMAP 已设置，STAC/CLAC 已集成，user_access.h 集中化管理 v4.2.7）
-- **seccomp**: 系统调用过滤框架（已实现 seccomp_check，缺少设置系统调用，当前始终通过）
-- **Capability**: 文件描述符权能框架（已实现，未在 syscall 中强制校验）
-- **内核模块签名**: ECDSA P-256 (secp256r1) 公钥签名验证，编译时 `-DMODULE_SIGN_CHECK` 启用 /* FIXED (v4.3.6): MODSIG — Full ECDSA P-256 since v4.2.0, not XOR placeholder */
+- **seccomp**: 系统调用过滤（经典 BPF 解释器 + prctl(PR_SET_SECCOMP) 安装路径，v4.5.0 起真实生效） /* FIXED (v4.5.0): DOC-SECCOMP */
+- **Capability**: 权限检查（kill/setuid/setgid/chown 已按 uid/能力位强制，v4.5.0） /* FIXED (v4.5.0): DOC-CAP */
+- **内核模块签名**: ECDSA P-256 (secp256r1) 公钥签名验证，默认开启（MODULE_DEV_MODE=0；公钥经 -DMODULE_PUBKEY_QX0..QY3 注入；未配置开发密钥时 fail-closed） /* FIXED (v4.5.0): DOC-MODSIG */
 - **整数溢出保护**: 关键内存分配路径溢出检查
 - **NULL 指针保护**: 系统调用关键路径 NULL 检查
 
 ### 性能监控
-- **性能计数器**: 上下文切换、系统调用、缺页、COW、IRQ 等指标
+- **性能计数器**: 上下文切换、系统调用、缺页、COW、IRQ 等指标；/* FIXED (v4.5.1): DOC-PERF-PCPU — 计数器按 CPU 本地槽位累积（普通自增、零锁竞争），读取时聚合 */
 - **IRQ 追踪**: 256 向量中断计数器（受 CoolPotOS /proc/interrupts 启发）
 - **TSC 校准**: 基于 PIT 的高精度时间戳计数器校准
 - **内核日志环形缓冲**: 持久化日志存储，支持 /proc/kmsg 导出
@@ -376,7 +407,7 @@ AuroraOS
 
 ## Shell 命令参考
 
-> **注意**: 以下 38+ 命令是**内核 Shell**（`kernel/shell.c`）中实现的。用户空间 Shell（`userspace/shell.c`）仅支持 8 个命令：`help`, `echo`, `exec`, `hello`, `fork`, `ps`, `getpid`, `exit`, `clear`。用户空间 Shell 是一个独立的用户态程序，通过 `exec` 命令启动。
+> **注意**: 以下 38+ 命令是**内核 Shell**（`kernel/shell.c`）中实现的。用户空间 Shell（`userspace/shell.c`，v4.5.1 重写）是一个独立的用户态程序（经 `exec` 启动），全部基于 libc 包装的系统调用实现：`help`, `echo`, `exec`, `hello`, `fork`, `ps`, `getpid`, `exit`, `clear`, `ls`, `cat`, `pwd`, `cd`, `mkdir`, `rmdir`, `rm`, `touch`, `uname`, `date`, `mem`, `sysinfo`, `kill`, `head`, `wc` 等。
 
 | 类别 | 命令 | 功能 |
 |------|------|------|
@@ -436,6 +467,9 @@ A: 将 `os.iso` 写入 U 盘：
 sudo dd if=os.iso of=/dev/sdX bs=4M status=progress
 ```
 **注意**: 支持传统 BIOS 和 UEFI 两种启动方式。UEFI 启动使用 `make uefi` 编译。
+/* FIXED (v4.5.0): DOC-UEFI — efi_main.c 已改为从 ELF 符号表解析
+ * uefi_kernel_entry（ms_abi 桥接），并从 \boot\kernel.elf 加载内核；
+ * 该路径已在 v4.5.0 修复但尚未在实体 UEFI 固件上实测。 */
 
 ### Q: 如何添加新的系统调用？
 A: 1) 在 `kernel/syscall.h` 中添加编号；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
@@ -444,25 +478,22 @@ A: 1) 在 `kernel/syscall.h` 中添加编号；2) 在 `kernel/syscall.c` 中实�
 A: 实现 `struct super_block_operations` 和 `struct inode_operations` 接口，在 `kernel/fs.c` 中注册。
 
 ### Q: 如何查看调试日志？
-A: 构建 Debug 版本：`make debug && make iso`。日志级别可通过 `LOG_LEVEL` 宏控制。
+A: 构建 Debug 版本：`make debug && make iso`。日志级别可通过 `log_set_level(LOG_LEVEL_*)` 控制。
 
 ---
 
 ## 项目结构
 
 ```
+```
 AuroraOS/
 ├── kernel/              # 内核源码
 │   ├── include/         # 公共头文件（theme, errno, portio, log, user_access 等）
 │   ├── usb/             # USB 子系统（xhci.c, usb.c, hid.c, xhci_dma.h）
-│   ├── *.c, *.h         # 核心模块（69 个 C 文件 + 64 个头文件）
+│   ├── *.c, *.h         # 核心模块（75 个 C 文件 + 72 个头文件）
 │   └── *.S              # 汇编文件（entry.S, irq_handler.S）
 ├── arch/                 # 多架构支持
 │   ├── x86_64/           # x86_64 架构汇编（10 个文件）
-│   ├── context.S         # 上下文切换
-│   ├── syscall.S         # 系统调用入口/返回
-│   ├── gdt.S, tss.S      # GDT + TSS（IST 独立栈）
-│   │   └── ...               # 异常处理、缺页、键盘中断桩
 │   ├── riscv64/           # RISC-V 64 架构（boot.S, context.S, pagetable.h, sbi.h）
 │   ├── aarch64/           # ARM64 架构（boot.S, context.S, pagetable.h, gic.h）
 │   └── loongarch64/       # LoongArch 64 架构（boot.S, context.S, csr.h）
@@ -470,24 +501,43 @@ AuroraOS/
 │   ├── libc.c            # 自研 libc
 │   ├── shell.c           # 用户态 Shell
 │   ├── hello.c           # 测试程序
+│   ├── mod_sample.c      # 模块示例
+│   ├── ld-so/            # 用户态动态链接器
 │   └── Makefile          # 用户态构建
+├── user/                  # 静态测试程序
+├── modules/               # 可加载内核模块
+├── tools/                 # 辅助工具
+├── boot/                  # UEFI 引导
+├── build/                 # 构建产物
+├── iso/                   # ISO 输出
 ├── docs/                 # 文档
 │   ├── architecture.md   # 系统架构设计文档
 │   ├── api.md            # 系统调用 API 文档
 │   ├── modules.md        # 模块功能说明
 │   ├── user_manual.md    # 用户手册
-│   └── debug_report.md   # 调试报告
+│   ├── demo-guide.md     # 演示指南
+│   ├── first-contributions.md # 新手贡献指南
+│   ├── architecture-visual.md  # 架构可视化
+│   ├── DESIGN.md         # 设计说明
+│   ├── compliance_report.md    # 合规报告
+│   ├── self_development_audit.md # 自研审计报告
+│   ├── tech_research.md  # 技术调研
+│   ├── test_report.md    # 测试报告
+│   ├── debug_report.md   # 调试报告
+│   └── release-notes/    # 版本说明
 ├── scripts/              # 构建辅助脚本
 │   ├── wsl-setup.sh      # WSL 环境安装
 │   ├── embed_binary.py   # 二进制文件嵌入
 │   └── run_qemu_test.py  # QEMU 自动化测试
 ├── .github/workflows/    # CI/CD
 │   └── build.yml         # GitHub Actions 构建
+├── Dockerfile            # 可复现构建环境
 ├── Makefile              # 构建系统
 ├── linker.ld             # 链接脚本
 ├── README.md             # 本文件
 ├── CHANGELOG.md          # 版本更新日志
 ├── CONTRIBUTING.md       # 贡献指南
+├── LIMITATIONS.md        # 限制说明
 └── LICENSE               # MIT 许可证
 ```
 
@@ -497,7 +547,7 @@ AuroraOS/
 
 ### 内核自测试
 
-项目内置 26 组自测试，在启动时自动运行：
+项目内置 40 组自测试，在启动时自动运行：
 
 ```
 ======== Kernel Self-Test ========
@@ -554,7 +604,7 @@ GitHub Actions 在每次 push 和 PR 时自动执行：
 
 ## 设计原则
 
-1. **100%自研实现**: 所有代码从零编写，不包含 Linux/BSD/任何第三方内核代码，设计理念参考 Minix/Linux/CoolPotOS  /* FIXED (v4.2.8): DOC-100% SELF-DEVELOPED */
+1. **独立编写**: 所有代码从零编写，不包含 Linux/BSD/xv6 等任何第三方内核代码；设计理念参考公开教材与规范（详见 docs/self_development_audit.md）  /* FIXED (v4.2.8): DOC-100% SELF-DEVELOPED */
 2. **无外部依赖**: 仅依赖 GCC/LD 交叉编译器 + GRUB2 引导器（行业标准）
 3. **模块化**: 清晰的模块边界，头文件接口明确
 4. **可测试**: 内置自测试框架，CI 自动化验证

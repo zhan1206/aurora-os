@@ -21,10 +21,14 @@
 #include "fs.h"
 #include <string.h>
 
-/* FIXED (v4.3.3): MOD-003 — Dev mode bypass for module signature.
- * In dev mode (MODULE_DEV_MODE), skip signature verification.
- * This allows testing modules without proper signing infrastructure. */
-#define MODULE_DEV_MODE 1  /* Set to 0 for production */
+/* FIXED (v4.5.0): SEC-MODULE-DEV — MODULE_DEV_MODE was hardcoded to 1,
+ * which compiled out the entire ECDSA signature verification block
+ * (audit finding: every build accepted unsigned modules).  Set to 0 so
+ * -DMODULE_SIGN_CHECK actually gates module loading.  Development builds
+ * can still opt out by compiling with -DMODULE_DEV_MODE=1. */
+#ifndef MODULE_DEV_MODE
+#define MODULE_DEV_MODE 0  /* 1 = skip signature verification (dev only) */
+#endif
 
 /* ================================================================
  * Kernel symbol table (linked list)
@@ -176,8 +180,45 @@ struct section_info {
 /* ================================================================
  * module_load: Load a relocatable ELF from VFS
  * ================================================================ */
+
+/* FIXED (v4.5.1): P1-MOD-DEPS/META — read a named section into a heap
+ * buffer (NUL-terminated).  Returns NULL when the section is absent. */
+static char *module_read_section(struct file *f, Elf64_Shdr *shdrs,
+                                 uint16_t shnum, const char *shstrtab,
+                                 size_t shstrtab_size, const char *want,
+                                 size_t *out_len) {
+    for (uint16_t i = 0; i < shnum; i++) {
+        if (shdrs[i].sh_name >= shstrtab_size) continue;
+        const char *sname = shstrtab + shdrs[i].sh_name;
+        if (strcmp(sname, want) != 0) continue;
+        if (shdrs[i].sh_size == 0 || shdrs[i].sh_size > 4096) return NULL;
+        char *buf = (char *)kmalloc(shdrs[i].sh_size + 1);
+        if (!buf) return NULL;
+        f->offset = shdrs[i].sh_offset;
+        if (vfs_read(f, buf, shdrs[i].sh_size) != (ssize_t)shdrs[i].sh_size) {
+            memset(buf, 0, shdrs[i].sh_size + 1);
+        }
+        buf[shdrs[i].sh_size] = '\0';
+        if (out_len) *out_len = shdrs[i].sh_size;
+        return buf;
+    }
+    return NULL;
+}
+
 int module_load(const char *path) {
     if (!path) return -1;
+
+    /* FIXED (v4.5.1): P1-MOD-DEPS/META — metadata and dependency state
+     * collected from the ELF's .modinfo.* / .aurora_deps sections and
+     * transferred to the module descriptor after loading. */
+    struct module_version meta_ver = { 0, 0, 0 };
+    char  *meta_author = NULL;
+    char  *meta_desc   = NULL;
+    char  *meta_license = NULL;
+    char **dep_names   = NULL;
+    int    num_deps    = 0;
+    struct module_symbol *export_list = NULL;   /* temp: exported globals */
+    int    num_exports = 0;
 
     struct file *f = vfs_open(path, 0);
     if (!f) {
@@ -186,17 +227,17 @@ int module_load(const char *path) {
     }
 
     /* ================================================================
-     * FIXED (v4.2.8): SEC-MODULE — Module signature verification.
+     * FIXED (v4.2.8, v4.5.0): SEC-MODULE — Module signature verification.
      *
-     * NOTE: Current module signature verification uses XOR hash with a
-     * hardcoded key. This is a placeholder and does NOT provide real
-     * cryptographic security. A proper RSA/ECDSA implementation is
-     * needed for production use.
-     *
-     * Signature verification is currently OPTIONAL and gated by
-     * module_sign_is_enabled().  By default, unsigned modules are
-     * accepted.  A future hardening step should make signature
-     * verification mandatory (CONFIG_MODULE_SIG_FORCE).
+     * Module signatures are real ECDSA P-256 (secp256r1) over SHA-256
+     * (kernel/module_sign.c: finite-field arithmetic, scalar mult,
+     * SHA-256, ECDSA verify; offline signing via tools/module_sign.py).
+     * Verification is compiled in by default (MODULE_SIGN_CHECK) and
+     * FAILS CLOSED: with the unprovisioned development key every module
+     * without a valid signature is rejected.  Provision a real key pair
+     * with `make gen-key` (injects build/pubkey.h via -include).
+     * MODULE_DEV_MODE (default 0) re-enables the legacy XOR path for
+     * development builds only.
      * ================================================================ */
 #if MODULE_DEV_MODE
     /* FIXED (v4.3.3): MOD-003 — Dev mode: skip signature check */
@@ -339,6 +380,69 @@ int module_load(const char *path) {
         log_printf(LOG_LEVEL_WARN, "module_load: read shstrtab failed\n");
         /* Continue with empty string table - section names will be unavailable */
         memset(shstrtab, 0, shstrtab_size);
+    }
+
+    /* FIXED (v4.5.1): P1-MOD-DEPS/META — parse the module metadata and
+     * dependency declarations.  The .modinfo.* sections are declared by
+     * the MODULE_VERSION/AUTHOR/DESCRIPTION/LICENSE macros in module.h;
+     * .aurora_deps carries a comma-separated list of module names. */
+    {
+        size_t mlen = 0;
+        char *vsec = module_read_section(f, shdrs, shnum, shstrtab,
+                                         shstrtab_size, ".modinfo.version", &mlen);
+        if (vsec) {
+            if (mlen >= sizeof(struct module_version)) {
+                memcpy(&meta_ver, vsec, sizeof(struct module_version));
+            }
+            kfree(vsec);
+        }
+        meta_author  = module_read_section(f, shdrs, shnum, shstrtab,
+                                           shstrtab_size, ".modinfo.author", NULL);
+        meta_desc    = module_read_section(f, shdrs, shnum, shstrtab,
+                                           shstrtab_size, ".modinfo.desc", NULL);
+        meta_license = module_read_section(f, shdrs, shnum, shstrtab,
+                                           shstrtab_size, ".modinfo.license", NULL);
+
+        char *dsec = module_read_section(f, shdrs, shnum, shstrtab,
+                                         shstrtab_size, ".aurora_deps", NULL);
+        if (dsec) {
+            /* Count comma/newline-separated tokens */
+            int count = 0;
+            for (char *p = dsec; *p; p++) {
+                if ((*p == ',' || *p == '\n') && p != dsec && p[-1] != ',' && p[-1] != '\n')
+                    count++;
+            }
+            char *last = dsec;
+            while (*last) last++;
+            if (last > dsec && last[-1] != ',' && last[-1] != '\n') count++;
+
+            if (count > 0) {
+                dep_names = (char **)kmalloc((size_t)count * sizeof(char *));
+                if (!dep_names) {
+                    kfree(dsec);
+                    kfree(meta_author); kfree(meta_desc); kfree(meta_license);
+                    kfree(shstrtab); kfree(shdrs); vfs_close(f);
+                    return -1;
+                }
+                int idx = 0;
+                char *tok = dsec;
+                while (*tok && idx < count) {
+                    while (*tok == ',' || *tok == '\n' || *tok == ' ') tok++;
+                    if (!*tok) break;
+                    char *end = tok;
+                    while (*end && *end != ',' && *end != '\n') end++;
+                    size_t tlen = (size_t)(end - tok);
+                    dep_names[idx] = (char *)kmalloc(tlen + 1);
+                    if (!dep_names[idx]) break;
+                    memcpy(dep_names[idx], tok, tlen);
+                    dep_names[idx][tlen] = '\0';
+                    idx++;
+                    tok = end;
+                }
+                num_deps = idx;
+            }
+            kfree(dsec);
+        }
     }
 
     /* --- First pass: collect allocatable sections and compute total size --- */
@@ -488,6 +592,9 @@ int module_load(const char *path) {
         /* The section being relocated */
         uint32_t target_sec = shdrs[i].sh_info;
         uint64_t target_base = 0;
+        uint64_t tgt_size = 0;  /* FIXED (v4.5.0): SEC-MODULE-RELOC — hoisted
+                                 * out of the if-block so the per-relocation
+                                 * bounds check can use the section size. */
 
         /* Compute the base address of the target section.
          * Find which sec_info entry corresponds to this section index
@@ -499,7 +606,7 @@ int module_load(const char *path) {
             (shdrs[target_sec].sh_flags & 0x2) &&
             (shdrs[target_sec].sh_type == SHT_PROGBITS ||
              shdrs[target_sec].sh_type == SHT_NOBITS)) {
-            uint64_t tgt_size = shdrs[target_sec].sh_size;
+            tgt_size = shdrs[target_sec].sh_size;
             uint64_t tgt_off  = shdrs[target_sec].sh_offset;
             for (int j = 0; j < nsecs; j++) {
                 if (secs[j].size == tgt_size && secs[j].file_offset == tgt_off) {
@@ -539,11 +646,14 @@ int module_load(const char *path) {
             uint32_t r_type   = ELF64_R_TYPE(r_info);
             uint32_t r_sym    = ELF64_R_SYM(r_info);
 
-            /* FIXED (v4.2.8): SEC-MODULE — bounds check on relocation offset.
-             * A malicious ELF can set r_offset to point outside the
-             * allocated module memory, causing arbitrary kernel writes.
-             * Also check (target_base + r_offset) for overflow. */
-            if (r_offset >= total_size) {
+            /* FIXED (v4.5.0): SEC-MODULE-RELOC — the previous check only
+             * bounded r_offset by total_size (the whole module buffer),
+             * but the write target is target_base + r_offset, so a small
+             * target section at a high base could still be written up to
+             * ~total_size bytes past the section (heap overflow).  Bound
+             * r_offset by the TARGET SECTION size (writes are <= 8 bytes)
+             * in addition to the module buffer bound. */
+            if (r_offset + 8 > tgt_size || r_offset >= total_size) {
                 log_printf(LOG_LEVEL_ERR, "module_load: relocation r_offset %llu out of bounds (module size %zu)\n",
                            (unsigned long long)r_offset, total_size);
                 relocate_errors++;
@@ -627,17 +737,21 @@ int module_load(const char *path) {
     /* --- Look up module's init/exit symbols BEFORE freeing symtab/strtab ---
      * BUGFIX: The original code freed symtab_data and strtab_data first,
      * then tried to look up init/exit symbols from the freed memory (UAF).
-     * The lookup must happen while the data is still valid. */
+     * The lookup must happen while the data is still valid.
+     * FIXED (v4.5.1): P1-MOD-DEPS/META — also collect every DEFINED global
+     * symbol into the module's export table so other modules can import
+     * cross-module symbols (module_lookup_symbol searches mod->syms). */
     void (*module_init_fn)(void) = NULL;
     void (*module_exit_fn)(void) = NULL;
     if (symtab_data && strtab_data && symtab_count > 0) {
         for (uint32_t s = 0; s < symtab_count; s++) {
             if (ELF64_ST_BIND(symtab_data[s].st_info) != STB_GLOBAL) continue;
+            if (symtab_data[s].st_name >= strtab_hdr->sh_size) continue;
             const char *sn = strtab_data + symtab_data[s].st_name;
 
             /* Find the section this symbol is in */
             uint16_t sndx = symtab_data[s].st_shndx;
-            if (sndx < shnum) {
+            if (sndx < shnum && sndx != 0 /* SHN_UNDEF */) {
                 /* Find the corresponding section in our allocated layout */
                 uint64_t sec_addr = 0;
                 for (int j = 0; j < nsecs; j++) {
@@ -653,6 +767,23 @@ int module_load(const char *path) {
                     module_init_fn = (void (*)(void))(uintptr_t)sym_addr;
                 } else if (strcmp(sn, "exit") == 0) {
                     module_exit_fn = (void (*)(void))(uintptr_t)sym_addr;
+                }
+
+                /* FIXED (v4.5.1): P1-MOD-DEPS/META — export the symbol
+                 * (name is strdup'd; strtab is freed below). */
+                if (strcmp(sn, "init") != 0 && strcmp(sn, "exit") != 0) {
+                    size_t nlen = strlen(sn);
+                    struct module_symbol *es =
+                        (struct module_symbol *)kmalloc(sizeof(*es) + nlen + 1);
+                    if (es) {
+                        char *ncopy = (char *)(es + 1);
+                        memcpy(ncopy, sn, nlen + 1);
+                        es->name = ncopy;
+                        es->addr = (void *)(uintptr_t)sym_addr;
+                        es->next = export_list;
+                        export_list = es;
+                        num_exports++;
+                    }
                 }
             }
         }
@@ -692,14 +823,99 @@ int module_load(const char *path) {
     mod->state = MODULE_LOADING;
     mod->deps  = NULL;
     mod->num_deps = 0;
-    mod->syms  = NULL;
-    mod->num_syms = 0;
+    mod->syms  = export_list;      /* FIXED (v4.5.1): P1-MOD-DEPS/META */
+    mod->num_syms = num_exports;
+    mod->version  = meta_ver;
+    if (meta_author)  strncpy(mod->author, meta_author, sizeof(mod->author) - 1);
+    if (meta_desc)    strncpy(mod->description, meta_desc, sizeof(mod->description) - 1);
+    if (meta_license) strncpy(mod->license, meta_license, sizeof(mod->license) - 1);
 
     /* Insert into module list */
     mod->init = module_init_fn;
     mod->exit = module_exit_fn;
     mod->next = module_head;
     module_head = mod;
+
+    /* FIXED (v4.5.1): P1-MOD-DEPS/META — resolve declared dependencies.
+     * Already-loaded dependencies are linked directly; missing ones are
+     * auto-loaded from the VFS (by name, then name.ko).  A dependency
+     * that cannot be satisfied fails the whole load. */
+    if (num_deps > 0) {
+        mod->dep_names = dep_names;
+        mod->num_deps  = num_deps;
+        mod->deps = (struct kernel_module **)kmalloc(
+            (size_t)num_deps * sizeof(struct kernel_module *));
+        if (!mod->deps) {
+            log_printf(LOG_LEVEL_ERR, "module_load: OOM resolving deps of %s\n",
+                       mod->name);
+            module_head = mod->next;
+            kfree(mod);
+            kfree(mod_base);
+            for (int i = 0; i < num_deps; i++) kfree(dep_names[i]);
+            kfree(dep_names);
+            kfree(meta_author); kfree(meta_desc); kfree(meta_license);
+            return -1;
+        }
+        for (int i = 0; i < num_deps; i++) {
+            mod->deps[i] = module_find(dep_names[i]);
+            if (!mod->deps[i]) {
+                char try_path[96];
+                size_t nlen = strlen(dep_names[i]);
+                if (nlen < sizeof(try_path) - 4) {
+                    memcpy(try_path, dep_names[i], nlen + 1);
+                    if (module_load(dep_names[i]) != 0) {
+                        /* append ".ko" (kernel has no strcat) */
+                        size_t tl = strlen(try_path);
+                        memcpy(try_path + tl, ".ko", 4);
+                        module_load(try_path);
+                    }
+                }
+                mod->deps[i] = module_find(dep_names[i]);
+            }
+            if (!mod->deps[i]) {
+                log_printf(LOG_LEVEL_ERR,
+                    "module_load: %s depends on %s which is not available\n",
+                    mod->name, dep_names[i]);
+                module_head = mod->next;
+                kfree(mod->deps);
+                kfree(mod);
+                kfree(mod_base);
+                for (int j = 0; j < num_deps; j++) kfree(dep_names[j]);
+                kfree(dep_names);
+                kfree(meta_author); kfree(meta_desc); kfree(meta_license);
+                return -1;
+            }
+        }
+        if (module_dep_check(mod) != 0) {
+            log_printf(LOG_LEVEL_ERR, "module_load: dependency check failed for %s\n",
+                       mod->name);
+            module_head = mod->next;
+            kfree(mod->deps);
+            kfree(mod);
+            kfree(mod_base);
+            for (int j = 0; j < num_deps; j++) kfree(dep_names[j]);
+            kfree(dep_names);
+            kfree(meta_author); kfree(meta_desc); kfree(meta_license);
+            return -1;
+        }
+    }
+
+    /* FIXED (v4.5.1): P1-MOD-DEPS/META — wire the version check that was
+     * previously dead code. */
+    if (module_version_check(mod) != 0) {
+        log_printf(LOG_LEVEL_ERR, "module_load: %s incompatible kernel version\n",
+                   mod->name);
+        module_head = mod->next;
+        if (mod->deps) kfree(mod->deps);
+        kfree(mod);
+        kfree(mod_base);
+        kfree(meta_author); kfree(meta_desc); kfree(meta_license);
+        return -1;
+    }
+
+    kfree(meta_author);
+    kfree(meta_desc);
+    kfree(meta_license);
 
     /* Call the init function */
     if (mod->init) {

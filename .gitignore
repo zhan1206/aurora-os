@@ -37,3 +37,17 @@ userspace/shell
 
 # OS files
 desktop.ini
+
+# Compiled userspace binaries (additional)
+userspace/dynhello
+userspace/ld-so/ld.so
+userspace/libdyn.so
+userspace/syscall_test
+
+# Python cache
+__pycache__/
+tools/__pycache__/
+
+# WorkBuddy project data
+.workbuddy/
+

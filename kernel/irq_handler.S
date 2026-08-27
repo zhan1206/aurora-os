@@ -1,5 +1,5 @@
 /*
- * irq_handler.S - IRQ0 (PIT timer) entry/exit stub (FIXED v3)
+ * irq_handler.S - IRQ0 (PIT timer) entry/exit wrapper (FIXED v3)
  *
  * This handler runs in KERNEL context (interrupts kernel code).
  * Do NOT use swapgs — that is only for user↔kernel transitions
@@ -15,6 +15,7 @@
     .type irq0_handler,@function
 
     .extern pit_irq_c_handler
+    .extern lapic_eoi  /* FIXED (v4.5.0): P1-TIMER-EOI */
 
 irq0_handler:
     /* FIXED (v4.4.4): P0-4 — Save/restore callee-saved registers (rbx, rbp, r12-r15)
@@ -41,7 +42,26 @@ irq0_handler:
     mov %rsp, %rdi
     call pit_irq_c_handler
 
-    /* Restore registers */
+    /* FIXED (v4.5.0): P0-IRQ-RAX — send EOIs BEFORE restoring registers.
+     * The old order was: pop all 15 regs, then `mov $0x20,%al` — which
+     * clobbered the just-restored interrupted-context RAX on every tick
+     * (the v4.4.4 P0-4 save/restore fix restored rax and then immediately
+     * overwrote it).  EOI first, then the pops restore the true rax.
+     *
+     * FIXED (v4.5.0): P1-TIMER-EOI — the LAPIC timer is armed on vector 32
+     * (apic.c lapic_timer_init); without lapic_eoi() the local APIC never
+     * got an EOI for vector 32 and the first LAPIC timer tick wedged the
+     * interrupt line.  Send both EOIs; lapic_eoi() is a no-op when no
+     * LAPIC is mapped. */
+    sub $8, %rsp              /* re-align stack for the C call */
+    call lapic_eoi
+    add $8, %rsp
+
+    /* Send EOI to master PIC */
+    mov $0x20, %al
+    outb %al, $0x20
+
+    /* Restore registers (true interrupted-context values) */
     pop %r15
     pop %r14
     pop %r13
@@ -57,10 +77,6 @@ irq0_handler:
     pop %rcx
     pop %rbx
     pop %rax
-
-    /* Send EOI to master PIC */
-    mov $0x20, %al
-    outb %al, $0x20
 
     iretq
 

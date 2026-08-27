@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stddef.h>  /* FIXED (v4.4.2): BUILD-02 — for size_t */
+#include "include/types.h"  /* FIXED (v4.5.0): BUILD-SELFTEST — for off_t */
 
 /* System call numbers (matching Linux x86_64 ABI where applicable) */
 enum {
@@ -19,6 +20,7 @@ enum {
     SYS_LSEEK     = 8,
     SYS_MMAP      = 9,
     SYS_MPROTECT  = 10,
+    SYS_MUNMAP    = 11,     /* FIXED (v4.5.1): P1-MUNMAP — real munmap */
     SYS_BRK       = 12,
     SYS_SIGACTION = 13,
     SYS_SIGPROCMASK = 14,    /* FIXED (v4.2.3): POSIX signal mask manipulation */
@@ -27,6 +29,7 @@ enum {
     SYS_READV     = 19,      /* FIXED (v4.2.3): scatter read */
     SYS_WRITEV    = 20,      /* FIXED (v4.2.3): gather write */
     SYS_SELECT    = 23,      /* FIXED (v4.2.3): I/O multiplexing */
+    SYS_MSYNC     = 26,      /* FIXED (v4.5.1): P1-MSYNC — real msync */
     SYS_ACCESS    = 21,
     SYS_PIPE      = 22,
     SYS_PIPE2     = 293,
@@ -85,8 +88,10 @@ enum {
     SYS_SETPGID   = 109,
     SYS_GETPPID   = 110,
     SYS_SETSID    = 112,
+    SYS_SETREUID  = 113,
+    SYS_SETREGID  = 114,
     SYS_GETPGID   = 121,
-    /* STUB (v4.2.8): Process control */
+    /* POSIX (v4.2.8): Process control (implemented subset: seccomp + name) */
     SYS_PRCTL      = 157,
     /* POSIX (v4.2.6): UID/GID management */
     SYS_SETRESUID  = 117,
@@ -99,6 +104,10 @@ enum {
     SYS_SCHED_GETAFFINITY = 204,
     SYS_SET_TID_ADDRESS   = 218,
     SYS_TGKILL     = 234,
+    /* POSIX (v4.5.1): epoll — scalable I/O event notification */
+    SYS_EPOLL_CREATE = 213,
+    SYS_EPOLL_CTL    = 233,
+    SYS_EPOLL_WAIT   = 232,
     /* POSIX (v4.2.6): *at family syscalls */
     SYS_MKDIRAT    = 258,
     SYS_MKNODAT    = 259,
@@ -131,6 +140,25 @@ enum {
 
 /* FIXED (v4.3.2): SEC-001 — prctl options */
 #define PR_SET_SECCOMP      22
+
+/* FIXED (v4.5.0): BUILD-SELFTEST — lseek whence constants (POSIX values) */
+#define SEEK_SET    0
+#define SEEK_CUR    1
+#define SEEK_END    2
+
+/* FIXED (v4.5.0): BUILD-SELFTEST — struct kstat moved here from syscall.c
+ * so the selftest and other kernel subsystems can reference it. */
+struct kstat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_size;
+    uint64_t st_blksize;
+    uint64_t st_blocks;
+};
 
 /* struct utsname — POSIX uname structure */
 struct utsname {
@@ -198,6 +226,21 @@ struct pollfd {
 #define POLLERR  0x008
 #define POLLHUP  0x010
 
+/* epoll (v4.5.1) — userspace ABI, matches Linux x86_64 */
+struct epoll_event {
+    uint32_t events;
+    uint64_t data;
+};
+
+#define EPOLLIN    0x001
+#define EPOLLOUT   0x004
+#define EPOLLERR   0x008
+#define EPOLLHUP   0x010
+
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+
 /* FIXED (v4.2.3): struct iovec for readv/writev (POSIX) */
 struct iovec {
     void   *iov_base;
@@ -262,5 +305,34 @@ long sys_getsockopt(int sockfd, int level, int optname,
                     void *optval, uint32_t *optlen);
 long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
                     unsigned int count);
+
+/* FIXED (v4.5.0): BUILD-SELFTEST — entry points promoted from static so
+ * the in-kernel selftest and shell can exercise them without the hardware
+ * syscall trampoline (the trapframe path is verified by the QEMU tests). */
+long sys_read(int fd, void *buf, size_t count);
+long sys_write(int fd, const void *buf, size_t count);
+long sys_open(const char *path, int flags);
+long sys_close(int fd);
+long sys_lseek(int fd, off_t offset, int whence);
+long sys_fstat(int fd, struct kstat *statbuf);
+long sys_socket(int domain, int type, int protocol);
+long sys_bind(int sockfd, const void *addr, int addrlen);
+long sys_listen(int sockfd, int backlog);
+long sys_accept(int sockfd, void *addr, int *addrlen);
+
+/* FIXED (v4.5.1): ID-01 — identity entry points promoted from static for
+ * TST-015 (uid/gid semantics verification) in selftest.c. */
+long sys_getuid(void);
+long sys_geteuid(void);
+long sys_getgid(void);
+long sys_getegid(void);
+long sys_setuid(int uid);
+long sys_setgid(int gid);
+long sys_setreuid(int ruid, int euid);
+long sys_setregid(int rgid, int egid);
+long sys_setresuid(int ruid, int euid, int suid);
+long sys_setresgid(int rgid, int egid, int sgid);
+long sys_getresuid(int *ruid, int *euid, int *suid);
+long sys_getresgid(int *rgid, int *egid, int *sgid);
 
 #endif /* SYSCALL_H */

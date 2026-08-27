@@ -37,8 +37,20 @@ static void serial_putc(char c) {
     }
 }
 
+/* FIXED (v4.5.1): P0-SERIAL-MIRROR — public mirror entry used by
+ * console_putc() to echo console output to COM1. */
+void serial_echo(char c) {
+    serial_putc(c);
+}
+
 /* Flag: set to 1 after console_init() is called */
 static int console_ready = 0;
+
+/* FIXED (v4.5.1): P0-SERIAL-MIRROR — when set, console_putc() echoes
+ * every character to COM1 as well as the VGA/framebuffer.  Without it
+ * the whole kernel shell was invisible under QEMU -nographic (the
+ * console wrote only to 0xB8000 while only printk reached serial). */
+int console_serial_mirror = 1;
 
 void printk_console_ready(void) {
     console_ready = 1;
@@ -47,9 +59,24 @@ void printk_console_ready(void) {
 void printk(const char *s) {
     if (!s) return;
     for (int i = 0; s[i]; ++i) {
-        serial_putc(s[i]);
         if (console_ready) {
+            /* console_putc() also mirrors to serial when mirroring is
+             * on — do not emit the byte twice. */
             console_putc(s[i]);
+        } else {
+            serial_putc(s[i]);
         }
     }
+}
+
+/* FIXED (v4.5.1): P0-USHELL — non-blocking serial input.  Returns the
+ * next received byte or -1 when the receive FIFO is empty.  Wired into
+ * the console via console_poll_serial() so a serial terminal (QEMU
+ * -nographic / a real COM1) can drive the shell — previously serial RX
+ * was never read at all. */
+int serial_getc(void) {
+    if (inb(0x3F8 + 5) & 0x01) {   /* LSR bit 0: Data Ready */
+        return (int)inb(0x3F8);
+    }
+    return -1;
 }

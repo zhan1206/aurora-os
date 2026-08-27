@@ -1,5 +1,5 @@
 /*
- * unix.h - AF_UNIX (Unix domain sockets) definitions        /* AF_UNIX (v4.2.6) */
+ * unix.h - AF_UNIX (Unix domain sockets) definitions
  *
  * Implements local IPC via filesystem-path-addressed sockets.
  * Supports SOCK_STREAM (ring-buffer, pipe-like) and SOCK_DGRAM
@@ -14,7 +14,7 @@
 #include "../fs.h"
 
 /* ================================================================
- * Address family & constants                                   /* AF_UNIX (v4.2.6) */
+ * Address family & constants
  * ================================================================ */
 #define AF_UNIX            1
 #define AF_LOCAL           1
@@ -30,7 +30,7 @@
 #endif
 
 /* ================================================================
- * Unix socket states                                          /* AF_UNIX (v4.2.6) */
+ * Unix socket states
  * ================================================================ */
 enum unix_state {
     UNIX_CLOSED,
@@ -40,7 +40,7 @@ enum unix_state {
 };
 
 /* ================================================================
- * Unix domain socket address                                  /* AF_UNIX (v4.2.6) */
+ * Unix domain socket address
  * ================================================================ */
 struct sockaddr_un {
     uint16_t sun_family;               /* AF_UNIX */
@@ -48,7 +48,7 @@ struct sockaddr_un {
 };
 
 /* ================================================================
- * Forward declarations                                        /* AF_UNIX (v4.2.6) */
+ * Forward declarations
  * ================================================================ */
 struct unix_sock;
 struct task_struct;
@@ -69,7 +69,7 @@ struct unix_dgram {
 };
 
 /* ================================================================
- * Unix domain socket control block                             /* AF_UNIX (v4.2.6) */
+ * Unix domain socket control block
  * ================================================================ */
 struct unix_sock {
     int             state;             /* UNIX_CLOSED / LISTENING / CONNECTED / CONNECTING */
@@ -119,7 +119,7 @@ struct unix_sock {
 #define UNIX_SOCK_MAGIC  0x554E4958  /* "UNIX" */
 
 /* ================================================================
- * Public API                                                   /* AF_UNIX (v4.2.6) */
+ * Public API
  * ================================================================ */
 void unix_init(void);
 

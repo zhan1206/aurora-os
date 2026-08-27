@@ -12,6 +12,7 @@
 #include "console.h"
 #include "include/kstdio.h"
 #include "include/log.h"
+#include "mem.h"           /* FIXED (v4.5.0): P0-22 — kmalloc/kfree() */
 #include <stdint.h>
 #include <string.h>
 
@@ -687,7 +688,8 @@ void kgdb_handle_debug(struct kgdb_exc_frame *frame) {
 /* ================================================================
  * KGDB_RSP (v4.2.7) - GDB Remote Serial Protocol support
  *
- * Implements a minimal GDB stub over a serial line.  The protocol
+ * Implements a minimal GDB remote-serial-protocol target (the "stub"
+ * in GDB terminology) over a serial line.  The protocol
  * uses ASCII hex encoding with `$` packet start, `#` checksum, and
  * `+` / `-` acknowledgements.
  *
@@ -773,7 +775,11 @@ static void kgdb_rsp_send_error(uint8_t err) {
 /* KGDB_RSP (v4.2.7) - Read registers and format as hex string */
 static void kgdb_rsp_read_regs(char *out, int out_sz) {
     struct kgdb_exc_frame frame;
-    /* Read current register values from the CPU */
+    /* Read current register values from the CPU.
+     * FIXED (v4.5.0): BUILD-KGDB — the old version used 16 "=r" outputs,
+     * which exceeds the allocatable GPRs on x86-64 and fails codegen with
+     * "asm operand has impossible constraints" at -O2 (real WSL build).
+     * Memory outputs need no registers. */
     asm volatile (
         "mov %%rax, %0\n"
         "mov %%rbx, %1\n"
@@ -791,10 +797,10 @@ static void kgdb_rsp_read_regs(char *out, int out_sz) {
         "mov %%r13, %13\n"
         "mov %%r14, %14\n"
         "mov %%r15, %15\n"
-        : "=r"(frame.rax), "=r"(frame.rbx), "=r"(frame.rcx), "=r"(frame.rdx),
-          "=r"(frame.rsi), "=r"(frame.rdi), "=r"(frame.rbp), "=r"(frame.rsp),
-          "=r"(frame.r8),  "=r"(frame.r9),  "=r"(frame.r10), "=r"(frame.r11),
-          "=r"(frame.r12), "=r"(frame.r13), "=r"(frame.r14), "=r"(frame.r15)
+        : "=m"(frame.rax), "=m"(frame.rbx), "=m"(frame.rcx), "=m"(frame.rdx),
+          "=m"(frame.rsi), "=m"(frame.rdi), "=m"(frame.rbp), "=m"(frame.rsp),
+          "=m"(frame.r8),  "=m"(frame.r9),  "=m"(frame.r10), "=m"(frame.r11),
+          "=m"(frame.r12), "=m"(frame.r13), "=m"(frame.r14), "=m"(frame.r15)
         :
         : "memory"
     );
@@ -822,12 +828,12 @@ static void kgdb_rsp_read_regs(char *out, int out_sz) {
         frame.r8,  frame.r9,  frame.r10, frame.r11,
         frame.r12, frame.r13, frame.r14, frame.r15,
         frame.rip, frame.rflags,
-        0x10,  /* CS = 0x10 (kernel code segment) */
-        0x18,  /* SS = 0x18 (kernel data segment) */
-        0x18,  /* DS */
-        0x18,  /* ES */
-        0x18,  /* FS */
-        0x18   /* GS */
+        0x08,  /* CS = 0x08 (kernel code segment) */
+        0x10,  /* SS = 0x10 (kernel data segment) */
+        0x10,  /* DS */
+        0x10,  /* ES */
+        0x10,  /* FS */
+        0x10   /* GS */
     };
 
     int num_regs = (int)(sizeof(reg_order) / sizeof(reg_order[0]));

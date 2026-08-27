@@ -44,6 +44,32 @@ int num_cpus = 0;
 /* Atomic counter for AP startup synchronization */
 static volatile uint32_t ap_online_count = 0;
 
+/* MCS-001 (v4.5.1): per-CPU lock-node table.  One node per (cpu,
+ * nesting-depth) slot, 64-byte stride; declared in mcs_lock.h. */
+mcs_slot_t mcs_nodes[MAX_CPUS][MCS_SLOTS_PER_CPU];
+
+/* FIXED (v4.5.1): MCS-003 — MCS lock waits are bounded: a stuck wait
+ * (lost hand-off, depth underflow, slot exhaustion) now panics with
+ * the full lock state instead of hanging the whole system silently
+ * (first hit in QEMU: smp_init's spin_unlock spun forever waiting for
+ * a successor that never enqueued). */
+/* DBG-WATCHDOG: BSP AP-start progress (defined in apic.c) */
+extern volatile int g_apic_step;
+extern volatile uint64_t g_ap_stack_top;
+extern volatile uint64_t g_ap_entry_stored;
+
+void mcs_lock_panic(unsigned int word, unsigned int depth, int stage) {
+    log_printf(LOG_LEVEL_ERR,
+               "MCS LOCK PANIC: stage=%d lock_word=0x%x cpu=%d depth=%u\n",
+               stage, word, (int)current_cpu_id(), depth);
+    for (int i = 0; i < num_cpus; i++) {
+        log_printf(LOG_LEVEL_ERR,
+                   "  cpu%d: online=%d depth=%u\n",
+                   i, cpu_data[i].online, cpu_data[i].mcs_depth);
+    }
+    for (;;) asm volatile ("cli; hlt" ::: "memory");
+}
+
 /* Spinlock for SMP initialization */
 static spinlock_t smp_init_lock;
 static int smp_initialized = 0;
@@ -54,6 +80,7 @@ static int smp_initialized = 0;
 static void smp_init_percpu(int cpu_id);
 static void ap_idle_loop(void);
 static int smp_steal_task(int target_cpu);
+static void smp_set_gs_bases(struct cpu_data *cpu);
 extern void ap_entry(void);
 
 /* ================================================================
@@ -171,6 +198,11 @@ static const uint8_t trampoline_code[] __attribute__((unused)) = {
  *   0x03F8: GDT descriptor (6 bytes: limit 2 + base 4)
  *   0x83FE: 64-bit entry point (4 bytes offset from 0x8000)
  */
+static uint64_t ap_stack_top;
+
+/* DBG-APSTACK: how many pages are assigned (for verification) */
+extern void *alloc_pages(uint32_t order);
+
 static void build_trampoline(uint64_t pml4_phys) {
     uint8_t *tramp = (uint8_t *)TRAMPOLINE_ADDR;
 
@@ -195,10 +227,16 @@ static void build_trampoline(uint64_t pml4_phys) {
     /* mov %ax, %ss */
     tramp[off++] = 0x8E; tramp[off++] = 0xD0;
 
+    /* DBG-MARKER-1: entered 16-bit trampoline (write 1 to 0x4F4) */
+    tramp[off++] = 0xC6; tramp[off++] = 0x06; tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x01;
+
     /* Enable A20 via fast method (port 0x92) */
     tramp[off++] = 0xE4; tramp[off++] = 0x92;  /* in $0x92, %al */
     tramp[off++] = 0x0C; tramp[off++] = 0x02;  /* or $2, %al */
     tramp[off++] = 0xE6; tramp[off++] = 0x92;  /* out %al, $0x92 */
+
+    /* DBG-MARKER-2: A20 done, about to load GDT + set PE (write 2 to 0x4F4) */
+    tramp[off++] = 0xC6; tramp[off++] = 0x06; tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x02;
 
     /* Load GDT descriptor: lgdt [cs:0x83F8] — 0x66 0x0F 0x01 0x16 0xF8 0x83 */
     /* Actually, in 16-bit mode: 0F 01 /2 = lgdt m16&32 */
@@ -215,8 +253,10 @@ static void build_trampoline(uint64_t pml4_phys) {
     /* ljmp $0x0010, $prot32 (far jump to 32-bit code selector)
      * In 16-bit mode with 32-bit operand prefix: 66 EA oooooooo ssss */
     tramp[off++] = 0x66; tramp[off++] = 0xEA;
-    /* offset = 0x0100 (entry at 0x8100) */
-    tramp[off++] = 0x00; tramp[off++] = 0x01; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    /* offset = PHYSICAL address of the 32-bit entry: GDT entry 2 has
+     * base=0, so the target must be 0x8100 (not 0x0100) — the old
+     * value jumped into the low IVT area and #UD'd. (FIXED SMP-FARJMP) */
+    tramp[off++] = 0x00; tramp[off++] = 0x81; tramp[off++] = 0x00; tramp[off++] = 0x00;
     /* selector = 0x0010 (32-bit code) */
     tramp[off++] = 0x10; tramp[off++] = 0x00;
 
@@ -227,6 +267,11 @@ static void build_trampoline(uint64_t pml4_phys) {
      * 32-bit protected mode code at offset 0x0100
      * ============================================ */
     off = 0x0100;
+
+    /* DBG-MARKER-3: entered 32-bit protected mode (write 3 to 0x4F4) */
+    tramp[off++] = 0xC6; tramp[off++] = 0x05;   /* mov byte ptr [disp32], imm8 */
+    tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* addr 0x4F4 */
+    tramp[off++] = 0x03;  /* imm8 = 3 */
 
     /* Load data segments with 32-bit data selector (0x18) */
     tramp[off++] = 0xB8; tramp[off++] = 0x18; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* mov $0x18, %eax */
@@ -258,9 +303,12 @@ static void build_trampoline(uint64_t pml4_phys) {
     tramp[off++] = 0x0F; tramp[off++] = 0x22; tramp[off++] = 0xC0;  /* mov %eax, %cr0 */
 
     /* Far jump to 64-bit code (selector 0x20 = 64-bit code) */
-    /* In 32-bit mode: 0xEA = ljmp ptr16:32; with 0x66 prefix = 16:32 */
+    /* In 32-bit mode: 0xEA = ljmp ptr16:32; with 0x66 prefix = 16:32
+     * Target is the PHYSICAL 64-bit entry (0x8200): GDT entry 4 also
+     * has base=0 (base is ignored in long mode), so 0x0200 would land
+     * in low memory. (FIXED SMP-FARJMP64) */
     tramp[off++] = 0xEA;
-    tramp[off++] = 0x00; tramp[off++] = 0x02; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* offset = 0x0200 */
+    tramp[off++] = 0x00; tramp[off++] = 0x82; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* offset = 0x8200 */
     tramp[off++] = 0x20; tramp[off++] = 0x00;  /* selector = 0x20 */
 
     /* Pad to 0x0200 */
@@ -271,17 +319,29 @@ static void build_trampoline(uint64_t pml4_phys) {
      * ============================================ */
     off = 0x0200;
 
-    /* Load 64-bit entry point address from 0x83F0 and jump to it.
-     * 0x83F0 contains the 8-byte physical address of ap_entry.
+    /* FIXED (v4.5.1): SMP-APSTACK — the AP needs a real stack before it
+     * calls C code.  Until now RSP was whatever the BIOS left (0xfffc),
+     * and ap_entry's stack writes corrupted BSP state (random hangs).
+     * Load the stack top stored at physical 0x83D0 by the BSP:
+     *   movabs 0x83D0, %rsp : 48 BC D0 83 00 00 00 00 00 00
+     *   xor %ebp, %ebp     : 31 ED
+     *   and $~0xF, %rsp    : 48 83 E4 F0
+     */
+    tramp[off++] = 0x48; tramp[off++] = 0xBC;
+    tramp[off++] = 0xD0; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    tramp[off++] = 0x31; tramp[off++] = 0xED;
+    tramp[off++] = 0x48; tramp[off++] = 0x83; tramp[off++] = 0xE4; tramp[off++] = 0xF0;
+
+    /* Load 64-bit entry point address from 0x83E8 and jump to it.
+     * Note: 32-bit code loads PML4 from 0x83F0 first; the 64-bit code
+     * reads the ap_entry pointer from 0x83E8 (the low byte is patched
+     * from 0xF0 to 0xE8 later in smp_init).
      *
-     * In 64-bit mode: mov 0x83F0(%rip), %rax ; jmp *%rax
-     * But we need RIP-relative addressing, and the trampoline is at
-     * 0x8000 physical. In 64-bit mode, virtual = physical (identity-mapped).
-     *
-     * movabs 0x83F0, %rax: 48 A1 F0 83 00 00 00 00 00 00
+     * movabs 0x83E8, %rax: 48 A1 E8 83 00 00 00 00 00 00
      */
     tramp[off++] = 0x48; tramp[off++] = 0xA1;
-    tramp[off++] = 0xF0; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    tramp[off++] = 0xE8; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;
     tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00;
     tramp[off++] = 0xFF; tramp[off++] = 0xE0;  /* jmp *%rax */
 
@@ -340,6 +400,11 @@ static void build_trampoline(uint64_t pml4_phys) {
     /* ============================================
      * Data fields at offset 0x03F0
      * ============================================ */
+    /* 0x83D0: AP stack top (physical; set in smp_init. FIXED SMP-APSTACK) */
+    *(uint64_t *)(tramp + 0x03D0) = ap_stack_top;
+    g_ap_stack_top = ap_stack_top;
+    g_ap_entry_stored = (uint64_t)(uintptr_t)&ap_entry;
+
     /* 0x03F0: PML4 physical address (8 bytes) */
     *(uint64_t *)(tramp + 0x03F0) = pml4_phys;
 
@@ -527,27 +592,8 @@ void ap_entry(void) {
     cpu->tsc_freq = 0;  /* will be calibrated later */
 
     /* Set GS base to point to our cpu_data */
-    /* wrmsr IA32_GS_BASE (0xC0000101) */
     cpu->self = cpu;  /* FIXED (v4.3.9): BOOT-02 — set self pointer at GS:0 */
-    uint64_t gs_base = (uint64_t)(uintptr_t)cpu;
-    uint32_t gs_lo = (uint32_t)(gs_base & 0xFFFFFFFF);
-    uint32_t gs_hi = (uint32_t)(gs_base >> 32);
-    asm volatile (
-        "mov $0xC0000101, %%ecx\n"
-        "mov %0, %%eax\n"
-        "mov %1, %%edx\n"
-        "wrmsr\n"
-        :: "r"(gs_lo), "r"(gs_hi) : "eax", "ecx", "edx", "memory"
-    );
-
-    /* Also set IA32_KERNEL_GS_BASE (0xC0000102) for swapgs */
-    asm volatile (
-        "mov $0xC0000102, %%ecx\n"
-        "mov %0, %%eax\n"
-        "mov %1, %%edx\n"
-        "wrmsr\n"
-        :: "r"(gs_lo), "r"(gs_hi) : "eax", "ecx", "edx", "memory"
-    );
+    smp_set_gs_bases(cpu);
 
     /* Set up our own GDT and TSS */
     smp_init_percpu(cpu_id);
@@ -592,6 +638,9 @@ void ap_entry(void) {
 static void smp_init_percpu(int cpu_id) {
     struct cpu_data *cpu = &cpu_data[cpu_id];
 
+    /* DBG-MARKER-5: AP reached 64-bit C code (smp_init_percpu) */
+    *(volatile uint8_t *)0x4F4 = 5;
+
     /* Initialize per-CPU TSS (zeroed by memset in ap_entry) */
     /* The TSS IST fields will be set up later when stacks are allocated */
 
@@ -600,8 +649,8 @@ static void smp_init_percpu(int cpu_id) {
      *   0: null
      *   1: kernel code (64-bit, DPL=0)
      *   2: kernel data (64-bit, DPL=0)
-     *   3: user code (64-bit, DPL=3)
-     *   4: user data (64-bit, DPL=3)
+     *   3: user data (64-bit, DPL=3)   ← FIXED v4.5.1 P0-SYSRET-SWAP
+     *   4: user code (64-bit, DPL=3)
      *   5: TSS low (16 bytes for long mode TSS, split into 2 entries)
      *   6: TSS high
      */
@@ -618,11 +667,14 @@ static void smp_init_percpu(int cpu_id) {
     /* Entry 2: 64-bit kernel data (selector 0x10) */
     gdt[2] = 0x0000920000000000ULL;
 
-    /* Entry 3: 64-bit user code (selector 0x18) */
-    gdt[3] = 0x0020FA0000000000ULL;
+    /* Entry 3: 64-bit user data (selector 0x18)
+     * FIXED (v4.5.1): P0-SYSRET-SWAP — data must sit 8 bytes below code
+     * so SYSRET (CS=STAR+16, SS=STAR+8, STAR[63:48]=0x10) loads
+     * CS=0x23 (user code) and SS=0x1B (user data). */
+    gdt[3] = 0x0000F20000000000ULL;
 
-    /* Entry 4: 64-bit user data (selector 0x20) */
-    gdt[4] = 0x0000F20000000000ULL;
+    /* Entry 4: 64-bit user code (selector 0x20) */
+    gdt[4] = 0x0020FA0000000000ULL;
 
     /* Entry 5 & 6: TSS (16 bytes)
      * TSS base = &cpu->tss[0], limit = 103 = 0x67
@@ -695,8 +747,52 @@ static void smp_init_percpu(int cpu_id) {
  * builds trampoline, and starts APs.
  * ================================================================ */
 
+/*
+ * smp_set_gs_bases: Program both GS-base MSRs for the current CPU.
+ *
+ *   IA32_GS_BASE        (0xC0000101) — GS base in user mode
+ *   IA32_KERNEL_GS_BASE (0xC0000102) — GS base swapped in by swapgs
+ *
+ * Both are set to the per-CPU cpu_data so that GS-relative accesses
+ * (this_cpu(), syscall.S's GS:200/GS:208, pf_handler.S's conditional
+ * swapgs) work in every context.  swapgs therefore exchanges two
+ * identical values — an effective no-op — which is what the rest of
+ * the codebase assumes.
+ *
+ * FIXED (v4.5.0): P0-2 — The single-CPU paths only set IA32_GS_BASE,
+ * leaving IA32_KERNEL_GS_BASE = 0 (from syscall_init).  The first
+ * user syscall then swapped GS to 0 and page-faulted on the very
+ * first GS-relative access.  All paths must set BOTH MSRs.
+ */
+static void smp_set_gs_bases(struct cpu_data *cpu) {
+    uint64_t gs = (uint64_t)(uintptr_t)cpu;
+    uint32_t lo = (uint32_t)(gs & 0xFFFFFFFF);
+    uint32_t hi = (uint32_t)(gs >> 32);
+    asm volatile (
+        "mov $0xC0000101, %%ecx\n"
+        "mov %0, %%eax\n"
+        "mov %1, %%edx\n"
+        "wrmsr\n"
+        :: "r"(lo), "r"(hi) : "eax", "ecx", "edx", "memory"
+    );
+    asm volatile (
+        "mov $0xC0000102, %%ecx\n"
+        "mov %0, %%eax\n"
+        "mov %1, %%edx\n"
+        "wrmsr\n"
+        :: "r"(lo), "r"(hi) : "eax", "ecx", "edx", "memory"
+    );
+}
+
 void smp_init(void *mb_info) {
     if (smp_initialized) return;
+    /* FIXED (v4.5.1): MCS-004 — memset() must run BEFORE spin_lock().
+     * It previously ran after the lock was taken, which wiped the
+     * mcs_depth=1 that spin_lock() had just written on the BSP; the
+     * matching spin_unlock() then computed a stale slot id and spun
+     * forever waiting for a successor that never enqueued (first hit
+     * in QEMU: "MCS LOCK PANIC: stage=2 lock_word=0x1 cpu=0 depth=0"). */
+    memset(cpu_data, 0, sizeof(cpu_data));
     spin_init(&smp_init_lock);
     spin_lock(&smp_init_lock);
 
@@ -708,7 +804,6 @@ void smp_init(void *mb_info) {
     log_printf(LOG_LEVEL_INFO, "smp: initializing SMP...\n");
 
     /* Initialize cpu_data array */
-    memset(cpu_data, 0, sizeof(cpu_data));
     num_cpus = 0;
 
     /* Get RSDP and MADT from the ACPI subsystem (acpi_init must be called first).
@@ -746,14 +841,9 @@ void smp_init(void *mb_info) {
         cpu_data[0].lapic_id = (int)lapic_read_id();
         cpu_data[0].online = 1;
         cpu_data[0].current_task = NULL;
-        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode */
-        {
-            uint64_t gs = (uint64_t)(uintptr_t)&cpu_data[0];
-            uint32_t lo = (uint32_t)(gs & 0xFFFFFFFF);
-            uint32_t hi = (uint32_t)(gs >> 32);
-            asm volatile ("mov $0xC0000101, %%ecx; mov %0, %%eax; mov %1, %%edx; wrmsr"
-                :: "r"(lo), "r"(hi) : "eax", "ecx", "edx", "memory");
-        }
+        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode
+         * FIXED (v4.5.0): P0-2 — also set IA32_KERNEL_GS_BASE (both MSRs) */
+        smp_set_gs_bases(&cpu_data[0]);
         cpu_data[0].self = &cpu_data[0];
         smp_initialized = 1;
         spin_unlock(&smp_init_lock);
@@ -768,14 +858,9 @@ void smp_init(void *mb_info) {
         cpu_data[0].lapic_id = (int)lapic_read_id();
         cpu_data[0].online = 1;
         cpu_data[0].current_task = NULL;
-        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode */
-        {
-            uint64_t gs = (uint64_t)(uintptr_t)&cpu_data[0];
-            uint32_t lo = (uint32_t)(gs & 0xFFFFFFFF);
-            uint32_t hi = (uint32_t)(gs >> 32);
-            asm volatile ("mov $0xC0000101, %%ecx; mov %0, %%eax; mov %1, %%edx; wrmsr"
-                :: "r"(lo), "r"(hi) : "eax", "ecx", "edx", "memory");
-        }
+        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode
+         * FIXED (v4.5.0): P0-2 — also set IA32_KERNEL_GS_BASE (both MSRs) */
+        smp_set_gs_bases(&cpu_data[0]);
         cpu_data[0].self = &cpu_data[0];
         smp_initialized = 1;
         spin_unlock(&smp_init_lock);
@@ -845,14 +930,9 @@ void smp_init(void *mb_info) {
     /* If only one CPU, we're done */
     if (num_cpus <= 1) {
         cpu_data[0].online = 1;
-        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode */
-        {
-            uint64_t gs = (uint64_t)(uintptr_t)&cpu_data[0];
-            uint32_t lo = (uint32_t)(gs & 0xFFFFFFFF);
-            uint32_t hi = (uint32_t)(gs >> 32);
-            asm volatile ("mov $0xC0000101, %%ecx; mov %0, %%eax; mov %1, %%edx; wrmsr"
-                :: "r"(lo), "r"(hi) : "eax", "ecx", "edx", "memory");
-        }
+        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode
+         * FIXED (v4.5.0): P0-2 — also set IA32_KERNEL_GS_BASE (both MSRs) */
+        smp_set_gs_bases(&cpu_data[0]);
         cpu_data[0].self = &cpu_data[0];
         smp_initialized = 1;
         spin_unlock(&smp_init_lock);
@@ -864,7 +944,29 @@ void smp_init(void *mb_info) {
      * must be below 1MB and not conflict with kernel (loaded at 0x100000).
      * This is guaranteed by the linker script and real-mode addressing. */
     uint64_t pml4 = get_kernel_cr3();
+    /* FIXED (v4.5.1): SMP-APSTACK — give the AP a real 16KB physical stack
+     * before it enters ap_entry; its C code (and printf) need a valid RSP. */
+    ap_stack_top = (uint64_t)(uintptr_t)alloc_pages(2);
+    if (ap_stack_top == 0) {
+        log_printf(LOG_LEVEL_ERR, "smp: failed to allocate AP stack\n");
+        ap_stack_top = 0x90000;  /* fallback fixed low memory */
+    }
+    ap_stack_top += 0x4000;  /* top of 16KB stack */
     build_trampoline(pml4);
+
+    /* DBG-DUMP: trampoline bytes 0x8000..0x8120 for marker/decode audit */
+    {
+        uint8_t *t = (uint8_t *)0x8000;
+        log_printf(LOG_LEVEL_INFO, "DBG trampoline dump:\n");
+        for (int idx = 0; idx < 0x130; idx += 16) {
+            log_printf(LOG_LEVEL_INFO, "DBG %04x:", 0x8000 + idx);
+            for (int j = 0; j < 16; j++) {
+                log_printf(LOG_LEVEL_INFO, " %02x", t[idx + j]);
+            }
+            log_printf(LOG_LEVEL_INFO, "\n");
+        }
+        log_printf(LOG_LEVEL_INFO, "DBG end dump\n");
+    }
 
     /* Write the 64-bit entry point address to the trampoline data field */
     /* 0x83F0 already contains the PML4 pointer. We need to put the
@@ -903,6 +1005,8 @@ void smp_init(void *mb_info) {
 
     /* Write the ap_entry address at 0x83E8 (not overlapping with GDT descriptor at 0x83F8) */
     *(uint64_t *)(tramp + 0x03E8) = (uint64_t)(uintptr_t)&ap_entry;
+    log_printf(LOG_LEVEL_INFO, "smp: ap_entry stored at 0x83E8 = 0x%llx\n",
+               (unsigned long long)(uintptr_t)&ap_entry);
 
     /* Mark BSP as online */
     cpu_data[0].online = 1;
@@ -910,45 +1014,43 @@ void smp_init(void *mb_info) {
 
     /* Set GS base for BSP */
     cpu_data[0].self = &cpu_data[0];  /* FIXED (v4.3.9): BOOT-02 — set self pointer at GS:0 */
-    uint64_t gs_base = (uint64_t)(uintptr_t)&cpu_data[0];
-    uint32_t gs_lo = (uint32_t)(gs_base & 0xFFFFFFFF);
-    uint32_t gs_hi = (uint32_t)(gs_base >> 32);
-    asm volatile (
-        "mov $0xC0000101, %%ecx\n"
-        "mov %0, %%eax\n"
-        "mov %1, %%edx\n"
-        "wrmsr\n"
-        :: "r"(gs_lo), "r"(gs_hi) : "eax", "ecx", "edx", "memory"
-    );
-    asm volatile (
-        "mov $0xC0000102, %%ecx\n"
-        "mov %0, %%eax\n"
-        "mov %1, %%edx\n"
-        "wrmsr\n"
-        :: "r"(gs_lo), "r"(gs_hi) : "eax", "ecx", "edx", "memory"
-    );
+    smp_set_gs_bases(&cpu_data[0]);
 
     /* Start each AP */
     for (int i = 1; i < num_cpus; i++) {
         log_printf(LOG_LEVEL_INFO, "smp: starting CPU %d (LAPIC id=%d)...\n",
                    i, apic_ids[i]);
 
+        g_apic_step = 10;
         lapic_start_ap(apic_ids[i], (uint32_t)TRAMPOLINE_ADDR);
+        g_apic_step = 11;
+        log_printf(LOG_LEVEL_INFO, "smp: lapic_start_ap returned (step=%d)\n", g_apic_step);
 
         /* Wait for AP to come online (with timeout) */
         /* FIXED (v4.3.0): NEW-27 AP-TIMEOUT — timeout prevents infinite
          * hang if AP never starts. */
-        int timeout = 1000000;  /* ~1 second */
+        int timeout = 10000;  /* reduced for debug (was 1000000) */
         while (ap_online_count <= (uint32_t)i && timeout > 0) {
             timeout--;
             /* Small delay */
             for (volatile int d = 0; d < 1000; d++) {
                 asm volatile ("" ::: "memory");
             }
+            if (timeout == 5000) {
+                g_apic_step = 12;
+                log_printf(LOG_LEVEL_INFO, "smp: online-wait halfway, marker=0x%x\n",
+                           *(volatile uint8_t *)0x4F4);
+            }
         }
+        g_apic_step = 13;
+        log_printf(LOG_LEVEL_INFO, "smp: online-wait done, count=%u marker=0x%x\n",
+                   (unsigned int)ap_online_count, *(volatile uint8_t *)0x4F4);
 
         if (timeout <= 0) {
             log_printf(LOG_LEVEL_WARN, "smp: CPU %d failed to start (timeout)\n", i);
+            log_printf(LOG_LEVEL_WARN,
+                       "smp: trampoline phase marker at 0x4F4 = %d\n",
+                       *(volatile uint8_t *)0x4F4);
         }
     }
 

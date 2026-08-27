@@ -106,4 +106,11 @@ int fsck_restore_superblock(struct block_device *bdev);
  */
 int fsck_quick_check(struct block_device *bdev);
 
+/*
+ * fsck_fault_injection_test: Self-test with injected corruption
+ * (bad superblock magic, corrupted inode table).  Verifies that fsck
+ * detects the damage and recovers.  Called from the selftest suite.
+ */
+int fsck_fault_injection_test(struct block_device *bdev);
+
 #endif /* FSCK_H */

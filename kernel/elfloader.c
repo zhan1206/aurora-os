@@ -11,16 +11,28 @@
 #include <stdint.h>
 #include <string.h>
 
+/* FIXED (v4.5.0): P0-21 — Forward declaration of elf_load_pie.  exec_elf_interp()
+ * (below) calls it before the definition that used to sit at line 1232, so the
+ * call was an implicit declaration (int return) — "returning int from void *"
+ * is a hard -Wint-conversion error on modern compilers. */
+void *elf_load_pie(const char *path, char *const argv[], char *const envp[],
+                   uint64_t *pml4_out, uint64_t *stack_out);
+
 /* PIE default base address (used if ASLR is unavailable) */
 #define PIE_DEFAULT_BASE    0x555555554000ULL
 #define USER_STACK_PAGES    16
 #define USER_STACK_SIZE     (USER_STACK_PAGES * PAGE_SIZE)
 
-/* STUB (v4.2.8): TODO: Integrate ld-so for dynamic linking. Currently
- * static binaries are executed directly. The ld-so code exists in
- * userspace/ld-so/ but needs kernel integration to load and pass
- * control to it. exec_elf_interp() loads the interpreter ELF but
- * the actual dynamic linker handoff is not yet connected. */
+/* TECH-DEBT (v4.5.0): Userspace dynamic linking (ld-so).
+ * userspace/ld-so/ is a complete user-mode dynamic linker, but the
+ * kernel still executes static ELFs directly: exec_elf_interp() loads a
+ * PT_INTERP interpreter ELF itself and returns its entry point, and the
+ * handoff to /lib/ld-linux.so with AT_BASE/AT_PHDR auxv entries is not
+ * connected.  Action items: 1) build userspace/ld-so into the embedded/
+ * initramfs filesystem; 2) in exec_elf_replace() detect PT_INTERP and
+ * exec the interpreter with the main binary described via auxv; 3) the
+ * kernel-side PIE relocation work (-fPIE/.rela.dyn handling) must land
+ * first so ld-so can resolve symbols against the main image. */
 /* LDSO (v4.2.6) */
 /* Interpreter (ld.so) fixed load address */
 #define INTERP_BASE         0x7F000000ULL
@@ -39,6 +51,14 @@ struct elf_dyn_info {
     uint64_t symtab;
     uint64_t strtab;
     int      has_rela;
+    /* FIXED (v4.5.1): P0-LDSO-JMPREL — the interpreter's OWN PLT
+     * relocations (.rela.plt) are announced via DT_JMPREL/DT_PLTRELSZ,
+     * NOT DT_RELA.  Before this field existed, ld.so's JUMP_SLOT for
+     * ld_start was silently left at its link-time value (0x1010) and
+     * the first PLT call faulted into a supervisor identity page. */
+    uint64_t jmprel_addr;
+    uint64_t jmprel_size;
+    int      has_jmprel;
 };
 
 /*
@@ -209,6 +229,14 @@ static int elf_load_dynamic(struct file *f, Elf64_Phdr *phdrs, int phnum,
         case DT_RELAENT:
             dyn->rela_ent = val;
             break;
+        case DT_JMPREL:
+            /* P0-LDSO-JMPREL: PLT relocation table */
+            dyn->jmprel_addr = val;
+            dyn->has_jmprel = 1;
+            break;
+        case DT_PLTRELSZ:
+            dyn->jmprel_size = val;
+            break;
         case DT_SYMTAB:
             dyn->symtab = val;
             break;
@@ -223,11 +251,161 @@ static int elf_load_dynamic(struct file *f, Elf64_Phdr *phdrs, int phnum,
 done:
     kfree(dyn_entries);
     log_printf(LOG_LEVEL_INFO,
-               "elf_load_dynamic: RELA at vaddr=%p size=%lu symtab=%p strtab=%p\n",
+               "elf_load_dynamic: RELA at vaddr=%p size=%lu JMPREL=%p/%lu symtab=%p strtab=%p\n",
                (void *)(uintptr_t)(base + dyn->rela_addr),
                (unsigned long)dyn->rela_size,
+               (void *)(uintptr_t)(base + dyn->jmprel_addr),
+               (unsigned long)dyn->jmprel_size,
                (void *)(uintptr_t)(base + dyn->symtab),
                (void *)(uintptr_t)(base + dyn->strtab));
+    return 0;
+}
+
+/*
+ * elf_apply_jmprel: Apply an interpreter's OWN .rela.plt (DT_JMPREL)
+ * self-relocations.  Only R_X86_64_JUMP_SLOT entries occur there and
+ * their symbols are always defined inside the interpreter itself, so
+ * sym_val = base + st_value resolves without any cross-library lookup
+ * (the MAIN binary's JUMP_SLOT entries are resolved by ld.so instead —
+ * their targets live in shared libraries the kernel has not loaded).
+ *
+ * The .rela.plt section of a shared object is typically NOT covered by
+ * any PT_LOAD segment (it is discarded at runtime), so the file offset
+ * is resolved through the section header table when no load segment
+ * contains the JMPREL virtual address.
+ */
+static int elf_apply_jmprel(uint64_t pml4, uint64_t base,
+                            struct elf_dyn_info *dyn,
+                            Elf64_Phdr *phdrs, int phnum,
+                            struct file *f) {
+    if (!dyn->has_jmprel || dyn->jmprel_size == 0) return 0;
+    if (dyn->jmprel_size % sizeof(Elf64_Rela) != 0) {
+        log_printf(LOG_LEVEL_ERR, "elf_apply_jmprel: bad size %lu\n",
+                   (unsigned long)dyn->jmprel_size);
+        return -1;
+    }
+    size_t num = (size_t)(dyn->jmprel_size / sizeof(Elf64_Rela));
+
+    /* 1. File offset of the JMPREL table: PT_LOAD scan, else section scan */
+    uint64_t file_off = 0;
+    int found = 0;
+    for (int i = 0; i < phnum; ++i) {
+        if (phdrs[i].p_type != PT_LOAD) continue;
+        if (dyn->jmprel_addr >= phdrs[i].p_vaddr &&
+            dyn->jmprel_addr < phdrs[i].p_vaddr + phdrs[i].p_memsz) {
+            file_off = dyn->jmprel_addr - phdrs[i].p_vaddr + phdrs[i].p_offset;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        Elf64_Ehdr ehdr;
+        f->offset = 0;
+        if (vfs_read(f, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr) ||
+            ehdr.e_shoff == 0 || ehdr.e_shnum == 0 ||
+            ehdr.e_shnum > 1024 ||
+            ehdr.e_shentsize < sizeof(Elf64_Shdr)) {
+            log_printf(LOG_LEVEL_ERR, "elf_apply_jmprel: bad section table\n");
+            return -1;
+        }
+        size_t shdr_bytes = (size_t)ehdr.e_shnum * sizeof(Elf64_Shdr);
+        Elf64_Shdr *shdrs = (Elf64_Shdr *)kmalloc(shdr_bytes);
+        if (!shdrs) return -1;
+        f->offset = ehdr.e_shoff;
+        ssize_t r = vfs_read(f, shdrs, shdr_bytes);
+        if (r != (ssize_t)shdr_bytes) {
+            kfree(shdrs);
+            log_printf(LOG_LEVEL_ERR, "elf_apply_jmprel: read shdrs failed\n");
+            return -1;
+        }
+        for (int i = 0; i < (int)ehdr.e_shnum; ++i) {
+            if (shdrs[i].sh_addr == dyn->jmprel_addr &&
+                shdrs[i].sh_type != SHT_NOBITS) {
+                file_off = shdrs[i].sh_offset;
+                found = 1;
+                break;
+            }
+        }
+        kfree(shdrs);
+        if (!found) {
+            log_printf(LOG_LEVEL_ERR,
+                       "elf_apply_jmprel: JMPREL %p not in segments/sections\n",
+                       (void *)(uintptr_t)dyn->jmprel_addr);
+            return -1;
+        }
+    }
+
+    /* 2. Read the JMPREL table */
+    Elf64_Rela *rela = (Elf64_Rela *)kmalloc((size_t)dyn->jmprel_size);
+    if (!rela) return -1;
+    f->offset = file_off;
+    if (vfs_read(f, rela, (size_t)dyn->jmprel_size) !=
+        (ssize_t)dyn->jmprel_size) {
+        kfree(rela);
+        log_printf(LOG_LEVEL_ERR, "elf_apply_jmprel: read JMPREL failed\n");
+        return -1;
+    }
+
+    /* 3. Symbol table (self symbols): reuse the symtab/strtab bounds */
+    Elf64_Sym *symtab = NULL;
+    size_t sym_count = 0;
+    if (dyn->symtab != 0 && dyn->strtab > dyn->symtab) {
+        uint64_t sym_size = dyn->strtab - dyn->symtab;
+        sym_count = sym_size / sizeof(Elf64_Sym);
+        if (sym_count > 16384) sym_count = 16384;
+        uint64_t sym_file_off = 0;
+        int sym_found = 0;
+        for (int i = 0; i < phnum; ++i) {
+            if (phdrs[i].p_type != PT_LOAD) continue;
+            if (dyn->symtab >= phdrs[i].p_vaddr &&
+                dyn->symtab < phdrs[i].p_vaddr + phdrs[i].p_memsz) {
+                sym_file_off = dyn->symtab - phdrs[i].p_vaddr +
+                               phdrs[i].p_offset;
+                sym_found = 1;
+                break;
+            }
+        }
+        if (sym_found && sym_count > 0) {
+            symtab = (Elf64_Sym *)kmalloc(sym_count * sizeof(Elf64_Sym));
+            if (symtab) {
+                f->offset = sym_file_off;
+                if (vfs_read(f, symtab, sym_count * sizeof(Elf64_Sym)) <= 0) {
+                    kfree(symtab);
+                    symtab = NULL;
+                    sym_count = 0;
+                }
+            }
+        }
+    }
+
+    /* 4. Apply */
+    int errors = 0;
+    for (size_t i = 0; i < num; ++i) {
+        uint64_t r_offset = rela[i].r_offset;
+        uint32_t r_type   = ELF64_R_TYPE(rela[i].r_info);
+        uint32_t r_sym    = ELF64_R_SYM(rela[i].r_info);
+        uint64_t target_va = base + r_offset;
+        if (r_type != R_X86_64_JUMP_SLOT) {
+            log_printf(LOG_LEVEL_WARN,
+                       "elf_apply_jmprel: unexpected reloc type %u\n", r_type);
+            continue;
+        }
+        uint64_t sym_val = 0;
+        if (symtab && r_sym < sym_count) {
+            sym_val = base + symtab[r_sym].st_value;
+        }
+        if (elf_poke64(pml4, target_va, sym_val) != 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "elf_apply_jmprel: poke failed at %p\n",
+                       (void *)(uintptr_t)target_va);
+            ++errors;
+        }
+    }
+
+    if (symtab) kfree(symtab);
+    kfree(rela);
+    log_printf(LOG_LEVEL_INFO, "elf_apply_jmprel: %zu JUMP_SLOT applied\n",
+               num - (size_t)errors);
     return 0;
 }
 
@@ -474,7 +652,8 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
                                       uint64_t phdr_addr,
                                       uint16_t phnum,
                                       uint16_t phentsize,
-                                      uint64_t interp_base) {
+                                      uint64_t interp_base,
+                                      uint64_t main_base) {
     /* Count envp entries */
     int envc = 0;
     if (envp) {
@@ -491,12 +670,15 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
     }
 
     /* Calculate metadata size:
-     *   auxv:  7 entries × 16 bytes = 112 (with AT_BASE)
+     *   auxv:  6 base entries × 16 bytes = 96
+     *           + 16 for AT_BASE (when an interpreter is present)
+     *           + 16 for AT_AURORA_MAIN_BASE (when a PIE base is known)
      *   envp:  (envc + 1) × 8 bytes
      *   argv:  (argc + 1) × 8 bytes
      *   argc:  8 bytes
      */
-    size_t metadata_size = 112 + (size_t)(envc + 1) * 8 +
+    size_t metadata_size = 96 + (interp_base ? 16 : 0) + (main_base ? 16 : 0) +
+                           (size_t)(envc + 1) * 8 +
                            (size_t)(argc + 1) * 8 + 8;
     size_t total_needed = strings_size + metadata_size + 16; /* +16 for alignment slack */
 
@@ -642,6 +824,17 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
         }
     }
 
+    /* FIXED (v4.5.1): P0-6-LDSO-PIE — AT_AURORA_MAIN_BASE: the load
+     * base of the MAIN binary, so ld.so can relocate a PIE main whose
+     * dynamic section addresses are base-relative. */
+    if (main_base != 0) {
+        write_pos -= 16;
+        if (elf_poke64(pml4, write_pos, AT_AURORA_MAIN_BASE) != 0 ||
+            elf_poke64(pml4, write_pos + 8, main_base) != 0) {
+            goto free_stack_and_data;
+        }
+    }
+
     /* --- Step 4: Write envp pointer array (NULL-terminated) --- */
     write_pos -= 8;
     if (elf_poke64(pml4, write_pos, 0) != 0) { goto free_stack_and_data; }
@@ -662,18 +855,19 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
         }
     }
 
-    /* --- Step 6: Write argc --- */
+    /* --- Step 6: Write argc ---
+     * FIXED (v4.5.1): P0-STACK-ALIGN — NO padding slot may be inserted
+     * anywhere between argc and the auxv: ld.so's _start walks the
+     * chain as contiguous 8-byte slots (argc, argv, envp, auxv), so a
+     * padding word anywhere in that chain shifts every subsequent slot
+     * by 8 and the auxv parses as garbage ("no AT_ENTRY").  The chain
+     * stays contiguous; RSP ends at argc.  (The historical "16-byte
+     * alignment" padding sat BELOW argc — pointing RSP at the pad and
+     * shifting argc to [RSP+8] — the same class of bug.)  Userspace is
+     * built -mno-sse, so entry alignment is not required. */
     write_pos -= 8;
     if (elf_poke64(pml4, write_pos, (uint64_t)argc) != 0) {
         goto free_stack_and_data;
-    }
-
-    /* --- Step 7: Ensure 16-byte stack alignment --- */
-    if (write_pos & 0xF) {
-        write_pos -= 8;
-        if (elf_poke64(pml4, write_pos, 0) != 0) {
-            goto free_stack_and_data;
-        }
     }
 
     kfree(str_ptrs);
@@ -983,7 +1177,7 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
         uint64_t rsp = elf_setup_user_stack(new_pml4, argc, argv, envp,
                                              entry, at_phdr,
                                              ehdr.e_phnum, ehdr.e_phentsize,
-                                             interp_base);
+                                             interp_base, base);
         if (rsp == 0) {
             kfree(phdrs); vfs_close(f);
             free_pagetable(new_pml4);
@@ -1039,7 +1233,7 @@ void *elf_load(const char *path, uint64_t *pml4_out) {
  *
  * The caller (sys_execve) is responsible for:
  *   - Setting tf->rcx to the new entry point (for sysretq)
- *   - Storing the new RSP to %gs:200 (for sysretq RSP restore)
+ *   - Storing the new RSP to %gs:208 (for sysretq RSP restore; FIXED v4.5.0 P0-2)
  *
  * Returns: new user entry point, or NULL on failure.
  * On success: *new_rsp_out is set to the new stack pointer.
@@ -1140,8 +1334,10 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
     uint64_t interp_base = INTERP_BASE;
     uint64_t stack = 0;
 
-    /* 6. Load the main binary — this creates the PML4 */
-    void *entry = (void *)elf_load_core(path, &new_pml4, &stack, NULL, NULL,
+    /* 6. Load the main binary — this creates the PML4.
+     * FIXED (v4.5.1): P1-EXEC-ARGV — argv/envp were dropped here, so
+     * every dynamically-linked program saw argc=0 and no argv. */
+    void *entry = (void *)elf_load_core(path, &new_pml4, &stack, argv, envp,
                                          interp_base);
     if (!entry) {
         log_printf(LOG_LEVEL_ERR, "exec_elf_interp: failed to load main binary\n");
@@ -1210,6 +1406,10 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
                               interp_base, &interp_dyn) == 0) {
             elf_apply_relocations(new_pml4, interp_base, &interp_dyn,
                                    interp_phdrs, interp_phnum, interp_f);
+            /* P0-LDSO-JMPREL: the interpreter's OWN .rela.plt entries
+             * (self-defined symbols only). */
+            elf_apply_jmprel(new_pml4, interp_base, &interp_dyn,
+                             interp_phdrs, interp_phnum, interp_f);
         }
     }
 
@@ -1368,11 +1568,79 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
 
 /* helper to create task from ELF path (DEPRECATED — use exec_elf_replace for correct exec) */
 int exec_elf(const char *path) {
-    uint64_t pml4 = 0;
+    /* FIXED (v4.5.1): P0-6-EXEC-INTERP — this took the static
+     * elf_load_pie() path and ignored PT_INTERP completely, so the
+     * kernel shell's `exec /dynhello` ran the PIE WITHOUT ld.so: its
+     * BIND_NOW PLT GOT slots stayed unresolved and the first PLT call
+     * jumped to the link-time stub address (crash at RIP=0x1020).
+     *
+     * Do NOT reuse exec_elf_replace() here: that function REPLACES the
+     * calling task's own address space (sys_execve semantics) — using
+     * it from the kernel shell switched the SHELL's CR3 to the new
+     * user pml4 and freed its old one out from under it.  The shell's
+     * `exec` only needs the LOAD half: detect PT_INTERP, load the
+     * image (with interpreter when present), and spawn a new task. */
+    if (!path || !*path) return -1;
+
+    struct file *f = vfs_open(path, 0);
+    if (!f) return -1;
+
+    Elf64_Ehdr ehdr;
+    f->offset = 0;
+    ssize_t r = vfs_read(f, &ehdr, sizeof(ehdr));
+    if (r != (ssize_t)sizeof(ehdr) ||
+        ehdr.e_ident[0] != 0x7f || ehdr.e_ident[1] != 'E' ||
+        ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F' ||
+        ehdr.e_machine != 0x3E) {
+        vfs_close(f);
+        return -1;
+    }
+    if (ehdr.e_phnum == 0 || ehdr.e_phnum > 128) {
+        vfs_close(f);
+        return -1;
+    }
+
+    int phnum = (int)ehdr.e_phnum;
+    Elf64_Phdr *phdrs = (Elf64_Phdr *)kmalloc((size_t)phnum * sizeof(Elf64_Phdr));
+    if (!phdrs) { vfs_close(f); return -1; }
+
+    f->offset = ehdr.e_phoff;
+    r = vfs_read(f, phdrs, (size_t)phnum * sizeof(Elf64_Phdr));
+    if (r != (ssize_t)(phnum * sizeof(Elf64_Phdr))) {
+        kfree(phdrs); vfs_close(f);
+        return -1;
+    }
+
+    char interp_path[INTERP_PATH_MAX];
+    int has_interp = (elf_read_interp(f, phdrs, phnum, interp_path,
+                                       INTERP_PATH_MAX) == 0);
+    kfree(phdrs);
+    vfs_close(f);
+
+    uint64_t new_pml4 = 0;
     uint64_t stack = 0;
-    void *entry = elf_load_pie(path, NULL, NULL, &pml4, &stack);
+    void *entry;
+
+    if (has_interp) {
+        /* P1-EXEC-ARGV: give the program a real argv (argc=1,
+         * argv[0]=path) instead of an empty one. */
+        char *argv2[2] = { (char *)path, NULL };
+        entry = exec_elf_interp(path, interp_path, &stack, &new_pml4,
+                                argv2, NULL);
+    } else {
+        new_pml4 = clone_kernel_pml4();
+        if (!new_pml4) return -1;
+        char *argv2[2] = { (char *)path, NULL };
+        entry = elf_load_pie(path, argv2, NULL, &new_pml4, &stack);
+        if (!entry) {
+            free_pagetable(new_pml4);
+            return -1;
+        }
+    }
     if (!entry) return -1;
-    int pid = create_user_task_from_entry((void(*)(void))entry, pml4, stack);
+
+    int pid = create_user_task_from_entry((void (*)(void))entry,
+                                          new_pml4, stack);
     return pid;
 }
 
@@ -1382,38 +1650,11 @@ void *elf_load_pie(const char *path, char *const argv[], char *const envp[],
     return elf_load_core(path, pml4_out, stack_out, argv, envp, 0);
 }
 
-/* FIXED (v4.3.3): LDSO-001 — Integrate ld-so into execve.
- * Previously ld-so (~900 lines) existed but was never called.
- * Now execve detects dynamically linked ELFs and loads the
- * interpreter (/lib/ld-linux.so) before the main program. */
-static int exec_with_interp(const char *path, char *const argv[], char *const envp[]) {
-    /* Check if ELF is dynamically linked */
-    Elf64_Ehdr ehdr;
-    if (elf_read_header(path, &ehdr) != 0) return -ENOEXEC;
-    
-    if (ehdr.e_type == ET_DYN) {
-        /* FIXED (v4.3.3): LDSO-001 — Dynamic ELF: load interpreter first */
-        /* Extract PT_INTERP path */
-        char interp_path[256];
-        if (elf_get_interp(path, interp_path, sizeof(interp_path)) == 0) {
-            log_printf(LOG_LEVEL_INFO, "exec: loading interpreter %s for %s\n",
-                       interp_path, path);
-            /* Load ld-so */
-            void *interp_base = elf_load(interp_path);
-            if (!interp_base) {
-                log_printf(LOG_LEVEL_ERR, "exec: failed to load interpreter\n");
-                return -ENOEXEC;
-            }
-            /* Load main program */
-            void *prog_base = elf_load(path);
-            if (!prog_base) return -ENOEXEC;
-            /* Set up aux vector with interpreter info */
-            elf_setup_auxv(interp_base, prog_base, path);
-            /* Jump to interpreter entry point */
-            elf_jump_to_entry(interp_base, argv, envp);
-            return 0;
-        }
-    }
-    /* Statically linked: execute directly */
-    return elf_exec_direct(path, argv, envp);
-}
+/* FIXED (v4.5.0): P0-21 — Removed dead exec_with_interp().  The real LDSO
+ * path (exec_elf_interp()+exec_elf_replace(), see the v4.4.4 P0-3 and v4.2.6
+ * LDSO notes above) loads the interpreter (/lib/ld-linux.so) for dynamic
+ * ELFs; exec_with_interp was an unreferenced legacy duplicate that called
+ * six functions defined nowhere in the tree (elf_read_header/elf_get_interp/
+ * elf_setup_auxv/elf_jump_to_entry/elf_exec_direct) and called elf_load()
+ * with the wrong arity — an unavoidable linker failure (undefined
+ * references).  Deleted. */

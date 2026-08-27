@@ -331,6 +331,10 @@ static int dhcp_send_request(void) {
  * includes Option 54 (Server Identifier) and sends directly to the
  * server's IP (not broadcast), as the server is still reachable.
  * ================================================================ */
+/* FIXED (v4.5.0): P0-22 — Forward declaration: dhcp_send_renew() calls
+ * dhcp_send_rebind() before its definition at the bottom of the file
+ * (implicit declaration + "static follows non-static" errors). */
+static int dhcp_send_rebind(void);
 static int dhcp_send_renew(void) {
     struct net_if *iface = net_get_interface(0);
     if (!iface) return -1;
@@ -641,7 +645,11 @@ static int dhcp_try_receive_offer(void) {
     struct dhcp_hdr *dhcp = (struct dhcp_hdr *)buf;
     if (ntohl(dhcp->magic) != DHCP_MAGIC_COOKIE) return -1;
     if (ntohl(dhcp->xid) != dhcp_xid) return -1;
-    if (ntohs(src_port) != DHCP_SERVER_PORT) return -1;
+    /* FIXED (v4.5.0): P1-DHCP-BYTEORDER — udp_recvfrom() returns
+     * src_port in HOST byte order (net.c already applied ntohs before
+     * enqueueing).  The old ntohs() here double-converted the port,
+     * so every OFFER was rejected (audit finding). */
+    if (src_port != DHCP_SERVER_PORT) return -1;
 
     /* Check DHCP message type */
     /* FIXED (v4.2.8): BUG-DHCP-BYTEORDER — DHCP options are 8-bit values,
@@ -689,7 +697,9 @@ static int dhcp_try_receive_ack(uint8_t *buf_out, int buf_size, int *len_out) {
     struct dhcp_hdr *dhcp = (struct dhcp_hdr *)buf_out;
     if (ntohl(dhcp->magic) != DHCP_MAGIC_COOKIE) return -1;
     if (ntohl(dhcp->xid) != dhcp_xid) return -1;
-    if (ntohs(src_port) != DHCP_SERVER_PORT) return -1;
+    /* FIXED (v4.5.0): P1-DHCP-BYTEORDER — same double-conversion fix as
+     * dhcp_try_receive_offer(); udp_recvfrom() already returns host order. */
+    if (src_port != DHCP_SERVER_PORT) return -1;
 
     /* FIXED (v4.2.8): BUG-DHCP-BYTEORDER — DHCP options are 8-bit values,
      * no byte-order conversion needed. */

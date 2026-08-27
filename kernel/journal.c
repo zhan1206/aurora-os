@@ -433,13 +433,37 @@ int journal_recover(void) {
             continue;
         }
 
-        uint64_t commit_pos = pos + 1 + hdr->jbh_num_blocks;
+        /* FIXED (v4.5.1): P0-JRNL-VALIDATE — capture the descriptor
+         * fields ONCE and validate the transaction length BEFORE
+         * block_buf is reused for the commit record.  Previously the
+         * code dereferenced hdr again after block_buf had been
+         * overwritten: the sequence comparison could match garbage
+         * against itself and a bogus on-disk block count could drive
+         * the replay loop far past the journal buffers (observed via
+         * the fault-injection test: "replaying transaction 1
+         * (1233125379 blocks)" followed by silent heap corruption). */
+        uint32_t num_blocks = hdr->jbh_num_blocks;
+        uint64_t seq        = hdr->jbh_sequence;
+
+        uint32_t max_desc_blocks =
+            (uint32_t)((block_size - sizeof(struct journal_block_header)) /
+                       sizeof(struct journal_data_block));
+        if (num_blocks == 0 || num_blocks > max_desc_blocks ||
+            (uint64_t)num_blocks >= end - pos) {
+            log_printf(LOG_LEVEL_ERR,
+                       "journal: invalid transaction length %u at block %llu, "
+                       "stopping recovery scan\n",
+                       num_blocks, (unsigned long long)pos);
+            break;
+        }
+
+        uint64_t commit_pos = pos + 1 + num_blocks;
         if (commit_pos >= end) break;
 
         if (journal_read_block(commit_pos, block_buf) < 0) break;
         struct journal_commit_record *cmt = (struct journal_commit_record *)block_buf;
         if (cmt->jcr_magic != JOURNAL_MAGIC_COMMIT ||
-            cmt->jcr_sequence != hdr->jbh_sequence) {
+            cmt->jcr_sequence != seq) {
             /* No valid commit — transaction was interrupted, skip it */
             pos = commit_pos + 1;
             continue;
@@ -447,7 +471,7 @@ int journal_recover(void) {
 
         /* Valid committed transaction — replay it */
         log_printf(LOG_LEVEL_INFO, "journal: replaying transaction %llu (%u blocks)\n",
-                   (unsigned long long)hdr->jbh_sequence, hdr->jbh_num_blocks);
+                   (unsigned long long)seq, num_blocks);
 
         /* Read the descriptor block again to get the full block descriptor area */
         if (journal_read_block(pos, block_buf) < 0) break;
@@ -457,7 +481,7 @@ int journal_recover(void) {
 
         uint32_t sectors_per_block = block_size / g_journal.bdev->block_size;
 
-        for (uint32_t i = 0; i < hdr->jbh_num_blocks; i++) {
+        for (uint32_t i = 0; i < num_blocks; i++) {
             /* Validate that the target block is within the filesystem's own range.
              * Corrupted journals could contain out-of-bounds block numbers that
              * would write data to non-filesystem areas (e.g., the journal itself). */
@@ -537,6 +561,14 @@ void journal_get_stats(uint64_t *total_blocks, uint64_t *used_blocks,
 int journal_is_clean(void) {
     if (!g_journal_initialized) return 1;
     return !g_journal.dirty;
+}
+
+/* FIXED (v4.5.0): P1-JOURNAL — see journal.h. */
+int journal_check_bdev(struct block_device *bdev, uint32_t block_size) {
+    if (!g_journal_initialized) return 0;
+    if (g_journal.bdev != bdev) return 0;
+    if (g_journal.block_size != block_size) return 0;
+    return 1;
 }
 
 /* ================================================================

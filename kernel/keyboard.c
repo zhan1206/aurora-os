@@ -34,7 +34,16 @@
 
 /* NOTE: Keyboard modifier state is shared across all processes.  // FIXED (v4.3.0): NEW-30 KB-MODIFIER
  * This is inherently a hardware limitation - there is only one keyboard.
- * Full virtualization would require per-process virtual keyboard state. */
+ * Full virtualization would require per-process virtual keyboard state.
+ *
+ * FIXED (v4.5.0): P3-KBD-LOCK — audit noted these globals are unlocked.
+ * Invariant: every access below is inside the IRQ1 handler (interrupt
+ * context, IF cleared by the interrupt gate, single delivery path via
+ * the PIC).  There is no task-context reader, so the state is in
+ * practice serialized; adding a spinlock here would risk a self-deadlock
+ * (IRQ spinning on a lock held by the interrupted context).  If a
+ * task-context reader (e.g. ioctl to query modifiers) is ever added,
+ * protect these with irq_save + spinlock on BOTH sides. */
 static uint8_t modifiers = 0;
 static uint8_t caps_lock_on = 0;
 

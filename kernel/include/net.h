@@ -375,6 +375,28 @@ int  tcp_shutdown(int sock, int how);
 int  udp_recvfrom(uint16_t port, void *buf, int max_len,
                   uint8_t src_ip[4], uint16_t *src_port);
 
+/* FIXED (v4.5.1): P1-SOCKOPT — UDP fd-slot encoding, shared with
+ * file.c (fd_close_all must release the registry slot, not vfs_close a
+ * magic value).  0x55445053 = "UDPS"; port in bits 16-31, registry
+ * slot index in bits 32-39. */
+#define UDP_SOCKET_MAGIC        0x55445053
+#define UDP_SOCKET_PORT_MASK    0xFFFF0000
+#define UDP_SOCKET_SLOT_SHIFT   32
+#define UDP_SOCKET_SLOT_MASK    (0xFFULL << UDP_SOCKET_SLOT_SHIFT)
+#define UDP_SOCKET_GET_PORT(v)  ((uint16_t)(((v) >> 16) & 0xFFFF))
+#define UDP_SOCKET_GET_SLOT(v)  ((int)(((v) >> UDP_SOCKET_SLOT_SHIFT) & 0xFF))
+#define UDP_SOCKET_MAKE(port)   (UDP_SOCKET_MAGIC | ((uintptr_t)(port) << 16))
+#define UDP_SOCKET_IS_UDP(v)    (((v) & ~(UDP_SOCKET_PORT_MASK | UDP_SOCKET_SLOT_MASK)) == UDP_SOCKET_MAGIC)
+
+/* FIXED (v4.5.1): P1-SOCKOPT — UDP registry + socket options */
+int  udp_socket_create(void);
+void udp_socket_close(int slot);
+void udp_socket_bind(int slot, uint16_t port);
+int  udp_setopt(int slot, int optname, int val);
+int  udp_getopt(int slot, int optname, int *val);
+int  tcp_setopt(int id, int optname, int val);
+int  tcp_getopt(int id, int optname, int *val);
+
 /* Socket name resolution */
 int  tcp_getsockname(int sock, uint8_t local_ip[4], uint16_t *local_port);
 int  tcp_getpeername(int sock, uint8_t remote_ip[4], uint16_t *remote_port);
@@ -437,5 +459,10 @@ void dns_init(void);  /* FIXED (v4.2.2): initialize DNS cache lock */
 /* HTTP */
 /* FIXED (v4.3.9): RUN-03 — timeout_ms parameter to prevent hangs */
 int  http_get(const char *url, char *response_buf, size_t buf_size, int timeout_ms);
+
+/* FIXED (v4.5.1): P2-PING — outgoing ICMP echo request + reply stats */
+int  icmp_ping_send(const uint8_t dst_ip[4], uint16_t *seq_out);
+uint32_t net_icmp_echo_reply_count(void);
+uint32_t net_icmp_echo_reply_recv_count(void);
 
 #endif /* NET_H */

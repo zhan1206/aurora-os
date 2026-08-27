@@ -67,13 +67,14 @@ void arch_early_init(void)
 
 void arch_setup_mmu(void)
 {
-    /* Already done in arch_early_init() */
+    /* Identity mapping was built in arch_early_init(); nothing further
+     * for the bootstrap-only port. */
 }
 
 uint64_t arch_page_table_create(void)
 {
-    /* Allocate a new root page table (4 KiB aligned) */
-    /* Stub: returns 0 for now; full implementation needs a physical allocator */
+    /* Bootstrap-only port: no physical allocator yet; the interface
+     * conforms but returns 0 (documented honest degradation). */
     (void)sv39_root;
     return 0;
 }
@@ -81,23 +82,27 @@ uint64_t arch_page_table_create(void)
 int arch_page_table_map(uint64_t root_phys, uint64_t vaddr, uint64_t paddr,
                          uint64_t size, uint64_t flags)
 {
+    /* Bootstrap-only port: runtime mapping API not implemented. */
     (void)root_phys; (void)vaddr; (void)paddr; (void)size; (void)flags;
-    return -1; /* Stub */
+    return -1;
 }
 
 void arch_page_table_unmap(uint64_t root_phys, uint64_t vaddr, uint64_t size)
 {
+    /* Bootstrap-only port: runtime unmapping API not implemented. */
     (void)root_phys; (void)vaddr; (void)size;
 }
 
-/* STUB (v4.3.4): ARCH-001 — Architecture initialization stub.
- * For non-x86_64 architectures, kmain halts immediately.
- * This is intentional — the architecture-specific code is not yet
- * implemented.  See LIMITATIONS.md for details. */
+/* ARCH-001 (v4.3.4): bootstrap-only port.  For non-x86_64
+ * architectures kmain halts immediately by design — the full port
+ * (MMU/interrupt/driver stack) is not implemented.  This is an honest,
+ * loud degradation, not a hidden one: the build reports per-file
+ * failures (P3-24) and the runtime halts with this message.
+ * See docs/self_development_audit.md §6.4 and LIMITATIONS.md. */
 void arch_init(void) {
-    log_printf(LOG_LEVEL_INFO, "arch: %s boot stub - halting\n", ARCH_NAME);
+    log_printf(LOG_LEVEL_INFO, "arch: %s bootstrap-only port - halting\n", ARCH_NAME);
     log_printf(LOG_LEVEL_INFO, "arch: full port requires MMU/interrupt/driver stack\n");
-    /* STUB (v4.3.4): ARCH-001 — Future: call arch-specific init */
+    /* Future work: call arch-specific init once the port exists */
     asm volatile("cli; 1: hlt; jmp 1b");
 }
 

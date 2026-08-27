@@ -359,6 +359,7 @@ int acpi_parse_s5(uint8_t *aml, size_t len, int *slp_typa_out, int *slp_typb_out
             /* Parse PkgLength (variable-length encoding) */
             uint32_t pkg_len = 0;
             uint8_t  pkg_len_bytes = 0;
+            size_t   pkg_len_start = pkg_idx;  /* FIXED (v4.5.1): WARN-ACPI-PKGLEN — lead-byte index for the body skip below */
 
             uint8_t lead = aml[pkg_idx];
             if ((lead & 0xC0) == 0x00) {
@@ -440,6 +441,18 @@ int acpi_parse_s5(uint8_t *aml, size_t len, int *slp_typa_out, int *slp_typb_out
                 log_printf(LOG_LEVEL_INFO, "acpi: _S5 found in AML — SLP_TYPa=%d, SLP_TYPb=%d\n",
                            values[0], values[1]);
                 return 0;
+            }
+
+            /* FIXED (v4.5.1): WARN-ACPI-PKGLEN — pkg_len was parsed but
+             * never used (set-but-not-used warning).  Use it for its
+             * actual purpose: skip the whole package body so its
+             * contents are not re-scanned as AML opcodes.  Per the ACPI
+             * spec the PkgLength counts from the lead byte, so
+             * pkg_len_start + pkg_len lands just past the package. */
+            if (pkg_len > 0) {
+                size_t after_pkg = pkg_len_start + pkg_len;
+                if (after_pkg >= len) break;
+                i = after_pkg - 1;  /* outer loop increments i */
             }
         }
     }

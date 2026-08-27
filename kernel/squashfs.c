@@ -65,6 +65,8 @@ static void bs_align_byte(struct bitstream *bs) {
     }
 }
 
+static uint32_t bs_bytes_read(const struct bitstream *bs)
+    __attribute__((unused)); /* debug/stat helper for the decompressor */
 static uint32_t bs_bytes_read(const struct bitstream *bs) {
     return bs->byte_pos + (bs->bit_pos > 0 ? 1 : 0);
 }
@@ -1043,6 +1045,7 @@ static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
         return NULL;
     }
     memset(inode, 0, sizeof(*inode));
+    inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
 
     char *name_copy = NULL;
     if (name) {
@@ -1066,9 +1069,13 @@ static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
     if (info->is_dir) {
         inode->ops    = &squashfs_dir_ops;
         inode->is_dir = 1;
+        /* P1-NLINK: read-only image — "." self-link; exact on-disk
+         * nlink is not parsed (documented limitation). */
+        inode->nlink  = 2;
     } else {
         inode->ops    = &squashfs_file_ops;
         inode->is_dir = 0;
+        inode->nlink  = 1;   /* P1-NLINK */
     }
 
     return inode;

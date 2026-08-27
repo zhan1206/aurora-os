@@ -40,19 +40,14 @@ static int write_fs_block(struct block_device *bdev, uint32_t block_size,
     return block_dev_write(bdev, buf, (uint64_t)block_num * spb, (int)spb);
 }
 
-/* Simple XOR checksum for superblock validation */
-/* Reserved for future superblock checksum verification */
-#if 0
-static uint32_t sb_checksum(const struct ext2_superblock *sb) {
-    const uint8_t *p = (const uint8_t *)sb;
-    uint32_t sum = 0;
-    for (size_t i = 0; i < 512; i++) {
-        sum = (sum << 1) | (sum >> 31);
-        sum ^= p[i];
-    }
-    return sum;
-}
-#endif
+/* TECH-DEBT (v4.5.0): Superblock checksum verification.
+ * A simple XOR checksum over the first 512 bytes of the superblock
+ * existed here but was #if 0'd: the EXT2 on-disk superblock in this tree
+ * has no stored checksum field to compare against, so the check had no
+ * reference value.  Action: add s_checksum to struct ext2_superblock,
+ * compute it in the EXT2 superblock write path (journal.c already uses
+ * this exact calc_checksum + stored-field + verify-on-read pattern for
+ * journal blocks), then re-enable the function in check_superblock(). */
 
 /* ================================================================
  * Superblock check
@@ -606,7 +601,6 @@ static int fsck_fault_injection_inode(struct block_device *bdev) {
     }
 
     uint32_t block_size = (uint32_t)(1024 << sb->s_log_block_size);
-    uint32_t spb = block_size / bdev->block_size;
 
     /* Locate root inode (inode 2, in group 0) */
     uint32_t inodes_per_group = sb->s_inodes_per_group;

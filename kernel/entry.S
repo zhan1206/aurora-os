@@ -186,10 +186,22 @@ long_mode_start:
     sub %rdi, %rcx                /* rcx = BSS size in bytes */
     jz 2f
     xor %eax, %eax
+    /* FIXED (v4.5.0): P3-BSS-TAIL — the old loop only zeroed whole
+     * qwords (shr $3 discards the remainder), leaving up to 7 tail
+     * bytes stale.  Save the byte count, zero qwords, then zero the
+     * remaining tail bytes. */
+    mov %rcx, %rdx                /* rdx = byte count for tail */
     shr $3, %rcx                  /* convert to qwords */
+    jz 3f
 1:  mov %rax, (%rdi)
     add $8, %rdi
     loop 1b
+3:  mov %rdx, %rcx
+    and $7, %rcx                  /* tail bytes */
+    jz 2f
+4:  mov %al, (%rdi)
+    inc %rdi
+    loop 4b
 2:
 
     /* Set up 64-bit stack */

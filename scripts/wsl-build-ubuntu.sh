@@ -1,11 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
-# Paste into Ubuntu WSL shell and run. Adjust PROJECT_DIR if your repo is elsewhere.
-PROJECT_DIR="/mnt/d/自制操作系统"
+# Paste into Ubuntu WSL shell and run.  The project directory is derived
+# from the script location; set PROJECT_DIR explicitly only if you moved
+# the script out of the repository.
+# FIXED (v4.5.1): P2-17 — no hardcoded /mnt/d/自制操作系统 path.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="${PROJECT_DIR:-$(dirname "$SCRIPT_DIR")}"
 
 if [ ! -d "$PROJECT_DIR" ]; then
-  echo -e "Project directory '$PROJECT_DIR' not found.\nPlease ensure your D: drive is mounted in WSL (/mnt/d) and the repo path is correct.\nEdit PROJECT_DIR at top of this script if needed."
+  echo -e "Project directory '$PROJECT_DIR' not found.\nSet PROJECT_DIR to the repository root and rerun."
   exit 1
 fi
 
@@ -18,9 +22,9 @@ for tool in gcc ld objcopy; do
   name="x86_64-elf-$tool"
   if ! command -v "$name" >/dev/null 2>&1; then
     echo "Creating wrapper for $name -> $tool"
-    sudo tee /usr/local/bin/$name > /dev/null <<'EOFWRAP'
+    sudo tee /usr/local/bin/$name > /dev/null <<EOFWRAP
 #!/bin/sh
-exec $tool "$@"
+exec $tool "\$@"
 EOFWRAP
     sudo chmod +x /usr/local/bin/$name
   fi

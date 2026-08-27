@@ -24,6 +24,11 @@
 #define PT_DYNAMIC 2
 #define PT_PHDR    6
 
+/* FIXED (v4.5.0): P1-UEFI — section headers + symbol table needed to
+ * resolve the kernel's ms_abi entry point "uefi_kernel_entry". */
+#define SHT_SYMTAB 2
+#define SHT_STRTAB 3
+
 typedef struct {
     uint8_t  e_ident[16];
     uint16_t e_type;
@@ -51,6 +56,28 @@ typedef struct {
     uint64_t p_memsz;
     uint64_t p_align;
 } __attribute__((packed)) Elf64_Phdr;
+
+typedef struct {
+    uint32_t sh_name;
+    uint32_t sh_type;
+    uint64_t sh_flags;
+    uint64_t sh_addr;
+    uint64_t sh_offset;
+    uint64_t sh_size;
+    uint32_t sh_link;
+    uint32_t sh_info;
+    uint64_t sh_addralign;
+    uint64_t sh_entsize;
+} __attribute__((packed)) Elf64_Shdr;
+
+typedef struct {
+    uint32_t st_name;
+    uint8_t  st_info;
+    uint8_t  st_other;
+    uint16_t st_shndx;
+    uint64_t st_value;
+    uint64_t st_size;
+} __attribute__((packed)) Elf64_Sym;
 
 /* ================================================================
  * Page table constants (matching kernel's entry.S layout)
@@ -106,6 +133,13 @@ static void copy_mem(void *dst, const void *src, uint64_t size) {
     for (uint64_t i = 0; i < size; i++) d[i] = s[i];
 }
 
+/* FIXED (v4.5.0): P1-UEFI — minimal ASCII string compare for symbol
+ * resolution. */
+static int str_cmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
 /* ================================================================
  * Set up identity-mapped paging (4-level, first 1GB via 2MB pages)
  *
@@ -150,7 +184,7 @@ static void setup_identity_paging(void) {
  * header added in v4.3.3).  Full UEFI support requires:
  *   - UEFI GOP framebuffer initialization (drm_init_gop exists)
  *   - UEFI memory map parsing
- *   - UEFI runtime services stubs
+ *   - UEFI runtime services (not yet wired)
  *   - ISO hybrid image with EFI System Partition
  *   - UEFI bootloader (BOOTx64.EFI)
  * The drm_init_gop() function is already implemented and works when
@@ -160,10 +194,11 @@ static void setup_identity_paging(void) {
 /* ================================================================
  * UEFI entry point
  * ================================================================ */
-/* STUB (v4.3.4): UEFI-001 — UEFI boot entry point.
- * This function is called by the UEFI firmware when booting via UEFI.
- * Currently it initializes the GOP framebuffer and falls back to the
- * Multiboot1 entry point.  Full UEFI boot chain is planned. */
+/* UEFI-001 (v4.3.4): UEFI boot entry point.
+ * Called by the UEFI firmware when booting via UEFI: initializes the
+ * GOP framebuffer, loads \boot\kernel.elf through the UEFI file
+ * protocol, resolves its ELF symbols and bridges into the Multiboot
+ * kernel entry (ms_abi bridge).  Runtime services are not wired. */
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_STATUS status;
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
@@ -173,8 +208,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     EFI_FILE_PROTOCOL *KernelFile = (void *)0;
     struct uefi_boot_info *boot_info = (void *)0;
 
-    /* FIXED (v4.3.4): UEFI-001 — Future: full UEFI boot chain */
-    /* STUB: exit boot services and jump to Multiboot entry */
+    /* FIXED (v4.3.4): UEFI-001 — the full UEFI boot chain (exit boot
+     * services → memory map → own entry) is future work; this path
+     * loads the kernel image and bridges into the Multiboot entry. */
 
     /* ============================================================
      * Step 1: Get the Loaded Image Protocol
@@ -219,16 +255,25 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     /* ============================================================
      * Step 3: Open and read the kernel ELF file
+     * FIXED (v4.5.0): P1-UEFI — grub-mkrescue places the kernel at
+     * \boot\kernel.elf on the ESP, not \kernel.elf.  Try the real path
+     * first and keep the legacy one as a fallback (audit finding: the
+     * EFI app always failed to open the kernel on the generated ISO).
      * ============================================================ */
     {
         CHAR16 fname[64];
-        ascii_to_wide(fname, "\\kernel.elf");
+        ascii_to_wide(fname, "\\boot\\kernel.elf");
         status = Root->Open(Root, &KernelFile, fname, EFI_FILE_MODE_READ, 0);
+        if (EFI_ERROR(status) || !KernelFile) {
+            CHAR16 legacy[64];
+            ascii_to_wide(legacy, "\\kernel.elf");
+            status = Root->Open(Root, &KernelFile, legacy, EFI_FILE_MODE_READ, 0);
+        }
     }
     if (EFI_ERROR(status) || !KernelFile) {
         SystemTable->ConOut->OutputString(
             SystemTable->ConOut,
-            (CHAR16 *)L"\r\nERROR: Cannot open \\kernel.elf\r\n"
+            (CHAR16 *)L"\r\nERROR: Cannot open \\boot\\kernel.elf\r\n"
         );
         Root->Close(Root);
         return status;
@@ -336,15 +381,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             );
             if (EFI_ERROR(status)) {
                 /*
-                 * NOTE: AllocateAddress failed — the requested physical
-                 * address is likely already reserved by UEFI firmware.
-                 * Fall back to AllocateMaxAddress, but this will break
-                 * identity mapping because the kernel expects to be loaded
-                 * at its link-time address.  The kernel's entry.S must
-                 * handle this case by relocating itself or by using the
-                 * physical address passed via the boot info structure.
-                 * TODO: Pass the actual load address to the kernel so it
-                 * can adjust its page tables accordingly.
+                 * TECH-DEBT (v4.5.0): AllocateAddress failed — the kernel
+                 * identity mapping is only correct when the kernel sits at
+                 * its link-time physical address.  Action: pass the actually
+                 * negotiated physical load address through the boot info
+                 * structure (add a field in bootinfo and fill it here), then
+                 * have entry.S / early page table code remap the kernel
+                 * half to that address before jumping to the C entry point.
                  */
                 alloc_addr = 0x100000;  /* prefer 1MB */
                 status = BS->AllocatePages(
@@ -600,12 +643,147 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     setup_identity_paging();
 
     /* ============================================================
-     * Step 10: Jump to the kernel
+     * Step 10: Resolve the kernel's UEFI entry point and jump to it
+     *
+     * FIXED (v4.5.0): P1-UEFI — previously this jumped to ehdr.e_entry,
+     * which linker.ld sets to `start`: 32-bit Multiboot code that
+     * crashes when executed in 64-bit UEFI long mode (audit finding).
+     * The kernel now exports uefi_kernel_entry() (ms_abi, kernel/
+     * uefi_entry.c); resolve it from the ELF symbol table.
      * ============================================================ */
     {
-        /* kernel_main(uint32_t magic, void *boot_info) */
-        void (*kernel_entry)(uint32_t, void *) =
-            (void (*)(uint32_t, void *))(uintptr_t)ehdr.e_entry;
+        void (*kernel_entry)(uint32_t, void *) = (void *)0;
+
+        if (ehdr.e_shoff == 0 || ehdr.e_shnum == 0 ||
+            ehdr.e_shentsize != sizeof(Elf64_Shdr)) {
+            SystemTable->ConOut->OutputString(
+                SystemTable->ConOut,
+                (CHAR16 *)L"\r\nERROR: kernel has no section headers\r\n"
+            );
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_LOAD_ERROR;
+        }
+
+        uint64_t shdr_size = (uint64_t)ehdr.e_shentsize * (uint64_t)ehdr.e_shnum;
+        if (shdr_size > 0x40000) {
+            SystemTable->ConOut->OutputString(
+                SystemTable->ConOut,
+                (CHAR16 *)L"\r\nERROR: kernel section headers too large\r\n"
+            );
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_LOAD_ERROR;
+        }
+
+        Elf64_Shdr *shdrs = (void *)0;
+        status = BS->AllocatePool(EfiLoaderData, shdr_size, (void **)&shdrs);
+        if (EFI_ERROR(status) || !shdrs) {
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_OUT_OF_RESOURCES;
+        }
+
+        KernelFile->SetPosition(KernelFile, ehdr.e_shoff);
+        {
+            uint64_t to_read = shdr_size;
+            zero_mem(shdrs, shdr_size);
+            status = KernelFile->Read(KernelFile, &to_read, shdrs);
+        }
+        if (EFI_ERROR(status)) {
+            BS->FreePool(shdrs);
+            SystemTable->ConOut->OutputString(
+                SystemTable->ConOut,
+                (CHAR16 *)L"\r\nERROR: cannot read kernel section headers\r\n"
+            );
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_LOAD_ERROR;
+        }
+
+        Elf64_Shdr *symtab = (void *)0;
+        Elf64_Shdr *strtab = (void *)0;
+        for (uint16_t i = 0; i < ehdr.e_shnum; i++) {
+            if (shdrs[i].sh_type == SHT_SYMTAB) symtab = &shdrs[i];
+            if (shdrs[i].sh_type == SHT_STRTAB) strtab = &shdrs[i];
+        }
+        if (!symtab || !strtab || symtab->sh_size == 0 || strtab->sh_size == 0 ||
+            symtab->sh_size > 0x100000 || strtab->sh_size > 0x100000) {
+            BS->FreePool(shdrs);
+            SystemTable->ConOut->OutputString(
+                SystemTable->ConOut,
+                (CHAR16 *)L"\r\nERROR: kernel has no symbol table\r\n"
+            );
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_LOAD_ERROR;
+        }
+
+        Elf64_Sym *syms = (void *)0;
+        char *strs = (void *)0;
+        status = BS->AllocatePool(EfiLoaderData, symtab->sh_size, (void **)&syms);
+        if (EFI_ERROR(status) || !syms) {
+            BS->FreePool(shdrs);
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_OUT_OF_RESOURCES;
+        }
+        status = BS->AllocatePool(EfiLoaderData, strtab->sh_size, (void **)&strs);
+        if (EFI_ERROR(status) || !strs) {
+            BS->FreePool(syms);
+            BS->FreePool(shdrs);
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_OUT_OF_RESOURCES;
+        }
+
+        KernelFile->SetPosition(KernelFile, symtab->sh_offset);
+        {
+            uint64_t to_read = symtab->sh_size;
+            status = KernelFile->Read(KernelFile, &to_read, syms);
+        }
+        if (!EFI_ERROR(status)) {
+            KernelFile->SetPosition(KernelFile, strtab->sh_offset);
+            uint64_t to_read = strtab->sh_size;
+            status = KernelFile->Read(KernelFile, &to_read, strs);
+        }
+        if (EFI_ERROR(status)) {
+            BS->FreePool(strs);
+            BS->FreePool(syms);
+            BS->FreePool(shdrs);
+            SystemTable->ConOut->OutputString(
+                SystemTable->ConOut,
+                (CHAR16 *)L"\r\nERROR: cannot read kernel symbol table\r\n"
+            );
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_LOAD_ERROR;
+        }
+
+        uint64_t sym_count = symtab->sh_size / sizeof(Elf64_Sym);
+        for (uint64_t i = 0; i < sym_count; i++) {
+            if (syms[i].st_name >= strtab->sh_size) continue;
+            const char *name = strs + syms[i].st_name;
+            if (str_cmp(name, "uefi_kernel_entry") == 0 &&
+                (syms[i].st_info & 0x0F) != 0 /* STT_NOTYPE or better */) {
+                kernel_entry = (void (*)(uint32_t, void *))(uintptr_t)syms[i].st_value;
+                break;
+            }
+        }
+
+        BS->FreePool(strs);
+        BS->FreePool(syms);
+        BS->FreePool(shdrs);
+
+        if (!kernel_entry) {
+            SystemTable->ConOut->OutputString(
+                SystemTable->ConOut,
+                (CHAR16 *)L"\r\nERROR: uefi_kernel_entry symbol not found\r\n"
+            );
+            KernelFile->Close(KernelFile);
+            Root->Close(Root);
+            return EFI_LOAD_ERROR;
+        }
 
         /* Pass UEFI boot magic and boot_info pointer */
         kernel_entry(UEFI_BOOT_MAGIC, boot_info);

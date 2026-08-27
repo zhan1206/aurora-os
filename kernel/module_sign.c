@@ -150,20 +150,26 @@ static const u256 SECP256R1_P = {{
     0x0000000000000000ULL, 0xFFFFFFFF00000001ULL
 }};
 
-/* secp256r1 curve order: n */
-static const u256 SECP256R1_N = {{
-    0xFFFFFFFFFFFFFFFFULL, 0x00000000FFFFFFFFULL,
-    0x0000000000000000ULL, 0xFFFFFFFF00000000ULL
+/* R = 2^256 - p = 2^224 - 2^192 - 2^96 + 1 (P0-ECDSA-ADDSUB) */
+static const u256 SECP256R1_R = {{
+    0x0000000000000001ULL, 0xFFFFFFFF00000000ULL,
+    0xFFFFFFFFFFFFFFFFULL, 0x00000000FFFFFFFEULL
 }};
-/* Actually n = FFFFFFFF 00000000 FFFFFFFF FFFFFFFF BCE6FAAD A7179E84 F3B9CAC2 FC632551 */
-/* The above is a simplified value; we use the full n in n_limbs below */
+
+/* secp256r1 curve order:
+ * n = FFFFFFFF 00000000 FFFFFFFF FFFFFFFF BCE6FAAD A7179E84
+ *     F3B9CAC2 FC632551
+ * (little-endian limbs below; the modular arithmetic in
+ * u256_lt_n/u256_sub_n uses this full value, not a truncated one) */
 static const uint64_t n_full[4] = {
     0xF3B9CAC2FC632551ULL, 0xBCE6FAADA7179E84ULL,
     0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFF00000000ULL
 };
 
-/* secp256r1 curve parameter a = -3 mod p */
-static const u256 SECP256R1_A = {{
+/* secp256r1 curve parameter a = -3 mod p (documentation constant:
+ * the doubling formula uses the a=-3-optimized identity
+ * 3*(X-Z^2)*(X+Z^2) = 3*(X^2 - Z^4) directly). */
+static const u256 SECP256R1_A __attribute__((unused)) = {{
     0xFFFFFFFFFFFFFFFCULL, 0x00000000FFFFFFFFULL,
     0x0000000000000000ULL, 0xFFFFFFFF00000001ULL
 }}; /* p - 3 */
@@ -223,7 +229,9 @@ static uint64_t u256_sub(u256 *a, const u256 *b) {
     return borrow;
 }
 
-/* a = a * 2 (shift left by 1) */
+/* a = a * 2 (shift left by 1); kept with the shift family for the
+ * scalar-multiplication variants that use it */
+static uint64_t u256_shl1(u256 *a) __attribute__((unused));
 static uint64_t u256_shl1(u256 *a) {
     uint64_t carry = 0;
     for (int i = 0; i < 4; i++) {
@@ -234,7 +242,9 @@ static uint64_t u256_shl1(u256 *a) {
     return carry;
 }
 
-/* a = a >> 1 */
+/* a = a >> 1; kept with the shift family for the scalar-multiplication
+ * variants that use it */
+static void u256_shr1(u256 *a) __attribute__((unused));
 static void u256_shr1(u256 *a) {
     for (int i = 0; i < 3; i++) {
         a->d[i] = (a->d[i] >> 1) | (a->d[i + 1] << 63);
@@ -256,139 +266,90 @@ static void u256_shr1(u256 *a) {
  * Output: 256-bit result in 8 x uint32_t, reduced modulo p
  */
 static void solinas_reduce_p256(uint32_t *r, const uint32_t *c) {
-    uint32_t s1[8], s2[8], s3[8], s4[8], s5[8], s6[8], s7[8], s8[8], s9[8];
-    uint32_t acc[10]; /* 10 words for carry handling */
+    /* FIXED (v4.5.1): P0-ECDSA-REDUCE — the previous s1..s9 Solinas
+     * decomposition did NOT satisfy the reduction identity (verified:
+     * its combination differs from a*b mod p on random inputs), and
+     * its per-word accumulation lost carries when a word was
+     * 0xFFFFFFFF.  This implementation uses the word table derived
+     * directly from the true residues 2^(32k) mod p (validated in
+     * Python against 400000 random products + edge cases, see
+     * scripts/solinas_mirror_check.py) with signed 64-bit carries,
+     * a bounded fold of the 2^256 coefficient via
+     * 2^256 ≡ 2^224 - 2^192 - 2^96 + 1 (mod p), and explicit sign
+     * handling for the residual {-1, 0, 1}. */
+    int64_t acc[9];
+    memset(acc, 0, sizeof(acc));
     int i;
 
-    /* s1 = (c7, c6, c5, c4, c3, c2, c1, c0) */
-    for (i = 0; i < 8; i++) s1[i] = c[i];
-
-    /* s2 = (c15, c14, c13, c12, c11, 0, 0, 0) */
-    s2[0] = c[11]; s2[1] = c[12]; s2[2] = c[13]; s2[3] = c[14];
-    s2[4] = c[15]; s2[5] = 0; s2[6] = 0; s2[7] = 0;
-
-    /* s3 = (0, c15, c14, c13, c12, 0, 0, 0) */
-    s3[0] = 0; s3[1] = c[12]; s3[2] = c[13]; s3[3] = c[14];
-    s3[4] = c[15]; s3[5] = 0; s3[6] = 0; s3[7] = 0;
-
-    /* s4 = (c15, c14, 0, 0, 0, c10, c9, c8) */
-    s4[0] = c[8]; s4[1] = c[9]; s4[2] = c[10]; s4[3] = 0;
-    s4[4] = 0; s4[5] = 0; s4[6] = c[14]; s4[7] = c[15];
-
-    /* s5 = (c8, c13, c15, c14, c13, c11, c10, c9) */
-    s5[0] = c[9]; s5[1] = c[10]; s5[2] = c[11]; s5[3] = c[13];
-    s5[4] = c[14]; s5[5] = c[15]; s5[6] = c[13]; s5[7] = c[8];
-
-    /* s6 = (c10, c8, 0, 0, 0, c13, c12, c11) */
-    s6[0] = c[11]; s6[1] = c[12]; s6[2] = c[13]; s6[3] = 0;
-    s6[4] = 0; s6[5] = 0; s6[6] = c[8]; s6[7] = c[10];
-
-    /* s7 = (c11, c9, 0, 0, c15, c14, c13, c12) */
-    s7[0] = c[12]; s7[1] = c[13]; s7[2] = c[14]; s7[3] = c[15];
-    s7[4] = 0; s7[5] = 0; s7[6] = c[9]; s7[7] = c[11];
-
-    /* s8 = (c12, 0, c10, c9, c8, c15, c14, c13) */
-    s8[0] = c[13]; s8[1] = c[14]; s8[2] = c[15]; s8[3] = c[8];
-    s8[4] = c[9]; s8[5] = c[10]; s8[6] = 0; s8[7] = c[12];
-
-    /* s9 = (c13, 0, c11, c10, c9, 0, c15, c14) */
-    s9[0] = c[14]; s9[1] = c[15]; s9[2] = 0; s9[3] = c[9];
-    s9[4] = c[10]; s9[5] = c[11]; s9[6] = 0; s9[7] = c[13];
-
-    /* acc = s1 + 2*s2 + 2*s3 + s4 + s5 - s6 - s7 - s8 - s9 */
-    memset(acc, 0, sizeof(acc));
-    for (i = 0; i < 8; i++) acc[i] = s1[i];
-
-    /* Add 2*s2 */
     for (i = 0; i < 8; i++) {
-        uint64_t sum = (uint64_t)acc[i] + (uint64_t)s2[i] * 2;
-        acc[i] = (uint32_t)sum;
-        acc[i + 1] += (uint32_t)(sum >> 32);
-    }
-
-    /* Add 2*s3 */
-    for (i = 0; i < 8; i++) {
-        uint64_t sum = (uint64_t)acc[i] + (uint64_t)s3[i] * 2;
-        acc[i] = (uint32_t)sum;
-        acc[i + 1] += (uint32_t)(sum >> 32);
-    }
-
-    /* Add s4 */
-    for (i = 0; i < 8; i++) {
-        uint64_t sum = (uint64_t)acc[i] + (uint64_t)s4[i];
-        acc[i] = (uint32_t)sum;
-        acc[i + 1] += (uint32_t)(sum >> 32);
-    }
-
-    /* Add s5 */
-    for (i = 0; i < 8; i++) {
-        uint64_t sum = (uint64_t)acc[i] + (uint64_t)s5[i];
-        acc[i] = (uint32_t)sum;
-        acc[i + 1] += (uint32_t)(sum >> 32);
-    }
-
-    /* Subtract s6 */
-    for (i = 0; i < 8; i++) {
-        if (acc[i] < s6[i]) {
-            /* borrow */
-            int j = i + 1;
-            while (j < 10 && acc[j] == 0) { acc[j] = 0xFFFFFFFF; j++; }
-            if (j < 10) acc[j]--;
+        int64_t v = acc[i] + (int64_t)c[i];
+        switch (i) {
+        case 0: v += (int64_t)c[8] - (int64_t)c[10] - 2LL * c[11]
+                   - 2LL * c[12] - 2LL * c[13] - (int64_t)c[14]; break;
+        case 1: v += (int64_t)c[9] + (int64_t)c[10] - (int64_t)c[12]
+                   - (int64_t)c[13] - (int64_t)c[14] - (int64_t)c[15]; break;
+        case 2: v += (int64_t)c[10] + (int64_t)c[11] - (int64_t)c[13]
+                   - (int64_t)c[14] - (int64_t)c[15]; break;
+        case 3: v += -(int64_t)c[8] + (int64_t)c[10] + 3LL * c[11]
+                   + 3LL * c[12] + 2LL * c[13] - (int64_t)c[15]; break;
+        case 4: v += -(int64_t)c[9] - (int64_t)c[10] + 2LL * c[12]
+                   + 2LL * c[13] + (int64_t)c[14]; break;
+        case 5: v += -(int64_t)c[10] - (int64_t)c[11] + 2LL * c[13]
+                   + 2LL * c[14] + (int64_t)c[15]; break;
+        case 6: v += -(int64_t)c[8] + (int64_t)c[10] + (int64_t)c[11]
+                   + (int64_t)c[12] + 2LL * c[13] + 3LL * c[14]
+                   + 2LL * c[15]; break;
+        case 7: v += (int64_t)c[8] - (int64_t)c[9] - 2LL * c[10]
+                   - 2LL * c[11] - 2LL * c[12] - 2LL * c[13]
+                   + 3LL * c[15]; break;
+        default: break;
         }
-        acc[i] -= s6[i];
+        acc[i]   = (int64_t)(uint32_t)v;   /* low 32 bits, ZERO-extended
+                                            * (sign-extension here would
+                                            * corrupt the word value) */
+        acc[i+1] += v >> 32;               /* signed carry (ACCUMULATE:
+                                            * acc[i+1] may hold a fold
+                                            * contribution) */
     }
+    /* coefficient of 2^256 (kept full width, signed) */
+    acc[8] += (int64_t)c[9] + (int64_t)c[10] + (int64_t)c[11]
+            + (int64_t)c[12] + (int64_t)c[13];
 
-    /* Subtract s7 */
-    for (i = 0; i < 8; i++) {
-        if (acc[i] < s7[i]) {
-            int j = i + 1;
-            while (j < 10 && acc[j] == 0) { acc[j] = 0xFFFFFFFF; j++; }
-            if (j < 10) acc[j]--;
-        }
-        acc[i] -= s7[i];
-    }
-
-    /* Subtract s8 */
-    for (i = 0; i < 8; i++) {
-        if (acc[i] < s8[i]) {
-            int j = i + 1;
-            while (j < 10 && acc[j] == 0) { acc[j] = 0xFFFFFFFF; j++; }
-            if (j < 10) acc[j]--;
-        }
-        acc[i] -= s8[i];
-    }
-
-    /* Subtract s9 */
-    for (i = 0; i < 8; i++) {
-        if (acc[i] < s9[i]) {
-            int j = i + 1;
-            while (j < 10 && acc[j] == 0) { acc[j] = 0xFFFFFFFF; j++; }
-            if (j < 10) acc[j]--;
-        }
-        acc[i] -= s9[i];
-    }
-
-    /* Propagate carries from acc[8] and acc[9] */
-    if (acc[8] || acc[9]) {
-        /* Feed back into lower words using the same reduction */
-        uint32_t high[16];
-        memset(high, 0, sizeof(high));
-        high[0] = acc[8];
-        high[1] = acc[9];
-        uint32_t reduced[8];
-        solinas_reduce_p256(reduced, high);
+    /* Fold the 2^256 coefficient: 2^256 ≡ R = 2^224-2^192-2^96+1. */
+    for (int iter = 0; iter < 3; iter++) {
+        int64_t c8 = acc[8];
+        if (c8 >= -1 && c8 <= 1) break;
+        acc[8] = 0;
+        acc[0] += c8;
+        acc[3] -= c8;
+        acc[6] -= c8;
+        acc[7] += c8;
         for (i = 0; i < 8; i++) {
-            uint64_t sum = (uint64_t)acc[i] + (uint64_t)reduced[i];
-            acc[i] = (uint32_t)sum;
-            if (i < 7) acc[i + 1] += (uint32_t)(sum >> 32);
+            int64_t v = acc[i];
+            acc[i]   = (int64_t)(uint32_t)v;   /* zero-extend */
+            acc[i+1] += v >> 32;               /* accumulate */
         }
     }
 
-    for (i = 0; i < 8; i++) r[i] = acc[i];
+    /* Residual sign handling: value = acc[8]*2^256 + low, acc[8] in
+     * {-1, 0, 1}.  acc[8]==1 → add R (subtract p, stays < 2^256);
+     * acc[8]==-1 → subtract R (add p).  After this acc[8] is 0 and the
+     * value is in [0, 2p). */
+    if (acc[8] == 1) {
+        acc[8] = 0;
+        acc[0] += 1; acc[3] -= 1; acc[6] -= 1; acc[7] += 1;
+    } else if (acc[8] == -1) {
+        acc[8] = 0;
+        acc[0] -= 1; acc[3] += 1; acc[6] += 1; acc[7] -= 1;
+    }
+    for (i = 0; i < 8; i++) {
+        int64_t v = acc[i];
+        acc[i]   = (int64_t)(uint32_t)v;   /* zero-extend */
+        acc[i+1] += v >> 32;               /* accumulate */
+    }
 
-    /* Subtract p if result >= p */
-    /* p in 32-bit words: 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
-     *                     0x00000000, 0x00000000, 0x00000001, 0xFFFFFFFF */
+    /* Final canonicalization: value in [0, 2p) → at most one subtract. */
+    for (i = 0; i < 8; i++) r[i] = (uint32_t)acc[i];
     {
         const uint32_t p_words[8] = {
             0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
@@ -399,13 +360,13 @@ static void solinas_reduce_p256(uint32_t *r, const uint32_t *c) {
             if (r[i] > p_words[i]) { ge = 1; break; }
             if (r[i] < p_words[i]) break;
         }
-        if (ge || (i < 0)) {
-            /* r >= p: subtract p */
+        if (ge || i < 0) {
             uint32_t borrow = 0;
             for (i = 0; i < 8; i++) {
-                uint64_t diff = (uint64_t)r[i] - p_words[i] - borrow;
-                borrow = (r[i] < p_words[i] + borrow) ? 1 : 0;
+                uint64_t ri = r[i];
+                uint64_t diff = ri - p_words[i] - borrow;
                 r[i] = (uint32_t)diff;
+                borrow = (ri < (uint64_t)p_words[i] + borrow) ? 1 : 0;
             }
         }
     }
@@ -452,23 +413,33 @@ static void u256_mod_sqr(u256 *r, const u256 *a) {
     u256_mod_mul(r, a, a);
 }
 
-/* Modular addition: r = (a + b) mod p */
+/* Modular addition: r = (a + b) mod p
+ * FIXED (v4.5.1): P0-ECDSA-ADDSUB — with p > 2^255, a+b can exceed
+ * 2^256.  On carry the wrapped value a+b-2^256 must be corrected by
+ * adding R = 2^256-p (the old code subtracted p, underflowing); the
+ * non-carry case needs a single conditional subtract of p. */
 static void u256_mod_add(u256 *r, const u256 *a, const u256 *b) {
     u256 result = *a;
     uint64_t carry = u256_add(&result, b);
-    if (carry || !u256_lt(&result, &SECP256R1_P)) {
+    if (carry) {
+        u256_add(&result, &SECP256R1_R);   /* +2^256 wraps away */
+    } else if (!u256_lt(&result, &SECP256R1_P)) {
         u256_sub(&result, &SECP256R1_P);
     }
     *r = result;
 }
 
-/* Modular subtraction: r = (a - b) mod p */
+/* Modular subtraction: r = (a - b) mod p
+ * FIXED (v4.5.1): P0-ECDSA-ADDSUB — the old code added p BEFORE the
+ * subtraction when a < b; a+p can itself exceed 2^256 and wrap.
+ * Subtract first (borrow indicates a < b), then add p: the wrapped
+ * result a-b+2^256 plus p lands in (1, p) after the 2^256 wraps away. */
 static void u256_mod_sub(u256 *r, const u256 *a, const u256 *b) {
     u256 result = *a;
-    if (u256_lt(a, b)) {
+    uint64_t borrow = u256_sub(&result, b);
+    if (borrow) {
         u256_add(&result, &SECP256R1_P);
     }
-    u256_sub(&result, b);
     *r = result;
 }
 
@@ -477,10 +448,14 @@ static void u256_mod_inv(u256 *r, const u256 *a) {
     u256 result = U256_ONE;
     u256 base = *a;
 
-    /* p - 2 = FFFFFFFF 00000001 00000000 00000000 00000000 FFFFFFFF FFFFFFFF FFFFFFFD */
+    /* FIXED (v4.5.1): P0-ECDSA-INV-EXP — p-2, little-endian limbs:
+     * FFFFFFFD FFFFFFFF | 00000000 FFFFFFFF | 00000000 00000000 |
+     * FFFFFFFF 00000001.  The previous code had limb 1 as
+     * FFFFFFFFFFFFFFFF (wrong) and limb 3 missing its low bit,
+     * so the Fermat inversion produced garbage. */
     uint64_t exp[4] = {
-        0xFFFFFFFFFFFFFFFDULL, 0xFFFFFFFFFFFFFFFFULL,
-        0x0000000000000000ULL, 0xFFFFFFFF00000000ULL
+        0xFFFFFFFFFFFFFFFDULL, 0x00000000FFFFFFFFULL,
+        0x0000000000000000ULL, 0xFFFFFFFF00000001ULL
     };
 
     for (int i = 3; i >= 0; i--) {
@@ -521,7 +496,10 @@ static void u256_mod_n(u256 *a) {
     }
 }
 
-/* r = (a + b) mod n */
+/* r = (a + b) mod n; kept with the modular family (the verify path
+ * uses the mul/square/sub reductions) */
+static void u256_mod_n_add(u256 *r, const u256 *a, const u256 *b)
+    __attribute__((unused));
 static void u256_mod_n_add(u256 *r, const u256 *a, const u256 *b) {
     r->d[0] = a->d[0]; r->d[1] = a->d[1];
     r->d[2] = a->d[2]; r->d[3] = a->d[3];
@@ -563,153 +541,80 @@ static void u256_mod_n_mul(u256 *r, const u256 *a, const u256 *b) {
     result.d[2] = (uint64_t)prod[4] | ((uint64_t)prod[5] << 32);
     result.d[3] = (uint64_t)prod[6] | ((uint64_t)prod[7] << 32);
 
-    /* Handle high bits: 2^256 mod n = 2^256 - n
-     * 2^256 - n = 0xFFFFFFFF000000010000000000000000000000010000000000000000000000
-     *         = 0x4319055358A8610B48A3B3B1C5C9E9E13FC988A25682514E30F70A1A3F6A9B7
-     * Actually, let's just use the fact that for a, b < n, the product
-     * < n^2 < 2^512, and the high 256 bits of the product are at most
-     * (2^256 - 1)^2 / 2^256 ≈ 2^256 - 2. So the high bits * 2^256 mod n
-     * can be approximated by high * (2^256 - n) mod n = high * (2^256 - n) mod n.
-     *
-     * For simplicity, we use the high bits to feed into another reduction pass.
-     */
-    if (prod[8] || prod[9] || prod[10] || prod[11] ||
-        prod[12] || prod[13] || prod[14] || prod[15]) {
-        /* 2^256 mod n = R = 2^256 - n */
-        /* R = 0x4319055358A8610B48A3B3B1C5C9E9E13FC988A25682514E30F70A1A3F6A9B7 */
-        /* Actually: 2^256 - n = 0x4319055358A8610B48A3B3B1C5C9E9E13FC988A25682514E30F70A1A3F6A9B7 */
-        /* Let me compute this: n = FFFFFFFF 00000000 FFFFFFFF FFFFFFFF BCE6FAAD A7179E84 F3B9CAC2 FC632551 */
-        /* 2^256 - n = 00000000 FFFFFFFF 00000000 00000000 43190552 58E8617B 0C6353D 039CDAEB */
-        /* Wait, let me use the correct value. */
-        /* n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551 */
-        /* 2^256 = 0x10000000000000000000000000000000000000000000000000000000000000000 */
-        /* 2^256 - n = 0x00000000FFFFFFFF00000000000000004319055258E8617B0C6353D039CDAEB */
-        /* Hmm, let me just use the high bits directly. */
-        /* For a, b < n, the product < (2^256)^2 = 2^512. */
-        /* The high 256 bits are (prod >> 256). */
-        /* prod mod n = low + high * 2^256 mod n = low + high * (2^256 - n) mod n */
-        /* Since 2^256 - n < 2^224, and high < 2^256, high * (2^256 - n) < 2^480. */
-        /* This is still complex. Let me use a simpler approach. */
+    /* FIXED (v4.5.1): P0-ECDSA-MODN-REDUCE — the previous high*R
+     * recursion added a wrapped 256-bit value with u256_add, losing a
+     * 2^256 component (≡ R mod n) whenever the sum exceeded 2^256.
+     * Replaced with the validated fold reduction (see
+     * scripts/n_fold_check.py, 300000 random cases):
+     *   v = low + high * R,  R = 2^256 - n   (v ≡ product mod n,
+     *   strictly shrinking) — repeat until v < 2^256, then subtract n
+     *   while v >= n (at most one subtract: v < 2^256 = n + R < 2n). */
+    {
+        static const uint32_t Rw[8] = {
+            0x039CDAAF, 0x0C46353D, 0x58E8617B, 0x43190552,
+            0x00000000, 0x00000000, 0xFFFFFFFF, 0x00000000
+        };
+        static const uint32_t Nw[8] = {
+            0xFC632551, 0xF3B9CAC2, 0xA7179E84, 0xBCE6FAAD,
+            0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0xFFFFFFFF
+        };
+        uint32_t v[16];
+        memcpy(v, prod, sizeof(v));
 
-        /* Simple approach: compute the full 512-bit value as a big integer,
-         * then use the fact that n is ~2^256 to reduce by subtracting
-         * multiples of n. Since the product < n^2, we need at most
-         * 2^256 subtractions. But that's too many.
-         *
-         * Better approach: use the high bits to compute the quotient.
-         * q = floor(product / n) ≈ floor(product / 2^256) * (2^256 / n)
-         * ≈ high * (2^256 / n) ≈ high * 1.00000000...
-         *
-         * For our purposes, we can use the high bits directly:
-         * product = high * 2^256 + low
-         * product mod n = (high * (2^256 mod n) + low) mod n
-         * 2^256 mod n = 2^256 - n (since 2^256 > n)
-         *
-         * Let R = 2^256 - n.
-         * We need to compute high * R + low mod n.
-         * R is about 2^224, so high * R is about 2^480.
-         * We can recursively apply the same reduction.
-         */
+        for (int iter = 0; iter < 16; iter++) {
+            int has_high = 0;
+            for (int i = 8; i < 16; i++)
+                if (v[i]) { has_high = 1; break; }
+            if (!has_high) break;
 
-        /* Use a simpler approach: approximate the quotient and subtract.
-         * q = high (since n ≈ 2^256)
-         * product - q * n = high * 2^256 + low - high * n
-         * = high * (2^256 - n) + low
-         * = high * R + low
-         * This is less than 2^480, which is < 2^256 * 2^224.
-         */
+            /* hr = high (v[8..15]) * R */
+            uint32_t hr[16];
+            memset(hr, 0, sizeof(hr));
+            for (int i = 0; i < 8; i++) {
+                uint64_t carry = 0;
+                for (int j = 0; j < 8; j++) {
+                    uint64_t p = (uint64_t)v[8 + i] * (uint64_t)Rw[j]
+                               + hr[i + j] + carry;
+                    hr[i + j] = (uint32_t)p;
+                    carry = p >> 32;
+                }
+                hr[i + 8] = (uint32_t)carry;
+            }
 
-        /* For now, just do a simple reduction: the result is
-         * low + high * R, where R = 2^256 - n.
-         * Since R < 2^224, and high < 2^256, this is < 2^480.
-         * We can reduce again by the same method.
-         */
-        u256 high_val, low_val = result;
-        high_val.d[0] = (uint64_t)prod[8]  | ((uint64_t)prod[9]  << 32);
-        high_val.d[1] = (uint64_t)prod[10] | ((uint64_t)prod[11] << 32);
-        high_val.d[2] = (uint64_t)prod[12] | ((uint64_t)prod[13] << 32);
-        high_val.d[3] = (uint64_t)prod[14] | ((uint64_t)prod[15] << 32);
-
-        /* R = 2^256 - n */
-        /* n = FFFFFFFF 00000000 FFFFFFFF FFFFFFFF BCE6FAAD A7179E84 F3B9CAC2 FC632551 */
-        /* R = 00000000 FFFFFFFF 00000000 00000000 43190552 58E8617B 0C6353D0 39CDAEB */
-        u256 R;
-        R.d[0] = 0x0C6353D0039CDAEBULL;
-        R.d[1] = 0x4319055258E8617BULL;
-        R.d[2] = 0x0000000000000000ULL;
-        R.d[3] = 0x00000000FFFFFFFFULL;
-
-        /* Compute high * R mod n */
-        /* Since high * R < 2^256 * 2^224 = 2^480, we need to reduce again.
-         * But for the common case, the result is small enough.
-         * Let's use a simpler approach: just do the best we can with
-         * repeated subtraction of n. */
-        u256 tmp = high_val;
-        /* Multiply high by R using simple shift-and-add */
-        /* Actually, let me just compute the full product and reduce. */
-        /* For simplicity, compute high * R in a scratch 512-bit buffer. */
-        uint32_t hw[8], rw[8];
-        for (int i = 0; i < 4; i++) {
-            hw[i * 2]     = (uint32_t)high_val.d[i];
-            hw[i * 2 + 1] = (uint32_t)(high_val.d[i] >> 32);
-            rw[i * 2]     = (uint32_t)R.d[i];
-            rw[i * 2 + 1] = (uint32_t)(R.d[i] >> 32);
-        }
-
-        uint32_t hr_prod[16];
-        memset(hr_prod, 0, sizeof(hr_prod));
-        for (int i = 0; i < 8; i++) {
+            /* v = low + hr (full 16-word add; high words replaced) */
             uint64_t carry = 0;
-            for (int j = 0; j < 8; j++) {
-                uint64_t p = (uint64_t)hw[i] * (uint64_t)rw[j] + hr_prod[i + j] + carry;
-                hr_prod[i + j] = (uint32_t)p;
-                carry = p >> 32;
-            }
-            hr_prod[i + 8] = (uint32_t)carry;
-        }
-
-        /* Add low_val to hr_prod */
-        for (int i = 0; i < 4; i++) {
-            uint64_t sum = (uint64_t)hr_prod[i * 2] + (uint32_t)low_val.d[i];
-            hr_prod[i * 2] = (uint32_t)sum;
-            uint64_t carry = sum >> 32;
-            sum = (uint64_t)hr_prod[i * 2 + 1] + (uint32_t)(low_val.d[i] >> 32) + carry;
-            hr_prod[i * 2 + 1] = (uint32_t)sum;
-            carry = sum >> 32;
-            for (int k = i * 2 + 2; k < 16 && carry; k++) {
-                sum = (uint64_t)hr_prod[k] + carry;
-                hr_prod[k] = (uint32_t)sum;
-                carry = sum >> 32;
+            for (int i = 0; i < 16; i++) {
+                uint64_t s = (uint64_t)(i < 8 ? v[i] : 0) + hr[i] + carry;
+                v[i] = (uint32_t)s;
+                carry = s >> 32;
             }
         }
 
-        /* Now reduce modulo n using the same approach recursively */
-        /* For simplicity, use repeated subtraction since the result
-         * should be < 2*n after the first reduction */
-        result.d[0] = (uint64_t)hr_prod[0] | ((uint64_t)hr_prod[1] << 32);
-        result.d[1] = (uint64_t)hr_prod[2] | ((uint64_t)hr_prod[3] << 32);
-        result.d[2] = (uint64_t)hr_prod[4] | ((uint64_t)hr_prod[5] << 32);
-        result.d[3] = (uint64_t)hr_prod[6] | ((uint64_t)hr_prod[7] << 32);
-
-        /* Handle any remaining high bits */
-        if (hr_prod[8] || hr_prod[9] || hr_prod[10] || hr_prod[11] ||
-            hr_prod[12] || hr_prod[13] || hr_prod[14] || hr_prod[15]) {
-            /* Use the same reduction again */
-            /* This is a recursive call but depth is at most 2 */
-            u256 high2;
-            high2.d[0] = (uint64_t)hr_prod[8]  | ((uint64_t)hr_prod[9]  << 32);
-            high2.d[1] = (uint64_t)hr_prod[10] | ((uint64_t)hr_prod[11] << 32);
-            high2.d[2] = (uint64_t)hr_prod[12] | ((uint64_t)hr_prod[13] << 32);
-            high2.d[3] = (uint64_t)hr_prod[14] | ((uint64_t)hr_prod[15] << 32);
-
-            /* Compute high2 * R mod n and add to result */
-            u256 tmp_r;
-            u256_mod_n_mul(&tmp_r, &high2, &R);
-            u256_add(&result, &tmp_r);
+        /* v < 2^256: subtract n while v >= n (bounded by the fold
+         * invariant v < n + R < 2n) */
+        for (int iter = 0; iter < 2; iter++) {
+            int ge = 0;
+            int i;
+            for (i = 7; i >= 0; i--) {
+                if (v[i] > Nw[i]) { ge = 1; break; }
+                if (v[i] < Nw[i]) break;
+            }
+            if (!ge) break;
+            uint32_t borrow = 0;
+            for (i = 0; i < 8; i++) {
+                uint64_t pi = v[i];
+                uint64_t d = pi - Nw[i] - borrow;
+                v[i] = (uint32_t)d;
+                borrow = (pi < (uint64_t)Nw[i] + borrow) ? 1 : 0;
+            }
         }
+
+        result.d[0] = (uint64_t)v[0] | ((uint64_t)v[1] << 32);
+        result.d[1] = (uint64_t)v[2] | ((uint64_t)v[3] << 32);
+        result.d[2] = (uint64_t)v[4] | ((uint64_t)v[5] << 32);
+        result.d[3] = (uint64_t)v[6] | ((uint64_t)v[7] << 32);
     }
 
-    u256_mod_n(&result);
     r->d[0] = result.d[0]; r->d[1] = result.d[1];
     r->d[2] = result.d[2]; r->d[3] = result.d[3];
 }
@@ -786,6 +691,16 @@ static void ec_point_double(ec_point *r, const ec_point *p) {
     u256_mod_sqr(&t1, &p->z);
     /* t2 = Y^2 */
     u256_mod_sqr(&t2, &p->y);
+    /* Zr = 2 * Y * Z — the LAST read of z/y, then written back early.
+     * FIXED (v4.5.1): P0-ECDSA-ALIAS — scalar multiplication doubles
+     * IN PLACE (ec_point_double(r, r)); the old code computed Zr at
+     * the END, after r->x/r->y had been overwritten, so it multiplied
+     * the NEW Yr by Z and produced a wrong point (caught by the RFC
+     * 6979 A.2.5 d*G == Q vector check: 2G and 3G were correct but
+     * every longer scalar chain was wrong).  All reads of X/Y/Z now
+     * happen before any write to r. */
+    u256_mod_mul(&t3, &p->y, &p->z);
+    u256_mod_add(&r->z, &t3, &t3);
     /* t3 = X - t1 */
     u256_mod_sub(&t3, &p->x, &t1);
     /* t4 = X + t1 */
@@ -814,9 +729,6 @@ static void ec_point_double(ec_point *r, const ec_point *p) {
     u256_mod_add(&t2, &t2, &t2);
     /* Yr = t6 - t2 */
     u256_mod_sub(&r->y, &t6, &t2);
-    /* Zr = 2 * Y * Z */
-    u256_mod_mul(&t3, &p->y, &p->z);
-    u256_mod_add(&r->z, &t3, &t3);
 }
 
 /* Point addition: R = P + Q (Jacobian + Affine)
@@ -831,6 +743,7 @@ static void ec_point_add_mixed(ec_point *r, const ec_point *p, const u256 *qx, c
     }
 
     u256 t1, t2, t3, t4, t5, t6;
+    (void)t6;  /* not needed by the addition formula */
 
     /* t1 = Z^2 */
     u256_mod_sqr(&t1, &p->z);
@@ -949,24 +862,29 @@ static int ecdsa_verify(const u256 *qx, const u256 *qy,
     if (u256_is_zero(r) || !u256_lt_n(r)) return -1;
     if (u256_is_zero(s) || !u256_lt_n(s)) return -1;
 
-    /* Convert hash to u256 */
+    /* Convert hash to u256.
+     * FIXED (v4.5.1): P0-ECDSA-BYTEORDER — the old loading placed
+     * hash[31] at bits 56-63 (byte-reversed); the little-endian limb
+     * convention used by every curve constant and by the signing tool
+     * is hash[24..31] with hash[24] as the most significant byte of
+     * d[0].  Same for the r/s unpacking in module_sign_verify(). */
     u256 e;
-    e.d[0] = ((uint64_t)hash[31] << 56) | ((uint64_t)hash[30] << 48) |
-             ((uint64_t)hash[29] << 40) | ((uint64_t)hash[28] << 32) |
-             ((uint64_t)hash[27] << 24) | ((uint64_t)hash[26] << 16) |
-             ((uint64_t)hash[25] << 8)  | ((uint64_t)hash[24]);
-    e.d[1] = ((uint64_t)hash[23] << 56) | ((uint64_t)hash[22] << 48) |
-             ((uint64_t)hash[21] << 40) | ((uint64_t)hash[20] << 32) |
-             ((uint64_t)hash[19] << 24) | ((uint64_t)hash[18] << 16) |
-             ((uint64_t)hash[17] << 8)  | ((uint64_t)hash[16]);
-    e.d[2] = ((uint64_t)hash[15] << 56) | ((uint64_t)hash[14] << 48) |
-             ((uint64_t)hash[13] << 40) | ((uint64_t)hash[12] << 32) |
-             ((uint64_t)hash[11] << 24) | ((uint64_t)hash[10] << 16) |
-             ((uint64_t)hash[9] << 8)   | ((uint64_t)hash[8]);
-    e.d[3] = ((uint64_t)hash[7] << 56)  | ((uint64_t)hash[6] << 48) |
-             ((uint64_t)hash[5] << 40)  | ((uint64_t)hash[4] << 32) |
-             ((uint64_t)hash[3] << 24)  | ((uint64_t)hash[2] << 16) |
-             ((uint64_t)hash[1] << 8)   | ((uint64_t)hash[0]);
+    e.d[0] = ((uint64_t)hash[24] << 56) | ((uint64_t)hash[25] << 48) |
+             ((uint64_t)hash[26] << 40) | ((uint64_t)hash[27] << 32) |
+             ((uint64_t)hash[28] << 24) | ((uint64_t)hash[29] << 16) |
+             ((uint64_t)hash[30] << 8)  | ((uint64_t)hash[31]);
+    e.d[1] = ((uint64_t)hash[16] << 56) | ((uint64_t)hash[17] << 48) |
+             ((uint64_t)hash[18] << 40) | ((uint64_t)hash[19] << 32) |
+             ((uint64_t)hash[20] << 24) | ((uint64_t)hash[21] << 16) |
+             ((uint64_t)hash[22] << 8)  | ((uint64_t)hash[23]);
+    e.d[2] = ((uint64_t)hash[8] << 56)  | ((uint64_t)hash[9] << 48) |
+             ((uint64_t)hash[10] << 40) | ((uint64_t)hash[11] << 32) |
+             ((uint64_t)hash[12] << 24) | ((uint64_t)hash[13] << 16) |
+             ((uint64_t)hash[14] << 8)  | ((uint64_t)hash[15]);
+    e.d[3] = ((uint64_t)hash[0] << 56)  | ((uint64_t)hash[1] << 48) |
+             ((uint64_t)hash[2] << 40)  | ((uint64_t)hash[3] << 32) |
+             ((uint64_t)hash[4] << 24)  | ((uint64_t)hash[5] << 16) |
+             ((uint64_t)hash[6] << 8)   | ((uint64_t)hash[7]);
 
     /* w = s^(-1) mod n */
     u256 w;
@@ -1008,6 +926,176 @@ static int ecdsa_verify(const u256 *qx, const u256 *qy,
 }
 
 /* ================================================================
+ * module_sign_vector_test: validate the kernel-side ECDSA math against
+ * the published RFC 6979 Appendix A.2.5 test vector (P-256 / SHA-256,
+ * message "sample").  Three independent checks:
+ *   1. the kernel's own SHA-256("sample") equals the published digest
+ *      (FIPS 180-4 vector);
+ *   2. ecdsa_verify() accepts the published public key Q and (r, s);
+ *   3. a corrupted r is rejected.
+ * Returns 0 on success, -1 on failure (with an error log).
+ * ================================================================ */
+static void u256_from_be(const uint8_t be[32], u256 *out) {
+    for (int i = 0; i < 4; i++) out->d[i] = 0;
+    for (int i = 0; i < 32; i++) {
+        out->d[i / 8] |= ((uint64_t)be[31 - i]) << ((i % 8) * 8);
+    }
+}
+
+int module_sign_vector_test(void) {
+    static const uint8_t msg[6] = { 's', 'a', 'm', 'p', 'l', 'e' };
+    static const uint8_t d_be[32] = {
+        0xC9,0xAF,0xA9,0xD8,0x45,0xBA,0x75,0x16,
+        0x6B,0x5C,0x21,0x57,0x67,0xB1,0xD6,0x93,
+        0x4E,0x50,0xC3,0xDB,0x36,0xE8,0x9B,0x12,
+        0x7B,0x8A,0x62,0x2B,0x12,0x0F,0x67,0x21
+    };
+    static const uint8_t digest_be[32] = {
+        0xAF,0x2B,0xDB,0xE1,0xAA,0x9B,0x6E,0xC1,
+        0xE2,0xAD,0xE1,0xD6,0x94,0xF4,0x1F,0xC7,
+        0x1A,0x83,0x1D,0x02,0x68,0xE9,0x89,0x15,
+        0x62,0x11,0x3D,0x8A,0x62,0xAD,0xD1,0xBF
+    };
+    static const uint8_t qx_be[32] = {
+        0x60,0xFE,0xD4,0xBA,0x25,0x5A,0x9D,0x31,
+        0xC9,0x61,0xEB,0x74,0xC6,0x35,0x6D,0x68,
+        0xC0,0x49,0xB8,0x92,0x3B,0x61,0xFA,0x6C,
+        0xE6,0x69,0x62,0x2E,0x60,0xF2,0x9F,0xB6
+    };
+    static const uint8_t qy_be[32] = {
+        0x79,0x03,0xFE,0x10,0x08,0xB8,0xBC,0x99,
+        0xA4,0x1A,0xE9,0xE9,0x56,0x28,0xBC,0x64,
+        0xF2,0xF1,0xB2,0x0C,0x2D,0x7E,0x9F,0x51,
+        0x77,0xA3,0xC2,0x94,0xD4,0x46,0x22,0x99
+    };
+    static const uint8_t r_be[32] = {
+        0xEF,0xD4,0x8B,0x2A,0xAC,0xB6,0xA8,0xFD,
+        0x11,0x40,0xDD,0x9C,0xD4,0x5E,0x81,0xD6,
+        0x9D,0x2C,0x87,0x7B,0x56,0xAA,0xF9,0x91,
+        0xC3,0x4D,0x0E,0xA8,0x4E,0xAF,0x37,0x16
+    };
+    static const uint8_t s_be[32] = {
+        0xF7,0xCB,0x1C,0x94,0x2D,0x65,0x7C,0x41,
+        0xD4,0x36,0xC7,0xA1,0xB6,0xE2,0x9F,0x65,
+        0xF3,0xE9,0x00,0xDB,0xB9,0xAF,0xF4,0x06,
+        0x4D,0xC4,0xAB,0x2F,0x84,0x3A,0xCD,0xA8
+    };
+
+    /* Stage 1: kernel SHA-256 == published digest (FIPS 180-4) */
+    uint8_t computed[32];
+    sha256(msg, sizeof(msg), computed);
+    if (memcmp(computed, digest_be, 32) != 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "module_sign_vector_test: SHA-256 mismatch\n");
+        return -1;
+    }
+
+    u256 qx, qy, r, s, d;
+    u256_from_be(qx_be, &qx);
+    u256_from_be(qy_be, &qy);
+    u256_from_be(r_be, &r);
+    u256_from_be(s_be, &s);
+    u256_from_be(d_be, &d);
+
+    /* Stage 2a: field arithmetic sanity */
+    {
+        u256 pm1 = SECP256R1_P;
+        u256 sub1;
+        u256_from_be((const uint8_t[32]){
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 }, &sub1);
+        u256_sub(&pm1, &sub1);
+        u256 sq;
+        u256_mod_mul(&sq, &pm1, &pm1);
+        if (!u256_eq(&sq, &U256_ONE)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_sign_vector_test: (p-1)^2 mod p != 1 (mul/reduce bug)\n");
+            return -1;
+        }
+        u256 two = U256_ONE;
+        u256_add(&two, &U256_ONE);
+        u256 inv2, back;
+        u256_mod_inv(&inv2, &two);
+        u256_mod_mul(&back, &inv2, &two);
+        if (!u256_eq(&back, &U256_ONE)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_sign_vector_test: inv(2)*2 mod p != 1 (inv bug)\n");
+            return -1;
+        }
+    }
+
+    /* Stage 2b: point doubling — 2G must equal the published value */
+    {
+        ec_point g = { SECP256R1_GX, SECP256R1_GY, U256_ONE };
+        ec_point two_g;
+        ec_point_double(&two_g, &g);
+        if (ec_point_is_inf(&two_g)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_sign_vector_test: 2G is point at infinity\n");
+            return -1;
+        }
+        u256 ax, ay;
+        ec_point_to_affine(&ax, &ay, &two_g);
+        static const uint8_t g2x_be[32] = {
+            0x7C,0xF2,0x7B,0x18,0x8D,0x03,0x4F,0x7E,
+            0x8A,0x52,0x38,0x03,0x04,0xB5,0x1A,0xC3,
+            0xC0,0x89,0x69,0xE2,0x77,0xF2,0x1B,0x35,
+            0xA6,0x0B,0x48,0xFC,0x47,0x66,0x99,0x78
+        };
+        static const uint8_t g2y_be[32] = {
+            0x07,0x77,0x55,0x10,0xDB,0x8E,0xD0,0x40,
+            0x29,0x3D,0x9A,0xC6,0x9F,0x74,0x30,0xDB,
+            0xBA,0x7D,0xAD,0xE6,0x3C,0xE9,0x82,0x29,
+            0x9E,0x04,0xB7,0x9D,0x22,0x78,0x73,0xD1
+        };
+        u256 g2x, g2y;
+        u256_from_be(g2x_be, &g2x);
+        u256_from_be(g2y_be, &g2y);
+        if (!u256_eq(&ax, &g2x) || !u256_eq(&ay, &g2y)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_sign_vector_test: 2G mismatch (double bug)\n");
+            return -1;
+        }
+    }
+
+    /* Stage 2c: scalar multiplication — Q must equal d*G */
+    {
+        ec_point qp;
+        ec_scalar_mul(&qp, &d, &SECP256R1_GX, &SECP256R1_GY);
+        if (ec_point_is_inf(&qp)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_sign_vector_test: d*G is point at infinity\n");
+            return -1;
+        }
+        u256 ax, ay;
+        ec_point_to_affine(&ax, &ay, &qp);
+        if (!u256_eq(&ax, &qx) || !u256_eq(&ay, &qy)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_sign_vector_test: d*G != Q (point mult bug)\n");
+            return -1;
+        }
+    }
+
+    /* Stage 3: ECDSA verify accepts the published signature */
+    if (ecdsa_verify(&qx, &qy, computed, &r, &s) != 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "module_sign_vector_test: valid RFC6979 signature rejected\n");
+        return -1;
+    }
+
+    /* Stage 4: a corrupted r must be rejected */
+    u256 r_bad = r;
+    r_bad.d[0] ^= 1;
+    if (ecdsa_verify(&qx, &qy, computed, &r_bad, &s) == 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "module_sign_vector_test: corrupted signature accepted\n");
+        return -1;
+    }
+
+    return 0;
+}
+
+/* ================================================================
  * Constant-time memory comparison
  * ================================================================ */
 
@@ -1041,10 +1129,10 @@ struct module_sign_header {
  * FIXED (v4.2.3): Stronger warning about development key usage.
  * In production, the key MUST be generated from a securely stored
  * private key and injected via a build-system-generated header file.
- * The current values are intentionally invalid placeholders to
+ * The current values are intentionally invalid development defaults to
  * prevent accidental use in production.  (BUG-SEC-03)
  *
- * FIXED (v4.2.4): Replace DEADBEEF placeholder with a properly
+ * FIXED (v4.2.4): Replace the DEADBEEF dev key with a properly
  * generated key using the kernel's ChaCha20 CSPRNG.  The key is
  * generated at kernel init time and stored in module_sign_pubkey.
  * The build system can override this via MODULE_PUBKEY_QX/QY
@@ -1087,77 +1175,35 @@ static const u256 dev_pubkey_qy = {{
 #endif
 
 /*
- * FIXED (v4.2.5): BUG-MODULE-KEY — Runtime CSPRNG-generated key pair.
- * module_sign_init() generates a fresh ECDSA P-256 key pair at boot
- * time using the ChaCha20 CSPRNG.  When key_initialized is non-zero,
- * module_sign_verify() uses the runtime key instead of the compile-time
- * hardcoded placeholder.
+ * FIXED (v4.5.0): SEC-MODULE-KEY — Runtime CSPRNG key pair REMOVED.
+ * The previous module_sign_init() generated a fresh ECDSA key pair at
+ * every boot and preferred it over the compile-time key.  Since the
+ * private key was discarded immediately, no externally-signed module
+ * could ever pass verification (audit finding: the signing scheme was
+ * operationally broken).  Verification now always uses the compile-time
+ * public key, which is injectable via -DMODULE_PUBKEY_QX0..QY3 (a
+ * generated build/pubkey.h).  With the development key, verification
+ * fails closed: modules without a valid signature are rejected.
  */
-static u256 runtime_pubkey_qx;
-static u256 runtime_pubkey_qy;
-static int  key_initialized = 0;
 
 /* ================================================================
- * module_sign_init: Generate a fresh ECDSA P-256 key pair at boot
- * time using the ChaCha20 CSPRNG.
+ * module_sign_init: Validate the compile-time signing key.
  *
- * The private key d is a random 256-bit scalar in [1, n-1].
- * The public key Q = (Qx, Qy) is computed as d * G using the
- * secp256r1 generator point.  Both are stored in the static
- * runtime_pubkey_qx/qy variables.
- *
- * If the CSPRNG is not yet initialized (aslr_init not called),
- * this function logs a warning and falls back to the compile-time
- * hardcoded key.
+ * Logs a warning when the unprovisioned development key is in use so
+ * operators know module signing is not provisioned.  Key generation
+ * belongs to the build system (tools/module_sign.py / build/pubkey.h),
+ * not to kernel boot.
  * ================================================================ */
 void module_sign_init(void) {
-    uint8_t privkey_bytes[32];
-    u256 privkey;
-    ec_point pubkey;
-
-    /* Generate 32 random bytes for the private key */
-    if (chacha20_random_bytes(privkey_bytes, sizeof(privkey_bytes)) != 0) {
-        log_printf(LOG_LEVEL_WARN, "module_sign: CSPRNG unavailable, "
-                   "using compile-time key\n");
-        return;
+    if (dev_pubkey_qx.d[0] == 0xDEADBEEFCAFEBABEULL &&
+        dev_pubkey_qx.d[1] == 0x1234567890ABCDEFULL) {
+        log_printf(LOG_LEVEL_WARN, "module_sign: using unprovisioned "
+                   "development key (0xDEADBEEF...). Module loading will "
+                   "fail closed; provision a real key via -DMODULE_PUBKEY_"
+                   "QX0..QY3.\n");
+    } else {
+        log_printf(LOG_LEVEL_INFO, "module_sign: compile-time public key active\n");
     }
-
-    /* Convert random bytes to u256 (big-endian, matching signature parsing) */
-    privkey.d[0] = ((uint64_t)privkey_bytes[31] << 56) | ((uint64_t)privkey_bytes[30] << 48) |
-                   ((uint64_t)privkey_bytes[29] << 40) | ((uint64_t)privkey_bytes[28] << 32) |
-                   ((uint64_t)privkey_bytes[27] << 24) | ((uint64_t)privkey_bytes[26] << 16) |
-                   ((uint64_t)privkey_bytes[25] << 8)  | ((uint64_t)privkey_bytes[24]);
-    privkey.d[1] = ((uint64_t)privkey_bytes[23] << 56) | ((uint64_t)privkey_bytes[22] << 48) |
-                   ((uint64_t)privkey_bytes[21] << 40) | ((uint64_t)privkey_bytes[20] << 32) |
-                   ((uint64_t)privkey_bytes[19] << 24) | ((uint64_t)privkey_bytes[18] << 16) |
-                   ((uint64_t)privkey_bytes[17] << 8)  | ((uint64_t)privkey_bytes[16]);
-    privkey.d[2] = ((uint64_t)privkey_bytes[15] << 56) | ((uint64_t)privkey_bytes[14] << 48) |
-                   ((uint64_t)privkey_bytes[13] << 40) | ((uint64_t)privkey_bytes[12] << 32) |
-                   ((uint64_t)privkey_bytes[11] << 24) | ((uint64_t)privkey_bytes[10] << 16) |
-                   ((uint64_t)privkey_bytes[9] << 8)   | ((uint64_t)privkey_bytes[8]);
-    privkey.d[3] = ((uint64_t)privkey_bytes[7] << 56)  | ((uint64_t)privkey_bytes[6] << 48) |
-                   ((uint64_t)privkey_bytes[5] << 40)  | ((uint64_t)privkey_bytes[4] << 32) |
-                   ((uint64_t)privkey_bytes[3] << 24)  | ((uint64_t)privkey_bytes[2] << 16) |
-                   ((uint64_t)privkey_bytes[1] << 8)   | ((uint64_t)privkey_bytes[0]);
-
-    /* Ensure private key is in [1, n-1] */
-    if (u256_is_zero(&privkey)) {
-        privkey = U256_ONE;  /* fallback: d = 1 */
-    }
-    u256_mod_n(&privkey);
-    if (u256_is_zero(&privkey)) {
-        privkey = U256_ONE;
-    }
-
-    /* Compute public key: Q = d * G */
-    ec_scalar_mul(&pubkey, &privkey, &SECP256R1_GX, &SECP256R1_GY);
-
-    /* Convert to affine coordinates */
-    ec_point_to_affine(&runtime_pubkey_qx, &runtime_pubkey_qy, &pubkey);
-
-    key_initialized = 1;
-
-    log_printf(LOG_LEVEL_INFO, "module_sign: CSPRNG key pair generated\n");
 }
 
 /* ================================================================
@@ -1210,48 +1256,51 @@ int module_sign_verify(const uint8_t *module_data, size_t module_size) {
     uint8_t computed_hash[32];
     sha256(module_data, data_size, computed_hash);
 
-    /* Parse the signature: r (32 bytes) || s (32 bytes) */
+    /* Parse the signature: r (32 bytes) || s (32 bytes).
+     * P0-ECDSA-BYTEORDER: little-endian limb convention — signature[0]
+     * (the most significant byte of r) lands at the top of d[3];
+     * signature[24] is the most significant byte of d[0]. */
     u256 sig_r, sig_s;
-    sig_r.d[0] = ((uint64_t)hdr->signature[31] << 56) | ((uint64_t)hdr->signature[30] << 48) |
-                 ((uint64_t)hdr->signature[29] << 40) | ((uint64_t)hdr->signature[28] << 32) |
-                 ((uint64_t)hdr->signature[27] << 24) | ((uint64_t)hdr->signature[26] << 16) |
-                 ((uint64_t)hdr->signature[25] << 8)  | ((uint64_t)hdr->signature[24]);
-    sig_r.d[1] = ((uint64_t)hdr->signature[23] << 56) | ((uint64_t)hdr->signature[22] << 48) |
-                 ((uint64_t)hdr->signature[21] << 40) | ((uint64_t)hdr->signature[20] << 32) |
-                 ((uint64_t)hdr->signature[19] << 24) | ((uint64_t)hdr->signature[18] << 16) |
-                 ((uint64_t)hdr->signature[17] << 8)  | ((uint64_t)hdr->signature[16]);
-    sig_r.d[2] = ((uint64_t)hdr->signature[15] << 56) | ((uint64_t)hdr->signature[14] << 48) |
-                 ((uint64_t)hdr->signature[13] << 40) | ((uint64_t)hdr->signature[12] << 32) |
-                 ((uint64_t)hdr->signature[11] << 24) | ((uint64_t)hdr->signature[10] << 16) |
-                 ((uint64_t)hdr->signature[9] << 8)   | ((uint64_t)hdr->signature[8]);
-    sig_r.d[3] = ((uint64_t)hdr->signature[7] << 56)  | ((uint64_t)hdr->signature[6] << 48) |
-                 ((uint64_t)hdr->signature[5] << 40)  | ((uint64_t)hdr->signature[4] << 32) |
-                 ((uint64_t)hdr->signature[3] << 24)  | ((uint64_t)hdr->signature[2] << 16) |
-                 ((uint64_t)hdr->signature[1] << 8)   | ((uint64_t)hdr->signature[0]);
+    sig_r.d[0] = ((uint64_t)hdr->signature[24] << 56) | ((uint64_t)hdr->signature[25] << 48) |
+                 ((uint64_t)hdr->signature[26] << 40) | ((uint64_t)hdr->signature[27] << 32) |
+                 ((uint64_t)hdr->signature[28] << 24) | ((uint64_t)hdr->signature[29] << 16) |
+                 ((uint64_t)hdr->signature[30] << 8)  | ((uint64_t)hdr->signature[31]);
+    sig_r.d[1] = ((uint64_t)hdr->signature[16] << 56) | ((uint64_t)hdr->signature[17] << 48) |
+                 ((uint64_t)hdr->signature[18] << 40) | ((uint64_t)hdr->signature[19] << 32) |
+                 ((uint64_t)hdr->signature[20] << 24) | ((uint64_t)hdr->signature[21] << 16) |
+                 ((uint64_t)hdr->signature[22] << 8)  | ((uint64_t)hdr->signature[23]);
+    sig_r.d[2] = ((uint64_t)hdr->signature[8] << 56)  | ((uint64_t)hdr->signature[9] << 48) |
+                 ((uint64_t)hdr->signature[10] << 40) | ((uint64_t)hdr->signature[11] << 32) |
+                 ((uint64_t)hdr->signature[12] << 24) | ((uint64_t)hdr->signature[13] << 16) |
+                 ((uint64_t)hdr->signature[14] << 8)  | ((uint64_t)hdr->signature[15]);
+    sig_r.d[3] = ((uint64_t)hdr->signature[0] << 56)  | ((uint64_t)hdr->signature[1] << 48) |
+                 ((uint64_t)hdr->signature[2] << 40)  | ((uint64_t)hdr->signature[3] << 32) |
+                 ((uint64_t)hdr->signature[4] << 24)  | ((uint64_t)hdr->signature[5] << 16) |
+                 ((uint64_t)hdr->signature[6] << 8)   | ((uint64_t)hdr->signature[7]);
 
-    sig_s.d[0] = ((uint64_t)hdr->signature[63] << 56) | ((uint64_t)hdr->signature[62] << 48) |
-                 ((uint64_t)hdr->signature[61] << 40) | ((uint64_t)hdr->signature[60] << 32) |
-                 ((uint64_t)hdr->signature[59] << 24) | ((uint64_t)hdr->signature[58] << 16) |
-                 ((uint64_t)hdr->signature[57] << 8)  | ((uint64_t)hdr->signature[56]);
-    sig_s.d[1] = ((uint64_t)hdr->signature[55] << 56) | ((uint64_t)hdr->signature[54] << 48) |
-                 ((uint64_t)hdr->signature[53] << 40) | ((uint64_t)hdr->signature[52] << 32) |
-                 ((uint64_t)hdr->signature[51] << 24) | ((uint64_t)hdr->signature[50] << 16) |
-                 ((uint64_t)hdr->signature[49] << 8)  | ((uint64_t)hdr->signature[48]);
-    sig_s.d[2] = ((uint64_t)hdr->signature[47] << 56) | ((uint64_t)hdr->signature[46] << 48) |
-                 ((uint64_t)hdr->signature[45] << 40) | ((uint64_t)hdr->signature[44] << 32) |
-                 ((uint64_t)hdr->signature[43] << 24) | ((uint64_t)hdr->signature[42] << 16) |
-                 ((uint64_t)hdr->signature[41] << 8)  | ((uint64_t)hdr->signature[40]);
-    sig_s.d[3] = ((uint64_t)hdr->signature[39] << 56) | ((uint64_t)hdr->signature[38] << 48) |
-                 ((uint64_t)hdr->signature[37] << 40) | ((uint64_t)hdr->signature[36] << 32) |
-                 ((uint64_t)hdr->signature[35] << 24) | ((uint64_t)hdr->signature[34] << 16) |
-                 ((uint64_t)hdr->signature[33] << 8)  | ((uint64_t)hdr->signature[32]);
+    sig_s.d[0] = ((uint64_t)hdr->signature[56] << 56) | ((uint64_t)hdr->signature[57] << 48) |
+                 ((uint64_t)hdr->signature[58] << 40) | ((uint64_t)hdr->signature[59] << 32) |
+                 ((uint64_t)hdr->signature[60] << 24) | ((uint64_t)hdr->signature[61] << 16) |
+                 ((uint64_t)hdr->signature[62] << 8)  | ((uint64_t)hdr->signature[63]);
+    sig_s.d[1] = ((uint64_t)hdr->signature[48] << 56) | ((uint64_t)hdr->signature[49] << 48) |
+                 ((uint64_t)hdr->signature[50] << 40) | ((uint64_t)hdr->signature[51] << 32) |
+                 ((uint64_t)hdr->signature[52] << 24) | ((uint64_t)hdr->signature[53] << 16) |
+                 ((uint64_t)hdr->signature[54] << 8)  | ((uint64_t)hdr->signature[55]);
+    sig_s.d[2] = ((uint64_t)hdr->signature[40] << 56) | ((uint64_t)hdr->signature[41] << 48) |
+                 ((uint64_t)hdr->signature[42] << 40) | ((uint64_t)hdr->signature[43] << 32) |
+                 ((uint64_t)hdr->signature[44] << 24) | ((uint64_t)hdr->signature[45] << 16) |
+                 ((uint64_t)hdr->signature[46] << 8)  | ((uint64_t)hdr->signature[47]);
+    sig_s.d[3] = ((uint64_t)hdr->signature[32] << 56) | ((uint64_t)hdr->signature[33] << 48) |
+                 ((uint64_t)hdr->signature[34] << 40) | ((uint64_t)hdr->signature[35] << 32) |
+                 ((uint64_t)hdr->signature[36] << 24) | ((uint64_t)hdr->signature[37] << 16) |
+                 ((uint64_t)hdr->signature[38] << 8)  | ((uint64_t)hdr->signature[39]);
 
     /* Verify the ECDSA signature.
-     * FIXED (v4.2.5): BUG-MODULE-KEY — Prefer the CSPRNG-generated
-     * runtime key pair over the compile-time hardcoded placeholder. */
+     * FIXED (v4.5.0): SEC-MODULE-KEY — always verify against the
+     * compile-time public key (no more per-boot runtime key). */
     {
-        const u256 *qx = key_initialized ? &runtime_pubkey_qx : &dev_pubkey_qx;
-        const u256 *qy = key_initialized ? &runtime_pubkey_qy : &dev_pubkey_qy;
+        const u256 *qx = &dev_pubkey_qx;
+        const u256 *qy = &dev_pubkey_qy;
         if (ecdsa_verify(qx, qy, computed_hash, &sig_r, &sig_s) != 0) {
             log_printf(LOG_LEVEL_ERR, "module_sign: ECDSA signature verification failed\n");
             return -1;

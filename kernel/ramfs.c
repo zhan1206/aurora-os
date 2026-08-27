@@ -121,6 +121,7 @@ static int ramfs_create_file(struct inode *dir, const char *name, int flags) {
     n->inode.ops    = &ramfs_file_ops;
     n->inode.is_dir = 0;
     n->inode.priv   = NULL;
+    n->inode.nlink  = 1;   /* P1-NLINK: no hard links in this kernel */
 
     /* Insert at head of directory children list */
     n->next = head->children;
@@ -207,12 +208,12 @@ static int ramfs_mkdir(struct inode *dir, const char *name) {
     n->next = head->children;
     head->children = n;
 
-    /* FIXED (v4.2.7): BUG-RAMFS-NLINK — increment the parent directory's
-     * link count.  The new subdirectory contains a ".." entry that points
-     * back to the parent, so the parent's link count must be incremented. */
-    /* NOTE: struct inode currently has no nlink field; this increment
-     * is a no-op until the field is added to the inode structure. */
-    head->inode.size++; /* placeholder: use nlink when available */
+    /* FIXED (v4.5.1): P1-NLINK — real link counts instead of the old
+     * size++ misuse: the new empty directory starts at 2 (its own
+     * name in the parent + its "." entry) and the parent gains one link
+     * from the child's ".." entry. */
+    n->inode.nlink  = 2;
+    head->inode.nlink++;
 
     spin_unlock(&ramfs_lock);
     return 0;
@@ -268,6 +269,9 @@ static int ramfs_rmdir(struct inode *dir, const char *name) {
                 prev->next = cur->next;
             else
                 head->children = cur->next;
+            /* P1-NLINK: the removed child's ".." entry no longer links
+             * back to this directory. */
+            head->inode.nlink--;
             if (cur->inode.name) kfree((void *)cur->inode.name);
             kfree(cur);
             spin_unlock(&ramfs_lock);
@@ -280,17 +284,98 @@ static int ramfs_rmdir(struct inode *dir, const char *name) {
     return -1;  /* not found */
 }
 
+/*
+ * FIXED (v4.5.1): P2-RAMFS-GETDENTS — ramfs directories were
+ * unreadable as files (ramfs_dir_ops.read = NULL), so userspace
+ * getdents64()/ls on a ramfs directory failed with ENOTDIR.  Render
+ * the directory as ext2_dir_entry records (the layout sys_getdents64
+ * converts to linux_dirent64): ".", "..", then every child.  The
+ * offset is a byte position in this virtual stream, so repeated reads
+ * (large directories) resume where the previous read ended.
+ */
+static int ramfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
+                             off_t *stream_pos, off_t offset,
+                             const char *name, size_t name_len,
+                             uint8_t file_type) {
+    size_t rec_len = (8 + name_len + 3) & ~3UL;  /* 4-byte aligned */
+    off_t start = *stream_pos;
+    *stream_pos = start + (off_t)rec_len;
+    if (start < offset) return 0;          /* already consumed */
+    if (*used + rec_len > count) return 1; /* no room — caller stops */
+
+    uint8_t *p = out + *used;
+    p[0] = p[1] = p[2] = p[3] = 0;         /* d_ino (synthetic: 0) */
+    p[4] = (uint8_t)(rec_len & 0xFF);      /* rec_len (LE) */
+    p[5] = (uint8_t)((rec_len >> 8) & 0xFF);
+    p[6] = (uint8_t)name_len;              /* name_len */
+    p[7] = file_type;                      /* EXT2_FT_* */
+    memcpy(p + 8, name, name_len);
+    *used += rec_len;
+    return 0;
+}
+
+static ssize_t ramfs_dir_read(struct file *filp, void *buf, size_t count,
+                              off_t *offset) {
+    struct ramfs_node *dir = (struct ramfs_node *)filp->inode;
+    if (!dir || !dir->inode.is_dir || !buf || !offset) return -1;
+    if (count < 16) return 0;
+
+    uint8_t *out = (uint8_t *)buf;
+    size_t used = 0;
+    off_t stream_pos = 0;
+    int stop = 0;
+
+    spin_lock(&ramfs_lock);
+
+    /* "." and ".." (EXT2_FT_DIR = 2) */
+    if (ramfs_emit_dirent(out, &used, count, &stream_pos, *offset, ".", 1, 2))
+        stop = 1;
+    if (!stop &&
+        ramfs_emit_dirent(out, &used, count, &stream_pos, *offset, "..", 2, 2))
+        stop = 1;
+
+    /* children: EXT2_FT_REG_FILE = 1, EXT2_FT_DIR = 2 */
+    for (struct ramfs_node *n = dir->children; !stop && n; n = n->next) {
+        const char *nm = n->inode.name;
+        if (!nm) continue;
+        size_t nl = strlen(nm);
+        if (nl == 0 || nl > 255) continue;
+        if (ramfs_emit_dirent(out, &used, count, &stream_pos, *offset,
+                              nm, nl, n->inode.is_dir ? 2 : 1))
+            stop = 1;
+    }
+
+    *offset = stream_pos;
+    spin_unlock(&ramfs_lock);
+    return (ssize_t)used;
+}
+
+/* P2-TRUNC: truncate a ramfs file to zero length (O_TRUNC). */
+static int ramfs_truncate(struct inode *inode) {
+    struct ramfs_node *n = (struct ramfs_node *)inode;
+    if (!n || n->inode.is_dir) return -1;
+    spin_lock(&ramfs_lock);
+    if (n->data) {
+        kfree(n->data);
+        n->data = NULL;
+    }
+    n->inode.size = 0;
+    spin_unlock(&ramfs_lock);
+    return 0;
+}
+
 static struct file_ops ramfs_file_ops = {
     .open   = ramfs_open,
     .read   = ramfs_read,
     .write  = ramfs_write,
     .close  = ramfs_close,
+    .truncate = ramfs_truncate,
     .lookup = NULL,
 };
 
 static struct file_ops ramfs_dir_ops = {
     .open   = ramfs_open,
-    .read   = NULL,   /* directories not readable as files */
+    .read   = ramfs_dir_read,  /* FIXED (v4.5.1): P2-RAMFS-GETDENTS */
     .write  = NULL,
     .close  = ramfs_close,
     .lookup = ramfs_lookup,
@@ -312,6 +397,7 @@ struct super_block *ramfs_create(void) {
     head->inode.ops   = &ramfs_dir_ops;  /* root is a directory */
     head->inode.is_dir = 1;
     head->inode.priv  = NULL;
+    head->inode.nlink = 2;  /* P1-NLINK: "." self-link (+ ".." counted on parent) */
     head->next = NULL;
 
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
@@ -368,6 +454,7 @@ int ramfs_add_file(const char *name, const char *content) {
     n->inode.ops    = &ramfs_file_ops;
     n->inode.is_dir = 0;
     n->inode.priv   = NULL;
+    n->inode.nlink  = 1;   /* P1-NLINK */
 
     /* Insert at head of directory children list */
     n->next = ramfs_root->children;
@@ -412,6 +499,7 @@ int ramfs_add_file_data(const char *name, const void *data, size_t size) {
     n->inode.ops    = &ramfs_file_ops;
     n->inode.is_dir = 0;
     n->inode.priv   = NULL;
+    n->inode.nlink  = 1;   /* P1-NLINK */
 
     n->next = ramfs_root->children;
     ramfs_root->children = n;

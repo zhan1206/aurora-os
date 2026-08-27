@@ -50,16 +50,20 @@ void syscall_init(void) {
     uint64_t addr = (uint64_t)(uintptr_t)syscall_entry;
     wrmsr(IA32_LSTAR, addr);
 
-    /* 3. STAR: [63:48] = SYSRET CS (user CS + 16 for compatibility mode)
-     *          [47:32] = SYSCALL CS (kernel CS)
-     *   Our GDT: kernel CS = 0x08, user CS = 0x1B (0x18 | RPL 3)
-     *   SYSRET loads: CS = (STAR[63:48] + 16) | 3 for 64-bit return
-     *   So STAR[63:48] = 0x13 (user data selector) → CS = 0x23
-     *   Actually: for SYSRET to 64-bit mode, CS = (STAR[63:48]+16) & ~3 | 3
-     *   So set STAR[63:48] = 0x13 → SYSRET CS = (0x13+16) | 3 = 0x23
-     *   STAR[47:32] = 0x08 (kernel CS)
+    /* 3. STAR: [63:48] = SYSRET base, [47:32] = SYSCALL CS (kernel CS)
+     *   SYSRET loads: CS = (STAR[63:48] + 16) | 3, SS = (STAR[63:48] + 8) | 3
+     *   GDT (arch/x86_64/gdt.S, FIXED v4.5.1 P0-SYSRET-SWAP):
+     *     entry 1 = kernel code 0x08, entry 2 = kernel data 0x10,
+     *     entry 3 = user DATA  0x18, entry 4 = user CODE  0x20.
+     *   With STAR[63:48] = 0x10:
+     *     SYSRET CS = (0x10+16)|3 = 0x23 (user code)  ✓
+     *     SYSRET SS = (0x10+8) |3 = 0x1B (user data)  ✓
+     *   SYSCALL CS = STAR[47:32] = 0x08 (kernel code), SS = 0x10.
+     *   The old value 0x13 produced CS=0x23(=data) / SS=0x1B(=code),
+     *   which crashed the first iretq out of an interrupt taken in
+     *   user mode with #GP(0x20) (QEMU -d int: cpl=3 IP=0023:...).
      */
-    uint64_t star = ((uint64_t)0x13 << 48) | ((uint64_t)0x08 << 32);
+    uint64_t star = ((uint64_t)0x10 << 48) | ((uint64_t)0x08 << 32);
     wrmsr(IA32_STAR, star);
 
     /* 4. FMASK: flags to clear on syscall entry.

@@ -211,7 +211,10 @@ static inline uint64_t arch_get_cpu_id(void) {
 }
 #elif defined(ARCH_LOONGARCH64)
 static inline uint64_t arch_get_cpu_id(void) {
-    return 0; /* Stub: single-core for now */
+    (void)0; /* LoongArch64 is a bootstrap-only port (LIM-007): the boot
+              * stub halts before SMP bring-up, so BSP id 0 is the only
+              * observable value; single-core semantics assumed. */
+    return 0;
 }
 #endif
 

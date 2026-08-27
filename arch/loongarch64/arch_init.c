@@ -6,11 +6,12 @@
  *
  * // MULTIARCH (v4.2.6)
  *
- * // STUB (v4.2.8): Boot stub only. Memory management, scheduling, and
- * filesystem initialization are not yet implemented for this architecture.
- * Only x86_64 is fully functional. The kmain entry point halts
- * immediately after arch_early_init() because no kernel subsystems
- * are initialized for LoongArch. */
+ * // Bootstrap-only port (v4.2.8): memory management, scheduling, and
+ * filesystem initialization are not yet implemented for this
+ * architecture.  Only x86_64 is fully functional.  The kmain entry
+ * point halts immediately after arch_early_init() because no kernel
+ * subsystems are initialized for LoongArch (documented honest
+ * degradation, see docs/self_development_audit.md §6.4). */
  */
 #include <stdint.h>
 #include "csr.h"

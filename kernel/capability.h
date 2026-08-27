@@ -23,6 +23,12 @@
 
 #include <stdint.h>
 
+/* FIXED (v4.5.0): P0-22 — Forward declaration so the cap_can_* prototypes
+ * below see the GLOBAL struct task_struct.  Previously the tag was declared
+ * inside the parameter lists (distinct per-declaration type), which made the
+ * later definitions in capability.c "conflicting types". */
+struct task_struct;
+
 /* Bug #13: magic number to distinguish cap_entry from raw file pointers */
 #define CAP_ENTRY_MAGIC  0xCAFEFD00
 
@@ -62,6 +68,12 @@ struct cap_entry {
  */
 int fd_derive(int old_fd, uint32_t new_caps);
 
+/* FIXED (v4.5.1): P1-CAP-INTEGRATION — allocate a capability-backed fd
+ * for a freshly opened file.  Unlike cap_fd_alloc() this performs no
+ * "subset of held caps" escalation check: opening a file legitimately
+ * acquires new authority derived from the open flags. */
+int cap_fd_open(struct task_struct *t, void *filp, uint32_t caps);
+
 /*
  * fd_send: Send an fd to another process.
  * @fd:    fd to send (must have CAP_SEND)
@@ -79,10 +91,9 @@ int fd_send(int fd, int target_pid);
  */
 int fd_check_cap(int fd, uint32_t required);
 
-/* STUB (v4.2.8): Process-level capability checks.
- * These functions check whether the current task has permission to
- * perform privileged operations on other processes or files.
- * Currently always return 1 (allowed) — single-user OS. */
+/* FIXED (v4.5.1): P3-COMMENT — these are real checks since v4.5.0:
+ * kill → euid/same-uid semantics; setuid/chown → euid==0 or the
+ * corresponding capability bit (see capability.c). */
 int cap_can_kill(struct task_struct *caller, int target_pid);
 int cap_can_setuid(struct task_struct *caller, int new_uid);
 int cap_can_chown(struct task_struct *caller, const char *path, int uid, int gid);

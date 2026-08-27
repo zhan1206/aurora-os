@@ -220,10 +220,10 @@ void hid_mouse_report(struct hid_device *hid, const uint8_t *report,
      *   report[1] = X movement (signed)
      *   report[2] = Y movement (signed)
      *
-     * For now, mouse events are not routed to the console since
-     * the console is currently keyboard-only.  This is a stub
-     * that can be extended when graphical mouse support is added.
-     */
+     * Mouse events are not routed to the console while the console is
+     * keyboard-only (documented limitation — the HID event queue path
+     * for /dev/usb/mouse0 is wired in hid_poll; graphical mouse support
+     * is future work). */
 }
 
 /* ================================================================
@@ -356,7 +356,6 @@ void hid_poll(void) {
             && hid->ep_id > 0 && hid->report_buf) {
             /* Poll the interrupt endpoint via event ring */
             struct xhci_controller *hc = hid->usb_dev->hc;
-            struct xhci_trb *evt = NULL;
 
             /* Check for pending transfer events */
             /* We iterate through unprocessed events in the event ring */

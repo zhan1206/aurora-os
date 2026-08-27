@@ -15,7 +15,9 @@
  */
 #include "ext2.h"
 #include "fs.h"
+#include "vfs.h"       /* vfs_iput — P1-EXT2-WRITE */
 #include "block_dev.h"
+#include "journal.h"  /* FIXED (v4.5.0): P1-JOURNAL */
 #include "include/log.h"
 #include "include/errno.h"
 #include "mem.h"
@@ -65,6 +67,19 @@ static int read_block(struct block_device *bdev, uint32_t block_size,
 
 static int write_block(struct block_device *bdev, uint32_t block_size,
                        uint32_t block_num, const void *buf) {
+    /* FIXED (v4.5.0): P1-JOURNAL — route through the write-ahead log when
+     * a matching journal is active.  Previously ext2 wrote every block
+     * (inode/bitmap/GD/data) directly to the device, so the journal's
+     * crash-recovery guarantee never applied to the real filesystem
+     * (audit finding).  On journal errors fall back to a direct write. */
+    if (journal_check_bdev(bdev, block_size)) {
+        if (journal_begin(1) == 0) {
+            if (journal_write(block_num, buf) == 0 && journal_commit() == 0)
+                return 0;
+            journal_rollback();
+        }
+        /* Fall through to the direct write on journal failure */
+    }
     uint32_t sectors_per_block = block_size / bdev->block_size;
     uint64_t sector = (uint64_t)block_num * sectors_per_block;
     return block_dev_write(bdev, buf, sector, sectors_per_block);
@@ -150,7 +165,15 @@ static int ext2_read_inode_raw(struct ext2_sb_info *sbi, uint32_t inum,
         return -EIO;
     }
 
-    memcpy(raw, block_buf + offset_in_block, sbi->inode_size);
+    /* FIXED (v4.5.1): P1-EXT2-INODESZ — clamp the copy to the size of
+     * struct ext2_inode (128).  Modern mkfs.ext2 defaults to 256-byte
+     * inodes; copying the full s_inode_size into a 128-byte struct
+     * overflows into ext2_inode_info.{inode_num,sbi} (observed: sbi set
+     * to NULL → #GP on sbi->block_size).  We only use the first 128
+     * bytes, so clamp both read and write. */
+    size_t copy_len = sbi->inode_size;
+    if (copy_len > sizeof(struct ext2_inode)) copy_len = sizeof(struct ext2_inode);
+    memcpy(raw, block_buf + offset_in_block, copy_len);
     kfree(block_buf);
     return 0;
 }
@@ -186,7 +209,10 @@ static int ext2_write_inode_raw(struct ext2_sb_info *sbi, uint32_t inum,
         return -EIO;
     }
 
-    memcpy(block_buf + offset_in_block, raw, sbi->inode_size);
+    /* P1-EXT2-INODESZ — clamp to struct ext2_inode size (see read path). */
+    size_t copy_len = sbi->inode_size;
+    if (copy_len > sizeof(struct ext2_inode)) copy_len = sizeof(struct ext2_inode);
+    memcpy(block_buf + offset_in_block, raw, copy_len);
 
     if (write_block(sbi->bdev, sbi->block_size,
                     inode_table_block + block_offset, block_buf) < 0) {
@@ -585,21 +611,11 @@ static int ext2_write_data_block(struct ext2_sb_info *sbi,
 static spinlock_t ext2_alloc_lock_ = {0};
 
 static inline void ext2_alloc_lock(void) {
-    while (1) {
-        uint32_t old = 0, new = 1;
-        asm volatile (
-            "lock cmpxchgl %2, %1"
-            : "=a"(old), "+m"(ext2_alloc_lock_.locked)
-            : "r"(new), "0"(old)
-            : "memory"
-        );
-        if (old == 0) break;
-        asm volatile ("pause" ::: "memory");
-    }
+    spin_lock(&ext2_alloc_lock_);
 }
 
 static inline void ext2_alloc_unlock(void) {
-    asm volatile ("movl $0, %0" : "=m"(ext2_alloc_lock_.locked) : : "memory");
+    spin_unlock(&ext2_alloc_lock_);
 }
 
 static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
@@ -621,6 +637,18 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
             }
 
             uint32_t blocks_in_group = sbi->blocks_per_group;
+            /* FIXED (v4.5.1): P1-EXT2-SMALLIMG — clamp the bitmap scan to
+             * the actual block count.  For a small image (s_blocks_count <
+             * s_blocks_per_group, e.g. a 512-block test image with the
+             * default 8192 blocks-per-group), the old scan walked the whole
+             * bitmap and found "free" bits past the last real block,
+             * allocating out-of-range block numbers (observed: block 980 on
+             * a 512-block image → #GP in write_block). */
+            {
+                uint32_t group_start = group * sbi->blocks_per_group;
+                uint32_t remaining = sbi->sb_raw->s_blocks_count - group_start;
+                if (blocks_in_group > remaining) blocks_in_group = remaining;
+            }
             uint32_t found = 0;
             for (uint32_t i = 0; i < blocks_in_group && i < sbi->block_size * 8; i++) {
                 uint32_t byte_idx = i / 8;
@@ -663,6 +691,17 @@ static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
             }
 
             uint32_t inodes_in_group = sbi->inodes_per_group;
+            /* FIXED (v4.5.1): P1-EXT2-SMALLIMG — clamp the inode bitmap
+             * scan to the actual inode count (same class of bug as the
+             * block allocator: s_inodes_per_group defaults to 8192 while a
+             * small image may hold far fewer, so the scan found "free" bits
+             * past the last real inode and allocated out-of-range numbers
+             * → write_inode_raw walks off the inode table → #GP). */
+            {
+                uint32_t group_start_ino = group * sbi->inodes_per_group;
+                uint32_t remaining_ino = sbi->sb_raw->s_inodes_count - group_start_ino;
+                if (inodes_in_group > remaining_ino) inodes_in_group = remaining_ino;
+            }
             for (uint32_t i = 0; i < inodes_in_group && i < sbi->block_size * 8; i++) {
                 uint32_t byte_idx = i / 8;
                 uint32_t bit_idx  = i % 8;
@@ -1217,6 +1256,8 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
                     child_inode->ops    = &ext2_file_ops;
                     child_inode->is_dir = 0;
                 }
+                /* P1-NLINK: real on-disk hard-link count */
+                child_inode->nlink = child_info->raw.i_links_count;
                 dentry->inode = child_inode;
 
                 kfree(block_buf);
@@ -1244,12 +1285,25 @@ static struct file_ops ext2_file_ops = {
     .lookup = NULL,
 };
 
+/* Forward declarations for the dir-op adapters (defined after ext2_create) */
+static int ext2_ops_create(struct inode *dir, const char *name, int flags);
+static int ext2_ops_mkdir(struct inode *dir, const char *name);
+static int ext2_ops_rmdir(struct inode *dir, const char *name);
+static int ext2_ops_unlink(struct inode *dir, const char *name);
+static int ext2_ops_rename(struct inode *olddir, const char *oldname,
+                           struct inode *newdir, const char *newname);
+
 static struct file_ops ext2_dir_ops = {
     .open   = ext2_file_open,
     .read   = NULL,    /* directories use readdir, not read */
     .write  = NULL,
     .close  = ext2_file_close,
     .lookup = ext2_dir_lookup,
+    .create = ext2_ops_create,
+    .mkdir  = ext2_ops_mkdir,
+    .rmdir  = ext2_ops_rmdir,
+    .unlink = ext2_ops_unlink,
+    .rename = ext2_ops_rename,
 };
 
 /* ================================================================
@@ -1281,6 +1335,7 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
         return NULL;
     }
     memset(inode, 0, sizeof(*inode));
+    inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
 
     inode->name  = NULL;
     inode->priv  = info;
@@ -1395,16 +1450,19 @@ ssize_t ext2_readdir(struct inode *dir, void *buf, size_t bufsize,
 }
 
 /*
- * ext2_create: Create a new file in a directory.
- * @sb: super_block of the filesystem
+ * ext2_create: Create a new file or directory in a directory.
  * @dir: VFS inode for the parent directory
- * @name: name of the new file
+ * @name: name of the new file/directory
  * @mode: file type (EXT2_S_IFREG or EXT2_S_IFDIR)
  * Returns the new inode on success, NULL on failure.
+ *
+ * FIXED (v4.5.1): P1-EXT2-WRITE — dropped the redundant sb parameter
+ * (sbi is already reachable via dir->priv); this lets file_ops.create
+ * wire in directly without a super_block back-reference.
  */
-struct inode *ext2_create(struct super_block *sb, struct inode *dir,
-                          const char *name, uint16_t mode) {
-    if (!sb || !dir || !dir->priv || !name) return NULL;
+static struct inode *ext2_create(struct inode *dir,
+                                 const char *name, uint16_t mode) {
+    if (!dir || !dir->priv || !name) return NULL;
 
     struct ext2_inode_info *dir_info = (struct ext2_inode_info *)dir->priv;
     struct ext2_sb_info *sbi = dir_info->sbi;
@@ -1538,12 +1596,60 @@ struct inode *ext2_create(struct super_block *sb, struct inode *dir,
     if (mode & EXT2_S_IFDIR) {
         dir_info->raw.i_links_count++;
         ext2_write_inode_raw(sbi, dir_info->inode_num, &dir_info->raw);
+
+        /*
+         * FIXED (v4.5.1): P1-EXT2-MKDIR — initialize the new directory's
+         * "." and ".." entries.  An ext2 directory must contain both for
+         * lookup(".")/lookup("..") to succeed; without them the directory
+         * is structurally invalid (fsck flags it).
+         */
+        uint32_t dot_blk = ext2_alloc_block(sbi);
+        if (dot_blk == 0) goto out_free_inode;
+        uint8_t *dir_buf = (uint8_t *)kmalloc(block_size);
+        if (!dir_buf) {
+            ext2_free_block(sbi, dot_blk);
+            goto out_free_inode;
+        }
+        memset(dir_buf, 0, block_size);
+
+        uint16_t dot_rec = rec_len_for_name(1);
+        struct ext2_dir_entry *dot = (struct ext2_dir_entry *)dir_buf;
+        dot->inode = new_ino;
+        dot->rec_len = dot_rec;
+        dot->name_len = 1;
+        dot->file_type = EXT2_FT_DIR;
+        dot->name[0] = '.';
+
+        struct ext2_dir_entry *dotdot =
+            (struct ext2_dir_entry *)(dir_buf + dot_rec);
+        dotdot->inode = dir_info->inode_num;
+        dotdot->rec_len = (uint16_t)(block_size - dot_rec);
+        dotdot->name_len = 2;
+        dotdot->file_type = EXT2_FT_DIR;
+        dotdot->name[0] = '.';
+        dotdot->name[1] = '.';
+
+        if (write_block(sbi->bdev, block_size, dot_blk, dir_buf) < 0) {
+            kfree(dir_buf);
+            ext2_free_block(sbi, dot_blk);
+            goto out_free_inode;
+        }
+        kfree(dir_buf);
+
+        /* Point the new inode at its "." / ".." data block */
+        new_raw.i_size = block_size;
+        new_raw.i_blocks = block_size / 512;
+        new_raw.i_block[0] = dot_blk;
+        if (ext2_write_inode_raw(sbi, new_ino, &new_raw) < 0) {
+            ext2_free_block(sbi, dot_blk);
+            goto out_free_inode;
+        }
     }
 
     kfree(block_buf);
 
     /* Build the VFS inode for the new file */
-    return ext2_read_inode(sb, new_ino);
+    return ext2_read_inode_sbi(sbi, new_ino);
 
 out_free_block:
     ext2_free_block(sbi, new_blk);
@@ -1554,6 +1660,191 @@ out_free_inode:
     ext2_free_inode(sbi, new_ino);
     kfree(block_buf);
     return NULL;
+}
+
+/* ================================================================
+ * VFS file_ops wiring for ext2 directories (v4.5.1): P1-EXT2-WRITE
+ *
+ * Bridges the VFS file_ops callbacks to the ext2 on-disk primitives.
+ * create/mkdir reuse ext2_create; unlink/rmdir remove the directory
+ * entry and free the inode; rename is a safe ENOSYS stub for now
+ * (cross-directory rename needs inode migration — deferred).
+ * ================================================================ */
+
+/* Find a directory entry by name; return its inode number (0 = absent). */
+static uint32_t ext2_find_dir_entry(struct ext2_sb_info *sbi,
+                                    struct ext2_inode_info *dir_info,
+                                    const char *name) {
+    uint32_t block_size = sbi->block_size;
+    uint32_t dir_size = dir_info->raw.i_size;
+    size_t name_len = strlen(name);
+    uint8_t *block_buf = (uint8_t *)kmalloc(block_size);
+    if (!block_buf) return 0;
+
+    uint32_t result = 0;
+    for (uint32_t off = 0; off < dir_size; ) {
+        uint32_t logical_block = off / block_size;
+        uint32_t block_offset = off % block_size;
+        if (logical_block >= EXT2_NDIR_BLOCKS) break;
+        if (ext2_read_data_block(sbi, &dir_info->raw, logical_block, block_buf) < 0)
+            break;
+
+        while (block_offset < block_size) {
+            struct ext2_dir_entry *de =
+                (struct ext2_dir_entry *)(block_buf + block_offset);
+            if (de->rec_len == 0) break;
+            if (de->inode != 0 && de->name_len == name_len &&
+                strncmp(de->name, name, name_len) == 0) {
+                result = de->inode;
+                goto done;
+            }
+            block_offset += de->rec_len;
+            off += de->rec_len;
+        }
+    }
+done:
+    kfree(block_buf);
+    return result;
+}
+
+/* Remove a directory entry by name.  Marks it deleted (inode=0) and
+ * returns the removed inode number, or 0 if not found. */
+static uint32_t ext2_remove_dir_entry(struct ext2_sb_info *sbi,
+                                      struct ext2_inode_info *dir_info,
+                                      const char *name) {
+    uint32_t block_size = sbi->block_size;
+    uint32_t dir_size = dir_info->raw.i_size;
+    size_t name_len = strlen(name);
+    uint8_t *block_buf = (uint8_t *)kmalloc(block_size);
+    if (!block_buf) return 0;
+
+    uint32_t result = 0;
+    for (uint32_t off = 0; off < dir_size; ) {
+        uint32_t logical_block = off / block_size;
+        uint32_t block_offset = off % block_size;
+        if (logical_block >= EXT2_NDIR_BLOCKS) break;
+        if (ext2_read_data_block(sbi, &dir_info->raw, logical_block, block_buf) < 0)
+            break;
+
+        while (block_offset < block_size) {
+            struct ext2_dir_entry *de =
+                (struct ext2_dir_entry *)(block_buf + block_offset);
+            if (de->rec_len == 0) break;
+            if (de->inode != 0 && de->name_len == name_len &&
+                strncmp(de->name, name, name_len) == 0) {
+                result = de->inode;
+                de->inode = 0;   /* deleted slot; lookup skips inode==0 */
+                if (write_block(sbi->bdev, block_size,
+                                dir_info->raw.i_block[logical_block],
+                                block_buf) < 0) {
+                    result = 0;
+                }
+                goto done;
+            }
+            block_offset += de->rec_len;
+            off += de->rec_len;
+        }
+    }
+done:
+    kfree(block_buf);
+    return result;
+}
+
+/* True if a directory contains no entries besides "." and "..". */
+static int ext2_dir_is_empty(struct ext2_sb_info *sbi,
+                             struct ext2_inode_info *dir_info) {
+    uint32_t block_size = sbi->block_size;
+    uint32_t dir_size = dir_info->raw.i_size;
+    uint8_t *block_buf = (uint8_t *)kmalloc(block_size);
+    if (!block_buf) return 0;
+
+    int empty = 1;
+    for (uint32_t off = 0; off < dir_size; ) {
+        uint32_t logical_block = off / block_size;
+        uint32_t block_offset = off % block_size;
+        if (logical_block >= EXT2_NDIR_BLOCKS) break;
+        if (ext2_read_data_block(sbi, &dir_info->raw, logical_block, block_buf) < 0)
+            break;
+
+        while (block_offset < block_size) {
+            struct ext2_dir_entry *de =
+                (struct ext2_dir_entry *)(block_buf + block_offset);
+            if (de->rec_len == 0) break;
+            if (de->inode != 0 &&
+                !(de->name_len == 1 && de->name[0] == '.') &&
+                !(de->name_len == 2 && de->name[0] == '.' && de->name[1] == '.')) {
+                empty = 0;
+                goto done;
+            }
+            block_offset += de->rec_len;
+            off += de->rec_len;
+        }
+    }
+done:
+    kfree(block_buf);
+    return empty;
+}
+
+static int ext2_ops_create(struct inode *dir, const char *name, int flags) {
+    (void)flags;
+    struct inode *new = ext2_create(dir, name, EXT2_S_IFREG);
+    if (!new) return -EIO;
+    vfs_iput(new);
+    return 0;
+}
+
+static int ext2_ops_mkdir(struct inode *dir, const char *name) {
+    struct inode *new = ext2_create(dir, name, EXT2_S_IFDIR);
+    if (!new) return -EIO;
+    vfs_iput(new);
+    return 0;
+}
+
+static int ext2_ops_unlink(struct inode *dir, const char *name) {
+    if (!dir || !dir->priv) return -EINVAL;
+    struct ext2_inode_info *di = (struct ext2_inode_info *)dir->priv;
+    struct ext2_sb_info *sbi = di->sbi;
+
+    uint32_t ino = ext2_remove_dir_entry(sbi, di, name);
+    if (ino == 0) return -ENOENT;
+    ext2_free_inode(sbi, ino);
+    return 0;
+}
+
+static int ext2_ops_rmdir(struct inode *dir, const char *name) {
+    if (!dir || !dir->priv) return -EINVAL;
+    struct ext2_inode_info *di = (struct ext2_inode_info *)dir->priv;
+    struct ext2_sb_info *sbi = di->sbi;
+
+    uint32_t ino = ext2_find_dir_entry(sbi, di, name);
+    if (ino == 0) return -ENOENT;
+
+    struct ext2_inode raw;
+    if (ext2_read_inode_raw(sbi, ino, &raw) < 0) return -EIO;
+    if (!(raw.i_mode & EXT2_S_IFDIR)) return -ENOTDIR;
+
+    struct ext2_inode_info child_info;
+    child_info.raw = raw;
+    child_info.inode_num = ino;
+    child_info.sbi = sbi;
+    if (!ext2_dir_is_empty(sbi, &child_info)) return -ENOTEMPTY;
+
+    uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
+    if (removed == 0) return -ENOENT;
+    ext2_free_inode(sbi, removed);
+
+    /* Decrement the parent's subdirectory link count (the ".." backref). */
+    if (di->raw.i_links_count > 1) di->raw.i_links_count--;
+    ext2_write_inode_raw(sbi, di->inode_num, &di->raw);
+    return 0;
+}
+
+static int ext2_ops_rename(struct inode *olddir, const char *oldname,
+                           struct inode *newdir, const char *newname) {
+    (void)olddir; (void)oldname; (void)newdir; (void)newname;
+    /* P1-EXT2-RENAME — cross-directory rename deferred (needs inode
+     * migration + link/unlink under lock); safe ENOSYS fallback. */
+    return -ENOSYS;
 }
 
 /* ================================================================

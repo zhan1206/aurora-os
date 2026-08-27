@@ -16,6 +16,7 @@
 #include "sched.h"
 #include "include/pit.h"
 #include "include/idt.h"
+#include "include/gdt.h"
 #include "include/log.h"
 #include "console.h"
 #include "shell.h"
@@ -37,6 +38,7 @@
 #include "nvme.h"
 #include "kgdb.h"
 #include "pci.h"
+#include "virtio.h"  /* FIXED (v4.5.0): P1-DEADLINKS */
 #include "usb/xhci.h"
 #include "usb/hid.h"
 #include "../boot/boot_info.h"
@@ -216,6 +218,15 @@ static void bootstrap_task(void) {
  * @mb_info:  Multiboot info structure pointer (physical address)
  * ================================================================ */
 void kernel_main(uint32_t magic, void *mb_info) {
+    /* FIXED (v4.5.0): P3-MAGIC — validate the boot magic.  Previously any
+     * non-UEFI value was silently treated as Multiboot (audit finding).
+     * Accept MB1 (0x2BADB002), MB2 (0x36d76289) and the UEFI handoff. */
+    if (magic != UEFI_BOOT_MAGIC && magic != 0x2BADB002 && magic != 0x36d76289) {
+        serial_init();
+        printk("kernel_main: bad boot magic — halting\n");
+        for (;;) asm volatile ("hlt");
+    }
+
     /* Detect UEFI boot vs Multiboot boot */
     int is_uefi = (magic == UEFI_BOOT_MAGIC);
     struct uefi_boot_info *uefi_bi = (void *)0;
@@ -232,6 +243,26 @@ void kernel_main(uint32_t magic, void *mb_info) {
 
     /* Initialize kernel command line */
     cmdline_init("auroraos console=tty0 root=/dev/ram0 quiet");
+
+    /* FIXED (v4.5.1): P0-LOG-LEVEL — DEBUG is fine for early boot (no
+     * scheduler yet), but keeping it on past scheduler start floods the
+     * 115200-baud serial with per-tick rbtree/switch traces (~160 KB/s
+     * vs ~11.5 KB/s line rate).  The whole output timeline then lags by
+     * minutes and user-task prints appear "lost".  Drop to INFO unless
+     * the kernel cmdline explicitly asks for more: loglevel=0..3
+     * (0=ERR 1=WARN 2=INFO 3=DEBUG). */
+    {
+        const char *ll = cmdline_get_option("loglevel");
+        int level = LOG_LEVEL_INFO;
+        if (ll) {
+            int n = 0;
+            for (const char *p = ll; *p >= '0' && *p <= '9'; p++)
+                n = n * 10 + (*p - '0');
+            if (n >= LOG_LEVEL_ERR && n <= LOG_LEVEL_DEBUG)
+                level = n;
+        }
+        log_set_level(level);
+    }
 
     /* === Phase 1: Boot Splash Screen === */
     if (is_uefi && uefi_bi->fb_valid) {
@@ -362,6 +393,19 @@ void kernel_main(uint32_t magic, void *mb_info) {
     BOOT_STEP();
 
     /*
+     * FIXED (v4.5.1): P0-GDT-USER — The boot GDT from entry.S has only
+     * null/kernel-code/kernel-data entries.  User mode (iretq to ring
+     * 3), IST-based double-fault handling and the TSS all require the
+     * full GDT from arch/x86_64/gdt.S.  load_gdt() was never called,
+     * so the first user task (#GP at enter_user's iretq, error code
+     * 0x18 = selector index 3 beyond the 3-entry boot GDT) crashed
+     * the kernel.
+     */
+    load_gdt();
+    console_status_ok("GDT (user segments + TSS + IST)");
+    BOOT_STEP();
+
+    /*
      * Initialize ACPI subsystem after memory and page tables are ready.
      * ACPI discovers RSDP, parses RSDT/XSDT, caches MADT and FADT.
      * This must be called before smp_init() which uses MADT data.
@@ -390,7 +434,7 @@ void kernel_main(uint32_t magic, void *mb_info) {
     printk("scheduler_init...\n");
     scheduler_init();
     printk("scheduler_init done\n");
-    console_status_ok("Scheduler (RR + idle task + PID bitmap)");
+    console_status_ok("Scheduler (vruntime RB + idle task + PID bitmap)");
     BOOT_STEP();
 
     printk("syscall_init...\n");
@@ -411,7 +455,12 @@ void kernel_main(uint32_t magic, void *mb_info) {
      * Falls back to single-CPU mode if no ACPI/MADT found.
      */
     printk("smp_init...\n");
-    smp_init(mb_info);
+    /* FIXED (v4.5.0): P2-UEFI-SMP — under UEFI boot, mb_info is actually
+     * the uefi_boot_info pointer.  smp_init() parses it as a Multiboot2
+     * structure and would read the UEFI magic (0xC0DEB007) as total_size,
+     * walking ~3GB of garbage (audit finding).  Pass NULL on the UEFI
+     * path so the RSDP comes from acpi_get_rsdp() only. */
+    smp_init(is_uefi ? NULL : mb_info);
     printk("smp_init done\n");
     console_status_ok("SMP (detected CPUs)");
     BOOT_STEP();
@@ -427,6 +476,16 @@ void kernel_main(uint32_t magic, void *mb_info) {
     rodata_protect();
     printk("rodata_protect done\n");
     console_status_ok("Read-only data segment");
+    BOOT_STEP();
+
+    /* FIXED (v4.5.0): P2-GUARD-PAGE — actually unmap the linker-reserved
+     * guard page (audit finding: it was mapped, making the BSS-001 guard
+     * page claim ineffective).  Must run after irq_init for the same
+     * reason as rodata_protect (huge-page splits can fault). */
+    printk("guard_page_unmap...\n");
+    guard_page_unmap();
+    printk("guard_page_unmap done\n");
+    console_status_ok("Stack guard page unmapped");
     BOOT_STEP();
 
     /* KGDB (v4.2.6) - Initialize kernel debugger after IDT is set up */
@@ -459,6 +518,13 @@ void kernel_main(uint32_t magic, void *mb_info) {
     console_status_ok("NVMe driver (PCI enumeration)");
     BOOT_STEP();
 
+    /* FIXED (v4.5.0): P1-DEADLINKS — virtio-blk had no caller; probe it
+     * right after PCI enumeration so its block devices exist before the
+     * filesystem layer mounts. */
+    DRIVER_INIT("virtio-blk", virtio_blk_init);
+    console_status_ok("virtio-blk driver (PCI probe)");
+    BOOT_STEP();
+
     /* USB (v4.2.6) - xHCI controller and HID driver */
     DRIVER_INIT("xHCI USB", xhci_init);
     console_status_ok("xHCI USB controller");
@@ -481,6 +547,13 @@ void kernel_main(uint32_t magic, void *mb_info) {
     /* === Phase 3.6: Network Stack === */
     net_init();
     console_status_ok("TCP/IP network stack (ARP/IPv4/ICMP/UDP/TCP)");
+    BOOT_STEP();
+
+    /* FIXED (v4.5.0): P1-DEADLINKS — virtio-net had no caller, so the
+     * network stack ran with loopback only.  Probe the NIC after the
+     * stack is up (netdev registration path). */
+    DRIVER_INIT("virtio-net", virtio_net_init);
+    console_status_ok("virtio-net driver (PCI probe)");
     BOOT_STEP();
 
     /* === Phase 3.7: FAT32 Filesystem === */
@@ -536,12 +609,21 @@ void kernel_main(uint32_t magic, void *mb_info) {
      * launches demo tasks.  kernel_main() enters the idle loop. */
     create_task(bootstrap_task);
 
-    /* FIXED (v4.3.9): BOOT-06 — Idle loop: call schedule() to yield to
+    /* Idle loop: call schedule() to yield to
      * runnable tasks, then HLT with interrupts enabled.  When the timer
      * interrupt fires, schedule_tick() sets need_resched, and the
-     * interrupt return path calls schedule() via check_resched(). */
+     * syscall return path (syscall_trap) calls check_resched() —
+     * see syscall.c syscall_trap() for the preemption checkpoint. */
     while (1) {
         schedule();
+        /* FIXED (v4.5.0): P1-DEADLINKS — hid_poll() had no caller, so
+         * USB HID input was never collected.  Poll the (non-blocking,
+         * cheap) xHCI event ring whenever the CPU is otherwise idle —
+         * which is exactly when a user is typing. */
+        hid_poll();
+        /* FIXED (v4.5.1): P0-USHELL — feed serial terminal input into
+         * the console line editor (QEMU -nographic / a COM1 terminal). */
+        console_poll_serial();
         asm volatile ("sti; hlt" ::: "memory");
     }
 }

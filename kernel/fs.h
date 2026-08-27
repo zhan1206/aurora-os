@@ -18,6 +18,10 @@ struct file_ops {
     ssize_t (*read)(struct file *filp, void *buf, size_t count, off_t *offset);
     ssize_t (*write)(struct file *filp, const void *buf, size_t count, off_t *offset);
     int (*close)(struct inode *inode, struct file *filp);
+    /* FIXED (v4.5.1): P2-TRUNC — truncate an open-for-write file to
+     * zero length (O_TRUNC).  Implemented by the writable filesystems
+     * (ramfs/tmpfs); absent for read-only virtual filesystems. */
+    int (*truncate)(struct inode *inode);
     /* Directory operations (for directory inodes) */
     int (*lookup)(struct inode *dir, struct dentry *dentry);
     int (*create)(struct inode *dir, const char *name, int flags);
@@ -43,8 +47,25 @@ struct inode {
     uint32_t         ino;    /* inode number */
     /* FIXED (v4.2.8): SEC-CHMOD — file permission mode (owner/group/other rwx) */
     int              mode;   /* file permission bits (e.g., 0644, 0755) */
+    /* FIXED (v4.5.1): P0-CHOWN — ownership fields for chown/fchown.
+     * Default 0 (root) via the inode memset in every allocator. */
+    int              uid;    /* owner user id */
+    int              gid;    /* owner group id */
     /* FIXED (v4.2.9): BUG-SYMLINK — symlink target path stored in inode */
     char            *symlink_target; /* target path for symlinks (NULL if not a symlink) */
+    /* FIXED (v4.5.1): P1-NLINK — real link count.  Files are 1 (this
+     * kernel has no hard links); directories are 1 + number of
+     * subdirectories (their ".." entry links back to the parent) and
+     * start at 2 while empty (own name + ".").  ramfs/tmpfs maintain it
+     * on mkdir/rmdir; ext2 reports the on-disk i_links_count; other
+     * in-memory filesystems initialize it to their truthful constant. */
+    uint32_t         nlink;
+    /* FIXED (v4.5.0): P1-INODE-LEAK — set by filesystems that kmalloc()
+     * their own inode (ext2/fat32/squashfs/procfs/sysfs/devtmpfs).  When
+     * such an inode is not present in the vfs inode cache, vfs_iput()
+     * frees inode+priv directly instead of leaking them.  Never set for
+     * embedded inodes (ramfs/tmpfs embed struct inode in their node). */
+    int              heap_allocated;
 };
 
 /* Dentry: directory entry cache */
@@ -64,6 +85,10 @@ struct dentry {
 /* Dentry flags */
 #define DENTRY_FLAG_MOUNT    0x01  /* dentry is a mount point; inode is sb->root */
 #define DENTRY_FLAG_NEGATIVE 0x02  /* FIXED (v4.1.4): negative dentry (lookup miss) (BUG 4.12) */
+#define DENTRY_FLAG_RESOLVING 0x04 /* FIXED (v4.5.0): P1-LOOKUP-RACE — an FS
+                                    * lookup callback is in flight for this
+                                    * dentry; cache hits must not hand out the
+                                    * half-initialized inode. */
 
 /* File open flags */
 #define O_RDONLY  0
@@ -72,6 +97,7 @@ struct dentry {
 #define O_CREAT   0100
 #define O_TRUNC   01000
 #define O_APPEND  02000
+#define O_CLOEXEC 02000000 /* FIXED (v4.5.0): P0-23 — close-on-exec open flag */
 
 /* Open file description */
 struct file {

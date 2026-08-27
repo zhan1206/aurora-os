@@ -9,6 +9,8 @@
 #include "../aslr.h"
 #include "../sched.h"      /* FIXED (v4.2.8): BUG-DNS-BUSY — schedule() */
 #include "../perf.h"       /* FIXED (v4.3.3): DNS-001 — get_uptime_ms() */
+#include "../smp.h"        /* FIXED (v4.5.0): P0-22 — spin_lock etc. */
+#include "../include/errno.h" /* FIXED (v4.5.0): P0-22 — EINVAL/ETIMEDOUT */
 #include <stdint.h>
 
 /* Byte order conversion */
@@ -34,7 +36,14 @@ static inline uint64_t get_uptime_ms(void) {
 static uint8_t dns_server_ip[4] = { 8, 8, 8, 8 };  /* Default: Google DNS */
 
 /* Ephemeral source port for DNS queries (non-zero!) */
-#define DNS_SRC_PORT  53530
+/* FIXED (v4.5.0): P0-24 — per-query ephemeral source port.  A fixed
+ * static source port made concurrent resolvers' replies ambiguous. */
+static uint16_t dns_ephemeral_port_counter = 49152;
+static uint16_t dns_ephemeral_port(void) {
+    uint16_t p = (uint16_t)__sync_fetch_and_add(&dns_ephemeral_port_counter, 1);
+    if (p < 49152 || p >= 65535) p = 49152;
+    return p;
+}
 
 /* DNS cache */
 #define DNS_CACHE_SIZE 16
@@ -168,7 +177,7 @@ static int dns_cache_lookup(const char *hostname, uint32_t *ip_out) {
  * Builds and sends a DNS query for the given hostname.
  * Returns the query ID on success, or -1 on error.
  * ================================================================ */
-static int dns_send_query(const char *hostname) {
+static int dns_send_query(const char *hostname, uint16_t *src_port_out) {
     int name_max = (int)strlen(hostname) * 2 + 4;
     int pkt_len = (int)sizeof(struct dns_header) + name_max + 4;
     uint8_t *pkt = (uint8_t *)kmalloc((size_t)pkt_len);
@@ -198,7 +207,10 @@ static int dns_send_query(const char *hostname) {
     q[name_len + 3] = (uint8_t)DNS_CLASS_IN;
 
     int total_len = (int)sizeof(struct dns_header) + name_len + 4;
-    int ret = udp_send(DNS_SRC_PORT, dns_server_ip, DNS_PORT, pkt, (uint16_t)total_len);
+    /* FIXED (v4.5.0): P0-24 — ephemeral source port (per query) */
+    uint16_t src_port = dns_ephemeral_port();
+    if (src_port_out) *src_port_out = src_port;
+    int ret = udp_send(src_port, dns_server_ip, DNS_PORT, pkt, (uint16_t)total_len);
     uint16_t sent_id = ntohs(hdr->id);
     kfree(pkt);
 
@@ -215,13 +227,13 @@ static int dns_send_query(const char *hostname) {
  * resolved IP to ip_out.  Returns 0 on success, -1 if no
  * matching response is available yet.
  * ================================================================ */
-static int dns_check_response(int query_id, uint32_t *ip_out) {
+static int dns_check_response(int query_id, uint16_t src_port, uint32_t *ip_out) {
     uint8_t rx_buf[512];
     uint8_t src_ip[4];
-    uint16_t src_port;
+    uint16_t rx_src_port;
 
-    int rx_len = udp_recvfrom(DNS_SRC_PORT, rx_buf, (int)sizeof(rx_buf),
-                               src_ip, &src_port);
+    int rx_len = udp_recvfrom(src_port, rx_buf, (int)sizeof(rx_buf),
+                               src_ip, &rx_src_port);
     if (rx_len < (int)sizeof(struct dns_header)) return -1;
 
     struct dns_header *rx_hdr = (struct dns_header *)rx_buf;
@@ -341,7 +353,8 @@ int dns_resolve(const char *hostname, uint32_t *ip_out) {
 
     for (int retry = 0; retry < DNS_MAX_RETRIES; retry++) {
         /* Send DNS query */
-        int query_id = dns_send_query(hostname);
+        uint16_t q_port = 0;   /* FIXED (v4.5.0): P0-24 — per-query port */
+        int query_id = dns_send_query(hostname, &q_port);
         if (query_id < 0) {
             continue;
         }
@@ -349,7 +362,7 @@ int dns_resolve(const char *hostname, uint32_t *ip_out) {
         uint64_t start = get_uptime_ms();
         while (get_uptime_ms() - start < DNS_TIMEOUT_MS) {
             schedule();  /* FIXED (v4.3.3): DNS-001 — yield instead of busy-loop */
-            if (dns_check_response(query_id, ip_out) == 0) {
+            if (dns_check_response(query_id, q_port, ip_out) == 0) {
                 /* Cache the result */
                 dns_cache_insert(hostname, *ip_out);
                 log_printf(LOG_LEVEL_DEBUG,
@@ -441,10 +454,12 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
     int ret;
 
     /* Send DNS query via UDP */
-    /* FIXED (v4.1.8): Use DNS_SRC_PORT instead of 0 as source port.
+    /* FIXED (v4.1.8): Use a real ephemeral source port instead of 0.
      * Port 0 is invalid; the UDP layer would reject it or cause
-     * the DNS server to not respond.  (BUG C-8) */
-    ret = udp_send(DNS_SRC_PORT, dns_server_ip, DNS_PORT, pkt, (uint16_t)total_len);
+     * the DNS server to not respond.  (BUG C-8)
+     * FIXED (v4.5.0): P0-24 — per-query port (was a fixed static port). */
+    uint16_t q_src_port = dns_ephemeral_port();
+    ret = udp_send(q_src_port, dns_server_ip, DNS_PORT, pkt, (uint16_t)total_len);
     /* Save the query ID for matching the response (before kfree) */
     uint16_t sent_id = ntohs(hdr->id);
     kfree(pkt);
@@ -468,7 +483,7 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
         schedule();
         net_poll();
 
-        int rx_len = udp_recvfrom(DNS_SRC_PORT, rx_buf, (int)sizeof(rx_buf),
+        int rx_len = udp_recvfrom(q_src_port, rx_buf, (int)sizeof(rx_buf),
                                    src_ip, &src_port);
         if (rx_len < (int)sizeof(struct dns_header)) continue;
 
@@ -555,11 +570,9 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
                     spin_lock(&dns_cache_lock);
                     int target = 0;
                     int oldest_age = dns_cache[0].age;
-                    int found_slot = 0;
                     for (i = 0; i < DNS_CACHE_SIZE; i++) {
                         if (!dns_cache[i].valid) {
                             target = i;
-                            found_slot = 1;
                             break;
                         }
                         if (dns_cache[i].age < oldest_age) {

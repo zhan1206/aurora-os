@@ -64,6 +64,14 @@ int vfs_unlink(const char *path);
 int vfs_rename(const char *oldpath, const char *newpath);
 
 /*
+ * FIXED (v4.5.1): P0-AT — reconstruct the absolute path of a dentry by
+ * walking its parent chain up to the root.  Used by the *at syscall
+ * family to resolve dirfd-relative paths.  Returns 0 on success, -1 if
+ * the dentry is not reachable from the root.
+ */
+int vfs_dentry_path(struct dentry *d, char *buf, size_t size);
+
+/*
  * vfs_chmod: Change file mode (permissions).
  * Returns 0 on success, -1 on failure.
  */

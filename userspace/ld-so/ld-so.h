@@ -10,6 +10,7 @@
 #define LD_SO_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 /* ================================================================
  * x86_64 ELF relocation types
@@ -58,6 +59,8 @@
 #define DT_BIND_NOW   24
 #define DT_INIT_ARRAY 25
 #define DT_FINI_ARRAY 26
+#define DT_INIT_ARRAYSZ 27
+#define DT_FINI_ARRAYSZ 28
 #define DT_FLAGS      30
 #define DT_GNU_HASH   0x6ffffef5
 #define DT_FLAGS_1    0x6ffffffb
@@ -185,13 +188,18 @@ struct ld_library {
 /* ================================================================
  * Parsed auxiliary vector
  * ================================================================ */
+/* FIXED (v4.5.1): P0-6-LDSO-PIE — kernel-provided load base of the
+ * MAIN binary (AuroraOS-private auxv type, matches kernel/elf.h). */
+#define AT_AURORA_MAIN_BASE 0x7D00
+
 struct ld_auxv {
-    uint64_t at_phdr;    /* virtual address of program headers */
-    uint64_t at_phent;   /* size of program header entry */
-    uint64_t at_phnum;   /* number of program headers */
-    uint64_t at_pagesz;  /* page size */
-    uint64_t at_entry;   /* entry point of the main executable */
-    uint64_t at_base;    /* base address of the interpreter (ld.so) */
+    uint64_t at_phdr;         /* virtual address of program headers */
+    uint64_t at_phent;        /* size of program header entry */
+    uint64_t at_phnum;        /* number of program headers */
+    uint64_t at_pagesz;       /* page size */
+    uint64_t at_entry;        /* entry point of the main executable */
+    uint64_t at_base;         /* base address of the interpreter (ld.so) */
+    uint64_t at_main_base;    /* load base of the main executable (PIE) */
 };
 
 /* ================================================================

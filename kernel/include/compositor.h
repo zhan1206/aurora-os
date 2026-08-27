@@ -10,8 +10,20 @@
 
 #include <stdint.h>
 
-/* Forward declaration */
-struct window;
+/* FIXED (v4.5.0): P0-22 — struct window moved from compositor.c into the
+ * header.  Previously only a forward declaration existed here, so widget.c
+ * (which dereferences window members through its parent pointer) failed to
+ * compile ("invalid use of undefined type"). */
+struct window {
+    int id;
+    int x, y, w, h;
+    char title[64];
+    int z_order;
+    int visible;
+    int minimized;
+    uint32_t *back_buffer;  /* off-screen buffer for this window */
+    struct window *next;
+};
 
 /* ================================================================
  * Compositor API

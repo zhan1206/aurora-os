@@ -173,6 +173,9 @@ static void tcp_cong_update_rtt(struct tcp_cong_data *cd, uint32_t measured_rtt)
  * that should be retransmitted immediately, avoiding a costly timeout.
  * ================================================================ */
 void tcp_cong_on_ack(int sock, uint32_t ack_seq, int dup_ack_count) {
+    /* dup_ack_count is part of the API surface; the NewReno state
+     * machine tracks duplicate ACKs itself in cd->dup_ack_count. */
+    (void)dup_ack_count;
     spin_lock(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     if (!cd || cd->cwnd == 0) {
@@ -411,6 +414,9 @@ void tcp_cong_start_rtt_measure(int sock, uint32_t seq) {
  * ================================================================ */
 void tcp_cong_complete_rtt_measure(int sock, uint32_t ack_seq,
                                     uint32_t measured_rtt) {
+    /* ack_seq anchors the measurement window in the API; the stored
+     * rtt_sample_seq is updated by the caller. */
+    (void)ack_seq;
     spin_lock(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     if (cd && cd->rtt_measuring) {

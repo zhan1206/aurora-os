@@ -1,5 +1,5 @@
 /*
- * exception_handlers.S - Exception entry stubs for x86_64 (NEW)
+ * exception_handlers.S - Exception entry wrappers for x86_64 (NEW)
  *
  * Each exception handler:
  *   1. Saves caller-saved registers
@@ -18,13 +18,14 @@
 /*
  * Macro: EXC_HANDLER_NOERR(vector)
  * Handler for exceptions that do NOT push an error code.
- * We push a dummy 0 to keep the stack frame uniform.
+ * We push a zero into the error-code slot to keep the stack frame
+ * uniform (CPU pushes none for these vectors).
  */
 .macro EXC_HANDLER_NOERR vector
     .global exc_handler_\vector
     .type exc_handler_\vector, @function
 exc_handler_\vector:
-    pushq $0                    /* dummy error code */
+    pushq $0                    /* zero-filled error-code slot */
     pushq $\vector              /* vector number */
     jmp exc_common
 .endm
@@ -46,7 +47,7 @@ exc_handler_\vector:
  *
  * Stack layout on entry:
  *   [RSP+16] = original RIP (from CPU interrupt frame)
- *   [RSP+8]  = error code (pushed by CPU or dummy)
+ *   [RSP+8]  = error code (pushed by CPU, or the zero slot)
  *   [RSP+0]  = vector number (pushed by macro)
  *
  * We save all caller-saved registers, then call the C handler.
@@ -259,7 +260,7 @@ kgdb_exc_common:
     .global kgdb_exc_handler_3
     .type kgdb_exc_handler_3, @function
 kgdb_exc_handler_3:
-    pushq $0                        /* dummy error code */
+    pushq $0                        /* zero-filled error-code slot */
     pushq $3                        /* vector number */
     movabs $kgdb_handle_exception, %r12
     jmp kgdb_exc_common
@@ -271,7 +272,7 @@ kgdb_exc_handler_3:
     .global kgdb_exc_handler_1
     .type kgdb_exc_handler_1, @function
 kgdb_exc_handler_1:
-    pushq $0                        /* dummy error code */
+    pushq $0                        /* zero-filled error-code slot */
     pushq $1                        /* vector number */
     movabs $kgdb_handle_debug, %r12
     jmp kgdb_exc_common

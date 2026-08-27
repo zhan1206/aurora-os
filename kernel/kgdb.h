@@ -67,7 +67,8 @@ const char *kgdb_lookup_symbol(uint64_t addr, uint64_t *offset);
 /*
  * kgdb_handle_remote: Process a single byte from the GDB RSP serial stream.
  *
- * Implements a minimal GDB stub supporting:
+ * Implements a minimal GDB remote-serial-protocol target ("stub" is
+ * GDB's own term for the target-side agent) supporting:
  *   ?  — Report signal
  *   g  — Read all registers
  *   G  — Write all registers

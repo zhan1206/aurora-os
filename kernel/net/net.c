@@ -16,6 +16,15 @@
 #include "unix.h"        /* AF_UNIX (v4.2.6) */
 #include <stdint.h>
 
+/* FIXED (v4.5.0): P0-22 — Forward declarations.  ipv4_send_raw() and
+ * ipv4_reassemble() call these before their later definitions in the
+ * file (previously implicit declarations + "conflicting types"). */
+static int eth_send(struct net_device *netdev, const uint8_t *dst_mac,
+                    uint16_t ethertype, const void *data, int len);
+static inline uint64_t get_uptime_ms(void);
+/* tcp_cong_socket_init() is defined in tcp_cong.c (non-static). */
+void tcp_cong_socket_init(int sock_id);
+
 /* ================================================================
  * IPv4 Fragmentation & Reassembly
  * ================================================================ */
@@ -298,22 +307,29 @@ static uint16_t tcp_udp_checksum(const uint8_t src_ip[4],
     pseudo.length = htons((uint16_t)len);
 
     uint32_t sum = 0;
-    const uint16_t *ptr = (const uint16_t *)&pseudo;
-    int i;
-    for (i = 0; i < (int)sizeof(pseudo) / 2; i++) {
-        sum += *ptr++;
+    /* FIXED (v4.5.1): P2-NET-PACKED — extract 16-bit words with
+     * memcpy() instead of casting the packed pseudo-header to an
+     * aligned uint16_t* (no unaligned-pointer UB, and GCC 13 no
+     * longer accepts the void* detour as a silencer). */
+    for (int i = 0; i < (int)sizeof(pseudo) / 2; i++) {
+        uint16_t w;
+        memcpy(&w, (const uint8_t *)&pseudo + (size_t)i * 2, sizeof(w));
+        sum += w;
     }
 
-    ptr = (const uint16_t *)data;
+    const uint8_t *bp = (const uint8_t *)data;
     int remaining = len;
     while (remaining > 1) {
-        sum += *ptr++;
+        uint16_t w;
+        memcpy(&w, bp, sizeof(w));
+        sum += w;
+        bp += 2;
         remaining -= 2;
     }
     if (remaining > 0) {
         /* FIXED (v4.2.7): BUG-TCP-CSUM-ODD — Same odd-byte padding
          * fix as in checksum_calc above. */
-        sum += ((uint16_t)*(const uint8_t *)ptr) << 8;
+        sum += ((uint16_t)*bp) << 8;
     }
 
     while (sum >> 16) {
@@ -358,7 +374,7 @@ static struct net_if *net_if_find_by_ip(const uint8_t ip[4]) {
  * Ethernet Layer
  * ================================================================ */
 static int eth_send(struct net_device *netdev,
-                    const uint8_t dst_mac[6],
+                    const uint8_t *dst_mac,
                     uint16_t ethertype,
                     const void *data, int len) {
     if (!netdev || !data || len <= 0) return -1;
@@ -752,9 +768,51 @@ static void ip_handle_packet(struct net_device *netdev,
  * ================================================================ */
 /* FIXED (v4.3.7): BUG-3D — ICMP echo reply counter for statistics */
 static uint32_t icmp_echo_reply_count = 0;
+/* FIXED (v4.5.1): P2-PING — received echo replies (remote answered OUR ping) */
+static uint32_t icmp_echo_reply_recv_count = 0;
 
 uint32_t net_icmp_echo_reply_count(void) {
     return icmp_echo_reply_count;
+}
+
+uint32_t net_icmp_echo_reply_recv_count(void) {
+    return icmp_echo_reply_recv_count;
+}
+
+/* FIXED (v4.5.1): P2-PING — send an ICMP Echo Request (ping).
+ * The payload carries a "PING" tag plus the sequence number; the reply
+ * counter (net_icmp_echo_reply_count) lets the caller detect the
+ * answer. */
+#define ICMP_PING_PAYLOAD "AURORAPING"
+static uint16_t icmp_ping_seq_counter = 0;
+
+int icmp_ping_send(const uint8_t dst_ip[4], uint16_t *seq_out) {
+    if (!dst_ip) return -1;
+
+    uint16_t seq = ++icmp_ping_seq_counter;
+    if (seq == 0) seq = ++icmp_ping_seq_counter;
+    if (seq_out) *seq_out = seq;
+
+    int payload_len = (int)sizeof(ICMP_PING_PAYLOAD) + 2; /* tag + seq */
+    int total = (int)sizeof(struct icmp_hdr) + payload_len;
+
+    uint8_t *pkt = (uint8_t *)kmalloc((size_t)total);
+    if (!pkt) return -1;
+    memset(pkt, 0, (size_t)total);
+
+    struct icmp_hdr *icmp = (struct icmp_hdr *)pkt;
+    icmp->type = ICMP_ECHO_REQUEST;
+    icmp->code = 0;
+    memcpy(pkt + sizeof(struct icmp_hdr), ICMP_PING_PAYLOAD,
+           sizeof(ICMP_PING_PAYLOAD) - 1);
+    pkt[sizeof(struct icmp_hdr) + sizeof(ICMP_PING_PAYLOAD) - 1] = (uint8_t)(seq >> 8);
+    pkt[sizeof(struct icmp_hdr) + sizeof(ICMP_PING_PAYLOAD)] = (uint8_t)(seq & 0xFF);
+    icmp->checksum = 0;
+    icmp->checksum = checksum_calc(pkt, total);
+
+    int ret = ip_send(dst_ip, IP_PROTO_ICMP, pkt, (uint16_t)total);
+    kfree(pkt);
+    return ret;
 }
 
 static void icmp_handle_packet(struct net_device *netdev,
@@ -787,6 +845,10 @@ static void icmp_handle_packet(struct net_device *netdev,
 
         ip_send(src_ip, IP_PROTO_ICMP, reply, (uint16_t)reply_len);
         kfree(reply);
+    } else if (icmp->type == ICMP_ECHO_REPLY && icmp->code == 0) {
+        /* FIXED (v4.5.1): P2-PING — a remote host answered our echo
+         * request: count it so the ping command can detect the reply. */
+        icmp_echo_reply_recv_count++;
     }
 }
 
@@ -817,10 +879,93 @@ struct udp_socket {
     int      rx_head;
     int      rx_tail;
     int      rx_count;
+    /* FIXED (v4.5.1): P1-SOCKOPT — per-socket options (real SO_* storage;
+     * setsockopt()/getsockopt() read/write these instead of blindly
+     * accepting everything). */
+    int      so_reuseaddr;
+    int      so_keepalive;
+    int      so_sndbuf;
+    int      so_rcvbuf;
+    int      so_error;
 };
 
 static struct udp_socket udp_sockets[MAX_UDP_SOCKETS];
 static spinlock_t udp_lock;
+
+/* FIXED (v4.5.1): P1-SOCKOPT / P1-UDP-REGISTRY — UDP sockets were never
+ * registered in udp_sockets[], so udp_handle_packet()/udp_recvfrom()
+ * could never match a bound port (every recvfrom returned "no data").
+ * socket() now allocates a slot; the slot index is stored in the fd
+ * table entry (bits 32+, see UDP_SOCKET_* in syscall.c) so per-socket
+ * options have a stable home. */
+int udp_socket_create(void) {
+    spin_lock(&udp_lock);
+    for (int i = 0; i < MAX_UDP_SOCKETS; i++) {
+        if (!udp_sockets[i].in_use) {
+            memset(&udp_sockets[i], 0, sizeof(udp_sockets[i]));
+            udp_sockets[i].in_use = 1;
+            udp_sockets[i].so_sndbuf = 65536;
+            udp_sockets[i].so_rcvbuf = 65536;
+            spin_unlock(&udp_lock);
+            return i;
+        }
+    }
+    spin_unlock(&udp_lock);
+    return -1;
+}
+
+void udp_socket_close(int slot) {
+    if (slot < 0 || slot >= MAX_UDP_SOCKETS) return;
+    spin_lock(&udp_lock);
+    if (udp_sockets[slot].in_use) {
+        memset(&udp_sockets[slot], 0, sizeof(udp_sockets[slot]));
+    }
+    spin_unlock(&udp_lock);
+}
+
+/* FIXED (v4.5.1): P1-UDP-BIND — record the bound port in the registry
+ * entry so packet delivery can match it. */
+void udp_socket_bind(int slot, uint16_t port) {
+    if (slot < 0 || slot >= MAX_UDP_SOCKETS) return;
+    spin_lock(&udp_lock);
+    if (udp_sockets[slot].in_use) udp_sockets[slot].local_port = port;
+    spin_unlock(&udp_lock);
+}
+
+int udp_setopt(int slot, int optname, int val) {
+    if (slot < 0 || slot >= MAX_UDP_SOCKETS) return -1;
+    spin_lock(&udp_lock);
+    if (!udp_sockets[slot].in_use) { spin_unlock(&udp_lock); return -1; }
+    struct udp_socket *s = &udp_sockets[slot];
+    switch (optname) {
+        case 2:  s->so_reuseaddr = (val != 0); break;   /* SO_REUSEADDR */
+        case 9:  s->so_keepalive = (val != 0); break;   /* SO_KEEPALIVE */
+        case 7:  if (val > 0) s->so_sndbuf = val; break;/* SO_SNDBUF */
+        case 8:  if (val > 0) s->so_rcvbuf = val; break;/* SO_RCVBUF */
+        default: spin_unlock(&udp_lock); return -2;      /* ENOPROTOOPT */
+    }
+    spin_unlock(&udp_lock);
+    return 0;
+}
+
+int udp_getopt(int slot, int optname, int *val) {
+    if (!val || slot < 0 || slot >= MAX_UDP_SOCKETS) return -1;
+    spin_lock(&udp_lock);
+    if (!udp_sockets[slot].in_use) { spin_unlock(&udp_lock); return -1; }
+    struct udp_socket *s = &udp_sockets[slot];
+    int v = 0;
+    switch (optname) {
+        case 2:  v = s->so_reuseaddr; break;   /* SO_REUSEADDR */
+        case 9:  v = s->so_keepalive; break;   /* SO_KEEPALIVE */
+        case 7:  v = s->so_sndbuf; break;      /* SO_SNDBUF */
+        case 8:  v = s->so_rcvbuf; break;      /* SO_RCVBUF */
+        case 4:  v = s->so_error; s->so_error = 0; break; /* SO_ERROR */
+        default: spin_unlock(&udp_lock); return -2;       /* ENOPROTOOPT */
+    }
+    spin_unlock(&udp_lock);
+    *val = v;
+    return 0;
+}
 
 int udp_send(uint16_t src_port, const uint8_t dst_ip[4],
              uint16_t dst_port, const void *data, uint16_t len) {
@@ -977,6 +1122,15 @@ struct tcp_socket {
     int      pending_ids[TCP_BACKLOG_MAX];  /* IDs of pending connections */
     int      time_wait_count; /* FIXED (v4.1.8): TIME_WAIT cleanup counter */
     int      syn_recv_count;  /* FIXED (v4.1.8): SYN_RECV timeout counter */
+    uint64_t last_send_ticks; /* FIXED (v4.5.0): P3-TCP-RTO — uptime ticks of
+                               * the last successful transmit (RTO gating). */
+    /* FIXED (v4.5.1): P1-SOCKOPT — per-socket options (see udp_socket). */
+    int      so_reuseaddr;
+    int      so_keepalive;
+    int      so_sndbuf;
+    int      so_rcvbuf;
+    int      so_error;
+    int      tcp_nodelay;
 };
 
 static struct tcp_socket tcp_sockets[MAX_TCP_SOCKETS];
@@ -1007,6 +1161,44 @@ static struct tcp_socket *tcp_find_socket(int id) {
         }
     }
     return NULL;
+}
+
+/* FIXED (v4.5.1): P1-SOCKOPT — TCP option accessors (return -2 for
+ * unknown optname so the syscall layer can map it to ENOPROTOOPT). */
+int tcp_setopt(int id, int optname, int val) {
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_find_socket(id);
+    if (!s) { spin_unlock(&tcp_lock); return -1; }
+    switch (optname) {
+        case 2:  s->so_reuseaddr = (val != 0); break;   /* SO_REUSEADDR */
+        case 9:  s->so_keepalive = (val != 0); break;   /* SO_KEEPALIVE */
+        case 7:  if (val > 0) s->so_sndbuf = val; break;/* SO_SNDBUF */
+        case 8:  if (val > 0) s->so_rcvbuf = val; break;/* SO_RCVBUF */
+        case 1:  s->tcp_nodelay = (val != 0); break;    /* TCP_NODELAY */
+        default: spin_unlock(&tcp_lock); return -2;      /* ENOPROTOOPT */
+    }
+    spin_unlock(&tcp_lock);
+    return 0;
+}
+
+int tcp_getopt(int id, int optname, int *val) {
+    if (!val) return -1;
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_find_socket(id);
+    if (!s) { spin_unlock(&tcp_lock); return -1; }
+    int v = 0;
+    switch (optname) {
+        case 2:  v = s->so_reuseaddr; break;   /* SO_REUSEADDR */
+        case 9:  v = s->so_keepalive; break;   /* SO_KEEPALIVE */
+        case 7:  v = s->so_sndbuf; break;      /* SO_SNDBUF */
+        case 8:  v = s->so_rcvbuf; break;      /* SO_RCVBUF */
+        case 4:  v = s->so_error; s->so_error = 0; break; /* SO_ERROR */
+        case 1:  v = s->tcp_nodelay; break;    /* TCP_NODELAY */
+        default: spin_unlock(&tcp_lock); return -2;       /* ENOPROTOOPT */
+    }
+    spin_unlock(&tcp_lock);
+    *val = v;
+    return 0;
 }
 
 static struct tcp_socket *tcp_find_by_addr(const uint8_t src_ip[4],
@@ -1077,6 +1269,11 @@ static int tcp_send_packet(struct tcp_socket *sock, uint8_t flags,
     if (ret >= 0 && data_len > 0) {
         sock->seq_num += (uint32_t)data_len;
     }
+    if (ret >= 0) {
+        /* FIXED (v4.5.0): P3-TCP-RTO — record transmit time for the
+         * retransmit timer's RTO gate. */
+        sock->last_send_ticks = perf.uptime_ticks;
+    }
     return ret;
 }
 
@@ -1093,6 +1290,9 @@ int tcp_socket_create(void) {
             tcp_sockets[i].id = id;
             tcp_sockets[i].in_use = 1;
             tcp_sockets[i].state = TCP_CLOSED;
+            /* FIXED (v4.5.1): P1-SOCKOPT — sensible option defaults */
+            tcp_sockets[i].so_sndbuf = TCP_RX_BUF_SIZE;
+            tcp_sockets[i].so_rcvbuf = TCP_RX_BUF_SIZE;
 
             spin_unlock(&tcp_lock);
             return id;
@@ -1171,9 +1371,15 @@ int tcp_connect(int sock, const uint8_t dst_ip[4], uint16_t dst_port) {
 
     /* FIXED (v4.2.1): Send SYN while holding tcp_lock to prevent
      * SMP race — tcp_send_packet accesses sock fields that another
-     * CPU could modify if we release the lock first.  (BUG-NET-H2) */
-    tcp_send_packet(s, TCP_SYN, NULL, 0);
+     * CPU could modify if we release the lock first.  (BUG-NET-H2)
+     * FIXED (v4.5.0): P3-TCP-SYN — propagate SYN send failure instead of
+     * swallowing it and returning success (audit finding). */
+    int syn_ret = tcp_send_packet(s, TCP_SYN, NULL, 0);
     spin_unlock(&tcp_lock);
+    if (syn_ret < 0) {
+        s->state = TCP_CLOSED;
+        return -1;
+    }
     return 0;
 }
 
@@ -1435,8 +1641,11 @@ int tcp_getpeername(int sock, uint8_t remote_ip[4], uint16_t *remote_port) {
 }
 
 /* FIXED (v4.3.4): TCP-002 — Parse SACK option from TCP header */
-static int tcp_parse_sack(const uint8_t *options, int opt_len,
-                          struct tcp_sack_block *blocks, int *num_blocks) {
+/* FIXED (v4.5.0): P0-22 — dropped 'static': net.h declares these as
+ * external (tcp_parse_sack/tcp_write_sack/tcp_retransmit_lost/
+ * tcp_enter_fast_recovery); 'static follows non-static' was a hard error. */
+int tcp_parse_sack(const uint8_t *options, int opt_len,
+                   struct tcp_sack_block *blocks, int *num_blocks) {
     *num_blocks = 0;
     int pos = 0;
     while (pos < opt_len) {
@@ -1459,7 +1668,7 @@ static int tcp_parse_sack(const uint8_t *options, int opt_len,
 }
 
 /* FIXED (v4.3.4): TCP-002 — Generate SACK option */
-static int tcp_write_sack(uint8_t *options, struct tcp_sack_state *sack) {
+int tcp_write_sack(uint8_t *options, struct tcp_sack_state *sack) {
     if (sack->num_blocks == 0) return 0;
     int len = 2 + sack->num_blocks * 8;
     options[0] = TCP_OPT_SACK;
@@ -1472,7 +1681,8 @@ static int tcp_write_sack(uint8_t *options, struct tcp_sack_state *sack) {
 }
 
 /* FIXED (v4.3.4): TCP-003 — Retransmit the lost segment starting at 'ack' */
-static void tcp_retransmit_lost(struct tcp_socket *sock, uint32_t ack) {
+/* P0-22: external per net.h (see note above). */
+void tcp_retransmit_lost(struct tcp_socket *sock, uint32_t ack) {
     /* Retransmit data from the requested sequence number.
      * In a full implementation this would walk the send buffer and
      * retransmit the segment.  Here we reset seq_num to the
@@ -1484,7 +1694,8 @@ static void tcp_retransmit_lost(struct tcp_socket *sock, uint32_t ack) {
 }
 
 /* FIXED (v4.3.4): TCP-003 — Enter Fast Recovery on 3 dup ACKs */
-static void tcp_enter_fast_recovery(struct tcp_socket *sock) {
+/* P0-22: external per net.h (see note above). */
+void tcp_enter_fast_recovery(struct tcp_socket *sock) {
     uint32_t mss = (uint32_t)TCP_MAX_SEGMENT;
     /* We use the congestion state from tcp_cong.c via tcp_cong_on_ack.
      * This function is called from tcp_handle_packet when 3 dup ACKs
@@ -1559,13 +1770,20 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
          */
         /* Compute checksum: pseudo-header (12) + raw packet data (len) */
         uint32_t sum = 0;
-        uint16_t *ptr = (uint16_t *)&pseudo;
-        for (int i = 0; i < 6; i++) sum += ptr[i];
+        /* P2-NET-PACKED: memcpy-based word extraction, no unaligned
+         * pointer casts (GCC 13 rejects the void* detour). */
+        for (int i = 0; i < 6; i++) {
+            uint16_t w;
+            memcpy(&w, (const uint8_t *)&pseudo + (size_t)i * 2, sizeof(w));
+            sum += w;
+        }
         /* Add TCP header + payload, skipping the checksum field */
-        uint16_t *data16 = (uint16_t *)data;
+        const uint8_t *bp = (const uint8_t *)data;
         for (int i = 0; i < len / 2; i++) {
+            uint16_t w;
+            memcpy(&w, bp + (size_t)i * 2, sizeof(w));
             if (i == 8) continue;  /* Skip checksum field (offset 16-17) */
-            sum += data16[i];
+            sum += w;
         }
         if (len & 1) sum += ((uint16_t)data[len - 1]) << 8;
         /* Fold carry */
@@ -2077,28 +2295,36 @@ static void process_eth_frame(struct net_device *netdev,
  * (tcp_cong_on_timeout) for sockets that have been waiting for an ACK
  * longer than their RTO.
  * ================================================================ */
+/* FIXED (v4.5.0): P3-TCP-RTO — minimum retransmit timeout in timer ticks
+ * (100 Hz → 100 ticks = 1 second). */
+#define TCP_RTO_MIN_TICKS 100
+
 void tcp_retransmit_timer(void) {
     /*
-     * FIXED (v4.2.8): BUG-TCP-RETRANSMIT — This timer is now called
-     * from the PIT timer interrupt handler (pit_handler.c).  It
-     * walks all TCP sockets and triggers congestion timeout handling
-     * via tcp_cong_on_timeout() for sockets in ESTABLISHED state.
-     * The actual retransmission logic is in tcp_cong_on_timeout(),
-     * which adjusts cwnd/ssthresh and backs off RTO.  The socket
-     * layer will retransmit on the next send attempt.
+     * FIXED (v4.5.0): P3-TCP-RTO — previously this called
+     * tcp_cong_on_timeout() for EVERY established socket on EVERY tick,
+     * so congestion state collapsed continuously regardless of whether
+     * anything was outstanding (audit finding).  Now the timeout path
+     * only fires when the socket has unacknowledged data (snd_una <
+     * seq_num) that has been outstanding for at least one RTO.
      */
     int i;
+    uint64_t now = perf.uptime_ticks;
     spin_lock(&tcp_lock);
     for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-        if (tcp_sockets[i].in_use &&
-            tcp_sockets[i].state == TCP_ESTABLISHED) {
+        struct tcp_socket *s = &tcp_sockets[i];
+        if (s->in_use &&
+            s->state == TCP_ESTABLISHED &&
+            s->snd_una < s->seq_num &&
+            now - s->last_send_ticks >= TCP_RTO_MIN_TICKS) {
             /*
              * Notify congestion control of a timeout.  This triggers
              * exponential RTO backoff and cwnd reset.  The actual
              * retransmission is driven by the application or by the
              * next ACK-triggered send.
              */
-            tcp_cong_on_timeout(tcp_sockets[i].id);
+            tcp_cong_on_timeout(s->id);
+            s->last_send_ticks = now;  /* avoid re-firing every tick */
         }
     }
     spin_unlock(&tcp_lock);

@@ -228,6 +228,7 @@ static int tmpfs_create_file(struct inode *dir, const char *name, int flags) {
     n->uid = 0;
     n->gid = 0;
     n->nlink = 1;
+    n->inode.nlink = 1;   /* P1-NLINK: mirror into struct inode */
     n->inode.size = 0;
     n->pages = NULL;      /* FIXED (v4.3.8): TMPFS-002 — page cache */
     n->num_pages = 0;     /* FIXED (v4.3.8): TMPFS-002 */
@@ -271,6 +272,7 @@ static int tmpfs_mkdir(struct inode *dir, const char *name) {
     n->uid = 0;
     n->gid = 0;
     n->nlink = 2;  /* FIXED (v4.3.3): TMPFS-001 — "." and ".." */
+    n->inode.nlink = 2;   /* P1-NLINK: mirror into struct inode */
     n->inode.size = 0;
     n->pages = NULL;      /* FIXED (v4.3.8): TMPFS-002 */
     n->num_pages = 0;     /* FIXED (v4.3.8): TMPFS-002 */
@@ -282,6 +284,7 @@ static int tmpfs_mkdir(struct inode *dir, const char *name) {
 
     /* FIXED (v4.3.3): TMPFS-001 — increment parent nlink for ".." */
     head->nlink++;
+    head->inode.nlink++;  /* P1-NLINK: mirror into struct inode */
 
     n->next = head->children;
     head->children = n;
@@ -342,6 +345,7 @@ static int tmpfs_rmdir(struct inode *dir, const char *name) {
                 head->children = cur->next;
             /* FIXED (v4.3.3): TMPFS-001 — decrement parent nlink */
             head->nlink--;
+            head->inode.nlink--;  /* P1-NLINK: mirror into struct inode */
             if (cur->inode.name) kfree((void *)cur->inode.name);
             /* FIXED (v4.3.8): TMPFS-002 — Free pages if any */
             if (cur->pages) {
@@ -362,19 +366,102 @@ static int tmpfs_rmdir(struct inode *dir, const char *name) {
 }
 
 /* ================================================================
+ * FIXED (v4.5.1): P2-TMPFS-GETDENTS — tmpfs directories were
+ * unreadable (tmpfs_dir_ops.read = NULL), so userspace getdents64/ls
+ * failed (errno 1).  Same fix as ramfs: render the directory as
+ * ext2_dir_entry records (".", "..", children) with byte-offset
+ * continuation for large directories.
+ * ================================================================ */
+static int tmpfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
+                             off_t *stream_pos, off_t offset,
+                             const char *name, size_t name_len,
+                             uint8_t file_type) {
+    size_t rec_len = (8 + name_len + 3) & ~3UL;
+    off_t start = *stream_pos;
+    *stream_pos = start + (off_t)rec_len;
+    if (start < offset) return 0;
+    if (*used + rec_len > count) return 1;
+
+    uint8_t *p = out + *used;
+    p[0] = p[1] = p[2] = p[3] = 0;
+    p[4] = (uint8_t)(rec_len & 0xFF);
+    p[5] = (uint8_t)((rec_len >> 8) & 0xFF);
+    p[6] = (uint8_t)name_len;
+    p[7] = file_type;
+    memcpy(p + 8, name, name_len);
+    *used += rec_len;
+    return 0;
+}
+
+static ssize_t tmpfs_dir_read(struct file *filp, void *buf, size_t count,
+                              off_t *offset) {
+    struct tmpfs_inode *dir = (struct tmpfs_inode *)filp->inode;
+    if (!dir || !dir->inode.is_dir || !buf || !offset) return -1;
+    if (count < 16) return 0;
+
+    uint8_t *out = (uint8_t *)buf;
+    size_t used = 0;
+    off_t stream_pos = 0;
+    int stop = 0;
+
+    spin_lock(&tmpfs_lock);
+
+    if (tmpfs_emit_dirent(out, &used, count, &stream_pos, *offset, ".", 1, 2))
+        stop = 1;
+    if (!stop &&
+        tmpfs_emit_dirent(out, &used, count, &stream_pos, *offset, "..", 2, 2))
+        stop = 1;
+
+    for (struct tmpfs_inode *n = dir->children; !stop && n; n = n->next) {
+        const char *nm = n->inode.name;
+        if (!nm) continue;
+        size_t nl = strlen(nm);
+        if (nl == 0 || nl > 255) continue;
+        if (tmpfs_emit_dirent(out, &used, count, &stream_pos, *offset,
+                              nm, nl, n->inode.is_dir ? 2 : 1))
+            stop = 1;
+    }
+
+    *offset = stream_pos;
+    spin_unlock(&tmpfs_lock);
+    return (ssize_t)used;
+}
+
+/* ================================================================
  * File operations tables
  * ================================================================ */
+
+/* P2-TRUNC: truncate a tmpfs file to zero length (O_TRUNC) — free all
+ * page-cache pages and reset the size. */
+static int tmpfs_truncate(struct inode *inode) {
+    struct tmpfs_inode *n = (struct tmpfs_inode *)inode->priv;
+    if (!n || n->inode.is_dir) return -1;
+    spin_lock(&tmpfs_lock);
+    if (n->pages) {
+        for (uint32_t i = 0; i < n->num_pages; i++) {
+            if (n->pages[i]) free_page(n->pages[i]);
+        }
+        kfree(n->pages);
+        n->pages = NULL;
+    }
+    n->num_pages = 0;
+    n->inode.size = 0;
+    spin_unlock(&tmpfs_lock);
+    return 0;
+}
+
 static struct file_ops tmpfs_file_ops = {
     .open   = tmpfs_open,
     .read   = tmpfs_read,
     .write  = tmpfs_write,
     .close  = tmpfs_close,
+    .truncate = tmpfs_truncate,
     .lookup = NULL,
 };
 
 static struct file_ops tmpfs_dir_ops = {
     .open   = tmpfs_open,
-    .read   = NULL,
+    .read   = tmpfs_dir_read,  /* FIXED (v4.5.1): P2-TMPFS-GETDENTS */
     .write  = NULL,
     .close  = tmpfs_close,
     .lookup = tmpfs_lookup,
@@ -397,6 +484,7 @@ struct super_block *tmpfs_create(void) {
     head->uid = 0;
     head->gid = 0;
     head->nlink = 2;  /* FIXED (v4.3.3): TMPFS-001 — root directory nlink */
+    head->inode.nlink = 2;  /* P1-NLINK: mirror into struct inode */
     head->inode.name  = "";
     head->inode.ops   = &tmpfs_dir_ops;
     head->inode.is_dir = 1;

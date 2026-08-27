@@ -10,8 +10,10 @@
 #include "vfs.h"
 #include "sched.h"
 #include "include/log.h"
+#include "include/net.h"   /* FIXED (v4.5.1): P1-SOCKOPT — UDP fd encoding */
 #include "net/unix.h"     /* AF_UNIX (v4.2.6) */
 #include "capability.h"   /* FIXED (v4.2.9): SEC-CAP-FD-TYPE - type check for fd_table */
+#include "mem.h"          /* FIXED (v4.5.1): P1-CAP-INTEGRATION — kfree */
 #include <string.h>
 
 /* FIXED (v4.2.9): SEC-CAP-FD-TYPE — fd_table entry type tags.
@@ -24,15 +26,32 @@
 #define FD_TYPE_CAP   1
 
 void fd_table_init(struct task_struct *t) {
-    for (int i = 0; i < MAX_FDS; ++i)
+    for (int i = 0; i < MAX_FDS; ++i) {
         t->fd_table[i] = (uintptr_t)-1;  /* all bits set = unused */
+        t->fd_flags[i] = 0;              /* FIXED (v4.5.0): P0-23 */
+    }
+}
+
+/* FIXED (v4.5.0): P0-23 — per-fd flag accessors (FD_CLOEXEC) */
+uint32_t fd_get_flags(struct task_struct *t, int fd) {
+    if (!t || fd < 0 || fd >= MAX_FDS) return 0;
+    return t->fd_flags[fd];
+}
+
+void fd_set_flags(struct task_struct *t, int fd, uint32_t flags) {
+    if (!t || fd < 0 || fd >= MAX_FDS) return;
+    t->fd_flags[fd] = flags;
 }
 
 int fd_alloc(struct task_struct *t, void *filp) {
     if (!t || !filp) return -1;
-    for (int i = 0; i < MAX_FDS; ++i) {
+    /* FIXED (v4.5.1): P0-FD-RESERVE — never hand out the console fds
+     * 0/1/2 (sys_read/sys_write special-case them by number); POSIX
+     * allocates the lowest fd from 3 up. */
+    for (int i = 3; i < MAX_FDS; ++i) {
         if (t->fd_table[i] == (uintptr_t)-1) {
             t->fd_table[i] = (uintptr_t)filp;
+            t->fd_flags[i] = 0;          /* P0-23: fresh fd, no flags */
             return i;
         }
     }
@@ -44,21 +63,30 @@ void *fd_get(struct task_struct *t, int fd) {
     if (fd < 0 || fd >= MAX_FDS) return NULL;
     if (t->fd_table[fd] == (uintptr_t)-1) return NULL;
 
-    /* FIXED (v4.2.9): SEC-CAP-FD-TYPE — Check for cap_entry* stored
-     * by cap_fd_* functions.  cap_entry has a magic field at offset 0;
-     * if it matches CAP_ENTRY_MAGIC, this is a capability fd, not a
-     * regular file fd.  Return NULL to prevent type confusion. */
+    /* FIXED (v4.5.1): P1-CAP-INTEGRATION — capability-backed entries
+     * wrap the file pointer in a cap_entry; return the wrapped FILE
+     * (never the cap_entry itself), so generic file operations work
+     * transparently while close paths still free the wrapper.  The
+     * magic check keeps raw pointers and other tag types unambiguous. */
     struct cap_entry *entry = (struct cap_entry *)t->fd_table[fd];
-    if (entry->magic == CAP_ENTRY_MAGIC) return NULL;
+    if (entry->magic == CAP_ENTRY_MAGIC) return entry->file;
 
     return (void *)t->fd_table[fd];
 }
 
-/* AF_UNIX (v4.2.6): Check if an fd_table entry is a Unix domain socket */
+/* AF_UNIX (v4.2.6): Check if an fd_table entry is a Unix domain socket.
+ * FIXED (v4.5.0): P0-FD-CONFUSION — previously ANY even non-null entry
+ * was treated as a unix_sock, so a pipe/file pointer got cast to
+ * unix_sock and passed to unix_close(), which hung the kernel during
+ * the selftest pipe test (observed in QEMU).  AF_UNIX fd entries ARE the
+ * unix_sock pointer itself, so verify the magic field (same convention
+ * as fd_to_unix_sock in net/unix.c). */
 static inline struct unix_sock *fd_is_unix(uintptr_t entry) {
     if (entry == (uintptr_t)-1 || entry == 0 || entry == 0x1 || (entry & 1))
         return NULL;
-    return (struct unix_sock *)entry;
+    struct unix_sock *sk = (struct unix_sock *)entry;
+    if (sk->magic != UNIX_SOCK_MAGIC) return NULL;
+    return sk;
 }
 
 int fd_close(struct task_struct *t, int fd) {
@@ -67,23 +95,47 @@ int fd_close(struct task_struct *t, int fd) {
     uintptr_t entry = t->fd_table[fd];
     if (entry == (uintptr_t)-1) return -1;
 
+    /* FIXED (v4.5.1): P0-DUP-CONSOLE — clear dup()'d console fds
+     * (tag value shared with syscall.c's CONSOLE_FD_TAG). */
+    if (entry == 0x1) {
+        t->fd_table[fd] = (uintptr_t)-1;
+        t->fd_flags[fd] = 0;
+        return 0;
+    }
+
     /* AF_UNIX (v4.2.6) */
     struct unix_sock *usk = fd_is_unix(entry);
     if (usk) {
         unix_close(usk);
         t->fd_table[fd] = (uintptr_t)-1;
+        t->fd_flags[fd] = 0;             /* P0-23 */
         return 0;
+    }
+
+    /* FIXED (v4.5.1): P1-CAP-INTEGRATION — capability-backed entries
+     * must free the wrapper as well as close the file. */
+    {
+        struct cap_entry *cap = (struct cap_entry *)entry;
+        if (cap->magic == CAP_ENTRY_MAGIC) {
+            vfs_close((struct file *)cap->file);
+            kfree(cap);
+            t->fd_table[fd] = (uintptr_t)-1;
+            t->fd_flags[fd] = 0;
+            return 0;
+        }
     }
 
     vfs_close((struct file *)entry);
     t->fd_table[fd] = (uintptr_t)-1;
+    t->fd_flags[fd] = 0;                 /* P0-23 */
     return 0;
 }
 
 int fd_open_path(struct task_struct *t, const char *path) {
     struct file *f = vfs_open(path, 0);
     if (!f) return -1;
-    int fd = fd_alloc(t, f);
+    /* FIXED (v4.5.1): P1-CAP-INTEGRATION — capability-backed fd */
+    int fd = cap_fd_open(t, f, CAP_READ | CAP_SEEK | CAP_IOCTL);
     if (fd < 0) { vfs_close(f); return -1; }
     return fd;
 }
@@ -106,34 +158,76 @@ void fd_close_all(struct task_struct *t) {
         uintptr_t entry = t->fd_table[i];
         if (entry == (uintptr_t)-1) continue;
 
+        /* FIXED (v4.5.1): P0-DUP-CONSOLE — clear console-tagged fds. */
+        if (entry == 0x1) {
+            t->fd_table[i] = (uintptr_t)-1;
+            t->fd_flags[i] = 0;
+            continue;
+        }
+
         /* AF_UNIX (v4.2.6) */
         struct unix_sock *usk = fd_is_unix(entry);
         if (usk) {
             unix_close(usk);
             t->fd_table[i] = (uintptr_t)-1;
+            t->fd_flags[i] = 0;         /* P0-23 */
             continue;
+        }
+
+        /* FIXED (v4.5.1): P1-SOCKOPT — UDP sockets are registry slots
+         * encoded in the fd entry (not pointers): release the slot
+         * instead of casting the magic to a file pointer. */
+        if (UDP_SOCKET_IS_UDP(entry)) {
+            udp_socket_close(UDP_SOCKET_GET_SLOT(entry));
+            t->fd_table[i] = (uintptr_t)-1;
+            t->fd_flags[i] = 0;
+            continue;
+        }
+
+        /* FIXED (v4.5.1): P1-CAP-INTEGRATION — free the cap wrapper */
+        {
+            struct cap_entry *cap = (struct cap_entry *)entry;
+            if (cap->magic == CAP_ENTRY_MAGIC) {
+                vfs_close((struct file *)cap->file);
+                kfree(cap);
+                t->fd_table[i] = (uintptr_t)-1;
+                t->fd_flags[i] = 0;
+                continue;
+            }
         }
 
         vfs_close((struct file *)entry);
         t->fd_table[i] = (uintptr_t)-1;
+        t->fd_flags[i] = 0;             /* P0-23 */
     }
 }
 
 /*
- * fd_close_exec: Close file descriptors marked with O_CLOEXEC.
- * Called during exec() to prevent fd leakage to the new process image.
+ * fd_close_exec: Close file descriptors marked with FD_CLOEXEC.
+ * Called from exec_elf_replace() before the new image runs, so CLOEXEC
+ * fds never leak into the new process image.
  *
- * FIXED (v4.2.0): Stub implementation — full CLOEXEC support requires
- * per-fd flags tracking in the fd_table.  When CLOEXEC is implemented,
- * this function should iterate fds and close those with the CLOEXEC flag.
- * (Top 10 #1 / BUG-PROC-H1)
+ * FIXED (v4.5.0): P0-23 — implemented.  Flags live in task_struct
+ * fd_flags[] (set via F_SETFD, O_CLOEXEC open, or pipe2(O_CLOEXEC)) and
+ * are inherited across fork together with fd_table.  (BUG-PROC-H1)
  */
 void fd_close_exec(struct task_struct *t) {
     if (!t) return;
-    /* TODO (v4.2.8): When CLOEXEC flag is implemented, iterate fds and close
-     * those with CLOEXEC set.  For now, this is a no-op since CLOEXEC
-     * is not yet supported. */
-    (void)t;
+    for (int i = 0; i < MAX_FDS; ++i) {
+        uintptr_t entry = t->fd_table[i];
+        if (entry == (uintptr_t)-1) continue;
+        if (!(t->fd_flags[i] & FD_CLOEXEC)) continue;
+
+        /* AF_UNIX (v4.2.6): socket entries close via unix_close */
+        struct unix_sock *usk = fd_is_unix(entry);
+        if (usk) {
+            unix_close(usk);
+        } else {
+            vfs_close((struct file *)entry);
+        }
+        t->fd_table[i] = (uintptr_t)-1;
+        t->fd_flags[i] = 0;
+    }
 }
 
 /*
@@ -156,6 +250,8 @@ int fd_dup(struct task_struct *t, int oldfd) {
             spin_lock(&usk->lock);
             usk->refcount--;
             spin_unlock(&usk->lock);
+        } else {
+            t->fd_flags[newfd] = t->fd_flags[oldfd];  /* P0-23 */
         }
         return newfd;
     }
@@ -166,6 +262,8 @@ int fd_dup(struct task_struct *t, int oldfd) {
     if (newfd < 0) {
         /* Rollback: fd_alloc failed, undo the refcount increment */
         vfs_close((struct file *)f);
+    } else {
+        t->fd_flags[newfd] = t->fd_flags[oldfd];      /* P0-23 */
     }
     return newfd;
 }
@@ -196,11 +294,13 @@ int fd_dup2(struct task_struct *t, int oldfd, int newfd) {
         usk->refcount++;
         spin_unlock(&usk->lock);
         t->fd_table[newfd] = (uintptr_t)f;
+        t->fd_flags[newfd] = t->fd_flags[oldfd];  /* P0-23 */
         return newfd;
     }
 
     /* Increment file refcount and assign */
     vfs_file_dup((struct file *)f);
     t->fd_table[newfd] = (uintptr_t)f;
+    t->fd_flags[newfd] = t->fd_flags[oldfd];      /* P0-23 */
     return newfd;
 }

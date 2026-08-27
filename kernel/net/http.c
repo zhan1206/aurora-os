@@ -169,10 +169,12 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
     /* FIXED (v4.2.9): BUG-HTTP-HEADER — Accumulate data across multiple
      * recv() calls so that the \r\n\r\n header delimiter is found even
      * when it spans recv boundaries.  The old code only searched within
-     * a single tmp[] buffer. */
-    static char http_buf[4096];
-    static int http_buf_len = 0;
-    http_buf_len = 0;
+     * a single tmp[] buffer.
+     * FIXED (v4.5.0): P0-24 — per-request heap buffer instead of a shared
+     * static: concurrent callers corrupted each other's header/body data. */
+    char *http_buf = (char *)kmalloc(4096);
+    if (!http_buf) { tcp_close(sock); return -1; }
+    int http_buf_len = 0;
 
     for (retry = 0; retry < 200 && timeout_remaining > 0; retry++) {
         net_poll();
@@ -187,12 +189,12 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
         }
 
         /* Accumulate into http_buf */
-        if (http_buf_len + n < (int)sizeof(http_buf)) {
+        if (http_buf_len + n < 4096) {
             memcpy(http_buf + http_buf_len, tmp, (size_t)n);
             http_buf_len += n;
         } else {
             /* Buffer overflow — truncate */
-            http_buf_len = (int)sizeof(http_buf);
+            http_buf_len = 4096;
         }
 
         if (!header_done) {
@@ -233,6 +235,7 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
     }
 
     tcp_close(sock);
+    kfree(http_buf);   /* FIXED (v4.5.0): P0-24 — per-request buffer */
 
     if (total > 0) {
         /*

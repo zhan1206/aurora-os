@@ -30,11 +30,13 @@ MODULE_AUTHOR("AuroraOS Contributors");
 MODULE_DESCRIPTION("Hello World kernel module demonstrating .km format");
 MODULE_LICENSE("MIT");
 
-/* Kernel version check (must match at compile time) */
+/* Kernel version check (must match at compile time)
+ * FIXED (v4.5.0): P3-MOD-VERSION — default was v3.9.4, far behind the
+ * kernel's v4.5.0. */
 #ifndef KERNEL_VERSION_MAJOR
-#define KERNEL_VERSION_MAJOR 3
-#define KERNEL_VERSION_MINOR 9
-#define KERNEL_VERSION_PATCH 4
+#define KERNEL_VERSION_MAJOR 4
+#define KERNEL_VERSION_MINOR 5
+#define KERNEL_VERSION_PATCH 0
 #endif
 
 /* External kernel symbols — resolved by the module loader */

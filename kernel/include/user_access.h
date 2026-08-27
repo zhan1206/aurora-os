@@ -12,7 +12,18 @@
 #ifndef USER_ACCESS_H
 #define USER_ACCESS_H
 
-#include "mem.h"
+/* FIXED (v4.5.0): P1 — __user: sparse-style annotation for user-space
+ * pointers.  It was referenced on every function signature below but
+ * never defined anywhere, so this header could not compile at all
+ * ("expected ';' ... before '*' token").  Defined as empty — annotation
+ * only, no codegen.  (Add a real sparse check in the build if desired.) */
+#ifndef __user
+#define __user
+#endif
+
+#include "../mem.h"  /* FIXED (v4.5.0): BUILD-INCLUDE — mem.h lives in kernel/,
+                      * one level above kernel/include/; the bare "mem.h" broke
+                      * quoted-include resolution in the real WSL build. */
 
 /*
  * user_access_begin / user_access_end: Temporarily allow the kernel to
@@ -69,7 +80,12 @@ static inline int validate_user_range(const void __user *ptr, size_t size) {
     if ((uintptr_t)ptr >= 0x0000800000000000ULL) return -1;
     /* Overflow check */
     if ((uintptr_t)ptr + size < (uintptr_t)ptr) return -1;
-    if ((uintptr_t)ptr + size > 0x0000800000000000ULL) return -1;
+    /* FIXED (v4.5.0): P0-18 — Bound against USER_ADDR_MAX, not the
+     * first kernel address.  The old check accepted a range whose
+     * LAST byte was 0x800000000000 (past 0x7FFFFFFFFFFF), letting a
+     * 1-byte over-read/write escape into the kernel half.  An empty
+     * range (size 0) at any user address stays valid. */
+    if (size > 0 && (uintptr_t)ptr + size - 1 > 0x00007FFFFFFFFFFFULL) return -1;
     return 0;
 }
 

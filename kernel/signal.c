@@ -34,13 +34,16 @@ int do_sys_kill(int pid, int sig) {
     struct task_struct *target = task_get_by_pid(pid);
     if (!target) return -1;
 
-    /*
-     * FIXED (v4.1.4): Permission check for signal sending.
-     * Only allow:
-     *   - Sending to self (same process)
-     *   - Sending SIGCONT if in same session (not yet tracked)
-     *   - Sending any signal if real/effective UID matches (all UID=0 for now)
+    /* Permission checks:
+     *   - Sending to self
+     *   - Sending SIGCONT within the same session (session_id is
+     *     tracked since v4.5.1 P0-PGID)
+     *   - Sending any signal if the real/effective UID matches
      *   - SIGKILL/SIGSTOP/SIGCHLD: always allowed within the same UID
+     * The syscall layer (wrap_sys_kill / sys_tgkill) applies the full
+     * cap_can_kill() gate before calling do_sys_kill(); this internal
+     * helper stays permission-neutral for kernel-internal senders
+     * (page-fault SIGSEGV, keyboard SIGINT, selftest).
      * Protect init (pid=1) from arbitrary signals.  (BUG 3.6)
      */
     /* FIXED (v4.3.9): RUN-01 — Protect init (PID=1) from all signals except SIGCHLD */
@@ -60,10 +63,10 @@ int do_sys_kill(int pid, int sig) {
     }
 
     if (target->pid != current->pid) {
-        /* Simple UID check: all processes run as UID 0 for now,
-         * so this check always passes.  When multi-user support
-         * is added, this should verify that sender's UID matches
-         * target's UID or sender is root. */
+        /* UID check lives in wrap_sys_kill()/sys_tgkill() via
+         * cap_can_kill() (capability.c).  This helper itself is used
+         * by kernel-internal senders (page-fault SIGSEGV, keyboard
+         * SIGINT, selftest), which are trusted by design. */
     }
 
     log_printf(LOG_LEVEL_DEBUG, "signal: kill(pid=%d, sig=%d)\n", pid, sig);
@@ -96,7 +99,15 @@ int do_sys_kill(int pid, int sig) {
                  * when it wakes up.  (BUG-PROC-M2)
                  */
                 spin_unlock(&signal_lock);
-                target->state = TASK_READY;
+                /* FIXED (v4.5.1): P0-SIG-WAKE — the raw
+                 * `target->state = TASK_READY` left the task invisible
+                 * to the RB-tree scheduler: a blocked task's rb_node is
+                 * erased when it blocks (sched.c), so without
+                 * re-insertion the woken task never gets picked again.
+                 * Observed: the fork child's exit sent SIGCHLD to the
+                 * shell blocked in waitpid; the shell became READY but
+                 * was never scheduled and waitpid never returned. */
+                task_wakeup(target);
                 /* REFCOUNT (v4.2.6): Release reference held by task_get_by_pid */
                 task_put(target);
                 return 0;
@@ -224,6 +235,15 @@ void do_sys_sigreturn(void) {
         current->sig->saved_rip = 0;
         current->sig->saved_rsp = 0;
 
+        /* FIXED (v4.5.0): P1-SIGRETURN-RSP — restore the user RSP slot at
+         * %gs:208 as well.  syscall.S:85 reloads the user stack pointer
+         * from %gs:208 on the sysretq path, NOT from tf->rsp.  Previously
+         * only tf->rsp was written, so after a signal return the CPU
+         * restored the stale (trampoline-frame) RSP and the process ran
+         * with a corrupted stack.  exec does this correctly (syscall.c),
+         * which is the pattern followed here. */
+        asm volatile ("mov %0, %%gs:208" :: "r"(current->current_tf->rsp) : "memory");
+
         /* FIXED (v4.2.8): BUG-SIGRETURN-MASK — Restore saved signal mask from sigframe */
         current->sig->blocked = frame.blocked;
 
@@ -237,6 +257,25 @@ void do_sys_sigreturn(void) {
 /* ================================================================
  * do_signal_default
  * ================================================================ */
+int signal_would_deliver(const struct task_struct *t) {
+    /* FIXED (v4.5.1): SIG-EINTR — a pending signal only interrupts a
+     * blocking wait if it would actually be delivered: ignored
+     * handlers and default-ignored signals (SIGCHLD) must not turn a
+     * timed wait into EINTR.  Observed in QEMU: bootstrap's orphan
+     * SIGCHLD (from early create_task children) forced futex WAIT to
+     * EINTR even though the timeout had legitimately expired. */
+    if (!t->sig) return 0;
+    uint64_t pend = t->sig->pending & ~t->sig->blocked;
+    for (int s = 1; s < NSIG; s++) {
+        if (!(pend & (1ULL << s))) continue;
+        const struct sigaction *a = &t->sig->actions[s];
+        if (a->sa_handler == SIG_IGN) continue;
+        if (s == SIGCHLD && a->sa_handler == SIG_DFL) continue;
+        return 1;
+    }
+    return 0;
+}
+
 void do_signal_default(int sig) {
     switch (sig) {
         case SIGKILL:

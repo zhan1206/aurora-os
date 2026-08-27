@@ -31,6 +31,7 @@
 #include "include/log.h"
 #include "include/kstdio.h"
 #include "include/version.h"
+#include "include/errno.h"   /* FIXED (v4.5.0): P0-22 — ENOMEM etc. */
 #include "include/selftest.h"  /* FIXED (v4.4.3): P2-2.2 — /proc/selftest */
 #include <string.h>
 #include <stdint.h>
@@ -749,6 +750,7 @@ static int procfs_lookup(struct inode *dir, struct dentry *dentry) {
             struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
             if (!inode) return -1;
             memset(inode, 0, sizeof(*inode));
+            inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
 
             struct procfs_inode_data *data =
                 (struct procfs_inode_data *)kmalloc(sizeof(*data));
@@ -761,11 +763,13 @@ static int procfs_lookup(struct inode *dir, struct dentry *dentry) {
                 data->type = PROC_INODE_SELF;
                 inode->is_dir = 1;
                 inode->ops = &procfs_dir_ops;
+                inode->nlink = 2;   /* P1-NLINK: static dir, "." self-link */
             } else {
                 /* Regular file */
                 data->type = PROC_INODE_FILE;
                 inode->is_dir = 0;
                 inode->ops = &procfs_file_ops;
+                inode->nlink = 1;   /* P1-NLINK */
             }
             inode->name = e->name;
             inode->priv = data;
@@ -791,6 +795,8 @@ static int procfs_self_lookup(struct inode *dir, struct dentry *dentry) {
         struct inode *inode = (struct inode *)kmalloc(sizeof(*inode)); \
         if (!inode) return -1; \
         memset(inode, 0, sizeof(*inode)); \
+        /* FIXED (v4.5.0): P1-INODE-LEAK */ \
+        inode->heap_allocated = 1; \
         struct procfs_inode_data *data = \
             (struct procfs_inode_data *)kmalloc(sizeof(*data)); \
         if (!data) { kfree(inode); return -1; } \
@@ -801,6 +807,7 @@ static int procfs_self_lookup(struct inode *dir, struct dentry *dentry) {
         inode->priv = data; \
         inode->is_dir = 0; \
         inode->ops = &procfs_file_ops; \
+        inode->nlink = 1;   /* P1-NLINK */ \
         inode->dentry = dentry; \
         dentry->inode = inode; \
         return 0; \
@@ -844,6 +851,7 @@ struct super_block *procfs_create(void) {
     root_inode->priv = root_data;
     root_inode->is_dir = 1;
     root_inode->ops = &procfs_dir_ops;
+    root_inode->nlink = 2;   /* P1-NLINK: static root dir, "." self-link */
 
     /* Create the super block */
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));

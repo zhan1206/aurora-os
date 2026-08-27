@@ -28,4 +28,14 @@ if [ "$WARNINGS" -gt 0 ]; then
     echo "WARN: $WARNINGS potential missing includes found."
 fi
 echo "PASS: Header include check complete."
+# FIXED (v4.5.0): P3-QA-EXIT — previously always exit 0 (pure reporter, no
+# gate value in CI).  This is a heuristic check, so make it a SOFT gate:
+# fail only on clearly-missing own-header includes.  (The kernel's real
+# include hygiene is enforced by the -Werror build, so keep WARN→exit 1
+# lenient: only exit non-zero when the count is large enough to indicate
+# a systemic problem, e.g. > 5 files.)
+if [ "$WARNINGS" -gt 5 ]; then
+    echo "FAIL: too many missing-include candidates ($WARNINGS > 5)"
+    exit 1
+fi
 exit 0

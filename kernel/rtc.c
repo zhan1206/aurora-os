@@ -196,8 +196,13 @@ void rtc_get_timeval(uint64_t *tv_sec, uint64_t *tv_usec) {
 
     struct rtc_time tm;
     if (rtc_read_time(&tm) == 0) {
+        /* FIXED (v4.5.1): P2-RTC-EPOCH — the days counter started at
+         * 2020 instead of 1970, so gettimeofday() returned an epoch
+         * exactly 50 years too small and userspace decoded 1976-08-17
+         * instead of 2026-08-17.  POSIX time_t is seconds since
+         * 1970-01-01; count days from 1970. */
         uint64_t days = 0;
-        for (uint16_t y = 2020; y < tm.year; y++) {
+        for (uint16_t y = 1970; y < tm.year; y++) {
             days += 365;
             if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))
                 days++;

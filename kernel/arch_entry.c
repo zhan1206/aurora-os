@@ -1,7 +1,7 @@
 /*
  * arch_entry.c - Common kernel entry point for non-x86_64 architectures
  *
- * This is the C entry point called from arch/*/boot.S after arch_early_init().
+ * This is the C entry point called from arch/<arch>/boot.S after arch_early_init().
  * It provides a minimal kernel initialization sequence for riscv64, aarch64,
  * and loongarch64 platforms.
  *
@@ -15,7 +15,9 @@
 #include "include/string.h"
 #include "mem.h"
 
-/* FIXED (v4.3.7): EMBED-001 — embed_init weak stub for builds without embedded filesystem */
+/* FIXED (v4.3.7): EMBED-001 — weak default for builds without an
+ * embedded filesystem (the x86_64 build overrides it with the real
+ * ramfs population). */
 void __attribute__((weak)) embed_init(void) {
     /* No embedded filesystem */
 }
@@ -66,7 +68,7 @@ void kmain(uint64_t arg0, uint64_t arg1)
     printk("========================================\n");
     printk("  Kernel entry point reached successfully.\n");
 
-    /* Initialize physical memory (stub for non-x86_64) */
+    /* Initialize physical memory (bootstrap-only on non-x86_64 ports) */
     printk("  [INIT] Memory subsystem...\n");
 
     /* Initialize slab allocator */

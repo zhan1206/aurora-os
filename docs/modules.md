@@ -388,32 +388,35 @@ struct irq_counter {
 
 ## 12. 内核模块签名模块 (module_sign.c)
 
-**职责**: 内核模块签名验证演示（受 CoolPotOS ECC 模块密钥验证机制启发）。
+**职责**: 内核模块 ECDSA P-256 签名验证（自研实现：有限域运算、
+点加/倍点、标量乘、SHA-256、ECDSA 签名/验签均在本文件内，
+`tools/module_sign.py` 提供离线签名工具）。
 
-**重要说明**: 当前为演示/占位实现，尚未启用：
-- 使用 XOR 滚动哈希（非 SHA-256），硬编码占位密钥
-- `MODULE_SIGN_CHECK` 宏未在任何构建配置中定义
-- `module_sign_verify()` 未接入 `module_load()` 流程
-- 当前状态下不提供任何实际安全保护
-
-**核心功能**:
-- `module_sign_verify()`: 验证模块签名头（演示用）
-- `module_sign_is_enabled()`: 检查签名验证是否启用（当前恒返回 0）
-- 编译时可选：`MODULE_SIGN_CHECK` 宏控制（未启用）
+**当前状态**（v4.5.1，已不是演示/占位）:
+- `MODULE_SIGN_CHECK` 在 CFLAGS_BASE 中始终定义，验证已接入
+  `module_load()` 流程；
+- 公钥来自编译期注入：`make gen-key` 生成 `keys/modkey.priv.hex` +
+  `keys/modkey.pub.hex`，并导出 `build/pubkey.h`
+  （`MODULE_PUBKEY_QX0..QY3` 宏，构建时自动 `-include`）；
+- 未配置真实密钥时使用**失败关闭**的开发公钥：模块一律拒绝加载，
+  绝不静默放行（boot 日志会告警 "using PLACEHOLDER dev key"）；
+- 模块加载解析 `.modinfo.version/.author/.desc/.license` 与
+  `.aurora_deps`（`MODULE_DEPENDS` 宏），执行版本检查与依赖解析。
 
 **签名格式**:
 ```
 +------------------+
-| 模块代码 (.text)  |
+| 模块 ELF (.ko)    |
 +------------------+
-| 模块数据 (.data)  |
-+------------------+
-| 签名头 (64 bytes) |
+| module_sign_header |
 |  - magic          |
 |  - version        |
-|  - signature[64]  |
+|  - r[32] / s[32]  |   (ECDSA P-256 over SHA-256(ELF data))
 +------------------+
 ```
+
+**配套工具**: `tools/module_sign.py`（gen-key / sign / verify /
+emit-header / self-test 五个子命令，纯标准库实现）。
 
 ---
 

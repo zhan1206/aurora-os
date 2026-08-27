@@ -94,6 +94,14 @@ struct sock_filter {
     uint32_t k;      /* generic multiuse field */
 };
 
+/* FIXED (v4.5.0): SEC-SECCOMP — struct sock_fprog (Linux-compatible
+ * userspace filter container) was only forward-declared; define it so
+ * seccomp_set_filter_prctl() can validate and copy real filters. */
+struct sock_fprog {
+    uint16_t             len;      /* number of BPF instructions */
+    struct sock_filter  *filter;   /* user pointer to the program */
+};
+
 /* ================================================================
  * seccomp_data - data available to BPF filter
  * ================================================================ */
@@ -147,8 +155,15 @@ struct seccomp_data {
  */
 #define SECCOMP_MAX_BPF_LEN  4096
 
+/* FIXED (v4.5.0): SEC-SECCOMP-HIBITS — bitmap extended to 384 bits
+ * (6 words) to cover the full SYS_MAX_NUM=384 syscall space.  The old
+ * 4-word bitmap made seccomp_check() deny every custom syscall with a
+ * number >= 256 (sbrk/getenv/pipe2/getrandom/setenv/...), which would
+ * have killed legitimate calls the moment any filter was installed. */
+#define SECCOMP_BITMAP_WORDS  6
+
 struct seccomp_filter {
-    uint64_t syscall_mask[4];     /* bitmap: 256 bits (fast-path) */
+    uint64_t syscall_mask[SECCOMP_BITMAP_WORDS]; /* bitmap: 384 bits (fast-path) */
     uint16_t bpf_len;             /* number of BPF instructions (0 = none) */
     struct sock_filter bpf_prog[SECCOMP_MAX_BPF_LEN];  /* BPF program */
 };
@@ -165,11 +180,11 @@ struct seccomp_filter {
  */
 int seccomp_set_filter(struct task_struct *task, struct seccomp_filter *filter);
 
-/* FIXED (v4.4.2): BUILD-09 — seccomp_set_filter 2-arg API, 1-arg stub removed */
-static inline int seccomp_set_filter_prctl(struct sock_fprog *filter) {
-    (void)filter;
-    return 0;  /* STUB: single-user OS, always accept */
-}
+/* FIXED (v4.5.0): SEC-SECCOMP — real prctl entry point implemented in
+ * seccomp.c.  The old inline always returned 0, so PR_SET_SECCOMP
+ * accepted any filter without installing it and the whole seccomp
+ * chain was dead (audit finding). */
+int seccomp_set_filter_prctl(struct sock_fprog *uprog);
 
 /*
  * seccomp_check: Check if a syscall is allowed by the task's filter.

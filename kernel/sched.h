@@ -14,8 +14,8 @@
  *
  * Locking:
  *   - Single-core: no locks needed for scheduler data structures.
- *   - Interrupt safety: schedule() is called from yield() (syscall context)
- *     or check_resched() (IRQ context). No reentrancy issues on single-core.
+ *   - Interrupt safety: schedule() is called from yield() (syscall
+ *     context), check_resched() (syscall return path) or preempt_enable().
  *
  * FIXED (v4.1.4): Added VMA (Virtual Memory Area) tracking to prevent
  *   lazy allocation from bypassing guard pages.  The page fault handler
@@ -31,19 +31,27 @@
 #include "rbtree.h"
 #include "include/trapframe.h"
 
-#define MAX_FDS 16
+struct file;  /* FIXED (v4.5.1): P1-MMAP-FILE — forward decl for vm_area */
 
-/* Spinlock type definition (with macro guard to avoid circular dependency
- * with smp.h which also defines spinlock_t). */
-#ifndef SPINLOCK_T_DEFINED
-#define SPINLOCK_T_DEFINED
-typedef struct spinlock {
-    volatile uint32_t locked;
-} spinlock_t;
-#endif /* SPINLOCK_T_DEFINED */
+#define MAX_FDS 16
+#define FD_CLOEXEC   1   /* FIXED (v4.5.0): P0-23 — close-on-exec flag */
+
+/* Spinlock: MCS queued lock in mcs_lock.h (MCS-001, v4.5.1); this
+ * header no longer defines its own copy. */
+#include "mcs_lock.h"
 
 /* CFS/EEVDF-inspired scheduling constants */
 #define BASE_SLICE 10  /* base time slice in ticks */
+
+/* FIXED (v4.5.0): P0-TASK-STACK — task kernel stack size.  Was ONE page
+ * (4KB); the bootstrap task runs the selftest (multiple 1KB buffers +
+ * 512B log buffer) and silently overflowed 4KB, corrupting heap objects
+ * and hanging the boot after the pipe tests (observed in QEMU).  The
+ * BSS-001 fix enlarged the boot stack to 64KB but the v4.3.9 BOOT-06
+ * change moved the selftest onto a 4KB TASK stack, reintroducing the
+ * same bug class.  16KB (order 2) with the selftest's ~4-5KB peak depth
+ * leaves comfortable headroom. */
+#define KERNEL_STACK_SIZE 16384  /* 16 KB kernel stack per task */
 
 /* Task states */
 typedef enum {
@@ -91,6 +99,14 @@ struct vm_area {
     uint64_t vm_start;        /* start address (page-aligned) */
     uint64_t vm_end;          /* end address (page-aligned, exclusive) */
     uint64_t vm_flags;        /* VM_* flags */
+    /* FIXED (v4.5.1): P1-MMAP-FILE — file backing for mmap()d regions.
+     * vm_file is NULL for anonymous mappings.  vm_offset is the byte
+     * offset into the file for vm_start.  vm_shared selects MAP_SHARED
+     * write-back semantics (munmap/msync flush dirty pages to the
+     * file); MAP_PRIVATE never writes back. */
+    struct file *vm_file;
+    uint64_t     vm_offset;
+    int          vm_shared;
     struct vm_area *next;     /* linked list */
 };
 
@@ -99,8 +115,13 @@ struct task_struct {
     /* --- Context --- */
     uint64_t *rsp;             /* saved stack pointer */
     uint64_t  cr3;             /* physical PML4 base for this task */
-    void     *stack_phys;      /* physical base of stack (first page) */
-    void     *stack_phys2;     /* second page of stack (for freeing) */
+    void     *stack_phys;      /* kernel stack page (from create_task, freed at exit) */
+    void     *stack_phys2;     /* user stack second page (for freeing) */
+    /* FIXED (v4.5.0): P0-2 — user_stack_phys: user stack FIRST page.
+     * Previously create_user_task_from_entry() stored both user pages
+     * in stack_phys/stack_phys2, clobbering the kernel stack pointer
+     * (leak + wrong kernel_stack for syscall entry). */
+    void     *user_stack_phys; /* user stack first page (for freeing) */
     struct trapframe *current_tf; /* FIXED (v4.1.4): per-task trapframe ptr (was global, BUG 4.4)
                                    * FIXED (v4.1.6): changed from void* to proper type (BUG 6.2) */
 
@@ -112,6 +133,16 @@ struct task_struct {
     uint32_t  gid;             /* Group ID */
     uint32_t  euid;            /* Effective UID */
     uint32_t  egid;            /* Effective GID */
+    /* FIXED (v4.5.1): SEC-IDS — saved UID/GID for setresuid/setresgid.
+     * Previously the setres* syscalls were no-ops and getres* returned
+     * hardcoded zeros, so capability.c's euid checks were meaningless. */
+    uint32_t  suid;            /* Saved UID */
+    uint32_t  sgid;            /* Saved GID */
+    /* FIXED (v4.5.1): P0-PGID — process group and session ids.
+     * Defaults: pgid = own pid at creation (no job control inheritance
+     * yet, see sys_setpgid); session_id = own pid (see sys_setsid). */
+    int       pgid;            /* process group ID */
+    int       session_id;      /* session ID */
 
     /* --- State machine --- */
     task_state_t state;        /* current task state */
@@ -142,6 +173,9 @@ struct task_struct {
 
     /* --- File descriptors --- */
     uintptr_t fd_table[MAX_FDS];
+    /* FIXED (v4.5.0): P0-23 — per-fd flags (FD_CLOEXEC).  fd_table itself
+     * stays a plain pointer array; flags live in this parallel array. */
+    uint32_t  fd_flags[MAX_FDS];
 
     /* --- Signals --- */
     struct signal_state *sig;  /* per-task signal state (lazy alloc) */
@@ -196,6 +230,10 @@ struct task_struct {
     uint64_t  page_fault_count; /* total page faults this task */
     uint64_t  cpu_ticks;       /* total ticks this task has run */
     uint64_t  cswitch_count;   /* number of context switches into this task */
+    /* FIXED (v4.5.1): P2-TIMES-REAL — accumulated CPU ticks of reaped
+     * children (feeds tms_cutime of times(2)); added by waitpid when a
+     * zombie child is collected. */
+    uint64_t  child_ticks;
 
     /* --- Resource limits --- */
     uint64_t  rlimit_cur[16];  /* soft resource limits (RLIMIT_*) */
@@ -231,7 +269,9 @@ struct run_queue {
     struct rb_root ready_tree; /* red-black tree for O(log n) vruntime-ordered scheduling */
     int count;                 /* number of tasks in queue */
     spinlock_t lock;           /* FIXED (v4.1.6): proper spinlock_t instead of int */
-};
+} __attribute__((aligned(64))); /* cache-line isolation per CPU: per_cpu_rq[] is
+                                   a per-CPU array, and two adjacent rq->lock
+                                   words sharing a line would ping-pong */
 
 /* ============ Scheduler API ============ */
 
@@ -240,6 +280,7 @@ struct task_struct *create_task(void (*fn)(void));
 void schedule(void);
 void yield(void);
 void check_resched(void);
+void task_wakeup(struct task_struct *t);  /* FIXED (v4.5.1): P1-CONSOLE-WAKE */
 
 /*
  * schedule_tick: Called from the timer interrupt (PIT/APIC) on each tick.
@@ -262,6 +303,15 @@ void preempt_enable(void);
  * Called periodically from the timer interrupt or IPI.
  */
 void smp_schedule(int my_cpu_id);
+
+/* FIXED (v4.5.1): PERF-SLEEP-GUARD — count of tasks blocked on a
+ * sleep_until timeout.  sleepers_inc() must be paired with every
+ * sleep_until assignment before blocking; sleepers_dec() is called by
+ * the timer tick when the wake scan actually re-READYs such a task.
+ * A stale positive count is harmless (the scan just runs); the guard
+ * only skips the scan when nothing is sleeping anywhere. */
+void sleepers_inc(void);
+void sleepers_dec(void);
 
 /*
  * smp_enqueue_task: Add a task to a specific CPU's run queue.
@@ -323,6 +373,7 @@ static inline void task_release(struct task_struct *t) {
 /* ============ Process tree ============ */
 
 void reparent_children_to_init(struct task_struct *task);
+void reap_init_zombies(void); /* FIXED (v4.5.0): P2-INIT-REAP */
 
 /*
  * DEPRECATED (v4.2.6): Use task_get_by_pid() instead.
@@ -349,6 +400,8 @@ void task_free(struct task_struct *t);
 /* ============ File descriptor API ============ */
 
 void fd_table_init(struct task_struct *t);
+uint32_t fd_get_flags(struct task_struct *t, int fd);   /* FIXED (v4.5.0): P0-23 */
+void fd_set_flags(struct task_struct *t, int fd, uint32_t flags);
 int fd_alloc(struct task_struct *t, void *filp);
 void *fd_get(struct task_struct *t, int fd);
 int fd_close(struct task_struct *t, int fd);

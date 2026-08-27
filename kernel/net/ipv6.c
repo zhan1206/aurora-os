@@ -96,7 +96,10 @@ struct ipv6_neighbor_entry {
 };
 
 static struct ipv6_neighbor_entry ipv6_neighbor_cache[IPV6_NEIGHBOR_CACHE_SIZE];
-static int ipv6_neighbor_age = 0;
+/* FIXED (v4.5.0): P0-22 — renamed: a static VARIABLE ipv6_neighbor_age
+ * collided with the function void ipv6_neighbor_age(void) declared in
+ * net.h ("redeclared as different kind of symbol"). */
+static int ipv6_neighbor_age_tick = 0;
 static spinlock_t ipv6_neighbor_lock;
 
 /* ================================================================
@@ -240,7 +243,7 @@ static struct ipv6_neighbor_entry *ipv6_neighbor_find(const ipv6_addr_t *ip) {
     for (i = 0; i < IPV6_NEIGHBOR_CACHE_SIZE; i++) {
         if (ipv6_neighbor_cache[i].valid &&
             memcmp(ipv6_neighbor_cache[i].ip, ip->addr, 16) == 0) {
-            ipv6_neighbor_cache[i].age = ++ipv6_neighbor_age;
+            ipv6_neighbor_cache[i].age = ++ipv6_neighbor_age_tick;
             return &ipv6_neighbor_cache[i];
         }
     }
@@ -266,7 +269,7 @@ static struct ipv6_neighbor_entry *ipv6_neighbor_add(const ipv6_addr_t *ip,
 
     memcpy(ipv6_neighbor_cache[target].ip, ip->addr, 16);
     memcpy(ipv6_neighbor_cache[target].mac, mac, 6);
-    ipv6_neighbor_cache[target].age = ++ipv6_neighbor_age;
+    ipv6_neighbor_cache[target].age = ++ipv6_neighbor_age_tick;
     ipv6_neighbor_cache[target].valid = 1;
     ipv6_neighbor_cache[target].state = 1;  /* reachable */
     return &ipv6_neighbor_cache[target];
@@ -300,7 +303,7 @@ void ipv6_neighbor_age(void) {
     int i;
     for (i = 0; i < IPV6_NEIGHBOR_CACHE_SIZE; i++) {
         if (ipv6_neighbor_cache[i].valid &&
-            (ipv6_neighbor_age - ipv6_neighbor_cache[i].age) > 300) {
+            (ipv6_neighbor_age_tick - ipv6_neighbor_cache[i].age) > 300) {
             ipv6_neighbor_cache[i].valid = 0;
         }
     }
@@ -568,7 +571,10 @@ void ipv6_handle_packet(struct net_device *netdev,
      */
     if ((ip6->version_traffic_flow[0] & 0xF0) != 0x60) return;
 
-    uint16_t payload_len = ntohs(ip6->payload_len);
+    uint16_t payload_len_u16 = ntohs(ip6->payload_len);
+    /* FIXED (v4.5.0): P0-22 — int payload_len: ipv6_walk_headers() expects
+     * int * (incompatible-pointer-type error with uint16_t *). */
+    int payload_len = (int)payload_len_u16;
     int hdr_len = (int)sizeof(struct ipv6_hdr);
 
     if (payload_len > (uint16_t)(len - hdr_len)) return;

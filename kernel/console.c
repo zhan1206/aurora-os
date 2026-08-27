@@ -319,21 +319,11 @@ static void update_hw_cursor(void) {
 static spinlock_t console_out_lock = {0};
 
 static inline void console_out_lock_acquire(void) {
-    while (1) {
-        uint32_t old = 0, new = 1;
-        asm volatile (
-            "lock cmpxchgl %2, %1"
-            : "=a"(old), "+m"(console_out_lock.locked)
-            : "r"(new), "0"(old)
-            : "memory"
-        );
-        if (old == 0) break;
-        asm volatile ("pause" ::: "memory");
-    }
+    spin_lock(&console_out_lock);
 }
 
 static inline void console_out_lock_release(void) {
-    asm volatile ("movl $0, %0" : "=m"(console_out_lock.locked) : : "memory");
+    spin_unlock(&console_out_lock);
 }
 
 /* ================================================================
@@ -509,6 +499,14 @@ void console_putc(char c) {
             g_redirect_buf[g_redirect_len++] = c;
         }
         return;
+    }
+
+    /* FIXED (v4.5.1): P0-SERIAL-MIRROR — echo the character to COM1 so
+     * a serial terminal (QEMU -nographic) sees the console output. */
+    {
+        extern int console_serial_mirror;
+        extern void serial_echo(char c);
+        if (console_serial_mirror) serial_echo(c);
     }
 
     int max_cols = g_use_fb ? (int)g_fb_cols : COLS;
@@ -764,6 +762,12 @@ static int  esc_state = ESC_STATE_NORMAL;
 static int  esc_params[3];
 static int  esc_param_idx = 0;
 
+/* FIXED (v4.5.1): P1-CONSOLE-WAKE — blocked console reader registration
+ * (declared here so console_input_char can fire the wakeup; the
+ * register function lives next to console_getline). */
+static void *g_console_reader = NULL;
+static void (*g_console_wake)(void *) = NULL;
+
 /* Forward declaration for line history callback */
 static void (*line_history_cb)(int direction) = 0;
 
@@ -969,6 +973,16 @@ void console_input_char(char c) {
         inbuf_len = 0;
         inbuf_cursor = 0;
         spin_unlock(&inbuf_lock);
+
+        /* FIXED (v4.5.1): P1-CONSOLE-WAKE — wake the blocked console
+         * reader (if any) so sys_read(fd=0) can return the new line. */
+        if (g_console_reader && g_console_wake) {
+            void *task = g_console_reader;
+            void (*wake)(void *) = g_console_wake;
+            g_console_reader = NULL;
+            g_console_wake = NULL;
+            wake(task);
+        }
         return;
     }
     if (c == '\b') {
@@ -1074,4 +1088,32 @@ int console_getline(char *buf, size_t buflen) {
 
 int console_has_input(void) {
     return line_ready;
+}
+
+/* FIXED (v4.5.1): P1-CONSOLE-WAKE — reader registration (see console.h) */
+void console_register_reader(void *task, void (*wake)(void *task)) {
+    spin_lock(&inbuf_lock);
+    g_console_reader = task;
+    g_console_wake = wake;
+    spin_unlock(&inbuf_lock);
+}
+
+/* FIXED (v4.5.1): P0-USHELL — feed serial RX bytes into the normal
+ * console line editor.  '\r' (serial Enter) is translated to '\n' so a
+ * terminal's Return key ends the line like the PS/2 keyboard does.
+ *
+ * FIXED (v4.5.1): P1-SERIAL-DRAIN — drain the WHOLE RX FIFO per poll.
+ * The previous one-byte-per-poll behaviour (idle loop polls once per
+ * tick) could not keep up with the 16-byte 16550 FIFO while the CPU
+ * was busy in exec/filesystem code: bytes — usually the '\r' line
+ * terminators — were dropped and successive shell commands merged
+ * into one line ("exec /dynhelloexec /syscall_test"). */
+void console_poll_serial(void) {
+    extern int serial_getc(void);
+    for (int i = 0; i < 64; ++i) {
+        int c = serial_getc();
+        if (c < 0) break;
+        if (c == '\r') c = '\n';
+        console_input_char((char)c);
+    }
 }

@@ -444,6 +444,7 @@ int sys_pipe(int *fds) {
     rinode->name = "r";
     rinode->ops  = &pipe_read_ops;
     rinode->priv = ring;
+    rinode->nlink = 1;   /* P1-NLINK: pipes report one link (POSIX) */
     ring->read_inode = rinode;  /* FIXED (v4.2.0): back-pointer for cleanup */
 
     /* Create write-end inode */
@@ -453,6 +454,7 @@ int sys_pipe(int *fds) {
     winode->name = "w";
     winode->ops  = &pipe_write_ops;
     winode->priv = ring;
+    winode->nlink = 1;   /* P1-NLINK */
     ring->write_inode = winode;  /* FIXED (v4.2.0): back-pointer for cleanup */
 
     /* Create file objects */

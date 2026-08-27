@@ -78,6 +78,13 @@ uint8_t console_get_attr(void);
 void console_input_char(char c);
 int  console_getline(char *buf, size_t buflen);
 int  console_has_input(void);
+void console_poll_serial(void); /* FIXED (v4.5.1): P0-USHELL — feed serial RX into the editor */
+
+/* FIXED (v4.5.1): P1-CONSOLE-WAKE — a blocked console reader registers
+ * itself here; when a line becomes ready the wake callback fires so the
+ * reader task can be re-READIED (sys_read's fd-0 path).  At most one
+ * reader is supported (single foreground console consumer). */
+void console_register_reader(void *task, void (*wake)(void *task));
 void console_set_history_callback(void (*cb)(int direction));
 void console_set_tab_complete_callback(void (*cb)(void));
 void console_replace_line(const char *new_text);

@@ -18,11 +18,13 @@
  *   - Modified seccomp_check() to accept syscall arguments for BPF
  *     validation.  Backward compatible: args may be NULL for bitmap-only.
  *
- * STUB (v4.2.8): BPF engine and filter framework are fully implemented,
- * but there is no userspace interface to install filters.  The seccomp
- * check in handle_syscall() always passes because no task has a filter
- * installed.  A SYS_PRCTL handler (PR_SET_SECCOMP) is needed to allow
- * userspace to set seccomp filters.  See syscall.c for the prctl stub.
+ * FIXED (v4.5.0): P1 — The userspace entry point (SYS_PRCTL /
+ * PR_SET_SECCOMP) now calls seccomp_set_filter_prctl() from seccomp.h.
+ * Previously syscall.c called a stale 1-arg seccomp_set_filter() that
+ * no longer existed (the 2-arg per-task API replaced it), and the unit
+ * would not compile or link.  Note: the prctl inline currently accepts
+ * all filters (single-user OS policy); the engine below is live and
+ * used by seccomp_check() for any task that has a filter installed.
  */
 
 #include "seccomp.h"
@@ -31,19 +33,60 @@
 #include "mem.h"
 #include "include/log.h"
 #include "include/errno.h"
+#include "include/userspace.h"   /* FIXED (v4.5.0): BUILD — user_addr_range_ok/copy_from_user */
+#include "include/user_access.h"
 #include <stdint.h>
 #include <string.h>
 
-/* FIXED (v4.3.2): SEC-001 — Global seccomp filter for current process.
- * Previously seccomp always passed all syscalls because there was no
- * way to set a filter.  Now prctl(PR_SET_SECCOMP, ...) sets this. */
-static struct sock_fprog *g_seccomp_filter = NULL;
+/* ================================================================
+ * FIXED (v4.5.0): SEC-SECCOMP — seccomp_set_filter_prctl
+ *
+ * Real PR_SET_SECCOMP implementation.  Copies the userspace sock_fprog,
+ * validates its length, installs a bitmap+BPF filter into current via
+ * the one-way-door seccomp_set_filter().  With a filter installed,
+ * seccomp_check() (called from handle_syscall with the real arguments)
+ * is the live gatekeeper.
+ * ================================================================ */
+int seccomp_set_filter_prctl(struct sock_fprog *uprog) {
+    if (!uprog) { current->t_errno = EFAULT; return -1; }
 
-/* FIXED (v4.3.2): SEC-001 — Set seccomp filter via prctl().
- * Returns 0 on success, -EINVAL if filter is NULL. */
-int seccomp_set_filter(struct sock_fprog *filter) {
-    if (!filter) return -EINVAL;
-    g_seccomp_filter = filter;
+    struct sock_fprog prog;
+    if (copy_from_user(&prog, uprog, sizeof(prog)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    /* len == 0: install an empty filter (deny nothing at BPF level);
+     * treat as a no-op rather than a 0-instruction program. */
+    if (prog.len == 0) return 0;
+    if (prog.len > SECCOMP_MAX_BPF_LEN) { current->t_errno = E2BIG; return -1; }
+
+    size_t prog_bytes = (size_t)prog.len * sizeof(struct sock_filter);
+    if (!user_addr_range_ok(prog.filter, prog_bytes)) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    struct seccomp_filter *f = (struct seccomp_filter *)kmalloc(sizeof(*f));
+    if (!f) { current->t_errno = ENOMEM; return -1; }
+    memset(f, 0, sizeof(*f));
+
+    /* BPF is the authority in BPF mode: allow everything at bitmap level. */
+    for (int i = 0; i < SECCOMP_BITMAP_WORDS; i++) f->syscall_mask[i] = ~0ULL;
+
+    if (copy_from_user(f->bpf_prog, prog.filter, prog_bytes) != 0) {
+        kfree(f);
+        current->t_errno = EFAULT;
+        return -1;
+    }
+    f->bpf_len = prog.len;
+
+    if (seccomp_set_filter(current, f) != 0) {
+        kfree(f);
+        current->t_errno = EPERM;
+        return -1;
+    }
+
+    log_printf(LOG_LEVEL_INFO, "seccomp: pid=%d installed %u-instruction BPF filter\n",
+               current->pid, prog.len);
     return 0;
 }
 
@@ -177,6 +220,16 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
     memset(scratch, 0, sizeof(scratch));
 
     while (pc < len) {
+        /*
+         * FIXED (v4.5.0): P0-16 — Enforce the BPF execution limit that
+         * v4.2.3 documented but never implemented.  insn_count was
+         * declared but never incremented, so a program with a backward
+         * jump (e.g. BPF_JA 0 self-loop) made this interpreter loop
+         * forever, hanging whichever syscall ran the filter on that
+         * task (kernel livelock / DoS).  Exceeding the limit now
+         * evaluates to SECCOMP_RET_KILL, matching the comment above.
+         */
+        if (++insn_count > BPF_MAX_EXEC_INSNS) return -1;
         const struct sock_filter *insn = &prog[pc];
         uint16_t code = insn->code;
         uint32_t k   = insn->k;
@@ -342,48 +395,53 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
          * BPF_JMP: Conditional jumps
          * ================================================ */
         case BPF_JMP | BPF_JA:
-            /* Unconditional jump */
-            pc += insn->k;
+            /* Unconditional jump — classic BPF displacements are
+             * relative to the NEXT instruction, so a jump that falls
+             * through executes pc+1.  FIXED (v4.5.0): P0-17 —
+             * previously `pc += insn->k` was relative to the jump
+             * itself, making k=0 a self-loop that hit the exec limit
+             * and returned KILL for every normal fall-through. */
+            pc += (uint32_t)insn->k + 1;
             if (pc >= len) return -1;  /* bounds check */
             continue;  /* skip pc++ at end of loop */
 
         case BPF_JMP | BPF_JEQ | BPF_K:
-            if (A == k) pc += insn->jt; else pc += insn->jf;
+            if (A == k) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
         case BPF_JMP | BPF_JGT | BPF_K:
-            if (A > k) pc += insn->jt; else pc += insn->jf;
+            if (A > k) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
         case BPF_JMP | BPF_JGE | BPF_K:
-            if (A >= k) pc += insn->jt; else pc += insn->jf;
+            if (A >= k) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
         case BPF_JMP | BPF_JSET | BPF_K:
-            if (A & k) pc += insn->jt; else pc += insn->jf;
+            if (A & k) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
         case BPF_JMP | BPF_JEQ | BPF_X:
-            if (A == X) pc += insn->jt; else pc += insn->jf;
+            if (A == X) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
         case BPF_JMP | BPF_JGT | BPF_X:
-            if (A > X) pc += insn->jt; else pc += insn->jf;
+            if (A > X) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
         case BPF_JMP | BPF_JGE | BPF_X:
-            if (A >= X) pc += insn->jt; else pc += insn->jf;
+            if (A >= X) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
         case BPF_JMP | BPF_JSET | BPF_X:
-            if (A & X) pc += insn->jt; else pc += insn->jf;
+            if (A & X) pc += (uint32_t)insn->jt + 1; else pc += (uint32_t)insn->jf + 1;
             if (pc >= len) return -1;
             continue;
 
@@ -482,17 +540,34 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
 int seccomp_check(struct task_struct *task, int syscall_num, uint64_t args[6]) {
     if (!task) return 0;  /* safety: allow if no task context */
 
+    /*
+     * Fast path (lock-free): tasks that never installed a filter must
+     * not pay for a spin_lock + cache-line ownership change on EVERY
+     * syscall.  This is safe because seccomp_set_filter() is a
+     * one-way door (FIXED v4.1.4/v4.2.5): a filter can only ever be
+     * installed, never removed or freed.  A NULL read therefore can
+     * never race with a free, and a non-NULL read (torn reads are
+     * impossible for aligned pointers on x86) simply takes the locked
+     * path which re-reads the pointer under the lock.
+     */
+    struct seccomp_filter *filter = task->seccomp;
+    asm volatile ("" ::: "memory");  /* single volatile-style read: the
+                                        compiler must not hoist or elide
+                                        this load */
+    if (!filter) return 0;  /* no filter installed: all syscalls allowed */
+
     spin_lock((spinlock_t*)&task->seccomp_lock);
 
-    /* No filter installed: all syscalls allowed */
-    struct seccomp_filter *filter = task->seccomp;
+    filter = task->seccomp;
     if (!filter) {
         spin_unlock((spinlock_t*)&task->seccomp_lock);
         return 0;
     }
 
-    /* Bounds check: syscall numbers outside 0..255 are always denied */
-    if (syscall_num < 0 || syscall_num >= 256) {
+    /* FIXED (v4.5.0): SEC-SECCOMP-HIBITS — bitmap covers 0..383 now,
+     * matching SYS_MAX_NUM, so custom high-numbered syscalls are no
+     * longer unconditionally denied when a filter is installed. */
+    if (syscall_num < 0 || syscall_num >= SECCOMP_BITMAP_WORDS * 64) {
         spin_unlock((spinlock_t*)&task->seccomp_lock);
         return -1;
     }
@@ -504,6 +579,8 @@ int seccomp_check(struct task_struct *task, int syscall_num, uint64_t args[6]) {
      *   syscall_mask[1] covers syscalls 64..127
      *   syscall_mask[2] covers syscalls 128..191
      *   syscall_mask[3] covers syscalls 192..255
+     *   syscall_mask[4] covers syscalls 256..319
+     *   syscall_mask[5] covers syscalls 320..383
      */
     int word_idx = syscall_num / 64;
     int bit_idx  = syscall_num % 64;

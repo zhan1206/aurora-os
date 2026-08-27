@@ -25,7 +25,9 @@
 #include "include/explain.h"
 #include "include/version.h"
 #include "include/errno.h"  /* FIXED (v4.3.7): BUG-08 */
+#include "include/net.h"   /* FIXED (v4.5.1): P2-PING — ICMP echo API */
 #include "pagetable.h"       /* for exec_elf() */
+#include "drm.h"             /* FIXED (v4.5.1): P1-GUI — compositor commands */
 #include "layout.h"
 #include "vfs.h"
 #include "sched.h"
@@ -133,6 +135,9 @@ static int  atoi_simple(const char *s);
 
 /* Forward declarations for command functions */
 typedef void (*cmd_func_t)(const char *args);
+/* FIXED (v4.5.0): P0-22 — Forward declaration: cmd_find() is used by
+ * do_autotest_cmd()/run_pipeline() before its definition further down. */
+static cmd_func_t cmd_find(const char *name, const char **args);
 static void do_help_cmd(const char *args);
 static void do_about_cmd(const char *args);
 static void do_sysinfo_cmd(const char *args);
@@ -799,9 +804,23 @@ static void do_exec(const char *path) {
         console_error_with_hint("exec failed",
             explain_errno(current->t_errno));
     } else {
+        /* FIXED (v4.5.1): P0-USHELL — foreground job semantics: block
+         * the kernel shell until the launched program exits.  This is
+         * real job control (the launched program becomes the foreground
+         * stdin consumer) and makes scripted/interactive use of the
+         * userspace shell deterministic. */
         console_write_ansi(SHELL_CMD_OK);
         console_write("Started PID ");
         print_int(pid);
+        console_write(" (foreground)\n");
+        console_write_ansi(SGR_RESET);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        console_write_ansi(SHELL_CMD_OK);
+        console_write("Program PID ");
+        print_int(pid);
+        console_write(" exited with code ");
+        print_int(status);
         console_write_ansi(SGR_RESET);
         console_putc('\n');
     }
@@ -1118,8 +1137,8 @@ static void do_lock(void) {
 
     /* Wait for input by yielding — non-blocking poll loop */
     for (;;) {
-        char dummy[256];
-        int len = console_getline(dummy, sizeof(dummy));
+        char line[256];
+        int len = console_getline(line, sizeof(line));
         if (len > 0) break;
         yield();
     }
@@ -2016,26 +2035,156 @@ static void do_rmdir_cmd(const char *args) {
     }
 }
 
-/* FIXED (v4.3.7): BUG-3E — ping command stub */
+/* FIXED (v4.5.1): P2-PING — real ICMP echo request with reply detection.
+ * Accepts a dotted-quad IPv4 address or a hostname (DNS).  Sends one
+ * echo request, polls the network for up to ~2 s, and reports the
+ * reply or a timeout. */
+static int shell_parse_ipv4(const char *s, uint8_t ip[4]) {
+    int parts[4] = {0, 0, 0, 0};
+    int n = 0;
+    const char *p = s;
+    while (*p) {
+        if (*p < '0' || *p > '9') {
+            if (*p != '.') return -1;
+            p++;
+            if (n >= 3) return -1;
+            n++;
+            continue;
+        }
+        parts[n] = parts[n] * 10 + (*p - '0');
+        if (parts[n] > 255) return -1;
+        p++;
+    }
+    if (n != 3) return -1;
+    ip[0] = (uint8_t)parts[0];
+    ip[1] = (uint8_t)parts[1];
+    ip[2] = (uint8_t)parts[2];
+    ip[3] = (uint8_t)parts[3];
+    return 0;
+}
+
 static void do_ping_cmd(const char *args) {
     while (*args == ' ') args++;
     if (!args || !*args) {
         console_error_with_hint("ping", "Usage: ping <host>");
         return;
     }
+
+    char host[128];
+    int i = 0;
+    while (args[i] && args[i] != ' ' && i < (int)sizeof(host) - 1) {
+        host[i] = args[i];
+        i++;
+    }
+    host[i] = '\0';
+
+    uint8_t ip[4];
+    if (shell_parse_ipv4(host, ip) != 0) {
+        uint32_t ip32 = 0;
+        if (dns_resolve(host, &ip32) != 0 || ip32 == 0) {
+            console_write_ansi(SHELL_CMD_ERROR);
+            console_write("ping: cannot resolve host '");
+            console_write(host);
+            console_write("'\n");
+            console_write_ansi(SGR_RESET);
+            return;
+        }
+        ip[0] = (uint8_t)(ip32 & 0xFF);
+        ip[1] = (uint8_t)((ip32 >> 8) & 0xFF);
+        ip[2] = (uint8_t)((ip32 >> 16) & 0xFF);
+        ip[3] = (uint8_t)((ip32 >> 24) & 0xFF);
+    }
+
     console_write_ansi(CLR_INFO);
     console_write("PING ");
-    console_write(args);
-    console_write(": ICMP Echo Request sent (no reply handler yet)\n");
+    console_write(host);
+    console_write(" (");
+    console_write_itoa(ip[0]);
+    console_write(".");
+    console_write_itoa(ip[1]);
+    console_write(".");
+    console_write_itoa(ip[2]);
+    console_write(".");
+    console_write_itoa(ip[3]);
+    console_write("): sending 1 ICMP Echo Request\n");
     console_write_ansi(SGR_RESET);
+
+    uint32_t before = net_icmp_echo_reply_recv_count();
+    uint16_t seq = 0;
+    if (icmp_ping_send(ip, &seq) < 0) {
+        console_write_ansi(SHELL_CMD_ERROR);
+        console_write("ping: send failed (no route/interface?)\n");
+        console_write_ansi(SGR_RESET);
+        return;
+    }
+
+    /* Poll up to ~2 s (200 ticks at 100 Hz) for the reply counter */
+    int replied = 0;
+    {
+        extern void yield(void);
+        uint64_t deadline = perf.uptime_ticks + 200;
+        while (perf.uptime_ticks < deadline) {
+            net_poll();
+            if (net_icmp_echo_reply_recv_count() > before) {
+                replied = 1;
+                break;
+            }
+            yield();
+        }
+    }
+
+    if (replied) {
+        console_write_ansi(SHELL_CMD_OK);
+        console_write("Reply from ");
+        console_write_itoa(ip[0]);
+        console_write(".");
+        console_write_itoa(ip[1]);
+        console_write(".");
+        console_write_itoa(ip[2]);
+        console_write(".");
+        console_write_itoa(ip[3]);
+        console_write(": seq=");
+        console_write_itoa(seq);
+        console_write("\n");
+        console_write_ansi(SGR_RESET);
+    } else {
+        console_write_ansi(SHELL_CMD_ERROR);
+        console_write("Request timed out.\n");
+        console_write_ansi(SGR_RESET);
+    }
 }
 
-/* FIXED (v4.3.7): BUG-3F — gui command stub */
+/* FIXED (v4.5.1): P1-GUI — launch the real DRM compositor.
+ * Renders the window tree into the compositor back buffer and presents
+ * it on the GOP framebuffer; creates a default demo window on first
+ * launch. */
+static struct drm_window *g_gui_window = NULL;
+
 static void do_gui_cmd(const char *args) {
     (void)args;
+    drm_compositor_init();
+    if (!g_gui_window) {
+        g_gui_window = drm_window_create(50, 50, 400, 300, "AuroraOS GUI");
+        if (!g_gui_window) {
+            console_write_ansi(SHELL_CMD_ERROR);
+            console_write("gui: no GOP framebuffer available (headless boot)\n");
+            console_write_ansi(SGR_RESET);
+            return;
+        }
+        void *fb = drm_window_get_fb(g_gui_window);
+        if (fb) {
+            drm_fill_rect(fb, g_gui_window->width * 4, 0, 0,
+                          g_gui_window->width, g_gui_window->height,
+                          0x002E2E3E);
+            drm_draw_text(16, 24, "AuroraOS window manager", 0x00E0E0E0);
+            drm_draw_text(16, 48, "Type 'exit' to close this demo.", 0x00A0A0A0);
+            drm_window_mark_dirty(g_gui_window);
+        }
+    }
+    drm_compositor_render();
+    drm_compositor_swap();
     console_write_ansi(CLR_INFO);
-    console_write("GUI subsystem not yet implemented.\n");
-    console_write("Planned: framebuffer-based window manager with compositing.\n");
+    console_write("gui: compositor rendered to the framebuffer (window list active)\n");
     console_write_ansi(SGR_RESET);
 }
 
@@ -2366,8 +2515,8 @@ static int run_pipeline(const char *line) {
         } else {
             /* If redirection was started but command not found, end it */
             if (outfile && console_redirect_active()) {
-                size_t dummy;
-                console_redirect_end(NULL, 0, &dummy);
+                size_t ignored;
+                console_redirect_end(NULL, 0, &ignored);
             }
 
             /* Try as an external command */
@@ -2409,7 +2558,7 @@ static int run_pipeline(const char *line) {
         }
 
         /* Fork a child process */
-        int pid = sys_fork();
+        int pid = sys_fork(0);
         if (pid < 0) {
             console_error_with_hint("fork failed", NULL);
             if (pipe_fds[0] >= 0) fd_close(current, pipe_fds[0]);

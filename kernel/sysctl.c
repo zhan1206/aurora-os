@@ -25,38 +25,41 @@ static int entry_count = 0;
 /* ================================================================
  * Built-in read functions for perf counters
  * ================================================================ */
+/* FIXED (v4.5.1): PERF-PCPU — counters are accumulated per-CPU; reads
+ * must fold the slots via perf_get_count() instead of touching the
+ * (now unused for counts) atomic field. */
 static uint64_t read_ctx_switches(void) {
-    return perf.counters[PERF_CTX_SWITCHES].count;
+    return perf_get_count(PERF_CTX_SWITCHES);
 }
 
 static uint64_t read_syscall_count(void) {
-    return perf.counters[PERF_SYSCALL_COUNT].count;
+    return perf_get_count(PERF_SYSCALL_COUNT);
 }
 
 static uint64_t read_syscall_latency(void) {
-    if (perf.counters[PERF_SYSCALL_LATENCY].count == 0) return 0;
+    if (perf_get_count(PERF_SYSCALL_LATENCY) == 0) return 0;
     return perf.counters[PERF_SYSCALL_LATENCY].total_latency /
-           perf.counters[PERF_SYSCALL_LATENCY].count;
+           perf_get_count(PERF_SYSCALL_LATENCY);
 }
 
 static uint64_t read_page_faults(void) {
-    return perf.counters[PERF_PAGE_FAULTS].count;
+    return perf_get_count(PERF_PAGE_FAULTS);
 }
 
 static uint64_t read_cow_count(void) {
-    return perf.counters[PERF_COW_COUNT].count;
+    return perf_get_count(PERF_COW_COUNT);
 }
 
 static uint64_t read_malloc_count(void) {
-    return perf.counters[PERF_MALLOC_COUNT].count;
+    return perf_get_count(PERF_MALLOC_COUNT);
 }
 
 static uint64_t read_free_count(void) {
-    return perf.counters[PERF_FREE_COUNT].count;
+    return perf_get_count(PERF_FREE_COUNT);
 }
 
 static uint64_t read_irq_count(void) {
-    return perf.counters[PERF_IRQ_COUNT].count;
+    return perf_get_count(PERF_IRQ_COUNT);
 }
 
 static uint64_t read_uptime(void) {

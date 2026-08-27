@@ -60,6 +60,23 @@ ist3_stack:
     .skip 4096
 ist3_stack_top:
 
+    /*
+     * FIXED (v4.5.1): P0-IRQ-STACK — dedicated 16 KiB kernel stack for
+     * ring-3 -> ring-0 interrupts (TSS.RSP0).  Previously RSP0 pointed
+     * at the boot stack top — the SAME stack kernel_main's idle loop
+     * runs on.  A timer tick taken while a user task ran pushed the
+     * interrupt frame onto the dormant idle-task context and corrupted
+     * it; the next switch to idle then resumed garbage (observed: the
+     * CPU re-entered ring 3 at a stale user RIP with the kernel CR3 and
+     * current==idle, faulting at a user stack address and then #GP'ing
+     * out of the page-fault iretq with a garbage selector).  Interrupt
+     * gates keep IF=0 while executing, so no nesting occurs on this
+     * stack.
+     */
+int_stack:
+    .skip 16384
+int_stack_top:
+
     .section .text
     .global tss_init
     .type tss_init, @function
@@ -74,8 +91,9 @@ ist3_stack_top:
  */
 tss_init:
     /* Set RSP0 (kernel stack for ring 0 transitions).
-     * stack_top is the boot kernel stack defined in entry.S. */
-    lea stack_top(%rip), %rax
+     * FIXED (v4.5.1): P0-IRQ-STACK — use the dedicated interrupt stack,
+     * NOT the boot stack (see the comment on int_stack above). */
+    lea int_stack_top(%rip), %rax
     mov %rax, tss + 0x04
 
     /* Set IST1 (Double Fault stack) */

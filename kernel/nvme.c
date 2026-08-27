@@ -100,6 +100,10 @@ static void nvme_queue_free(struct nvme_queue *q) {
 static int nvme_submit_cmd(struct nvme_controller *ctrl,
                             struct nvme_queue *sq, struct nvme_queue *cq,
                             struct nvme_sqe *cmd) {
+    /* cq: completion queue parameter kept for the API; submission
+     * only touches the SQ doorbell (completions are polled by
+     * nvme_poll_completions on the controller's queue pair). */
+    (void)cq;
     uint32_t stride = ctrl->doorbell_stride;
 
     /* Copy command to SQ at tail */
@@ -468,7 +472,6 @@ static uint16_t nvme_alloc_cid(void) {
         /* cid == 0 means the counter was already 0 before the increment,
          * or it wrapped to 0 after increment.  Allocate CID 1 instead
          * and atomically advance the counter past 0 if needed. */
-        uint16_t expected = 1;
         if (__sync_bool_compare_and_swap(&nvme_cid_counter, 0, 1)) {
             /* Counter was 0, now set to 1 — use CID 1 */
             cid = 1;

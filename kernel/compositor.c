@@ -20,16 +20,7 @@
 #define WIN_MIN_WIDTH  100
 #define WIN_MIN_HEIGHT 50
 
-struct window {
-    int id;
-    int x, y, w, h;
-    char title[64];
-    int z_order;
-    int visible;
-    int minimized;
-    uint32_t *back_buffer;  /* off-screen buffer for this window */
-    struct window *next;
-};
+/* struct window now defined in include/compositor.h (FIXED v4.5.0 P0-22) */
 
 static struct window *g_windows = NULL;
 static int g_next_window_id = 1;
@@ -44,27 +35,32 @@ static int g_fb_width = 0, g_fb_height = 0, g_fb_pitch = 0;
 static int g_cursor_x = 400, g_cursor_y = 300;
 static int g_cursor_visible = 1;
 
-static const uint8_t cursor_bitmap[20] = {
-    0x80, 0x00, /* ........#....... */
-    0xE0, 0x00, /* ........###..... */
-    0xF8, 0x00, /* ........#####... */
-    0xFE, 0x00, /* ........#######. */
-    0xFF, 0x80, /* ........######## */
-    0xFE, 0xE0, /* ........#######. */
-    0xFC, 0xF8, /* .......#####..## */
-    0xF8, 0x7C, /* .....#####...### */
-    0xF0, 0x3E, /* ....####......## */
-    0xE0, 0x1F, /* ...###.........# */
-    0xC0, 0x0F, /* ..##...........# */
-    0x80, 0x07, /* .#............# */
-    0x00, 0x0E, /* ..............### */
-    0x00, 0x1C, /* .............###. */
-    0x00, 0x38, /* ............###.. */
-    0x00, 0x70, /* ...........###... */
-    0x00, 0xE0, /* ..........###.... */
-    0x01, 0xC0, /* .........###..... */
-    0x03, 0x80, /* ........###...... */
-    0x07, 0x00, /* .......###....... */
+/* FIXED (v4.5.1): WARN-COMPOSITOR — the cursor bitmap holds 20 rows of
+ * 16-bit data (2 bytes per row) but was declared [20], so every row past
+ * the first byte overflowed the array initializer, and the draw loop
+ * only ever rendered the left 8 pixels of each row.  Now declared
+ * [20][2] and the draw uses the byte that owns the pixel. */
+static const uint8_t cursor_bitmap[20][2] = {
+    {0x80, 0x00}, /* ........#....... */
+    {0xE0, 0x00}, /* ........###..... */
+    {0xF8, 0x00}, /* ........#####... */
+    {0xFE, 0x00}, /* ........#######. */
+    {0xFF, 0x80}, /* ........######## */
+    {0xFE, 0xE0}, /* ........#######. */
+    {0xFC, 0xF8}, /* .......#####..## */
+    {0xF8, 0x7C}, /* .....#####...### */
+    {0xF0, 0x3E}, /* ....####......## */
+    {0xE0, 0x1F}, /* ...###.........# */
+    {0xC0, 0x0F}, /* ..##...........# */
+    {0x80, 0x07}, /* .#............# */
+    {0x00, 0x0E}, /* ..............### */
+    {0x00, 0x1C}, /* .............###. */
+    {0x00, 0x38}, /* ............###.. */
+    {0x00, 0x70}, /* ...........###... */
+    {0x00, 0xE0}, /* ..........###.... */
+    {0x01, 0xC0}, /* .........###..... */
+    {0x03, 0x80}, /* ........###...... */
+    {0x07, 0x00}, /* .......###....... */
 };
 
 void compositor_draw_cursor(void) {
@@ -75,7 +71,7 @@ void compositor_draw_cursor(void) {
         for (int dx = 0; dx < 16; dx++) {
             int px = g_cursor_x + dx;
             if (px < 0 || px >= g_fb_width) continue;
-            if (cursor_bitmap[dy] & (0x80 >> (dx % 8))) {
+            if (cursor_bitmap[dy][dx / 8] & (0x80 >> (dx % 8))) {
                 /* XOR with white */
                 uint32_t *pixel = &g_framebuffer[py * (g_fb_pitch/4) + px];
                 *pixel ^= 0x00FFFFFF;

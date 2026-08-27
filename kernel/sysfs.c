@@ -18,6 +18,7 @@
 #include "include/userspace.h"
 /* FIXED (v4.3.6): UA-001 */
 #include "include/user_access.h"
+#include "pagetable.h"  /* FIXED (v4.5.0): P0-SMAP-UD — guarded stac()/clac() */
 #include "mem.h"
 #include <string.h>
 
@@ -53,7 +54,9 @@ struct sysfs_inode_data {
  * File operations
  * ================================================================ */
 
-static int sysfs_read(struct file *filp, void *buf, size_t count, off_t *offset) {
+/* FIXED (v4.5.0): P0-22 — ssize_t return to match struct file_ops.read
+ * (incompatible-pointer-type error at sysfs_file_ops init). */
+static ssize_t sysfs_read(struct file *filp, void *buf, size_t count, off_t *offset) {
     struct sysfs_inode_data *d = (struct sysfs_inode_data *)filp->inode->priv;
     if (!d || !d->entry || !d->entry->read_fn) return -1;
 
@@ -72,10 +75,13 @@ static int sysfs_read(struct file *filp, void *buf, size_t count, off_t *offset)
          * conditional on the saved RFLAGS.AC bit, which could invert
          * the AC bit state if interrupts or context switches occurred
          * between the pushfq and the condition check.  Now both are
-         * unconditional since sysfs_read always copies to user space. */
-        asm volatile ("stac" ::: "memory");
+         * unconditional since sysfs_read always copies to user space.
+         * FIXED (v4.5.0): P0-SMAP-UD — the bare `asm("stac")` raised #UD
+         * on CPUs without SMAP (QEMU default); use the guarded
+         * stac()/clac() from pagetable.h (no-ops when SMAP is off). */
+        stac();
         memcpy(buf, tmp + (*offset), toread);
-        asm volatile ("clac" ::: "memory");
+        clac();
     }
     *offset += (off_t)toread;
     return (ssize_t)toread;
@@ -143,6 +149,7 @@ static int sysfs_lookup(struct inode *dir, struct dentry *dentry) {
             struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
             if (!inode) return -1;
             memset(inode, 0, sizeof(*inode));
+            inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
 
             struct sysfs_inode_data *cd =
                 (struct sysfs_inode_data *)kmalloc(sizeof(*cd));
@@ -247,32 +254,34 @@ static int read_cpu_possible(char *buf, size_t size) {
  * ================================================================ */
 
 /* POSIX (v4.2.6): CPU devices children */
+/* FIXED (v4.5.1): P2-SYSFS-INIT — explicit cached_inode=NULL in every
+ * initializer (removes -Wmissing-field-initializers). */
 static struct sysfs_entry cpu_children[] = {
-    { "online",   0, read_cpu_online,   NULL, NULL },
-    { "possible", 0, read_cpu_possible, NULL, NULL },
-    { NULL, 0, NULL, NULL, NULL }
+    { "online",   0, read_cpu_online,   NULL, NULL, NULL },
+    { "possible", 0, read_cpu_possible, NULL, NULL, NULL },
+    { NULL, 0, NULL, NULL, NULL, NULL }
 };
 
 static struct sysfs_entry kernel_children[] = {
-    { "version",  0, read_version,  NULL, NULL },
-    { "ostype",   0, read_ostype,   NULL, NULL },
-    { "hostname", 0, read_hostname, NULL, NULL },  /* POSIX (v4.2.6) */
-    { NULL, 0, NULL, NULL, NULL }
+    { "version",  0, read_version,  NULL, NULL, NULL },
+    { "ostype",   0, read_ostype,   NULL, NULL, NULL },
+    { "hostname", 0, read_hostname, NULL, NULL, NULL },  /* POSIX (v4.2.6) */
+    { NULL, 0, NULL, NULL, NULL, NULL }
 };
 
 static struct sysfs_entry devices_children[] = {
-    { "cpu", 1, NULL, cpu_children, NULL },  /* POSIX (v4.2.6) */
-    { NULL, 0, NULL, NULL, NULL }
+    { "cpu", 1, NULL, cpu_children, NULL, NULL },  /* POSIX (v4.2.6) */
+    { NULL, 0, NULL, NULL, NULL, NULL }
 };
 
 static struct sysfs_entry root_children[] = {
-    { "kernel",  1, NULL, kernel_children,   NULL },
-    { "devices", 1, NULL, devices_children,  NULL },  /* POSIX (v4.2.6) */
-    { NULL, 0, NULL, NULL, NULL }
+    { "kernel",  1, NULL, kernel_children,   NULL, NULL },
+    { "devices", 1, NULL, devices_children,  NULL, NULL },  /* POSIX (v4.2.6) */
+    { NULL, 0, NULL, NULL, NULL, NULL }
 };
 
 static struct sysfs_entry sysfs_root_entry = {
-    "", 1, NULL, root_children, NULL
+    "", 1, NULL, root_children, NULL, NULL
 };
 
 /* Link the children lists */
@@ -322,6 +331,7 @@ struct super_block *sysfs_create(void) {
     root_inode->priv   = root_data;
     root_inode->is_dir = 1;
     root_inode->ops    = &sysfs_dir_ops;
+    root_inode->nlink  = 2;   /* P1-NLINK: static root dir, "." self-link */
 
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
     if (!sb) { kfree(root_data); kfree(root_inode); return NULL; }

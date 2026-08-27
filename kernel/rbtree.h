@@ -13,7 +13,11 @@
 #include <stdint.h>
 
 /* FIXED (v4.3.7): BUG-1B — container_of and offsetof for RB tree to task_struct */
+/* FIXED (v4.5.1): P4-WARN — guard offsetof so <stddef.h> can define it
+ * first; the unguarded redefinition warned on every translation unit. */
+#ifndef offsetof
 #define offsetof(type, member) ((size_t)&((type *)0)->member)
+#endif
 #define container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
 

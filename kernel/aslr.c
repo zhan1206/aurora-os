@@ -16,6 +16,7 @@
 #include "aslr.h"
 #include "pagetable.h"
 #include "include/log.h"
+#include "mem.h"           /* FIXED (v4.5.0): P0-22 — alloc_page() */
 #include <stdint.h>
 #include <stddef.h>
 
@@ -289,7 +290,25 @@ uint64_t aslr_randomize_base(uint64_t base, uint64_t max_shift) {
 }
 
 uint64_t aslr_randomize_stack(void) {
-    return aslr_randomize_base(ASLR_STACK_BASE, ASLR_MAX_SHIFT);
+    /* FIXED (v4.5.1): P0-ASLR-STACK-OVERFLOW — ASLR_STACK_BASE is only
+     * ~4GB below the canonical user limit (0x7FFFFFFFFFFF) but the
+     * random shift can be up to ~1GB, so the resulting stack top could
+     * exceed the canonical boundary.  QEMU TCG silently executes with a
+     * non-canonical RSP, so the failure looked like "user stdout lost"
+     * (every user_addr_range_ok() check on stack-based arguments
+     * returned false → -EFAULT → printf ignored it), and it flipped
+     * randomly per boot with the TSC-seeded shift.  On real hardware a
+     * non-canonical RSP is an instant #GP.  Clamp the stack top into
+     * the canonical user range, page-aligned, with a 1GB floor. */
+    uint64_t top = aslr_randomize_base(ASLR_STACK_BASE, ASLR_MAX_SHIFT);
+
+    uint64_t limit = 0x00007FFFFFFFFFFFULL & ~0xFFFULL;  /* canonical top */
+    if (top > limit) top = limit;
+
+    uint64_t min_top = 0x0000000040000000ULL;            /* 1GB floor */
+    if (top < min_top) top = min_top;
+
+    return top;
 }
 
 uint64_t aslr_randomize_mmap(void) {
@@ -681,66 +700,31 @@ void kaslr_relocate_kernel(void) {
      * Since this kernel is identity-mapped, relocation is handled
      * by the kaslr_apply() inline.  This function exists as a hook
      * for future virtual-kernel support.
+     *
+     * FIXED (v4.5.1): WARN-ASLR-DEADCODE — removed the static
+     * kaslr_apply_kernel_slide() that was never called.  It was a
+     * "partial implementation" that built a new PML4 with only the
+     * higher-half entries plus a slid kernel mapping — the identity
+     * map at [0] was empty, so switching CR3 to it would fault
+     * immediately on the next instruction fetch (the kernel is not
+     * compiled -fPIE and runs from the identity map).  Removing it
+     * eliminates a crash-on-call foot-gun and the set-but-unused
+     * warning.
+     *
+     * TECH-DEBT (v4.5.0): Full runtime KASLR requires a position-
+     * independent kernel (compile with -fPIE), processing .rela.dyn
+     * relocations at boot, and updating GOT entries; the current code
+     * randomizes only the page table mapping and relies on a fixed
+     * link-time base.  Action items: 1) switch the kernel link to
+     * -fPIE/-pie and set -fPIE in CFLAGS_BASE; 2) parse PT_DYNAMIC/
+     * .rela.dyn after paging is enabled and apply the slide to every
+     * R_X86_64_RELATIVE entry plus GOT updates; 3) feed the negotiated
+     * physical load address through the boot info (see boot/efi_main.c
+     * TECH-DEBT) so the identity map matches the real load point.
      */
     log_printf(LOG_LEVEL_INFO,
                "KASLR (v4.2.6): kernel relocated by offset 0x%llx (identity-mapped)\n",
                (unsigned long long)kaslr_offset);
-}
-
-/* FIXED (v4.3.4): ASLR-001 — Apply kernel slide to page tables.
- * Adjusts the kernel PML4 entries to map the kernel at the new base.
- * This is called after the kernel has been relocated (if using -fPIE)
- * or at compile time. */
-static void kaslr_apply_kernel_slide(void) {
-    if (kernel_slide == 0) return;
-
-    /*
-     * The kernel is currently mapped at 0x100000 (1MB).
-     * We need to:
-     *   1. Create a new mapping at 0x100000 + kernel_slide
-     *   2. Update the kernel stack pointer
-     *   3. Update CR3 to the new PML4
-     *   4. Unmap the old location
-     *
-     * NOTE: Full runtime KASLR requires -fPIE compilation and
-     * dynamic relocation.  This is a partial implementation that
-     * randomizes the page table mapping but requires the kernel
-     * to be position-independent.
-     *
-     * STUB: Full implementation requires:
-     *   - Compile kernel with -fPIE
-     *   - Process .rela.dyn relocations at boot
-     *   - Update GOT entries
-     */
-    log_printf(LOG_LEVEL_INFO, "kaslr: kernel slide applied (0x%lx)\n", kernel_slide);
-
-    /* Create new top-level PML4 */
-    uint64_t new_cr3 = (uint64_t)(uintptr_t)alloc_page() & ~0xFFF;
-    uint64_t *new_pml4 = (uint64_t *)phys_to_virt(new_cr3);
-    uint64_t *old_pml4 = (uint64_t *)phys_to_virt(get_kernel_cr3());
-
-    /* Copy higher-half mappings (kernel space) */
-    for (int i = 256; i < 512; i++) {
-        new_pml4[i] = old_pml4[i];
-    }
-
-    /* Map kernel at new base with slide */
-    uint64_t kernel_phys = 0x100000;  /* physical load address */
-    uint64_t kernel_virt = 0x100000 + kernel_slide;
-    map_page(new_cr3, kernel_virt, kernel_phys, PTE_PRESENT | PTE_RW);
-
-    /* Map additional kernel pages */
-    extern uint64_t __kernel_end;
-    for (uint64_t va = kernel_virt + 0x1000; va < (uint64_t)&__kernel_end + kernel_slide; va += 0x1000) {
-        map_page(new_cr3, va, kernel_phys + (va - kernel_virt), PTE_PRESENT | PTE_RW);
-    }
-
-    /* Switch to new page tables */
-    asm volatile("mov %0, %%cr3" :: "r"(new_cr3));
-    kernel_cr3 = new_cr3;
-
-    log_printf(LOG_LEVEL_INFO, "kaslr: new CR3=%p, kernel at 0x%lx\n",
-               (void*)new_cr3, kernel_virt);
 }
 
 /* ================================================================

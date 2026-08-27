@@ -15,6 +15,7 @@
 #include "console.h"
 #include "include/log.h"
 #include "include/errno.h"
+#include "include/hid_event.h"  /* FIXED (v4.5.0): P1-DEADLINKS */
 #include <string.h>
 #include <stdint.h>
 
@@ -231,13 +232,26 @@ static ssize_t dev_random_write(struct file *filp, const void *buf, size_t count
     return (ssize_t)count;
 }
 
-/* FIXED (v4.3.2): USB-001 — USB HID device handlers.
- * These are stubs that will be connected to the actual USB HID driver
- * once the USB subsystem is fully initialized. */
+/* FIXED (v4.5.0): P1-DEADLINKS — the USB HID device handlers were
+ * empty ("USB HID driver not connected").  hid_poll() (main.c idle
+ * loop) feeds the hid_event queue; these readers now drain it.  The
+ * queue is shared: the keyboard reader consumes only key events
+ * (dropping mouse events), the mouse reader only mouse events. */
 static ssize_t dev_usb_kbd_read(struct file *filp, void *buf, size_t count,
                                 off_t *offset) {
-    (void)filp; (void)buf; (void)count; (void)offset;
-    return 0;  /* No data available yet — USB HID driver not connected */
+    (void)filp; (void)offset;
+    if (!buf || count == 0) return 0;
+
+    struct hid_event ev;
+    for (int i = 0; i < 16; i++) {
+        if (hid_event_pop(&ev) != 0) return 0;  /* queue empty */
+        if (ev.type == HID_EVENT_KEY_DOWN) {
+            ((uint8_t *)buf)[0] = (uint8_t)(ev.keycode & 0xFF);
+            return 1;
+        }
+        /* Mouse event in the shared queue: drop it (mouse reader's job). */
+    }
+    return 0;  /* No key events available */
 }
 
 static ssize_t dev_usb_kbd_write(struct file *filp, const void *buf, size_t count,
@@ -248,8 +262,22 @@ static ssize_t dev_usb_kbd_write(struct file *filp, const void *buf, size_t coun
 
 static ssize_t dev_usb_mouse_read(struct file *filp, void *buf, size_t count,
                                   off_t *offset) {
-    (void)filp; (void)buf; (void)count; (void)offset;
-    return 0;  /* No data available yet — USB HID driver not connected */
+    (void)filp; (void)offset;
+    if (!buf || count < 3) return 0;
+
+    struct hid_event ev;
+    for (int i = 0; i < 16; i++) {
+        if (hid_event_pop(&ev) != 0) return 0;  /* queue empty */
+        if (ev.type == HID_EVENT_MOUSE_MOVE) {
+            uint8_t *out = (uint8_t *)buf;
+            out[0] = (uint8_t)(ev.mouse_dz & 0xFF);
+            out[1] = (uint8_t)(ev.mouse_x & 0xFF);
+            out[2] = (uint8_t)(ev.mouse_y & 0xFF);
+            return 3;
+        }
+        /* Key event in the shared queue: drop it (kbd reader's job). */
+    }
+    return 0;  /* No mouse events available */
 }
 
 static ssize_t dev_usb_mouse_write(struct file *filp, const void *buf, size_t count,
@@ -377,6 +405,7 @@ static int devtmpfs_lookup(struct inode *dir, struct dentry *dentry) {
         struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
         if (!inode) return -ENOMEM;
         memset(inode, 0, sizeof(*inode));
+        inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
 
         struct devtmpfs_inode_data *data =
             (struct devtmpfs_inode_data *)kmalloc(sizeof(*data));
@@ -390,6 +419,7 @@ static int devtmpfs_lookup(struct inode *dir, struct dentry *dentry) {
         inode->priv = data;
         inode->is_dir = 1;
         inode->ops = &devtmpfs_dir_ops;
+        inode->nlink = 2;   /* P1-NLINK: static dir, "." self-link */
         inode->dentry = dentry;
         dentry->inode = inode;
 
@@ -421,6 +451,7 @@ static int devtmpfs_lookup(struct inode *dir, struct dentry *dentry) {
             struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
             if (!inode) return -ENOMEM;
             memset(inode, 0, sizeof(*inode));
+        inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
 
             struct devtmpfs_inode_data *data =
                 (struct devtmpfs_inode_data *)kmalloc(sizeof(*data));
@@ -434,6 +465,7 @@ static int devtmpfs_lookup(struct inode *dir, struct dentry *dentry) {
             inode->priv = data;
             inode->is_dir = 0;
             inode->ops = &devtmpfs_file_ops;
+            inode->nlink = 1;   /* P1-NLINK: device nodes have one link */
             inode->dentry = dentry;
             dentry->inode = inode;
 
@@ -468,6 +500,7 @@ struct super_block *devtmpfs_create(void) {
     root_inode->priv = root_data;
     root_inode->is_dir = 1;
     root_inode->ops = &devtmpfs_dir_ops;
+    root_inode->nlink = 2;   /* P1-NLINK: static root dir, "." self-link */
 
     /* Create the super block */
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));

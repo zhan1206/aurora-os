@@ -103,35 +103,12 @@ struct mb2_mmap_entry {
  * the buddy or slab lock.  The saved interrupt flag is restored on
  * unlock, so nested interrupt-disable regions are preserved.
  *
- * NOTE: spinlock_t, spin_lock, and spin_unlock are intentionally
- * duplicated here rather than included from smp.h.  mem.c is a
- * low-level memory allocator that must not depend on smp.h (which
- * pulls in sched.h -> mem.h, creating a circular header dependency).
- * The definitions are kept identical to smp.h:131-161 to ensure
- * ABI compatibility.  Any change to one must be mirrored in the other.
+ * NOTE: mem.c must not include smp.h (which pulls in sched.h -> mem.h,
+ * a circular dependency), so the lock machinery (MCS queued lock,
+ * MCS-001, v4.5.1) is pulled in from mcs_lock.h, which is freestanding
+ * by design.  mcs_nodes itself lives in smp.c.
  * ================================================================ */
-typedef struct spinlock {
-    volatile uint32_t locked;
-} spinlock_t;
-
-static inline void spin_lock(spinlock_t *lock) {
-    while (1) {
-        uint32_t old = 0;
-        uint32_t new = 1;
-        asm volatile (
-            "lock cmpxchgl %2, %1"
-            : "=a"(old), "+m"(lock->locked)
-            : "r"(new), "0"(old)
-            : "memory"
-        );
-        if (old == 0) break;
-        asm volatile ("pause" ::: "memory");
-    }
-}
-
-static inline void spin_unlock(spinlock_t *lock) {
-    asm volatile ("movl $0, %0" : "=m"(lock->locked) : : "memory");
-}
+#include "mcs_lock.h"
 
 /*
  * spin_lock_irqsave: Save EFLAGS into *flags, disable interrupts,
@@ -550,8 +527,19 @@ void phys_mem_init(void *mb_info) {
                (int)(total_ram / (1024*1024)),
                (int)total_phys_pages);
 
-    /* Reserve kernel + heap regions BEFORE marking pages available */
-    uint64_t kernel_reserved_pages = (2 * 1024 * 1024) / PAGE_SIZE;
+    /* Reserve kernel + heap regions BEFORE marking pages available.
+     * FIXED (v4.5.0): P0-MEM-RESERVE — previously only 2MB was reserved,
+     * but the kernel image (text+rodata+.data with the entry.S pml4/pdpt/
+     * pd tables + .bss + the 4KB guard page + 64KB .stack) extends to
+     * __kernel_end (~6.3MB).  The buddy therefore handed out pages INSIDE
+     * the kernel's own data/bss/stack, which corrupted kernel globals and
+     * page tables at runtime (observed in QEMU: the LAPIC page tables and
+     * the identity PD overwriting each other).  Reserve the full kernel
+     * footprint instead. */
+    extern uint8_t __kernel_end[];
+    uint64_t kernel_end_addr = (uint64_t)(uintptr_t)__kernel_end;
+    uint64_t kernel_reserved_pages =
+        (kernel_end_addr + PAGE_SIZE - 1) / PAGE_SIZE;
     buddy_mark_reserved(0, kernel_reserved_pages);
 
     uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
@@ -636,8 +624,13 @@ void phys_mem_init_uefi(void *bi_raw) {
         }
     }
 
-    /* Reserve kernel + heap regions BEFORE marking pages available */
-    uint64_t kernel_reserved_pages = (2 * 1024 * 1024) / PAGE_SIZE;
+    /* Reserve kernel + heap regions BEFORE marking pages available.
+     * FIXED (v4.5.0): P0-MEM-RESERVE — same full-footprint reservation as
+     * the Multiboot path (see phys_mem_init); 2MB was far too small. */
+    extern uint8_t __kernel_end[];
+    uint64_t kernel_end_addr = (uint64_t)(uintptr_t)__kernel_end;
+    uint64_t kernel_reserved_pages =
+        (kernel_end_addr + PAGE_SIZE - 1) / PAGE_SIZE;
     buddy_mark_reserved(0, kernel_reserved_pages);
 
     uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
@@ -843,7 +836,7 @@ void free_pages(void *ptr, uint32_t order) {
      * order than it was allocated with.  You can free a larger-order
      * page as order-0 (buddy merging will handle it), but not vice
      * versa: freeing a single page as order=32 would corrupt the
-     * buddy system by adding a fake 4GB block to the free list. */
+     * buddy system by adding a bogus 4GB block to the free list. */
     if (order > p->order && p->order != 0) {
         buddy_unlock();
         log_printf(LOG_LEVEL_ERR, "free_pages: order mismatch at pa=%p: "

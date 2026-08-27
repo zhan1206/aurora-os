@@ -193,6 +193,14 @@ void journal_get_stats(uint64_t *total_blocks, uint64_t *used_blocks,
 int journal_is_clean(void);
 
 /*
+ * FIXED (v4.5.0): P1-JOURNAL — journal_check_bdev: 1 when the journal is
+ * initialized AND bound to @bdev with a matching block size (i.e., it is
+ * safe to route writes through the WAL).  Filesystems call this before
+ * journaling; mismatches fall back to direct writes.
+ */
+int journal_check_bdev(struct block_device *bdev, uint32_t block_size);
+
+/*
  * FIXED (v4.3.3): JRNL-002 — Journal crash recovery validation.
  * Validates a transaction's sequence number, checksum, and block count.
  * Returns 0 on success, -EIO on checksum failure, -EINVAL on invalid data.

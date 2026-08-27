@@ -1,487 +1,377 @@
 #!/usr/bin/env python3
 """
-module_sign.py - AuroraOS Module Signing Tool (ECDSA P-256)
+module_sign.py - AuroraOS Module Signing Tool (v4.5.1 rewrite, 100% self-developed)
 
-FIXED (v4.3.8): SEC-004 — Offline module signing tool using ECDSA on the
-secp256r1 (NIST P-256) curve.  Generates signatures compatible with the
-kernel's module_sign_verify() in module_sign.c.
+FIXED (v4.5.1): P2-MODSIG-TOOL — the previous version required the
+third-party `ecdsa` pip library.  This rewrite implements everything
+with the Python standard library only: SHA-256, secp256r1 (NIST P-256)
+field arithmetic, point operations and ECDSA sign/verify — the same
+algorithm the kernel implements in kernel/module_sign.c, so signatures
+are byte-compatible with module_sign_verify().
 
 Signature format (appended to the .ko file):
   [module ELF data] [module_sign_header]
-
-  module_sign_header:
     uint64_t magic      = 0x4543445341534947 ("ECDSASIG")
     uint32_t version    = 2
     uint32_t sig_size   = 64
     uint8_t  signature[64]  = r (32 bytes) || s (32 bytes, big-endian)
-    uint8_t  reserved[32]   = zero padding
+    uint8_t  reserved[32]   = zero
 
-The SHA-256 hash is computed over the module ELF data (excluding the
-signature header).  The signature is an ECDSA P-256 signature of that
-hash, encoded as two 32-byte big-endian integers (r || s).
+The SHA-256 hash covers the module ELF data (excluding the header).
 
 Usage:
-  python module_sign.py --gen-key [--output privkey.pem]
-  python module_sign.py --sign module.ko --key privkey.pem
-  python module_sign.py --sign module.ko --key privkey.pem --output signed.ko
-  python module_sign.py --verify module.ko --key pubkey.pem
-  python module_sign.py --extract-pubkey privkey.pem [--output pubkey.pem]
+  python tools/module_sign.py --gen-key privkey.hex pubkey.hex
+  python tools/module_sign.py --sign module.ko --key privkey.hex
+  python tools/module_sign.py --sign module.ko --key privkey.hex --output signed.ko
+  python tools/module_sign.py --verify module.ko --key pubkey.hex
+  python tools/module_sign.py --emit-header pubkey.hex [--output build/pubkey.h]
 
-Dependencies:
-  pip install ecdsa
+Key files are plain hex ("x:y" for the public key, "d" for the private
+key).  No external dependencies.
 """
 
 import argparse
 import hashlib
+import hmac
+import os
 import struct
 import sys
-import os
 
 # ================================================================
-# Module signature header constants (must match module_sign.c)
+# Signature header constants (must match kernel/module_sign.c)
 # ================================================================
 MODULE_SIGN_MAGIC    = 0x4543445341534947  # "ECDSASIG"
 MODULE_SIGN_VERSION  = 2
 MODULE_SIGN_SIZE     = 64                   # r (32) + s (32)
 MODULE_SIGN_RESERVED = 32
-HEADER_TOTAL_SIZE    = 8 + 4 + 4 + MODULE_SIGN_SIZE + MODULE_SIGN_RESERVED  # = 112
+HEADER_TOTAL_SIZE    = 8 + 4 + 4 + MODULE_SIGN_SIZE + MODULE_SIGN_RESERVED  # 112
 
 # ================================================================
-# Key generation and ECDSA P-256 signing
+# secp256r1 (NIST P-256) domain parameters
+# ================================================================
+P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
+
+# ================================================================
+# Point arithmetic on secp256r1 (affine coordinates)
+# ================================================================
+
+def point_add(x1, y1, x2, y2):
+    """Add two affine curve points.  Returns (x3, y3) or None for O."""
+    if x1 is None:
+        return x2, y2
+    if x2 is None:
+        return x1, y1
+    if x1 == x2 and (y1 + y2) % P == 0:
+        return None, None  # P + (-P) = O
+    if x1 == x2 and y1 == y2:
+        # P-256: y^2 = x^3 - 3x + b, so the doubling slope is
+        # (3*x^2 + a) / (2*y) = (3*x^2 - 3) / (2*y).
+        lam = (3 * x1 * x1 - 3) * pow(2 * y1, P - 2, P) % P
+    else:
+        lam = (y2 - y1) * pow((x2 - x1) % P, P - 2, P) % P
+    x3 = (lam * lam - x1 - x2) % P
+    y3 = (lam * (x1 - x3) - y1) % P
+    return x3, y3
+
+
+def point_mul(k, x, y):
+    """Scalar multiplication k * (x, y) via double-and-add."""
+    if k == 0 or k % N == 0:
+        return None, None
+    rx, ry = None, None
+    px, py = x % P, y % P
+    while k:
+        if k & 1:
+            rx, ry = point_add(rx, ry, px, py)
+        px, py = point_add(px, py, px, py)
+        k >>= 1
+    return rx, ry
+
+
+# ================================================================
+# ECDSA signing with RFC 6979 deterministic nonces
+# ================================================================
+#
+# FIXED (v4.5.1): P2-RFC6979 — the previous signer derived the nonce
+# with a self-made "RFC 6979-lite" (k = SHA256(d || digest) mod n).
+# That scheme is deterministic but NOT the standard: it does not use
+# the HMAC-DRBG construction and does not perform the bits2octets
+# modular reduction, so it deviates from the published algorithm.
+# This is the full RFC 6979 §3.2 generation: bits2int / bits2octets /
+# int2octets over SHA-256 (hlen=32, qlen=256), matching the
+# specification (x9.62-2005 FIPS 186-4 reference).  Verification is
+# unaffected (ECDSA verify never generates nonces); existing
+# signatures remain valid.
+
+def _int2octets(x):
+    return x.to_bytes(32, 'big')
+
+
+def _bits2int(b):
+    return int.from_bytes(b, 'big')
+
+
+def _bits2octets(h1):
+    """bits2octets(h1) = int2octets(bits2int(h1) mod q), RFC 6979 §2.3.4."""
+    z1 = _bits2int(h1)
+    z2 = z1 - N
+    return _int2octets(z1 if z2 < 0 else z2)
+
+
+def _rfc6979_nonce(digest, d):
+    """RFC 6979 §3.2 HMAC-DRBG nonce generation for SHA-256/q=256-bit."""
+    hlen = 32
+    x = _int2octets(d)
+    h1 = _bits2octets(digest)
+    V = b'\x01' * hlen
+    K = b'\x00' * hlen
+    K = hmac.new(K, V + b'\x00' + x + h1, hashlib.sha256).digest()
+    V = hmac.new(K, V, hashlib.sha256).digest()
+    K = hmac.new(K, V + b'\x01' + x + h1, hashlib.sha256).digest()
+    V = hmac.new(K, V, hashlib.sha256).digest()
+    while True:
+        T = b''
+        while len(T) < hlen:
+            V = hmac.new(K, V, hashlib.sha256).digest()
+            T += V
+        k = _bits2int(T)
+        if 1 <= k < N:
+            return k
+        K = hmac.new(K, V + b'\x00', hashlib.sha256).digest()
+        V = hmac.new(K, V, hashlib.sha256).digest()
+
+
+def ecdsa_sign(digest, d):
+    """Sign a 32-byte digest with private scalar d.
+    Returns (r, s) as 32-byte big-endian integers, or None on failure."""
+    z = _bits2int(digest)
+    k = _rfc6979_nonce(digest, d)
+    for _ in range(32):  # retry with the DRBG if r or s is 0
+        rx, _ry = point_mul(k, GX, GY)
+        r = rx % N
+        if r == 0:
+            k = _rfc6979_nonce(digest, d + 1)
+            continue
+        s = (pow(k, N - 2, N) * (z + r * d)) % N
+        if s == 0:
+            k = _rfc6979_nonce(digest, d + 1)
+            continue
+        return r.to_bytes(32, 'big'), s.to_bytes(32, 'big')
+    return None
+
+
+def ecdsa_verify(digest, r_bytes, s_bytes, qx, qy):
+    """Verify an ECDSA signature over a 32-byte digest."""
+    r = _bits2int(r_bytes)
+    s = _bits2int(s_bytes)
+    if not (1 <= r < N and 1 <= s < N):
+        return False
+    z = _bits2int(digest)
+    w = pow(s, N - 2, N)
+    u1 = (z * w) % N
+    u2 = (r * w) % N
+    p1 = point_mul(u1, GX, GY)
+    p2 = point_mul(u2, qx, qy)
+    x, _y = point_add(p1[0], p1[1], p2[0], p2[1])
+    if x is None:
+        return False
+    return (x % N) == r
+
+
+# ================================================================
+# Key file I/O (plain hex, no external formats)
 # ================================================================
 
 def generate_keypair():
-    """Generate a new ECDSA P-256 (secp256r1) key pair.
-    Returns (signing_key, verifying_key) from the ecdsa library."""
-    try:
-        from ecdsa import SigningKey, NIST256p
-    except ImportError:
-        print("ERROR: 'ecdsa' library not found. Install with: pip install ecdsa",
-              file=sys.stderr)
-        sys.exit(1)
+    d = int.from_bytes(os.urandom(32), 'big') % N
+    if d == 0:
+        d = 1
+    qx, qy = point_mul(d, GX, GY)
+    return d, qx, qy
 
-    sk = SigningKey.generate(curve=NIST256p)
-    vk = sk.verifying_key
-    return sk, vk
+
+def save_private_key(path, d):
+    with open(path, 'w', encoding='ascii') as f:
+        f.write('%064x\n' % d)
+    if os.name != 'nt':
+        os.chmod(path, 0o600)
+    print('Private key saved to: %s (mode 0600)' % path)
 
 
 def load_private_key(path):
-    """Load an ECDSA P-256 private key from a PEM file."""
-    try:
-        from ecdsa import SigningKey, NIST256p
-    except ImportError:
-        print("ERROR: 'ecdsa' library not found. Install with: pip install ecdsa",
-              file=sys.stderr)
+    with open(path, 'r', encoding='ascii') as f:
+        d = int(f.read().strip(), 16)
+    if not (1 <= d < N):
+        print('ERROR: private key out of range', file=sys.stderr)
         sys.exit(1)
+    return d
 
-    with open(path, 'rb') as f:
-        data = f.read()
-    try:
-        sk = SigningKey.from_pem(data)
-    except Exception:
-        # Try DER format
-        try:
-            sk = SigningKey.from_der(data)
-        except Exception as e:
-            print(f"ERROR: Failed to load private key from {path}: {e}",
-                  file=sys.stderr)
-            sys.exit(1)
-    return sk
+
+def save_public_key(path, qx, qy):
+    with open(path, 'w', encoding='ascii') as f:
+        f.write('%064x:%064x\n' % (qx, qy))
+    print('Public key saved to: %s' % path)
 
 
 def load_public_key(path):
-    """Load an ECDSA P-256 public key from a PEM file."""
-    try:
-        from ecdsa import VerifyingKey, NIST256p
-    except ImportError:
-        print("ERROR: 'ecdsa' library not found. Install with: pip install ecdsa",
-              file=sys.stderr)
+    with open(path, 'r', encoding='ascii') as f:
+        parts = f.read().strip().split(':')
+    if len(parts) != 2:
+        print('ERROR: public key must be "x:y" hex', file=sys.stderr)
         sys.exit(1)
-
-    with open(path, 'rb') as f:
-        data = f.read()
-    try:
-        vk = VerifyingKey.from_pem(data)
-    except Exception:
-        try:
-            vk = VerifyingKey.from_der(data)
-        except Exception as e:
-            print(f"ERROR: Failed to load public key from {path}: {e}",
-                  file=sys.stderr)
-            sys.exit(1)
-    return vk
-
-
-def save_private_key(sk, path):
-    """Save an ECDSA private key to a PEM file."""
-    pem_data = sk.to_pem()
-    with open(path, 'wb') as f:
-        f.write(pem_data)
-    print(f"Private key saved to: {path}")
-    # Set restrictive permissions on Unix
-    if os.name != 'nt':
-        os.chmod(path, 0o600)
-
-
-def save_public_key(vk, path):
-    """Save an ECDSA public key to a PEM file."""
-    pem_data = vk.to_pem()
-    with open(path, 'wb') as f:
-        f.write(pem_data)
-    print(f"Public key saved to: {path}")
-
-
-def sign_module(sk, module_data):
-    """Sign module data with ECDSA P-256.
-    Returns the 64-byte signature (r || s, big-endian)."""
-    # Compute SHA-256 of the module data
-    digest = hashlib.sha256(module_data).digest()
-
-    # Sign the digest
-    signature_der = sk.sign_digest(digest, sigencode=signature_to_der)
-
-    # Decode DER signature to (r, s) integers
-    r, s = decode_der_signature(signature_der)
-
-    # Convert to 32-byte big-endian
-    r_bytes = r.to_bytes(32, byteorder='big')
-    s_bytes = s.to_bytes(32, byteorder='big')
-
-    return r_bytes + s_bytes, digest
-
-
-def signature_to_der(r, s, order):
-    """Encode (r, s) as a DER signature.  Used as sigencode callback."""
-    from ecdsa.util import sigencode_der
-    return sigencode_der(r, s, order)
-
-
-def verify_module(vk, module_data, signature_bytes):
-    """Verify an ECDSA P-256 signature over module data.
-    Returns True if valid, False otherwise."""
-    digest = hashlib.sha256(module_data).digest()
-
-    # Decode signature from 64-byte r||s to DER
-    r = int.from_bytes(signature_bytes[:32], byteorder='big')
-    s = int.from_bytes(signature_bytes[32:64], byteorder='big')
-
-    try:
-        signature_der = encode_der_signature(r, s)
-    except ValueError as e:
-        print(f"ERROR: Invalid signature values: {e}", file=sys.stderr)
-        return False
-
-    try:
-        return vk.verify_digest(signature_der, digest)
-    except Exception as e:
-        print(f"ERROR: Signature verification failed: {e}", file=sys.stderr)
-        return False
-
-
-def decode_der_signature(der_bytes):
-    """Decode a DER-encoded ECDSA signature to (r, s) integers."""
-    if der_bytes[0] != 0x30:
-        raise ValueError("Invalid DER signature: expected 0x30 sequence tag")
-
-    total_len = der_bytes[1]
-    pos = 2
-
-    # Read r
-    if der_bytes[pos] != 0x02:
-        raise ValueError("Invalid DER signature: expected 0x02 integer tag for r")
-    r_len = der_bytes[pos + 1]
-    pos += 2
-    r_bytes = der_bytes[pos:pos + r_len]
-    pos += r_len
-    r = int.from_bytes(r_bytes, byteorder='big')
-
-    # Read s
-    if der_bytes[pos] != 0x02:
-        raise ValueError("Invalid DER signature: expected 0x02 integer tag for s")
-    s_len = der_bytes[pos + 1]
-    pos += 2
-    s_bytes = der_bytes[pos:pos + s_len]
-    s = int.from_bytes(s_bytes, byteorder='big')
-
-    return r, s
-
-
-def encode_der_signature(r, s):
-    """Encode (r, s) integers as a DER-encoded ECDSA signature."""
-    def encode_int(v):
-        b = v.to_bytes((v.bit_length() + 7) // 8, byteorder='big') or b'\x00'
-        if b[0] & 0x80:
-            b = b'\x00' + b
-        return b
-
-    r_enc = encode_int(r)
-    s_enc = encode_int(s)
-
-    der = b'\x30' + bytes([len(r_enc) + len(s_enc) + 4])
-    der += b'\x02' + bytes([len(r_enc)]) + r_enc
-    der += b'\x02' + bytes([len(s_enc)]) + s_enc
-    return der
+    return int(parts[0], 16), int(parts[1], 16)
 
 
 # ================================================================
 # Signature header I/O
 # ================================================================
 
-def build_signature_header(signature_bytes):
-    """Build the module_sign_header binary blob."""
-    if len(signature_bytes) != MODULE_SIGN_SIZE:
-        raise ValueError(f"Signature must be {MODULE_SIGN_SIZE} bytes, "
-                         f"got {len(signature_bytes)}")
-
-    header = struct.pack('<Q', MODULE_SIGN_MAGIC)       # uint64_t magic
-    header += struct.pack('<I', MODULE_SIGN_VERSION)     # uint32_t version
-    header += struct.pack('<I', MODULE_SIGN_SIZE)        # uint32_t sig_size
-    header += signature_bytes                            # uint8_t[64]
-    header += b'\x00' * MODULE_SIGN_RESERVED             # uint8_t[32] reserved
-
-    assert len(header) == HEADER_TOTAL_SIZE, \
-        f"Header size mismatch: {len(header)} != {HEADER_TOTAL_SIZE}"
+def build_signature_header(r_bytes, s_bytes):
+    header = struct.pack('<Q', MODULE_SIGN_MAGIC)
+    header += struct.pack('<I', MODULE_SIGN_VERSION)
+    header += struct.pack('<I', MODULE_SIGN_SIZE)
+    header += r_bytes + s_bytes
+    header += b'\x00' * MODULE_SIGN_RESERVED
+    assert len(header) == HEADER_TOTAL_SIZE
     return header
 
 
 def parse_signature_header(data):
-    """Parse a module_sign_header from binary data.
-    Returns (module_data, signature_bytes) or raises ValueError."""
     if len(data) < HEADER_TOTAL_SIZE:
-        raise ValueError(f"File too small for signature header "
-                         f"({len(data)} < {HEADER_TOTAL_SIZE})")
-
+        raise ValueError('file too small for a signature header')
     hdr_start = len(data) - HEADER_TOTAL_SIZE
     module_data = data[:hdr_start]
-    hdr = data[hdr_start:]
-
-    magic, version, sig_size = struct.unpack_from('<QII', hdr, 0)
-
+    magic, version, sig_size = struct.unpack_from('<QII', data, hdr_start)
     if magic != MODULE_SIGN_MAGIC:
-        raise ValueError(f"Bad magic: 0x{magic:016X} (expected 0x{MODULE_SIGN_MAGIC:016X})")
+        raise ValueError('bad signature magic (not signed by this tool)')
     if version != MODULE_SIGN_VERSION:
-        raise ValueError(f"Unsupported version: {version} (expected {MODULE_SIGN_VERSION})")
+        raise ValueError('unsupported signature version %d' % version)
     if sig_size != MODULE_SIGN_SIZE:
-        raise ValueError(f"Bad signature size: {sig_size} (expected {MODULE_SIGN_SIZE})")
-
-    signature_bytes = hdr[16:16 + MODULE_SIGN_SIZE]
-    return module_data, signature_bytes
-
-
-# ================================================================
-# Public key extraction for kernel embedding
-# ================================================================
-
-def extract_pubkey_hex(vk):
-    """Extract the public key as (Qx, Qy) hex strings for kernel embedding.
-    The kernel uses little-endian 64-bit limb format (u256)."""
-    # Get the raw public key point in uncompressed format (04 || x || y)
-    pubkey_bytes = vk.to_string()  # 04 || x (32 bytes) || y (32 bytes)
-
-    x_bytes = pubkey_bytes[1:33]   # 32 bytes, big-endian
-    y_bytes = pubkey_bytes[33:65]  # 32 bytes, big-endian
-
-    # Convert to little-endian 64-bit limbs for kernel u256 format
-    def to_le_limbs(b):
-        # Parse as big-endian 256-bit integer, then split into 4 x 64-bit LE
-        val = int.from_bytes(b, byteorder='big')
-        limbs = []
-        for i in range(4):
-            limbs.append(val & 0xFFFFFFFFFFFFFFFF)
-            val >>= 64
-        return limbs
-
-    qx_limbs = to_le_limbs(x_bytes)
-    qy_limbs = to_le_limbs(y_bytes)
-
-    return qx_limbs, qy_limbs
-
-
-def print_pubkey_header(qx_limbs, qy_limbs):
-    """Print public key in a format suitable for kernel C header inclusion."""
-    print("\n/* Embedded ECDSA P-256 public key for kernel module_sign.c */")
-    print("/* Generated by module_sign.py --extract-pubkey */")
-    print()
-    print("#define MODULE_PUBKEY_QX0  0x{:016X}ULL".format(qx_limbs[0]))
-    print("#define MODULE_PUBKEY_QX1  0x{:016X}ULL".format(qx_limbs[1]))
-    print("#define MODULE_PUBKEY_QX2  0x{:016X}ULL".format(qx_limbs[2]))
-    print("#define MODULE_PUBKEY_QX3  0x{:016X}ULL".format(qx_limbs[3]))
-    print("#define MODULE_PUBKEY_QY0  0x{:016X}ULL".format(qy_limbs[0]))
-    print("#define MODULE_PUBKEY_QY1  0x{:016X}ULL".format(qy_limbs[1]))
-    print("#define MODULE_PUBKEY_QY2  0x{:016X}ULL".format(qy_limbs[2]))
-    print("#define MODULE_PUBKEY_QY3  0x{:016X}ULL".format(qy_limbs[3]))
+        raise ValueError('bad signature size %d' % sig_size)
+    sig = data[hdr_start + 16:hdr_start + 16 + MODULE_SIGN_SIZE]
+    return module_data, sig[:32], sig[32:64]
 
 
 # ================================================================
-# Command handlers
+# Commands
 # ================================================================
 
 def cmd_gen_key(args):
-    """Generate a new ECDSA P-256 key pair."""
-    sk, vk = generate_keypair()
-
-    priv_path = args.output or "module_privkey.pem"
-    pub_path = priv_path.replace(".pem", "_pub.pem")
-    if pub_path == priv_path:
-        pub_path = priv_path + ".pub"
-
-    save_private_key(sk, priv_path)
-    save_public_key(vk, pub_path)
-
-    print(f"\nKey pair generated successfully!")
-    print(f"  Private key: {priv_path}")
-    print(f"  Public key:  {pub_path}")
-    print(f"\nTo sign a module:")
-    print(f"  python module_sign.py --sign module.ko --key {priv_path}")
-    print(f"\nTo embed the public key in the kernel, rebuild with:")
-    print(f"  python module_sign.py --extract-pubkey {priv_path}")
+    d, qx, qy = generate_keypair()
+    save_private_key(args.privkey, d)
+    save_public_key(args.pubkey, qx, qy)
 
 
 def cmd_sign(args):
-    """Sign a module file with ECDSA P-256."""
-    sk = load_private_key(args.key)
-
-    # Read module data
+    d = load_private_key(args.key)
     with open(args.module, 'rb') as f:
         module_data = f.read()
-
-    if len(module_data) == 0:
-        print("ERROR: Module file is empty", file=sys.stderr)
+    digest = hashlib.sha256(module_data).digest()
+    sig = ecdsa_sign(digest, d)
+    if sig is None:
+        print('ERROR: signing failed', file=sys.stderr)
         sys.exit(1)
-
-    # Sign the module
-    signature_bytes, digest = sign_module(sk, module_data)
-
-    # Build the signature header
-    header = build_signature_header(signature_bytes)
-
-    # Write the signed module
-    output_path = args.output or args.module
-    with open(output_path, 'wb') as f:
-        f.write(module_data)
-        f.write(header)
-
-    print(f"Module signed successfully!")
-    print(f"  Input:  {args.module}")
-    print(f"  Output: {output_path}")
-    print(f"  SHA-256: {digest.hex()}")
-    print(f"  Signature: {signature_bytes.hex()}")
+    r_bytes, s_bytes = sig
+    header = build_signature_header(r_bytes, s_bytes)
+    out = args.output or (args.module + '.signed')
+    with open(out, 'wb') as f:
+        f.write(module_data + header)
+    print('Signed %s -> %s (%d bytes + %d-byte header)'
+          % (args.module, out, len(module_data), HEADER_TOTAL_SIZE))
 
 
 def cmd_verify(args):
-    """Verify a module's ECDSA P-256 signature."""
-    vk = load_public_key(args.key)
-
+    qx, qy = load_public_key(args.key)
     with open(args.module, 'rb') as f:
         data = f.read()
-
     try:
-        module_data, signature_bytes = parse_signature_header(data)
+        module_data, r_bytes, s_bytes = parse_signature_header(data)
     except ValueError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
+        print('VERIFY FAIL: %s' % e)
         sys.exit(1)
-
-    if verify_module(vk, module_data, signature_bytes):
-        digest = hashlib.sha256(module_data).hexdigest()
-        print(f"Signature VERIFIED successfully!")
-        print(f"  Module: {args.module}")
-        print(f"  SHA-256: {digest}")
+    digest = hashlib.sha256(module_data).digest()
+    if ecdsa_verify(digest, r_bytes, s_bytes, qx, qy):
+        print('VERIFY OK: ECDSA P-256 signature valid')
     else:
-        print("ERROR: Signature verification FAILED!", file=sys.stderr)
+        print('VERIFY FAIL: signature does not match')
         sys.exit(1)
 
 
-def cmd_extract_pubkey(args):
-    """Extract the public key from a private key PEM file."""
-    sk = load_private_key(args.key)
-    vk = sk.verifying_key
+def cmd_emit_header(args):
+    qx, qy = load_public_key(args.pubkey)
+    out = args.output or 'build/pubkey.h'
+    words_x = [(qx >> (64 * (3 - i))) & 0xFFFFFFFFFFFFFFFF for i in range(4)]
+    words_y = [(qy >> (64 * (3 - i))) & 0xFFFFFFFFFFFFFFFF for i in range(4)]
+    lines = [
+        '/* Auto-generated by tools/module_sign.py --emit-header. */',
+        '#ifndef AURORA_MODULE_PUBKEY_H',
+        '#define AURORA_MODULE_PUBKEY_H',
+        '/* secp256r1 public key Q = (Qx, Qy), 4 x uint64_t each (big-endian words).',
+        ' * Compile the kernel with -DMODULE_PUBKEY_QX0=... (see Makefile gen-key). */',
+        '#define MODULE_PUBKEY_QX0 0x%016xULL' % words_x[0],
+        '#define MODULE_PUBKEY_QX1 0x%016xULL' % words_x[1],
+        '#define MODULE_PUBKEY_QX2 0x%016xULL' % words_x[2],
+        '#define MODULE_PUBKEY_QX3 0x%016xULL' % words_x[3],
+        '#define MODULE_PUBKEY_QY0 0x%016xULL' % words_y[0],
+        '#define MODULE_PUBKEY_QY1 0x%016xULL' % words_y[1],
+        '#define MODULE_PUBKEY_QY2 0x%016xULL' % words_y[2],
+        '#define MODULE_PUBKEY_QY3 0x%016xULL' % words_y[3],
+        '#endif /* AURORA_MODULE_PUBKEY_H */',
+        '',
+    ]
+    os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+    with open(out, 'w', encoding='ascii') as f:
+        f.write('\n'.join(lines))
+    print('Wrote %s (compile kernel with -DMODULE_PUBKEY_QX0=... or include it)' % out)
 
-    qx_limbs, qy_limbs = extract_pubkey_hex(vk)
 
-    if args.output:
-        with open(args.output, 'w') as f:
-            f.write("/* Embedded ECDSA P-256 public key for AuroraOS kernel */\n")
-            f.write("/* Generated by module_sign.py --extract-pubkey */\n\n")
-            f.write("#define MODULE_PUBKEY_QX0  0x{:016X}ULL\n".format(qx_limbs[0]))
-            f.write("#define MODULE_PUBKEY_QX1  0x{:016X}ULL\n".format(qx_limbs[1]))
-            f.write("#define MODULE_PUBKEY_QX2  0x{:016X}ULL\n".format(qx_limbs[2]))
-            f.write("#define MODULE_PUBKEY_QX3  0x{:016X}ULL\n".format(qx_limbs[3]))
-            f.write("#define MODULE_PUBKEY_QY0  0x{:016X}ULL\n".format(qy_limbs[0]))
-            f.write("#define MODULE_PUBKEY_QY1  0x{:016X}ULL\n".format(qy_limbs[1]))
-            f.write("#define MODULE_PUBKEY_QY2  0x{:016X}ULL\n".format(qy_limbs[2]))
-            f.write("#define MODULE_PUBKEY_QY3  0x{:016X}ULL\n".format(qy_limbs[3]))
-        print(f"Public key header written to: {args.output}")
-    else:
-        print_pubkey_header(qx_limbs, qy_limbs)
+def cmd_self_test():
+    """End-to-end selftest of the signing math (sign + verify + tamper)."""
+    d, qx, qy = generate_keypair()
+    data = b'AuroraOS module signing self-test payload'
+    digest = hashlib.sha256(data).digest()
+    r_bytes, s_bytes = ecdsa_sign(digest, d)
+    assert ecdsa_verify(digest, r_bytes, s_bytes, qx, qy), 'verify(valid) failed'
+    tampered = bytearray(digest)
+    tampered[0] ^= 0xFF
+    assert not ecdsa_verify(bytes(tampered), r_bytes, s_bytes, qx, qy), \
+        'verify(tampered) must fail'
+    print('SELFTEST OK: sign, verify and tamper-detection all behave correctly')
 
-
-# ================================================================
-# Main entry point
-# ================================================================
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="AuroraOS Module Signing Tool (ECDSA P-256)",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  Generate a new key pair:
-    python module_sign.py --gen-key
+    parser = argparse.ArgumentParser(description='AuroraOS module signing tool (pure stdlib ECDSA P-256)')
+    sub = parser.add_subparsers(dest='command', required=True)
 
-  Sign a module:
-    python module_sign.py --sign mymodule.ko --key privkey.pem
+    p = sub.add_parser('gen-key', help='generate a keypair')
+    p.add_argument('privkey', help='private key output (.hex)')
+    p.add_argument('pubkey', help='public key output (.hex)')
+    p.set_defaults(func=cmd_gen_key)
 
-  Verify a signed module:
-    python module_sign.py --verify mymodule.ko --key pubkey.pem
+    p = sub.add_parser('sign', help='sign a module')
+    p.add_argument('module', help='module file (.ko)')
+    p.add_argument('--key', required=True, help='private key file')
+    p.add_argument('--output', help='output path (default: <module>.signed)')
+    p.set_defaults(func=cmd_sign)
 
-  Extract public key for kernel embedding:
-    python module_sign.py --extract-pubkey privkey.pem
-""")
+    p = sub.add_parser('verify', help='verify a signed module')
+    p.add_argument('module', help='signed module file')
+    p.add_argument('--key', required=True, help='public key file')
+    p.set_defaults(func=cmd_verify)
 
-    subparsers = parser.add_subparsers(dest='command', help='Commands')
+    p = sub.add_parser('emit-header', help='emit build/pubkey.h from a public key')
+    p.add_argument('pubkey', help='public key file')
+    p.add_argument('--output', help='output path (default: build/pubkey.h)')
+    p.set_defaults(func=cmd_emit_header)
 
-    # --gen-key
-    gen_parser = subparsers.add_parser('--gen-key', help='Generate a new ECDSA P-256 key pair')
-    gen_parser.add_argument('--output', '-o', metavar='FILE',
-                            help='Output path for private key (default: module_privkey.pem)')
-
-    # --sign
-    sign_parser = subparsers.add_parser('--sign', help='Sign a module file')
-    sign_parser.add_argument('--module', '-m', required=True, metavar='FILE',
-                             help='Module file to sign (.ko)')
-    sign_parser.add_argument('--key', '-k', required=True, metavar='FILE',
-                             help='Private key PEM file')
-    sign_parser.add_argument('--output', '-o', metavar='FILE',
-                             help='Output path for signed module (default: overwrite input)')
-
-    # --verify
-    verify_parser = subparsers.add_parser('--verify', help='Verify a signed module')
-    verify_parser.add_argument('--module', '-m', required=True, metavar='FILE',
-                               help='Signed module file to verify')
-    verify_parser.add_argument('--key', '-k', required=True, metavar='FILE',
-                               help='Public key PEM file')
-
-    # --extract-pubkey
-    extract_parser = subparsers.add_parser('--extract-pubkey',
-                                           help='Extract public key from private key for kernel embedding')
-    extract_parser.add_argument('--key', '-k', required=True, metavar='FILE',
-                                help='Private key PEM file')
-    extract_parser.add_argument('--output', '-o', metavar='FILE',
-                                help='Output header file (default: print to stdout)')
+    p = sub.add_parser('self-test', help='run the built-in crypto selftest')
+    p.set_defaults(func=lambda a: cmd_self_test())
 
     args = parser.parse_args()
-
-    if args.command == '--gen-key':
-        cmd_gen_key(args)
-    elif args.command == '--sign':
-        cmd_sign(args)
-    elif args.command == '--verify':
-        cmd_verify(args)
-    elif args.command == '--extract-pubkey':
-        cmd_extract_pubkey(args)
-    else:
-        parser.print_help()
-        sys.exit(1)
+    args.func(args)
 
 
 if __name__ == '__main__':

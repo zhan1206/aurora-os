@@ -153,7 +153,7 @@ install_dependencies() {
             log_info "On Windows, please use WSL (Windows Subsystem for Linux):"
             echo "  1. Install WSL: wsl --install"
             echo "  2. Run: wsl"
-            echo "  3. Then: cd /mnt/d/自制操作系统 && ./scripts/quickstart.sh"
+            echo "  3. Then: cd ${PROJECT_DIR} && ./scripts/quickstart.sh"
             echo ""
             log_info "Or use the PowerShell setup script:"
             echo "  powershell -File scripts/setup-wsl.ps1"

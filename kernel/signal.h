@@ -100,4 +100,10 @@ struct signal_state *signal_alloc(void);
  * SIG_DFL.  Also clear pending signals. */
 void signal_reset_on_exec(struct task_struct *task);
 
+/* FIXED (v4.5.1): SIG-EINTR — true if a pending signal would actually
+ * be delivered (not SIG_IGN, not default-ignored SIGCHLD, not in the
+ * blocked mask).  Blocking syscalls (console read, poll, futex WAIT)
+ * should EINTR only for these. */
+int signal_would_deliver(const struct task_struct *task);
+
 #endif /* SIGNAL_H */

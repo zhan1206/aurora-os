@@ -257,8 +257,8 @@ void xhci_ring_doorbell(struct xhci_controller *hc, uint8_t slot_id,
  * dequeue pointer advances and may stop posting events.
  * ================================================================ */
 static void xhci_update_erdp(struct xhci_controller *hc) {
-    uint64_t erdp = hc->event_ring_phys
-                  + (uint64_t)hc->event_ring_dequeue * sizeof(struct xhci_trb)
+    uint64_t erdp = (hc->event_ring_phys
+                  + (uint64_t)hc->event_ring_dequeue * sizeof(struct xhci_trb))
                   | XHCI_ERDP_EHB;
     xhci_write_runtime(hc, XHCI_ERDP_LO(0), (uint32_t)(erdp & 0xFFFFFFFFU));
     xhci_write_runtime(hc, XHCI_ERDP_HI(0), (uint32_t)(erdp >> 32));
@@ -599,8 +599,12 @@ int xhci_get_descriptor(struct xhci_controller *hc, uint8_t slot_id,
     setup.wIndex = (uint16_t)(((uint16_t)lang_id_hi << 8) | (uint16_t)lang_id_lo);
     setup.wLength = len;
 
-    uint64_t *sp = (uint64_t *)&setup;
-    setup_trb.parameter = sp[0];
+    /* Copy the packed 8-byte setup packet into the TRB parameter field
+     * with memcpy (no unaligned-pointer cast; GCC 13 rejects the
+     * void* detour). */
+    uint64_t sp0;
+    memcpy(&sp0, &setup, sizeof(sp0));
+    setup_trb.parameter = sp0;
     setup_trb.status = (uint32_t)(8 & 0x1FFFF);  /* TRB Transfer Length = 8 */
     setup_trb.control = (XHCI_TRB_SETUP_STAGE << XHCI_TRB_TYPE_SHIFT)
                       | XHCI_TRT_IN_DATA;  /* FIXED (v4.4.0): typo fix */
@@ -691,8 +695,9 @@ int xhci_set_configuration(struct xhci_controller *hc, uint8_t slot_id,
     setup.wIndex = 0;
     setup.wLength = 0;
 
-    uint64_t *sp = (uint64_t *)&setup;
-    setup_trb.parameter = sp[0];
+    uint64_t sp0;
+    memcpy(&sp0, &setup, sizeof(sp0));
+    setup_trb.parameter = sp0;
     setup_trb.status = 8;
     setup_trb.control = (XHCI_TRB_SETUP_STAGE << XHCI_TRB_TYPE_SHIFT)
                       | XHCI_TRT_NO_DATA;
@@ -1050,6 +1055,12 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     uint32_t hcsparams1 = xhci_read32((volatile uint32_t *)((uintptr_t)hc->mmio_base + XHCI_REG_HCSPARAMS1));
     uint32_t hccparams1 = xhci_read32((volatile uint32_t *)((uintptr_t)hc->mmio_base + XHCI_REG_HCCPARAMS1));
     uint32_t pagesize   = xhci_read32((volatile uint32_t *)((uintptr_t)hc->mmio_base + hc->cap_length + XHCI_REG_PAGESIZE));
+    /* xHCI mandates 4KB page support (bit 0 of PAGESIZE). */
+    if (!(pagesize & 1U)) {
+        log_printf(LOG_LEVEL_WARN,
+                   "xHCI: 4KB page size not advertised (PAGESIZE=0x%x)\n",
+                   pagesize);
+    }
 
     hc->db_offset  = xhci_read32((volatile uint32_t *)((uintptr_t)hc->mmio_base + XHCI_REG_DBOFF)) & ~3U;
     hc->rts_offset = xhci_read32((volatile uint32_t *)((uintptr_t)hc->mmio_base + XHCI_REG_RTSOFF)) & ~31U;

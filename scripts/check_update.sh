@@ -13,7 +13,19 @@ set -euo pipefail
 
 REPO="zhan1206/aurora-os"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-LOCAL_VERSION="v3.3.0"
+# FIXED (v4.5.0): P3-UPDATE-VERSION — was hardcoded to v3.3.0, which made
+# the updater always report an update.  Derive the version from
+# kernel/include/version.h (single source of truth, same as the Makefile).
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VERSION_HEADER="${SCRIPT_DIR}/../kernel/include/version.h"
+if [ -f "$VERSION_HEADER" ]; then
+    MAJOR=$(grep 'AURORAOS_MAJOR' "$VERSION_HEADER" | grep -o '[0-9]\+' | head -1)
+    MINOR=$(grep 'AURORAOS_MINOR' "$VERSION_HEADER" | grep -o '[0-9]\+' | head -1)
+    PATCH=$(grep 'AURORAOS_PATCH' "$VERSION_HEADER" | grep -o '[0-9]\+' | head -1)
+    LOCAL_VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+else
+    LOCAL_VERSION="v0.0.0"
+fi
 
 # Parse arguments
 JSON_MODE=0

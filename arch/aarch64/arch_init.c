@@ -6,11 +6,12 @@
  *
  * // MULTIARCH (v4.2.6)
  *
- * // STUB (v4.2.8): Boot stub only. Memory management, scheduling, and
- * filesystem initialization are not yet implemented for this architecture.
- * Only x86_64 is fully functional. The kmain entry point halts
- * immediately after arch_early_init() because no kernel subsystems
- * are initialized for AArch64. */
+ * // Bootstrap-only port (v4.2.8): memory management, scheduling, and
+ * filesystem initialization are not yet implemented for this
+ * architecture.  Only x86_64 is fully functional.  The kmain entry
+ * point halts immediately after arch_early_init() because no kernel
+ * subsystems are initialized for AArch64 (documented honest
+ * degradation, see docs/self_development_audit.md §6.4). */
  */
 #include <stdint.h>
 #include "pagetable.h"
@@ -80,7 +81,8 @@ void arch_early_init(void)
         asm volatile ("isb" ::: "memory");
     }
 
-    /* Initialize GIC (stub: GIC base address is platform-specific) */
+    /* Initialize GIC (bootstrap-only port: the GIC base address is
+     * platform-specific; QEMU virt defaults are used here) */
     /* GICv2 distributor base is typically at 0x08000000 on QEMU virt */
     /* GICv2 CPU interface base is at 0x08010000 */
     {

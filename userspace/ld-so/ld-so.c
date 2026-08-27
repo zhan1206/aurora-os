@@ -24,8 +24,8 @@
  * Internal constants
  * ================================================================ */
 #define PAGE_SIZE          4096
-#define LD_HEAP_START      0x7F800000ULL  /* bump allocator heap */
-#define LD_HEAP_MAX        0x7FC00000ULL  /* 4 MB heap */
+#define LD_HEAP_MIN        0x70000000ULL  /* kernel brk floor (sys_brk) */
+#define LD_HEAP_MAX_SIZE   (4UL * 1024 * 1024)  /* 4 MB safety cap */
 #define LD_LIB_BASE        0x7F100000ULL  /* where to start mapping libs */
 #define LD_LIB_STRIDE      0x00200000ULL  /* 2 MB per library slot */
 
@@ -36,7 +36,9 @@
 #define SYS_WRITE   1
 #define SYS_OPEN    2
 #define SYS_CLOSE   3
+#define SYS_LSEEK   8
 #define SYS_MMAP    9
+#define SYS_BRK     12
 #define SYS_EXIT    60
 
 /* ================================================================
@@ -53,14 +55,45 @@
 #define O_RDONLY         0
 
 /* ================================================================
- * Bump allocator — simple, fast, no free() needed for ld.so
+ * Bump allocator — brk()-based, no free() needed for ld.so.
+ * FIXED (v4.5.1): P0-LDSO-HEAP — the old allocator bumped from a FIXED
+ * address (0x7F800000) that nothing ever mapped: the very first
+ * ld_alloc() faulted ("not in any VMA" → SIGSEGV).  A real dynamic
+ * linker takes its heap from brk(); the kernel's sys_brk registers a
+ * lazily-mapped VM_READ|VM_WRITE VMA for the grown region, so bumping
+ * into fresh pages is demand-paged by the PF handler.  The heap is
+ * shared with the main binary's libc (same brk), which is exactly how
+ * glibc behaves.
  * ================================================================ */
-static char *ld_brk = (char *)LD_HEAP_START;
+static long ld_syscall1(long num, long a1);  /* defined with the wrappers below */
+static char *ld_brk = NULL;        /* current bump position */
+static char *ld_heap_end = NULL;   /* mapped brk limit */
+
+static int ld_heap_init(void) {
+    long cur = ld_syscall1(SYS_BRK, 0);
+    if (cur < 0) return -1;
+    if ((unsigned long)cur < LD_HEAP_MIN) {
+        /* Fresh task: raise brk to the kernel's heap floor. */
+        if (ld_syscall1(SYS_BRK, LD_HEAP_MIN) < 0) return -1;
+        cur = LD_HEAP_MIN;
+    }
+    ld_brk = (char *)(uintptr_t)cur;
+    ld_heap_end = (char *)(uintptr_t)cur;
+    return 0;
+}
 
 static void *ld_alloc(unsigned long size) {
     /* align to 16 bytes */
     size = (size + 15) & ~15UL;
-    if ((unsigned long)ld_brk + size > LD_HEAP_MAX) return NULL;
+    if (ld_brk == NULL && ld_heap_init() != 0) return NULL;
+    if ((unsigned long)(ld_brk - (char *)LD_HEAP_MIN) + size >
+        LD_HEAP_MAX_SIZE) return NULL;
+    if (ld_brk + size > ld_heap_end) {
+        /* Grow the heap through brk(); the kernel demand-pages it. */
+        if (ld_syscall1(SYS_BRK, (long)(uintptr_t)(ld_brk + size)) < 0)
+            return NULL;
+        ld_heap_end = ld_brk + size;
+    }
     void *ptr = ld_brk;
     ld_brk += size;
     return ptr;
@@ -77,12 +110,6 @@ static unsigned long ld_strlen(const char *s) {
 
 static int ld_strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
-    return *(unsigned char *)a - *(unsigned char *)b;
-}
-
-static int ld_strncmp(const char *a, const char *b, unsigned long n) {
-    if (!n) return 0;
-    while (--n && *a && *a == *b) { ++a; ++b; }
     return *(unsigned char *)a - *(unsigned char *)b;
 }
 
@@ -107,6 +134,21 @@ static char *ld_strcpy(char *dst, const char *src) {
 /* ================================================================
  * Syscall wrappers
  * ================================================================ */
+
+/* 1-argument syscall: rax=num, rdi=a1 */
+static long ld_syscall1(long num, long a1) {
+    long ret;
+    asm volatile (
+        "mov %1, %%rax\n\t"
+        "mov %2, %%rdi\n\t"
+        "syscall\n\t"
+        "mov %%rax, %0\n\t"
+        : "=r"(ret)
+        : "r"(num), "r"(a1)
+        : "rax", "rdi", "rcx", "r11", "memory"
+    );
+    return ret;
+}
 
 /* 3-argument syscall: rax=num, rdi=a1, rsi=a2, rdx=a3 */
 static long ld_syscall3(long num, long a1, long a2, long a3) {
@@ -156,6 +198,11 @@ static long ld_read(int fd, void *buf, unsigned long count) {
     return ld_syscall3(SYS_READ, fd, (long)buf, (long)count);
 }
 
+/* lseek(fd, offset, whence): returns the new offset, or -errno-ish <0 */
+static long ld_lseek(int fd, long offset, int whence) {
+    return ld_syscall3(SYS_LSEEK, fd, offset, whence);
+}
+
 static int ld_close(int fd) {
     return (int)ld_syscall3(SYS_CLOSE, fd, 0, 0);
 }
@@ -180,7 +227,11 @@ static void ld_debug(const char *msg) {
 
 /* ================================================================
  * ld_resolve_path: Search for a library in standard paths.
- * Tries: /lib/<name>, /usr/lib/<name>
+ * Tries: /lib/<name>, /usr/lib/<name>, then /<name>.
+ * The final "/" fallback covers the flat ramfs layout used by the
+ * kernel's embedded-file mechanism (embed_binary.py registers files
+ * at their basename under the root, so an embedded lib lands at
+ * /libdyn.so, not /lib/libdyn.so).
  * Returns 0 on success, -1 on failure.
  * ================================================================ */
 int ld_resolve_path(const char *name, char *out, int outsz) {
@@ -194,8 +245,8 @@ int ld_resolve_path(const char *name, char *out, int outsz) {
         return 0;
     }
 
-    /* Try /lib/<name> */
-    const char *paths[] = { "/lib/", "/usr/lib/", NULL };
+    /* Try /lib/<name>, /usr/lib/<name>, /<name> */
+    const char *paths[] = { "/lib/", "/usr/lib/", "/", NULL };
     for (int i = 0; paths[i]; ++i) {
         unsigned long plen = ld_strlen(paths[i]);
         unsigned long nlen = ld_strlen(name);
@@ -310,50 +361,24 @@ struct ld_library *ld_map_library(const char *path) {
         unsigned long memsz  = (unsigned long)phdrs[i].p_memsz;
 
         if (filesz > 0) {
-            /* Seek to file offset — we need to re-read segment data.
-             * Since we don't have lseek, close and reopen with a fresh fd,
-             * then read from offset. */
-            /* Actually, we already read ehdr+phdrs. Let's just read the
-             * segment data with a fresh fd. */
-            int fd2 = ld_open(path);
-            if (fd2 >= 0) {
-                /* Skip past ehdr and phdrs to get to segment data.
-                 * We can just read the whole file from the start into a
-                 * temporary buffer, but that's expensive. Instead, we
-                 * read a dummy chunk to advance the offset. But that's
-                 * fragile. Better: we should have read the whole file.
-                 *
-                 * For simplicity, use a small temp buffer and read the
-                 * segment data from the file. We know the file offset
-                 * is phdrs[i].p_offset. We need to skip that many bytes
-                 * from the start. Since we can't lseek, we read the
-                 * file from the beginning by reopening. */
-                /* Actually, the simplest approach: we already read the
-                 * whole file in one shot. Let's change strategy:
-                 * Read the whole file into a temp buffer. */
-                ld_close(fd2);
-            }
-            /* We'll read directly from the file offset. Since we can't
-             * lseek, we need to re-read from the beginning. Let's just
-             * do a simple approach: reopen and read. */
+            /* Copy the segment's file bytes into the mapped region.
+             * The kernel has no pread, so: fresh fd → lseek to
+             * p_offset → read the segment, looping over short reads.
+             * FIXED (v4.5.1): P2-LDSO-SEGLOAD — replaced a
+             * read-and-discard skip (fragile, ignored read results)
+             * with a real lseek + bounded read loop. */
             int fd3 = ld_open(path);
             if (fd3 >= 0) {
-                /* Read the file starting from offset 0. We need to skip
-                 * phdrs[i].p_offset bytes. We'll read into a temp buffer
-                 * and discard what we don't need. */
-                /* Actually, let's just read into the destination directly.
-                 * The file offset starts at 0 for a fresh fd. We need to
-                 * advance by p_offset. We can do this by reading and
-                 * discarding. */
-                char tmp[4096];
-                unsigned long off = (unsigned long)phdrs[i].p_offset;
-                while (off > 0) {
-                    unsigned long chunk = off > 4096 ? 4096 : off;
-                    ld_read(fd3, tmp, chunk);
-                    off -= chunk;
+                if (ld_lseek(fd3, (long)phdrs[i].p_offset, 0 /*SEEK_SET*/) >= 0) {
+                    unsigned long done = 0;
+                    while (done < filesz) {
+                        long n = ld_read(fd3,
+                                         (char *)(uintptr_t)dst_va + done,
+                                         filesz - done);
+                        if (n <= 0) break;
+                        done += (unsigned long)n;
+                    }
                 }
-                /* Now at the right offset, read into destination */
-                ld_read(fd3, (void *)(uintptr_t)dst_va, filesz);
                 ld_close(fd3);
             }
         }
@@ -463,6 +488,8 @@ void ld_parse_auxv(Elf64_auxv_t *auxv, struct ld_auxv *parsed) {
         case AT_PAGESZ: parsed->at_pagesz = auxv[i].a_val; break;
         case AT_ENTRY:  parsed->at_entry  = auxv[i].a_val; break;
         case AT_BASE:   parsed->at_base   = auxv[i].a_val; break;
+        /* FIXED (v4.5.1): P0-6-LDSO-PIE — load base of the main binary */
+        case AT_AURORA_MAIN_BASE: parsed->at_main_base = auxv[i].a_val; break;
         default: break;
         }
     }
@@ -690,6 +717,31 @@ uint64_t ld_bind_plt(struct ld_library *lib, int reloc_idx) {
 }
 
 /* ================================================================
+ * ld_resolve_plt: x86-64 PLT resolver trampoline.
+ *
+ * FIXED (v4.5.1): P0-6-LDSO-PLT — previously ld_bind_plt existed but
+ * nothing installed it into the PLT GOT, so the first lazily-bound
+ * call jumped into an uninitialized GOT slot.  This trampoline is the
+ * standard x86-64 PLT0 protocol:
+ *   [rsp]     = link_map (loaded from GOT[1] by PLT0)
+ *   [rsp + 8] = relocation index (pushed by the PLT stub)
+ * It converts the stack arguments into ld_bind_plt(lib, idx), which
+ * resolves the symbol and patches the GOT slot, then jumps to the
+ * resolved function with the original return address still on the
+ * stack (the PLT stubs used `jmp`, not `call`).
+ * ================================================================ */
+__attribute__((naked)) static void ld_resolve_plt(void) {
+    __asm__ volatile (
+        "pop %rdi\n\t"      /* link_map (GOT[1]) */
+        "pop %rsi\n\t"      /* relocation index */
+        "sub $8, %rsp\n\t"  /* re-align before the call */
+        "call ld_bind_plt\n\t"
+        "add $8, %rsp\n\t"
+        "jmp *%rax\n\t"
+    );
+}
+
+/* ================================================================
  * ld_load_dependencies: Load all DT_NEEDED shared libraries for a lib.
  *
  * Walks the .dynamic section, finds DT_NEEDED entries, resolves
@@ -769,10 +821,14 @@ struct ld_library *ld_lib_head = NULL;
 /* The main binary's entry point */
 static void (*main_entry)(void) = NULL;
 
-void _start(void) {
-    uint64_t *sp;
-    asm volatile ("mov %%rsp, %0" : "=r"(sp));
-
+/* ld_start is referenced only from the naked asm trampoline at the END
+ * of this file; keep the compiler from flagging it as unused.  NOTE: the
+ * trampoline is deliberately placed AFTER this function in the file —
+ * GAS must see the ld_start definition first so `call ld_start` assembles
+ * to a direct PC-relative call instead of a PLT32 (a PLT32 would add a
+ * JUMP_SLOT relocation whose link-time GOT value is 0x1010 — a
+ * supervisor page). */
+__attribute__((used)) static void ld_start(uint64_t *sp) {
     /* Step 1: Parse argc */
     int argc = (int)*sp;
     char **argv = (char **)(sp + 1);
@@ -803,7 +859,12 @@ void _start(void) {
     ld_memset(main_lib, 0, sizeof(*main_lib));
 
     main_lib->is_main = 1;
-    main_lib->base    = 0;  /* ET_EXEC — fixed address, base is 0 */
+    /* FIXED (v4.5.1): P0-6-LDSO-PIE — the main binary may be a PIE
+     * (ET_DYN) loaded at a nonzero base; every d_val-based pointer in
+     * its dynamic section (symtab, strtab, rela, jmprel, PLTGOT) is
+     * base-relative.  The kernel passes the base explicitly via the
+     * private AT_AURORA_MAIN_BASE auxv entry; ET_EXEC mains get 0. */
+    main_lib->base    = parsed.at_main_base;
     main_lib->entry   = parsed.at_entry;
     main_lib->phnum   = (uint16_t)parsed.at_phnum;
     main_lib->phdr    = (Elf64_Phdr *)(uintptr_t)parsed.at_phdr;
@@ -813,7 +874,8 @@ void _start(void) {
     /* Find PT_DYNAMIC for the main binary */
     for (int i = 0; i < main_lib->phnum; ++i) {
         if (main_lib->phdr[i].p_type == PT_DYNAMIC) {
-            main_lib->dynamic = (Elf64_Dyn *)(uintptr_t)main_lib->phdr[i].p_vaddr;
+            main_lib->dynamic = (Elf64_Dyn *)(uintptr_t)
+                (main_lib->base + main_lib->phdr[i].p_vaddr);
             main_lib->dyn_count = (int)(main_lib->phdr[i].p_filesz / sizeof(Elf64_Dyn));
             break;
         }
@@ -825,28 +887,28 @@ void _start(void) {
             Elf64_Dyn *d = &main_lib->dynamic[i];
             switch (d->d_tag) {
             case DT_SYMTAB:
-                main_lib->symtab = (Elf64_Sym *)(uintptr_t)d->d_val;
+                main_lib->symtab = (Elf64_Sym *)(uintptr_t)(main_lib->base + d->d_val);
                 break;
             case DT_STRTAB:
-                main_lib->strtab = (char *)(uintptr_t)d->d_val;
+                main_lib->strtab = (char *)(uintptr_t)(main_lib->base + d->d_val);
                 break;
             case DT_STRSZ:
                 main_lib->strsz = d->d_val;
                 break;
             case DT_JMPREL:
-                main_lib->jmprel = (Elf64_Rela *)(uintptr_t)d->d_val;
+                main_lib->jmprel = (Elf64_Rela *)(uintptr_t)(main_lib->base + d->d_val);
                 break;
             case DT_PLTRELSZ:
                 main_lib->pltrelsz = d->d_val;
                 break;
             case DT_RELA:
-                main_lib->rela = (Elf64_Rela *)(uintptr_t)d->d_val;
+                main_lib->rela = (Elf64_Rela *)(uintptr_t)(main_lib->base + d->d_val);
                 break;
             case DT_RELASZ:
                 main_lib->relasz = d->d_val;
                 break;
             case DT_PLTGOT:
-                main_lib->got = (uint64_t *)(uintptr_t)d->d_val;
+                main_lib->got = (uint64_t *)(uintptr_t)(main_lib->base + d->d_val);
                 break;
             default:
                 break;
@@ -871,6 +933,19 @@ void _start(void) {
     ld_relocate(main_lib, ld_lib_head);
     for (struct ld_library *lib = main_lib->next; lib; lib = lib->next) {
         ld_relocate(lib, ld_lib_head);
+    }
+
+    /* FIXED (v4.5.1): P0-6-LDSO-PLT — install the lazy-binding resolver.
+     * The x86-64 PLT calls through GOT[1] (link_map) and GOT[2]
+     * (resolver); without this the first PLT call of every image jumps
+     * into an uninitialized GOT slot.  Images linked BIND_NOW need no
+     * resolver (their JUMP_SLOT entries were resolved eagerly), but
+     * installing it is harmless in that case. */
+    for (struct ld_library *lib = ld_lib_head; lib; lib = lib->next) {
+        if (lib->got && lib->jmprel && lib->pltrelsz > 0) {
+            lib->got[1] = (uint64_t)(uintptr_t)lib;
+            lib->got[2] = (uint64_t)(uintptr_t)&ld_resolve_plt;
+        }
     }
 
     /* Step 6: Call init functions (DT_INIT, DT_INIT_ARRAY) for each library */
@@ -920,4 +995,22 @@ void _start(void) {
 
     /* Never reached */
     ld_exit(0);
+}
+
+/* FIXED (v4.5.1): P0-LDSO-NAKED-START — the old _start was compiled as a
+ * NORMAL C function: the compiler emitted a prologue (6 pushes + sub
+ * $0x58 = 0x88 bytes) BEFORE the `mov %rsp, %0` executed, so `sp` pointed
+ * 0x88 below the true initial stack (verified in QEMU: kernel wrote argc
+ * at 0x7fffffffef68, ld.so read 0x7fffffffeed0) and the auxv parsed as
+ * all-zeros → "no AT_ENTRY".  The entry point must be naked so the first
+ * instruction sees the kernel-provided RSP; hand the raw pointer to the
+ * C body.
+ * Placed AFTER ld_start (P0-LDSO-PLT-CALL): GAS then emits a direct
+ * PC-relative `call ld_start` (no PLT32 / JUMP_SLOT). */
+__attribute__((naked)) void _start(void) {
+    asm volatile(
+        "mov %rsp, %rdi\n\t"    /* rdi = initial stack (argc slot) */
+        "and $-16, %rsp\n\t"    /* SysV ABI: 16-byte align before call */
+        "call ld_start\n\t"     /* never returns */
+        "ud2\n");
 }

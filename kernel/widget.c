@@ -158,6 +158,11 @@ void widget_set_focus(struct widget *wgt) {
 void widget_handle_mouse(int x, int y, int button, int pressed) {
     if (!pressed) return;  /* Only handle press events */
 
+    /* FIXED (v4.5.1): WARN-WIDGET — 'button' is reserved for future
+     * per-button widget actions (left/right/middle); only press state
+     * is consumed for hit-testing today. */
+    (void)button;
+
     /* Find the topmost widget under the cursor */
     struct widget *hit = NULL;
     for (struct widget *w = g_widget_list; w; w = w->next) {

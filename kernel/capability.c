@@ -118,7 +118,9 @@ int cap_fd_alloc(struct task_struct *t, void *filp, uint32_t caps) {
     entry->file = filp;
     entry->caps = caps;
 
-    for (int i = 0; i < MAX_FDS; ++i) {
+    /* FIXED (v4.5.1): P0-FD-RESERVE — same as cap_fd_open: the console
+     * fds 0/1/2 must never be allocated to files. */
+    for (int i = 3; i < MAX_FDS; ++i) {
         if (t->fd_table[i] == (uintptr_t)-1) {
             t->fd_table[i] = (uintptr_t)entry;
             return i;
@@ -127,6 +129,33 @@ int cap_fd_alloc(struct task_struct *t, void *filp, uint32_t caps) {
 
     kfree(entry);
     return -1;  /* table full */
+}
+
+/* FIXED (v4.5.1): P1-CAP-INTEGRATION — open() path: acquire a fresh
+ * capability entry without the escalation check (the caps come from
+ * the open flags, so nothing is being "escalated"). */
+int cap_fd_open(struct task_struct *t, void *filp, uint32_t caps) {
+    if (!t || !filp) return -1;
+
+    struct cap_entry *entry = (struct cap_entry *)kmalloc(sizeof(*entry));
+    if (!entry) return -1;
+    entry->magic = CAP_ENTRY_MAGIC;
+    entry->file = filp;
+    entry->caps = caps;
+
+    /* FIXED (v4.5.1): P0-FD-RESERVE — fds 0/1/2 are the console
+     * (stdin/stdout/stderr) and sys_read/sys_write handle them by
+     * NUMBER before the fd table.  Handing them out to files made
+     * userspace `wc`/`cat`/`mem` read the console instead of the file
+     * and block forever, eating subsequent input.  Allocate from 3. */
+    for (int i = 3; i < MAX_FDS; ++i) {
+        if (t->fd_table[i] == (uintptr_t)-1) {
+            t->fd_table[i] = (uintptr_t)entry;
+            return i;
+        }
+    }
+    kfree(entry);
+    return -1;
 }
 
 /* Get the cap_entry for an fd */
@@ -178,34 +207,39 @@ void cap_fd_close_all(struct task_struct *t) {
  * Capability checks
  * ================================================================ */
 
-/* STUB (v4.2.8): cap_can_kill — Check if current task can send a signal
- * to the target process.  Currently allows all signals (single-user OS).
- * A full implementation would check uids, capabilities, and session IDs. */
+/* FIXED (v4.5.0): SEC-CAP — real kill permission.  The old no-op
+ * allowed every signal from every task.  POSIX semantics: root
+ * (euid 0) may kill anything; otherwise the caller must target itself
+ * or a process with the same effective UID.  A nonexistent target
+ * returns "allowed" so the kill path itself reports ESRCH. */
 int cap_can_kill(struct task_struct *caller, int target_pid) {
-    (void)caller;
-    (void)target_pid;
-    /* STUB: single-user OS — always allowed */
-    return 1;
+    if (!caller) return 0;
+    if (caller->euid == 0) return 1;
+    if (target_pid == caller->pid) return 1;
+
+    struct task_struct *t = find_task_by_pid(target_pid);
+    if (!t) return 1;  /* let do_sys_kill() report ESRCH */
+    if (t == caller) return 1;
+    if (t->euid == caller->euid) return 1;
+    return 0;
 }
 
-/* STUB (v4.2.8): cap_can_setuid — Check if current task can change UID.
- * Currently allows all (single-user OS). */
+/* FIXED (v4.5.0): SEC-CAP — real setuid permission. */
 int cap_can_setuid(struct task_struct *caller, int new_uid) {
-    (void)caller;
     (void)new_uid;
-    /* STUB: single-user OS — always allowed */
-    return 1;
+    if (!caller) return 0;
+    if (caller->euid == 0) return 1;
+    if (cap_has_capability(CAP_SETUID)) return 1;
+    return 0;
 }
 
-/* STUB (v4.2.8): cap_can_chown — Check if current task can change file
- * ownership.  Currently allows all (single-user OS). */
+/* FIXED (v4.5.0): SEC-CAP — real chown permission. */
 int cap_can_chown(struct task_struct *caller, const char *path, int uid, int gid) {
-    (void)caller;
-    (void)path;
-    (void)uid;
-    (void)gid;
-    /* STUB: single-user OS — always allowed */
-    return 1;
+    (void)path; (void)uid; (void)gid;
+    if (!caller) return 0;
+    if (caller->euid == 0) return 1;
+    if (cap_has_capability(CAP_CHOWN)) return 1;
+    return 0;
 }
 
 /* FIXED (v4.3.2): CAP-001 — Check if current task has a capability.

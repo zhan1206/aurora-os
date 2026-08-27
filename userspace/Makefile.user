@@ -1,7 +1,12 @@
 CC := x86_64-linux-gnu-gcc
-CFLAGS := -O2 -nostdlib -ffreestanding
+CFLAGS := -O2 -nostdlib -ffreestanding -fno-stack-protector
 
-all: hello shell
+# FIXED (v4.5.1): P0-6-LDSO — the dynamic-linking chain: libdyn.so is a
+# shared library, dynhello is a PIE whose PT_INTERP requests /ld.so and
+# whose DT_NEEDED requests libdyn.so.  ld.so itself lives in ld-so/.
+PIC_CFLAGS := $(CFLAGS) -fPIC
+
+all: hello shell syscall_test libdyn.so dynhello
 
 hello: hello.c libc.c
 	$(CC) $(CFLAGS) -static -o hello hello.c libc.c
@@ -9,5 +14,15 @@ hello: hello.c libc.c
 shell: shell.c libc.c
 	$(CC) $(CFLAGS) -static -o shell shell.c libc.c
 
+syscall_test: syscall_test.c libc.c
+	$(CC) $(CFLAGS) -static -o syscall_test syscall_test.c libc.c
+
+libdyn.so: libdyn.c
+	$(CC) $(PIC_CFLAGS) -shared -Wl,-soname,libdyn.so -o libdyn.so libdyn.c
+
+dynhello: dynhello.c libdyn.so
+	$(CC) $(PIC_CFLAGS) -pie -Wl,--dynamic-linker=/ld.so -Wl,-e,_start \
+		-Wl,-rpath-link,. dynhello.c -L. -ldyn -o dynhello
+
 clean:
-	rm -f hello shell
+	rm -f hello shell syscall_test libdyn.so dynhello

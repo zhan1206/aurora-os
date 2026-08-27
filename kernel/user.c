@@ -8,6 +8,11 @@
 #include "pagetable.h"
 #include "aslr.h"
 
+/* Safety-net trampoline: create_user_task_from_entry() rewrites the
+ * task's context frame (frame[6..8]) to ret into start_user before this
+ * body ever executes, so the halt loop below is unreachable while the
+ * frame rewrite is correct (v4.5.0 P0-3). It exists only so the task
+ * entry pointer is never NULL. */
 static void user_trampoline(void) {
     for (;;) asm volatile ("hlt");
 }
@@ -59,16 +64,36 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
         return -1;
     }
 
-    uint64_t *sp = (uint64_t *)t->rsp;
-    *(--sp) = (uint64_t)entry;
-    *(--sp) = (uint64_t)USER_STACK_TOP;
+    /*
+     * FIXED (v4.5.0): P0-3 — The task's kernel stack already contains
+     * create_task()'s context_switch frame at t->rsp:
+     *   [0..5] = 0 (r15, r14, r13, r12, rbx, rbp)
+     *   [6]    = fn  (ret address for context_switch's ret)
+     *
+     * Previously this function pushed entry / USER_STACK_TOP / start_user
+     * BELOW that frame, so context_switch popped them into r15/r14/r13
+     * and then ret jumped to frame[3] = 0x0 (verified with a simulation
+     * probe).  Instead, redirect the ret address to start_user and place
+     * the two values it pops (stack top first, then entry) right after:
+     *   [6] = start_user  (ret jumps here)
+     *   [7] = USER_STACK_TOP  (popped into %rsi by start_user)
+     *   [8] = entry           (popped into %rdi by start_user)
+     * start_user then jumps to enter_user(entry, USER_STACK_TOP).
+     */
+    uint64_t *frame = (uint64_t *)t->rsp;
     extern void start_user(void);
-    *(--sp) = (uint64_t)start_user;
-    t->rsp = sp;
+    frame[6] = (uint64_t)(uintptr_t)start_user;
+    frame[7] = (uint64_t)USER_STACK_TOP;
+    frame[8] = (uint64_t)entry;
 
     t->cr3 = pml4_phys;
-    t->stack_phys  = p1;
-    t->stack_phys2 = p2;
+    /* FIXED (v4.5.0): P0-2 — stack_phys holds the KERNEL stack page
+     * (allocated by create_task, used to set cpu_data.kernel_stack on
+     * syscall entry).  User stack pages now go to user_stack_phys
+     * (page 1) and stack_phys2 (page 2), so the kernel stack page is
+     * no longer clobbered and is finally freed at task exit. */
+    t->user_stack_phys  = p1;
+    t->stack_phys2      = p2;
 
     /* FIXED (v4.1.4): Reset signal handlers on exec (BUG 4.5).
      * POSIX requires caught signals to reset to SIG_DFL on exec. */

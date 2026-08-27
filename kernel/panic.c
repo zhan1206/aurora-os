@@ -122,9 +122,15 @@ static void panic_stack_backtrace(void) {
     for (frame = 0; frame < 32; frame++) {
         if (!frame_ptr) break;
 
-        /* Check if the pointer is in kernel space */
+        /* Check if the pointer is in kernel space.
+         * FIXED (v4.5.1): P1-PANIC-WALK — the kernel is identity-mapped
+         * in LOW memory (loaded at 1 MiB, stacks/heap below 2 GiB), not
+         * at 0xFFFF8000..., so the old high-half check rejected every
+         * valid frame and the backtrace always printed "(invalid)".
+         * Also bounds-check before dereferencing to avoid a second #GP
+         * inside the panic path. */
         uintptr_t fp = (uintptr_t)frame_ptr;
-        if (fp < 0xFFFF800000000000ULL || fp > 0xFFFFFFFFFFFFFFFFULL) {
+        if (fp < 0x100000 || fp >= 0x80000000ULL || (fp & 7) != 0) {
             log_printf(LOG_LEVEL_ERR, "  [%d] rbp=0x%016lx (invalid)\n", frame, fp);
             break;
         }
@@ -464,11 +470,23 @@ void panic(const char *fmt, ...) {
         int max_depth = 12;
 
         while (rbp_ptr && depth < max_depth) {
+            /* FIXED (v4.5.1): P1-PANIC-WALK — validate the frame pointer
+             * BEFORE dereferencing it.  The old code dereferenced
+             * *rbp_ptr first and only then checked the result, so a
+             * corrupted/garbage rbp (common after an exception in a
+             * task with no valid frame chain) caused a SECOND #GP
+             * inside the panic screen itself (mov (%r14),%rax at
+             * panic+0x8a0), masking the original crash.  Kernel memory
+             * is identity-mapped low memory here; require a sane,
+             * 8-byte-aligned kernel address below 2 GiB. */
+            uintptr_t fp = (uintptr_t)rbp_ptr;
+            if (fp < 0x100000 || fp >= 0x80000000ULL || (fp & 7) != 0) break;
+
             uint64_t *next_rbp = (uint64_t *)*rbp_ptr;
             uint64_t ret_addr = *(rbp_ptr + 1);
 
             /* Sanity check: kernel code starts at 1MB, no upper bound needed for 64-bit */
-            if (!next_rbp || ret_addr < 0x100000) break;
+            if (!next_rbp || ret_addr < 0x100000 || ret_addr >= 0x80000000ULL) break;
 
             console_write_ansi(PANIC_LABEL_FG);
             console_write("       #");

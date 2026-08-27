@@ -19,6 +19,32 @@ extern void log_printf(int level, const char *fmt, ...);
 extern void *kmalloc(unsigned long size);
 extern void kfree(void *ptr);
 
+/* FIXED (v4.5.1): P1-MOD-DEPS/META — module metadata and dependencies.
+ * These land in .modinfo.* / .aurora_deps ELF sections and are parsed
+ * by the kernel module loader (kernel/module.c). */
+#define MODULE_VERSION(major, minor, patch) \
+    __attribute__((used, section(".modinfo.version"))) \
+    static const struct { unsigned short major, minor, patch; } \
+        __module_version = { (unsigned short)(major), (unsigned short)(minor), (unsigned short)(patch) }
+#define MODULE_AUTHOR(name) \
+    __attribute__((used, section(".modinfo.author"))) \
+    static const char __module_author[] = name
+#define MODULE_DESCRIPTION(desc) \
+    __attribute__((used, section(".modinfo.desc"))) \
+    static const char __module_desc[] = desc
+#define MODULE_LICENSE(license) \
+    __attribute__((used, section(".modinfo.license"))) \
+    static const char __module_license[] = license
+#define MODULE_DEPENDS(names) \
+    __attribute__((used, section(".aurora_deps"))) \
+    static const char __module_deps[] = names
+
+MODULE_VERSION(4, 5, 1);
+MODULE_AUTHOR("AuroraOS");
+MODULE_DESCRIPTION("Sample kernel module (init/exit/exported symbol)");
+MODULE_LICENSE("MIT");
+MODULE_DEPENDS("");  /* no dependencies */
+
 /* Module state — simple counter to demonstrate persistent state */
 static int call_count = 0;
 

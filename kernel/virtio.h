@@ -287,4 +287,11 @@ int  virtq_add_chain(struct virtq *vq, uint64_t *addrs, uint32_t *lens,
 void virtq_kick(struct virtq *vq, uint16_t head);
 int  virtq_get_buf(struct virtq *vq, uint32_t *len);
 
+/* FIXED (v4.5.0): P1-DEADLINKS — driver probe entry points.  Both are
+ * self-contained PCI probes; previously they had no callers, so the
+ * virtio-net and virtio-blk drivers were dead code.  main.c now calls
+ * them during boot (after PCI enumeration). */
+void virtio_blk_init(void);
+void virtio_net_init(void);
+
 #endif /* VIRTIO_H */

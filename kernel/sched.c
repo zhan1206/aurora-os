@@ -36,15 +36,14 @@ struct task_struct *current = NULL;
 static struct task_struct *init_task = NULL;  /* pid=1, reaper for orphans */
 static struct task_struct *idle_task  = NULL;  /* pid=0, idle loop */
 
-/* Per-CPU run queues (SMP) */
-/* STUB (v4.2.8): Per-CPU run queues are allocated and initialized
- * but only CPU 0's run queue is actively used.  AP cores (smp.c)
- * spin in HLT and never call schedule().  smp_schedule() and
- * smp_enqueue_task() exist but are dead code until APs participate
- * in the scheduler.  All tasks are created on CPU 0's run queue. */
+/* Per-CPU run queues (SMP)
+ * FIXED (v4.5.0): P2-SMP-COMMENT — this comment was stale (v4.2.8):
+ * since v4.3.4 AP cores run ap_idle_loop() which calls schedule() on
+ * their per-CPU run queue and participates via smp_steal_task() work
+ * stealing (smp.c).  All queues are live. */
 struct run_queue per_cpu_rq[MAX_CPUS];
 
-/* Global minimum virtual runtime for CFS/EEVDF fair scheduling.
+/* Global minimum virtual runtime for vruntime-based fair scheduling.
  * Initialized to 0 so that the first task gets vruntime=0.
  * Updated in schedule() to track the minimum vruntime among all
  * ready tasks. New tasks start at min_vruntime to ensure fairness. */
@@ -194,10 +193,20 @@ void task_free(struct task_struct *t) {
         t->sig = NULL;
     }
 
-    /* 4. Free kernel stack */
+    /* 4. Free kernel stack
+     * FIXED (v4.5.0): P0-TASK-STACK — order-2 allocation now. */
     if (t->stack_phys) {
-        free_page(t->stack_phys);
+        free_pages(t->stack_phys, 2);
         t->stack_phys = NULL;
+    }
+
+    /* FIXED (v4.5.0): P0-2 — User stack pages were previously stored in
+     * stack_phys/stack_phys2, clobbering the kernel stack page pointer
+     * (create_task allocated it) and leaking it forever.  User pages now
+     * live in their own fields; stack_phys stays the kernel stack. */
+    if (t->user_stack_phys) {
+        free_page(t->user_stack_phys);
+        t->user_stack_phys = NULL;
     }
     if (t->stack_phys2) {
         free_page(t->stack_phys2);
@@ -268,6 +277,30 @@ void reparent_children_to_init(struct task_struct *task) {
     spin_unlock((spinlock_t*)&task->child_lock);
 }
 
+/* FIXED (v4.5.0): P2-INIT-REAP — init never runs (rsp=NULL, never
+ * scheduled) and has no waitpid loop, so orphans reparented to it stayed
+ * ZOMBIE forever and leaked their task resources (audit finding).  Reap
+ * init's zombie children from schedule(), which runs on every CPU.
+ * task_put() frees the task when ref_count hits 0 in ZOMBIE state. */
+void reap_init_zombies(void) {
+    if (!init_task) return;
+
+    spin_lock((spinlock_t*)&init_task->child_lock);
+    struct child_node **pp = &init_task->children;
+    while (*pp) {
+        struct child_node *node = *pp;
+        struct task_struct *child = node->child;
+        if (child && (child->state == TASK_ZOMBIE || child->state == TASK_DEAD)) {
+            *pp = node->next;
+            kfree(node);
+            task_put(child);
+        } else {
+            pp = &node->next;
+        }
+    }
+    spin_unlock((spinlock_t*)&init_task->child_lock);
+}
+
 /* ================================================================
  * Scheduler initialization
  * ================================================================ */
@@ -319,9 +352,13 @@ void scheduler_init(void) {
      * stack with kernel_main.  With its own stack, the idle task's RSP is
      * properly captured by context_switch on the first schedule() call. */
     {
-        void *idle_stack = alloc_page();
+        /* FIXED (v4.5.0): P0-TASK-STACK — order-2 stack like all tasks. */
+        void *idle_stack = alloc_pages(2);
         ASSERT(idle_stack != NULL);
-        current->rsp        = (uint64_t)(uintptr_t)idle_stack + PAGE_SIZE;
+        /* FIXED (v4.5.0): P0-19 — task->rsp is uint64_t *; cast the
+         * computed top-of-stack address as a pointer instead of storing
+         * an integer (removes -Wint-conversion, same address bits). */
+        current->rsp        = (uint64_t *)((uintptr_t)idle_stack + KERNEL_STACK_SIZE);
         current->stack_phys = idle_stack;
     }
     current->cr3        = get_kernel_cr3();
@@ -329,11 +366,21 @@ void scheduler_init(void) {
     current->state      = TASK_RUNNING;
     current->priority   = 0;          /* lowest priority */
     current->time_slice = 1;
-    current->vruntime   = 0;
+    /* FIXED (v4.5.0): P0-IDLE-STARVE — idle had vruntime=0, identical to
+     * every newly created task (they start at min_vruntime).  rb_insert
+     * puts equal keys on the RIGHT, so rb_find_min() always returned
+     * idle first, candidate==current, and the scheduler never switched
+     * to any real task — the boot hung forever after the first
+     * create_task() (observed in QEMU).  Idle must only run when nothing
+     * else is runnable: give it the maximum vruntime. */
+    current->vruntime   = UINT64_MAX;
     current->cpu_mask   = 0xFF;       /* all CPUs */
     current->next       = current;
     current->parent     = NULL;
     current->children   = NULL;
+    /* FIXED (v4.5.1): P0-PGID — idle is its own process group/session. */
+    current->pgid       = 0;
+    current->session_id = 0;
     current->t_errno    = 0;
     current->ref_count  = 1;         /* REFCOUNT (v4.2.6) */
     strncpy(current->name, "idle", sizeof(current->name) - 1);
@@ -354,6 +401,9 @@ void scheduler_init(void) {
         init->rsp        = NULL;
         init->cr3        = get_kernel_cr3();
         init->pid        = 1;
+        /* FIXED (v4.5.1): P0-PGID — init leads its own group/session. */
+        init->pgid       = 1;
+        init->session_id = 1;
         init->state      = TASK_RUNNING;
         init->parent     = current;
         init->children   = NULL;
@@ -410,31 +460,37 @@ struct task_struct *create_task(void (*fn)(void)) {
     t->cwd[0] = '/';
     t->cwd[1] = '\0';
 
-    /* Allocate a single page for the kernel stack. */
-    void *stack_page = alloc_page();
+    /* Allocate the task kernel stack.
+     * FIXED (v4.5.0): P0-TASK-STACK — was a single 4KB page; the selftest
+     * running on the bootstrap task overflows that (see sched.h). */
+    void *stack_page = alloc_pages(2);
     if (!stack_page) {
         kfree(t);
         return NULL;
     }
 
-    /* Stack grows downward: top of page. */
-    uint8_t *stack_top = (uint8_t *)stack_page + PAGE_SIZE;
+    /* Stack grows downward: top of the region. */
+    uint8_t *stack_top = (uint8_t *)stack_page + KERNEL_STACK_SIZE;
     uint64_t *sp = (uint64_t *)stack_top;
 
     /*
      * FIXED (v4.3.9): BOOT-08 — context_switch pushes 6 registers (rbp, rbx, r12-r15)
      * then saves RSP.  On restore, it pops 6 values then rets.  The stack
      * must have exactly 7 slots (6 registers + 1 ret addr) below stack_top.
+     *
+     * FIXED (v4.5.1): P0-USER-FRAME — create_user_task_from_entry() writes
+     * two MORE slots after the ret address (frame[7] = user stack top,
+     * frame[8] = user entry, popped by start_user).  With only 7 slots
+     * reserved those two qwords land at stack_top and stack_top+8 —
+     * OUTSIDE the 16 KiB kernel stack.  The buddy allocator later hands
+     * the page above stack_top to another consumer (observed: order=1
+     * block at 0x74c000 clobbering /hello's entry to 0x192000), so the
+     * first iretq into user mode fetched a kernel pml4 page
+     * (PF code 0x15 at RIP=0x192000).  Reserve 9 slots instead; for
+     * plain kernel tasks frame[7]/frame[8] are simply unused zeros.
      */
     if (fn) {
-        /*
-         * FIXED (v4.3.9): BOOT-08 — Frame order must match new context_switch
-         * (no pushfq/popfq).  context_switch pushes: rbp, rbx, r12, r13, r14, r15
-         * then saves RSP.  On restore it pops in reverse: r15, r14, r13, r12,
-         * rbx, rbp, ret.  So the frame at RSP must be:
-         *   [RSP+0]=r15, [RSP+8]=r14, ..., [RSP+40]=rbp, [RSP+48]=ret_addr.
-         */
-        uint64_t *frame = sp - 7;
+        uint64_t *frame = sp - 9;
         frame[0] = 0;              /* r15 (popped first by context_switch) */
         frame[1] = 0;              /* r14 */
         frame[2] = 0;              /* r13 */
@@ -442,6 +498,8 @@ struct task_struct *create_task(void (*fn)(void)) {
         frame[4] = 0;              /* rbx */
         frame[5] = 0;              /* rbp */
         frame[6] = (uint64_t)fn;   /* return address (popped by ret) */
+        frame[7] = 0;              /* user stack top (start_user, unused for kernel tasks) */
+        frame[8] = 0;              /* user entry (start_user, unused for kernel tasks) */
         sp = frame;
     } else {
         /*
@@ -451,7 +509,17 @@ struct task_struct *create_task(void (*fn)(void)) {
          * Layout at RSP (lowest → highest address):
          *   [0..6]   context_switch frame (r15..ret_addr) — 7 slots
          *   [7..8]   user_rsp, user_rip — skipped by add $16, %rsp
-         *   [9..21]  syscall regs (r15..rax) — 13 slots
+         *   [9..21]  syscall regs — SAME order as arch/x86_64/syscall.S
+         *            pushes: [9]=rax, [10]=rcx, [11]=rdx, [12]=rdi,
+         *            [13]=rsi, [14]=r8, [15]=r9, [16]=r10, [17]=r11,
+         *            [18]=r12, [19]=r13, [20]=r14, [21]=r15.
+         *
+         * FIXED (v4.5.0): P0-1 — RFLAGS and user RIP were previously
+         * written to [13] and [20] (the rsi/r14 slots of the assembly
+         * layout), so a fork child resumed with rsi=RFLAGS and
+         * r14=0x400000.  sys_fork() overwrites [9..21] from the
+         * parent's trapframe anyway; these are sane defaults for a
+         * child that runs before sys_fork fills the frame.
          */
         uint64_t *frame_start = sp - 22;
         for (int i = 0; i < 22; i++) frame_start[i] = 0;
@@ -465,11 +533,11 @@ struct task_struct *create_task(void (*fn)(void)) {
         frame_start[8] = 0x400000;   /* user RIP = default entry */
 
         /* --- syscall regs at [9..21] --- */
-        /* [9]=r15, [10]=r14, [11]=r13, [12]=r12 — already zeroed */
-        frame_start[13] = 0x202;     /* R11 = user RFLAGS (IF=1) */
-        /* [14]=r10, [15]=r9, [16]=r8, [17]=rsi, [18]=rdi, [19]=rdx — already zeroed */
-        frame_start[20] = 0x400000;  /* RCX = user RIP */
-        /* [21]=rax = 0 (return value, already zeroed) */
+        /* [9]=rax (=0, return value), [11]=rdx, [12]=rdi, [13]=rsi,
+           [14]=r8, [15]=r9, [16]=r10 — already zeroed */
+        frame_start[10] = 0x400000;  /* RCX = user RIP */
+        frame_start[17] = 0x202;     /* R11 = user RFLAGS (IF=1) */
+        /* [18]=r12, [19]=r13, [20]=r14, [21]=r15 — already zeroed */
 
         sp = frame_start;
     }
@@ -478,6 +546,7 @@ struct task_struct *create_task(void (*fn)(void)) {
     t->cr3         = get_kernel_cr3();
     t->stack_phys  = stack_page;
     t->stack_phys2 = NULL;
+    t->user_stack_phys = NULL;
     t->state       = TASK_READY;
     t->priority    = 128;        /* default medium priority */
     t->time_slice  = BASE_SLICE * (256 - t->priority) / 256;
@@ -497,10 +566,16 @@ struct task_struct *create_task(void (*fn)(void)) {
     t->cap_permitted = 0xFFFFFFFFFFFFFFFFULL;  /* FIXED (v4.3.2): CAP-001 */
     t->pid         = alloc_pid();
     if (t->pid < 0) {
-        free_page(stack_page);
+        free_pages(stack_page, 2);
         kfree(t);
         return NULL;
     }
+
+    /* FIXED (v4.5.1): P0-PGID — default: own process group/session.
+     * (fork() overrides pgid inheritance in its child setup path where
+     * POSIX requires the child to join the parent's group.) */
+    t->pgid       = t->pid;
+    t->session_id = t->pid;
 
     fd_table_init(t);
     pid_register(t->pid, t);
@@ -551,6 +626,11 @@ struct task_struct *create_task(void (*fn)(void)) {
 
 void schedule(void) {
     if (!current || !current->next) return;
+
+    /* FIXED (v4.5.0): P2-INIT-REAP — reap init's orphan zombies on every
+     * scheduling round so reparented children cannot leak.  Must run
+     * before rq->lock is taken (no lock nesting with child_lock). */
+    reap_init_zombies();
 
     int cpu_id = current_cpu_id();
     struct run_queue *rq = &per_cpu_rq[cpu_id];
@@ -608,7 +688,15 @@ void schedule(void) {
         if (idle_task && idle_task != current && idle_task->state == TASK_READY) {
             next = idle_task;
         } else if (current->state == TASK_RUNNING) {
-            /* Only one runnable task — keep it running */
+            /* Only one runnable task — keep it running.
+             * FIXED (v4.5.0): P0-STALE-KEY — vruntime accumulated via
+             * yield() was never written back to the tree when the task
+             * kept winning the pick, so the tree key stayed stale and
+             * equal-key tasks starved forever (selftest waitpid child
+             * never ran; observed in QEMU).  Re-key current here. */
+            rb_erase(&rq->ready_tree, &current->rb_node);
+            current->rb_node.key = current->vruntime;
+            rb_insert(&rq->ready_tree, &current->rb_node);
             current->state = TASK_RUNNING;
             spin_unlock(&rq->lock);
             irq_restore(irq_flags);
@@ -627,6 +715,11 @@ void schedule(void) {
     }
 
     if (next == current) {
+        /* FIXED (v4.5.0): P0-STALE-KEY — same re-key as the fallback
+         * path above (covers the direct candidate==current case). */
+        rb_erase(&rq->ready_tree, &current->rb_node);
+        current->rb_node.key = current->vruntime;
+        rb_insert(&rq->ready_tree, &current->rb_node);
         current->state = TASK_RUNNING;
         spin_unlock(&rq->lock);
         irq_restore(irq_flags);
@@ -652,22 +745,43 @@ void schedule(void) {
     int prev_state = prev->state;
     if (prev_state == TASK_RUNNING) {
         prev->state = TASK_READY;
-        /* Task was preempted or yielded: add actual consumed ticks to vruntime */
-        uint64_t full_slice = (uint64_t)(BASE_SLICE * (256 - prev->priority) / 256);
-        if (full_slice < 1) full_slice = 1;
-        int64_t consumed = (int64_t)full_slice - (int64_t)prev->time_slice;
-        if (consumed <= 0) consumed = 1;  /* at least 1 tick */
-        /* Weight normalization: high priority = smaller vruntime increment */
-        uint64_t weight = (uint64_t)(prev->priority + 1);
-        uint64_t nice0_weight = 128;
-        prev->vruntime += ((uint64_t)consumed * nice0_weight) / weight;
-        perf_inc(PERF_VRUNTIME_UPDATES);
+        /* FIXED (v4.5.0): P0-IDLE-STARVE — idle's vruntime is UINT64_MAX;
+         * adding a time-slice penalty would wrap it back to a tiny value
+         * and make idle win every subsequent pick.  Never age idle. */
+        if (prev != idle_task) {
+            /* Task was preempted or yielded: add actual consumed ticks to vruntime */
+            uint64_t full_slice = (uint64_t)(BASE_SLICE * (256 - prev->priority) / 256);
+            if (full_slice < 1) full_slice = 1;
+            int64_t consumed = (int64_t)full_slice - (int64_t)prev->time_slice;
+            if (consumed <= 0) consumed = 1;  /* at least 1 tick */
+            /* Weight normalization: high priority = smaller vruntime increment.
+             * FIXED (v4.5.0): P0-VRUNTIME-ZERO — round up (same fix as
+             * yield()); the old formula could produce 0 increments and
+             * permanent vruntime ties. */
+            uint64_t weight = (uint64_t)(prev->priority + 1);
+            uint64_t nice0_weight = 128;
+            uint64_t inc = ((uint64_t)consumed * nice0_weight + weight - 1) / weight;
+            if (inc == 0) inc = 1;
+            prev->vruntime += inc;
+            perf_inc(PERF_VRUNTIME_UPDATES);
+        }
 
         /* FIXED (v4.2.8): BUG-VRUNTIME-REINSERT
          * After updating vruntime, re-insert the task into the RB tree
          * with the new key so the tree stays correctly ordered.  Without
          * this, the RB tree key is stale and vruntime-based scheduling
          * degenerates to the order tasks were created. */
+        rb_erase(&rq->ready_tree, &prev->rb_node);
+        prev->rb_node.key = prev->vruntime;
+        rb_insert(&rq->ready_tree, &prev->rb_node);
+    } else if (prev_state == TASK_READY && prev != idle_task) {
+        /* FIXED (v4.5.0): P0-STALE-KEY-READY — yield() already added
+         * vruntime and set TASK_READY; the RUNNING branch above (the
+         * only re-key site) is skipped for READY tasks, so the tree key
+         * stayed stale forever.  With equal keys the pointer tiebreak
+         * favors the lower-address (older) node, starving new tasks
+         * (selftest waitpid child never ran; observed in QEMU).  Re-key
+         * READY tasks here too. */
         rb_erase(&rq->ready_tree, &prev->rb_node);
         prev->rb_node.key = prev->vruntime;
         rb_insert(&rq->ready_tree, &prev->rb_node);
@@ -695,15 +809,20 @@ void schedule(void) {
      * Fix: If no task has vruntime > min_vruntime, advance min_vruntime by a small delta. */
     {
         uint64_t old, new_val;
-        new_val = next->vruntime;
-        if (new_val <= min_vruntime) {
-            /* All tasks at same vruntime: advance by minimum granularity */
-            new_val = min_vruntime + 1;
+        /* FIXED (v4.5.0): P0-IDLE-STARVE — never let idle's UINT64_MAX
+         * vruntime poison the global min_vruntime, or every future task
+         * would start at UINT64_MAX and tie with idle again. */
+        if (next != idle_task) {
+            new_val = next->vruntime;
+            if (new_val <= min_vruntime) {
+                /* All tasks at same vruntime: advance by minimum granularity */
+                new_val = min_vruntime + 1;
+            }
+            do {
+                old = min_vruntime;
+                if (new_val <= old) break;
+            } while (!__sync_bool_compare_and_swap(&min_vruntime, old, new_val));
         }
-        do {
-            old = min_vruntime;
-            if (new_val <= old) break;
-        } while (!__sync_bool_compare_and_swap(&min_vruntime, old, new_val));
     }
 
     next->state = TASK_RUNNING;
@@ -713,6 +832,33 @@ void schedule(void) {
     /* Update per-CPU current task pointer */
     if (cpu_id >= 0 && cpu_id < MAX_CPUS) {
         cpu_data[cpu_id].current_task = current;
+
+        /* FIXED (v4.5.0): P0-2 — Keep the per-CPU kernel_stack slot
+         * (GS:200) in sync with the task we are switching to.  syscall.S
+         * loads it on syscall entry; it was never initialized anywhere,
+         * so the first user syscall pushed its trapframe at RSP=0 and
+         * the kernel crashed on the first GS-relative store.
+         * stack_phys is the kernel stack page (create_task); user stacks
+         * are tracked separately in user_stack_phys/stack_phys2. */
+        if (current->stack_phys) {
+            uint64_t kstk = (uint64_t)(uintptr_t)current->stack_phys +
+                            KERNEL_STACK_SIZE;
+            cpu_data[cpu_id].kernel_stack = kstk;
+
+            /* FIXED (v4.5.1): P0-RSP0-PER-TASK — TSS.RSP0 must be the
+             * RUNNING task's own kernel stack, not the shared int_stack.
+             * A task suspended by a ring-3 interrupt keeps its saved
+             * context on the interrupt stack; when another task then
+             * takes a ring-3 interrupt, the CPU pushes the new frame at
+             * the same shared top and silently overwrites the suspended
+             * task's frame.  The resumed task then iretq's with garbage
+             * (observed: fork + stack-COW fault → #GP error 0x1c68 in
+             * the page-fault handler's iretq).  With RSP0 per-task, a
+             * suspended task lives on its own stack where nothing else
+             * can touch it. */
+            extern uint8_t tss[];
+            *(uint64_t *)(tss + 0x04) = kstk;
+        }
     }
 
     /*
@@ -792,7 +938,16 @@ void yield(void) {
         if (consumed <= 0) consumed = 1;  /* minimum 1 tick penalty */
         uint64_t weight = (uint64_t)(current->priority + 1);
         uint64_t nice0_weight = 128;
-        current->vruntime += ((uint64_t)consumed * nice0_weight) / weight;
+        /* FIXED (v4.5.0): P0-VRUNTIME-ZERO — the old formula
+         * `consumed*128/weight` is 0 for default-priority tasks
+         * (1*128/129 == 0), so vruntime never advanced and a yielding
+         * task permanently tied with newly created tasks — the RB tree
+         * always picked the leftmost (oldest) and starved the new task
+         * (selftest's waitpid spin never saw its child run; observed in
+         * QEMU).  Round up so every yield costs at least 1 vruntime. */
+        uint64_t inc = ((uint64_t)consumed * nice0_weight + weight - 1) / weight;
+        if (inc == 0) inc = 1;
+        current->vruntime += inc;
         current->state = TASK_READY;
     }
     schedule();
@@ -858,6 +1013,24 @@ void schedule_tick(void) {
  */
 void preempt_disable(void) {
     if (current) current->preempt_count++;
+}
+
+/* FIXED (v4.5.1): P1-CONSOLE-WAKE — re-READY a blocked task and put it
+ * back into its CPU's RB tree so the scheduler can run it again.
+ * (Factored from the parent-wake logic in do_exit_current.) */
+void task_wakeup(struct task_struct *t) {
+    if (!t) return;
+    if (t->state != TASK_BLOCKED) return;
+    t->state = TASK_READY;
+    int cpu = t->cpu_id;
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    struct run_queue *rq = &per_cpu_rq[cpu];
+    uint64_t flags = irq_save();
+    spin_lock(&rq->lock);
+    t->rb_node.key = t->vruntime;
+    rb_insert(&rq->ready_tree, &t->rb_node);
+    spin_unlock(&rq->lock);
+    irq_restore(flags);
 }
 
 /*
@@ -1067,10 +1240,17 @@ retry:
                  * Save values BEFORE releasing the reference (use-after-free safety). */
                 int collected_pid   = child->pid;
                 int collected_code  = child->exit_code;
+                /* P2-TIMES-REAL: fold the child's CPU time into our
+                 * cutime accumulator (times(2)). */
+                uint64_t collected_ticks = child->cpu_ticks;
 
                 spin_unlock((spinlock_t*)&child->state_lock);
 
                 if (status) *status = collected_code;
+
+                /* P2-TIMES-REAL: accumulate into the parent's cutime
+                 * (child list node removal below also happens here). */
+                current->child_ticks += collected_ticks;
 
                 if (prev)
                     prev->next = node->next;

@@ -177,6 +177,11 @@ void module_info_free(struct module_info *list);
 /* Verify a module's cryptographic signature. */
 int module_sign_verify(const uint8_t *module_data, size_t module_size);
 
+/* FIXED (v4.5.1): P2-MODSIG-VECTOR — validate the kernel-side ECDSA
+ * and SHA-256 math against the published RFC 6979 A.2.5 test vector.
+ * Returns 0 on success, -1 on failure (logs details). */
+int module_sign_vector_test(void);
+
 /* Check if module signature verification is enabled at compile time. */
 int module_sign_is_enabled(void);
 

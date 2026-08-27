@@ -29,32 +29,21 @@ static int dentry_evicted = 0;  /* total evictions since boot */
 /* ================================================================
  * VFS spinlock (protects all dentry cache operations)
  *
- * Uses atomic cmpxchg with PAUSE for SMP safety.
+ * MCS queued lock (MCS-001, v4.5.1) via mcs_lock.h; vfs_lock is a
+ * thin wrapper so the 37 call sites keep their name.
  * Lock ordering: vfs_lock is always acquired AFTER buddy_lock
  * and slab_lock when both are needed (consistent with mem.c convention).
  * ================================================================ */
-typedef struct {
-    volatile uint32_t locked;
-} spinlock_t;
+#include "mcs_lock.h"
 
 static spinlock_t vfs_lock_ = {0};
 
 static inline void vfs_lock(void) {
-    while (1) {
-        uint32_t old = 0, new = 1;
-        asm volatile (
-            "lock cmpxchgl %2, %1"
-            : "=a"(old), "+m"(vfs_lock_.locked)
-            : "r"(new), "0"(old)
-            : "memory"
-        );
-        if (old == 0) break;
-        asm volatile ("pause" ::: "memory");
-    }
+    spin_lock(&vfs_lock_);
 }
 
 static inline void vfs_unlock(void) {
-    asm volatile ("movl $0, %0" : "=m"(vfs_lock_.locked) : : "memory");
+    spin_unlock(&vfs_lock_);
 }
 
 /* ================================================================
@@ -317,6 +306,17 @@ void vfs_iput(struct inode *inode) {
             }
             return;
         }
+    }
+
+    /* FIXED (v4.5.0): P1-INODE-LEAK — the old code silently dropped
+     * references to inodes that were never inserted in the inode cache.
+     * Filesystems that kmalloc their own inode (ext2/fat32/squashfs/
+     * procfs/sysfs/devtmpfs) mark it heap_allocated; free it here so
+     * dentry eviction cannot leak inode+priv.  Embedded inodes (ramfs/
+     * tmpfs) never set the flag and are untouched. */
+    if (inode->heap_allocated) {
+        if (inode->priv) kfree(inode->priv);
+        kfree(inode);
     }
 }
 
@@ -612,6 +612,8 @@ struct inode *vfs_lookup(const char *path) {
     int depth = 0;
 
     while (*p && depth < max_depth) {
+retry_component:  /* FIXED (v4.5.0): P1-LOOKUP-RACE — retry point for the
+                   * resolving-dentry spin-wait in the cache-hit path. */
         depth++;
         /* Extract next component name */
         const char *start = p;
@@ -648,6 +650,27 @@ struct inode *vfs_lookup(const char *path) {
         vfs_lock();
         struct dentry *child = dentry_lookup_child(cur, name);
 
+        if (child && child->inode && (child->flags & DENTRY_FLAG_RESOLVING)) {
+            /* FIXED (v4.5.0): P1-LOOKUP-RACE — another task is inside the
+             * filesystem lookup callback for this dentry; handing out the
+             * half-initialized inode (ops/priv not yet filled) is a
+             * use-after-init bug.  Bounded spin-wait for the resolution
+             * to finish; if it does not (pathological case), fail the
+             * lookup rather than return a broken inode. */
+            vfs_unlock();
+            for (int spin = 0; spin < 1000; spin++) {
+                asm volatile ("pause");
+                vfs_lock();
+                if (!(child->flags & DENTRY_FLAG_RESOLVING)) {
+                    vfs_unlock();
+                    goto retry_component;
+                }
+                vfs_unlock();
+            }
+            vfs_unlock();
+            return NULL;
+        }
+
         if (child && child->inode) {
             /*
              * FIXED (v4.2.2): Cache hit — increment inode refcount
@@ -675,11 +698,13 @@ struct inode *vfs_lookup(const char *path) {
             struct inode *pre_inode = vfs_iget(0, ++next_ino);
             if (!pre_inode) {
                 /* Cache full and all entries referenced — fall back */
+                child->flags |= DENTRY_FLAG_RESOLVING;
                 vfs_unlock();
                 if (cur->inode && cur->inode->ops && cur->inode->ops->lookup) {
                     cur->inode->ops->lookup(cur->inode, child);
                 }
                 vfs_lock();
+                child->flags &= ~DENTRY_FLAG_RESOLVING;
                 if (!child->inode) {
                     child->flags |= DENTRY_FLAG_NEGATIVE;
                     vfs_unlock();
@@ -697,6 +722,10 @@ struct inode *vfs_lookup(const char *path) {
              * while the lock is released for the filesystem callback.
              * FIXED (v4.1.8): Prevent overflow of refcount. (L-5) */
             if (cur->refcount < 0x7FFFFFFF) cur->refcount++;
+            /* FIXED (v4.5.0): P1-LOOKUP-RACE — mark the dentry as under
+             * resolution before releasing the lock so concurrent lookups
+             * of the same name cannot grab the half-initialized inode. */
+            child->flags |= DENTRY_FLAG_RESOLVING;
             vfs_unlock();
 
             /* Ask parent inode to resolve this component (outside lock).
@@ -708,6 +737,7 @@ struct inode *vfs_lookup(const char *path) {
             }
 
             vfs_lock();
+            child->flags &= ~DENTRY_FLAG_RESOLVING;
             /* Decrement parent refcount now that we hold the lock again */
             if (cur->refcount > 0) cur->refcount--;
 
@@ -981,7 +1011,11 @@ int vfs_mkdir(const char *path) {
     for (const char *p = path; *p; p++) {
         if (*p == '/') last_slash = p;
     }
-    if (!last_slash || last_slash == path) return -1;
+    /* FIXED (v4.5.1): P1-MKDIR-ROOT — `last_slash == path` was rejected,
+     * which made EVERY single-component absolute path ("/syctestdir")
+     * fail: for such paths the only slash is the leading one.  The
+     * parent_len==1 ("/" parent) case below already handles it. */
+    if (!last_slash) return -1;
 
     /* Extract parent path */
     size_t parent_len = (size_t)(last_slash - path);
@@ -1018,7 +1052,10 @@ int vfs_rmdir(const char *path) {
     for (const char *p = path; *p; p++) {
         if (*p == '/') last_slash = p;
     }
-    if (!last_slash || last_slash == path) return -1;
+    /* P1-MKDIR-ROOT: single-component absolute paths ("/syctestdir") have
+     * only the leading slash — do not reject them here; the parent_len==1
+     * ("/" parent) case below handles them correctly. */
+    if (!last_slash) return -1;
 
     size_t parent_len = (size_t)(last_slash - path);
     if (parent_len == 0) parent_len = 1;
@@ -1069,7 +1106,9 @@ int vfs_unlink(const char *path) {
     for (const char *p = path; *p; p++) {
         if (*p == '/') last_slash = p;
     }
-    if (!last_slash || last_slash == path) return -1;
+    /* P1-MKDIR-ROOT: single-component absolute paths have only the
+     * leading slash — the parent_len==1 handling below covers them. */
+    if (!last_slash) return -1;
 
     size_t parent_len = (size_t)(last_slash - path);
     if (parent_len == 0) parent_len = 1;
@@ -1108,6 +1147,37 @@ int vfs_unlink(const char *path) {
     }
     vfs_unlock();
     return ret;
+}
+
+/* ================================================================
+ * FIXED (v4.5.1): P0-AT — vfs_dentry_path: reconstruct an absolute path
+ * from a dentry by walking the parent chain to the root.  100%
+ * in-kernel (no path cache lookup, no external state).
+ * ================================================================ */
+int vfs_dentry_path(struct dentry *d, char *buf, size_t size) {
+    if (!d || !buf || size < 2) return -1;
+
+    /* Collect component names from leaf up to the root (bounded). */
+    const char *comps[64];
+    int n = 0;
+    struct dentry *cur = d;
+    while (cur && cur != root_dentry && n < 64) {
+        if (cur->name) comps[n++] = cur->name;
+        cur = cur->parent;
+    }
+    if (!cur) return -1;  /* detached from the root — cannot reconstruct */
+
+    size_t pos = 0;
+    buf[pos++] = '/';
+    for (int i = n - 1; i >= 0; i--) {
+        size_t clen = strlen(comps[i]);
+        if (pos + clen + 1 >= size) return -1;
+        memcpy(buf + pos, comps[i], clen);
+        pos += clen;
+        if (i > 0) buf[pos++] = '/';
+    }
+    buf[pos] = '\0';
+    return 0;
 }
 
 /* ================================================================

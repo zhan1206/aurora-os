@@ -5,6 +5,6 @@
 
 void load_idt(void);
 void irq_init(void);
-void pf_handler_c(uint64_t error_code);
+void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp); /* FIXED (v4.5.0): P1-PF-RIP */
 
 #endif

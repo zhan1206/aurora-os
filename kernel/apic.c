@@ -30,6 +30,11 @@ static inline uint32_t lapic_read(uint32_t offset) {
     return *(volatile uint32_t *)((uintptr_t)lapic_vbase + offset);
 }
 
+/* DBG-WATCHDOG (temporary): BSP progress step counter, read by timer IRQ */
+volatile int g_apic_step = 0;
+volatile uint64_t g_ap_stack_top = 0;
+volatile uint64_t g_ap_entry_stored = 0;
+
 static inline void lapic_write(uint32_t offset, uint32_t val) {
     *(volatile uint32_t *)((uintptr_t)lapic_vbase + offset) = val;
 }
@@ -212,8 +217,13 @@ void lapic_send_ipi(int lapic_id, int vector) {
     if (!lapic_vbase) return;
 
     /* Wait for previous IPI to complete */
-    while (lapic_read(LAPIC_ICR_LO) & (1 << 12)) {
-        asm volatile ("pause" ::: "memory");
+    /* FIXED (v4.5.1): SMP-DELIVERY — bounded wait: a lost ICR delivery
+     * must never wedge the BSP inside AP startup. */
+    {
+        int icr_timeout = 1000000;
+        while ((lapic_read(LAPIC_ICR_LO) & (1 << 12)) && icr_timeout-- > 0) {
+            asm volatile ("pause" ::: "memory");
+        }
     }
 
     /*
@@ -254,15 +264,26 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
 
     log_printf(LOG_LEVEL_INFO, "apic: starting AP id=%d, trampoline@0x%x "
                "(vector=0x%x)\n", lapic_id, entry_addr, vector);
+    g_apic_step = 1;
+    log_printf(LOG_LEVEL_INFO, "apic: step1 INIT assert (0xC500)\n");
 
-    /* Step 1: Send INIT IPI */
+    /* Step 1: Send INIT IPI (INIT level-assert: DM=0x500 | trigger=level |
+     * assert=1 → 0xC500, matching Linux apic_send_init_ipi; the old
+     * 0x0C00 bits never assert the INIT level, so the AP never left
+     * SeaBIOS's protected-mode wait and never saw the SIPIs —
+     * observed: trampoline phase marker stayed 0 and the AP sat in
+     * BIOS ROM (EIP 0xfd0a9, CR0.PE stuck, CR3=0).) */
     lapic_write(LAPIC_ICR_HI, (uint32_t)lapic_id << 24);
-    lapic_write(LAPIC_ICR_LO, (uint32_t)(LAPIC_DM_INIT | ICR_DSH_DEST | 0x0C00));
-    /* bit 15 = 1 (level assert), bit 12 = delivery status */
+    lapic_write(LAPIC_ICR_LO, (uint32_t)(LAPIC_DM_INIT | 0x4000 | 0x8000));
 
     /* Wait for delivery */
-    while (lapic_read(LAPIC_ICR_LO) & (1 << 12)) {
-        asm volatile ("pause" ::: "memory");
+    /* FIXED (v4.5.1): SMP-DELIVERY — bounded wait: a lost ICR delivery
+     * must never wedge the BSP inside AP startup. */
+    {
+        int icr_timeout = 1000000;
+        while ((lapic_read(LAPIC_ICR_LO) & (1 << 12)) && icr_timeout-- > 0) {
+            asm volatile ("pause" ::: "memory");
+        }
     }
 
     /* 10ms delay — use PIT for approximate delay */
@@ -283,11 +304,18 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
         }
     }
 
-    /* Send deassert INIT (level deassert) */
+    g_apic_step = 2;
+    log_printf(LOG_LEVEL_INFO, "apic: step2 INIT deassert (0xD00)\n");
+    /* Send deassert INIT (level trigger, assert cleared) */
     lapic_write(LAPIC_ICR_HI, (uint32_t)lapic_id << 24);
-    lapic_write(LAPIC_ICR_LO, (uint32_t)(LAPIC_DM_INIT | ICR_DSH_DEST | 0x0800));
-    while (lapic_read(LAPIC_ICR_LO) & (1 << 12)) {
-        asm volatile ("pause" ::: "memory");
+    lapic_write(LAPIC_ICR_LO, (uint32_t)(LAPIC_DM_INIT | 0x8000));
+    /* FIXED (v4.5.1): SMP-DELIVERY — bounded wait: a lost ICR delivery
+     * must never wedge the BSP inside AP startup. */
+    {
+        int icr_timeout = 1000000;
+        while ((lapic_read(LAPIC_ICR_LO) & (1 << 12)) && icr_timeout-- > 0) {
+            asm volatile ("pause" ::: "memory");
+        }
     }
 
     /* 200us delay */
@@ -307,32 +335,33 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
         }
     }
 
-    /* Step 2: Send two STARTUP IPIs */
+    g_apic_step = 3;
+    log_printf(LOG_LEVEL_INFO, "apic: step3 SIPI x2 (vector 0x%x)\n", vector);
+
+    /* Send two STARTUP IPIs like the Linux kernel: the first can be
+     * dropped if the AP is still finishing BIOS POST after the INIT,
+     * so it is followed by a short delay (200us) and a retry.  No
+     * ICR busy-wait: QEMU clears the bit promptly (verified by the
+     * readback above) and the online-wait in smp.c handles timeouts. */
     for (int i = 0; i < 2; i++) {
         lapic_write(LAPIC_ICR_HI, (uint32_t)lapic_id << 24);
+        g_apic_step = 4;
+        log_printf(LOG_LEVEL_INFO, "apic: step4a ICR_HI\n");
         lapic_write(LAPIC_ICR_LO, (uint32_t)(vector | LAPIC_DM_STARTUP | ICR_DSH_DEST));
-
-        while (lapic_read(LAPIC_ICR_LO) & (1 << 12)) {
+        g_apic_step = 5;
+        log_printf(LOG_LEVEL_INFO, "apic: step4b ICR_LO, readback=0x%x\n",
+                   (unsigned int)lapic_read(LAPIC_ICR_LO));
+        /* ~200us delay via rep;nop loop */
+        for (volatile int d = 0; d < 4000; d++) {
             asm volatile ("pause" ::: "memory");
-        }
-
-        /* 200us delay between SIPIs */
-        /* FIXED (v4.4.5): P2-05 — add timeout to PIT delay loop */
-        uint32_t pit_delay = 238;
-        outb(0x43, 0xB0);
-        outb(0x42, (uint8_t)(pit_delay & 0xFF));
-        outb(0x42, (uint8_t)((pit_delay >> 8) & 0xFF));
-        int sipi_timeout = 100000;
-        while (sipi_timeout-- > 0) {
-            outb(0x43, 0xE2);
-            uint8_t lo = inb(0x42);
-            uint8_t hi = inb(0x42);
-            uint16_t count = lo | ((uint16_t)hi << 8);
-            if (count == 0 || count > pit_delay) break;
         }
     }
 
-    log_printf(LOG_LEVEL_INFO, "apic: INIT-SIPI-SIPI sent to AP id=%d\n", lapic_id);
+    g_apic_step = 6;
+    log_printf(LOG_LEVEL_INFO, "apic: INIT-SIPI sent to AP id=%d\n", lapic_id);
+
+    g_apic_step = 7;
+    log_printf(LOG_LEVEL_INFO, "apic: lapic_start_ap returning\n");
 }
 
 /* ================================================================

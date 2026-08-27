@@ -1580,6 +1580,29 @@ int munmap(void *addr, size_t length);
 
 ---
 
+### 21.2 SYS_MSYNC (26) — 同步内存映射（v4.5.1 实现）
+
+```c
+int msync(void *addr, size_t length, int flags);
+```
+
+**参数**:
+- `addr`: 映射起始地址（页对齐）
+- `length`: 同步范围
+- `flags`: `MS_ASYNC`(1) / `MS_SYNC`(4)；两者均同步刷写
+
+**行为**: 对范围内的 VMA 逐页检查：文件映射（`vm_file` 非空）把脏页
+（PTE_DIRTY 置位）写回后备文件；匿名映射无需回写，直接返回成功。
+未映射区域返回 `ENOMEM`。
+
+**返回值**: 成功返回 0，错误返回 -1
+
+**错误码**:
+- `ENOMEM`: 范围内存在未映射地址
+- `EFAULT`: 地址无效
+
+---
+
 ## 22. 文件系统扩展（v4.2.6 新增）
 
 ### 22.1 SYS_LINK (86) — 创建硬链接

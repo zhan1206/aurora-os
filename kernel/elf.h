@@ -181,6 +181,16 @@ typedef struct {
 #define AT_BASE    7
 #define AT_ENTRY   9
 
+/*
+ * FIXED (v4.5.1): P0-6-LDSO-PIE — AuroraOS-private auxv entry carrying
+ * the MAIN binary's load base.  Standard auxv gives an ELF interpreter
+ * no portable way to recover the load base of a PIE main program;
+ * we pass it explicitly from the kernel to our own ld.so.  The value
+ * sits far outside the SysV/architecture reserved ranges and is
+ * ignored by anything that does not know it.
+ */
+#define AT_AURORA_MAIN_BASE 0x7D00
+
 typedef struct {
     uint64_t a_type;
     uint64_t a_val;

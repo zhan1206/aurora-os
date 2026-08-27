@@ -48,6 +48,9 @@ static uint32_t fat32_get_cluster(struct fat32_sb_info *sbi, uint32_t cluster);
  * Prevents infinite loops on corrupted FAT tables. (M-12)
  */
 static uint32_t fat32_next_cluster_safe(struct fat32_sb_info *sbi,
+                                         uint32_t cluster, int *steps_left)
+    __attribute__((unused)); /* read-only driver: chain-walk helper kept for write paths */
+static uint32_t fat32_next_cluster_safe(struct fat32_sb_info *sbi,
                                          uint32_t cluster, int *steps_left) {
     if (!steps_left || *steps_left <= 0) return FAT32_CLUSTER_EOC_MAX;
     (*steps_left)--;
@@ -166,6 +169,10 @@ static uint32_t fat32_next_cluster(struct fat32_sb_info *sbi, uint32_t cluster) 
  * FAT tables.
  * Returns 0 on success, -EIO on error.
  */
+static int fat32_read_cluster_chain(struct fat32_sb_info *sbi,
+                                     uint32_t start_cluster,
+                                     void *buf, size_t size)
+    __attribute__((unused)); /* read-only driver: kept for write paths */
 static int fat32_read_cluster_chain(struct fat32_sb_info *sbi,
                                      uint32_t start_cluster,
                                      void *buf, size_t size) {
@@ -296,6 +303,9 @@ uint32_t fat32_find_free_cluster(struct fat32_sb_info *sbi) {
  * Convert a cluster number to a sector number.
  * Cluster 2 maps to the first sector of the data area.
  */
+static uint64_t fat32_cluster_to_sector(struct fat32_sb_info *sbi,
+                                        uint32_t cluster)
+    __attribute__((unused)); /* kept for write paths */
 static uint64_t fat32_cluster_to_sector(struct fat32_sb_info *sbi,
                                         uint32_t cluster) {
     return (uint64_t)(cluster - 2) * sbi->sectors_per_cluster + sbi->data_start;
@@ -707,6 +717,10 @@ static int fat32_find_entry(struct fat32_sb_info *sbi,
                             char **out_name,
                             uint32_t *out_dir_cluster,
                             uint32_t *out_dir_offset) {
+    /* dir_size is part of the on-disk directory API; the scan below
+     * walks the FAT cluster chain (which also guards against corrupted
+     * chains) instead of trusting a caller-supplied size. */
+    (void)dir_size;
     uint32_t cluster_size = sbi->cluster_size;
     uint32_t entries_per_cluster = cluster_size / sizeof(struct fat32_dir_entry);
     size_t name_len = strlen(name);
@@ -940,6 +954,11 @@ static uint64_t fat32_get_dir_size(struct fat32_sb_info *sbi,
  * Uses LFN writing if the name cannot be represented as 8.3.
  * Returns 0 on success, negative on error.
  */
+static int fat32_create_entry(struct fat32_sb_info *sbi,
+                              uint32_t dir_cluster,
+                              const char *name, uint8_t attr,
+                              uint32_t first_cluster, uint32_t file_size)
+    __attribute__((unused)); /* kept for write paths */
 static int fat32_create_entry(struct fat32_sb_info *sbi,
                               uint32_t dir_cluster,
                               const char *name, uint8_t attr,
@@ -1470,6 +1489,7 @@ static struct inode *fat32_make_inode(struct fat32_sb_info *sbi,
         return NULL;
     }
     memset(inode, 0, sizeof(*inode));
+    inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
 
     /* Copy the name */
     char *name_copy = NULL;
@@ -1493,9 +1513,13 @@ static struct inode *fat32_make_inode(struct fat32_sb_info *sbi,
     if (is_dir) {
         inode->ops    = &fat32_dir_ops;
         inode->is_dir = 1;
+        /* P1-NLINK: FAT has no on-disk link counts; a directory's
+         * only truthful count is its "." self-link (root has none). */
+        inode->nlink  = 2;
     } else {
         inode->ops    = &fat32_file_ops;
         inode->is_dir = 0;
+        inode->nlink  = 1;   /* P1-NLINK: FAT has no hard links */
     }
 
     return inode;
@@ -1648,9 +1672,9 @@ static int fat32_dir_create(struct inode *dir, const char *name, int flags) {
     struct fat32_sb_info *sbi = info->sbi;
 
     /* Check if file already exists */
-    uint32_t dummy_cluster = 0;
+    uint32_t unused_cluster = 0;
     int ret = fat32_find_entry(sbi, info->first_cluster, info->file_size,
-                               name, NULL, &dummy_cluster, NULL, NULL, NULL,
+                               name, NULL, &unused_cluster, NULL, NULL, NULL,
                                NULL, NULL);
     if (ret == 0) return -EEXIST;
 

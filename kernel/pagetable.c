@@ -31,6 +31,7 @@
 #include "signal.h"
 #include "sched.h"
 #include "perf.h"
+#include "vfs.h"       /* FIXED (v4.5.1): P1-MMAP-FILE — vfs_close/vfs_file_dup */
 #include <stdint.h>
 #include <string.h>
 
@@ -57,10 +58,7 @@ static uint64_t kernel_cr3_guard = 0xDEADBEEFCAFEC3EULL;
  */
 static spinlock_t pt_lock = {0};
 
-/* Page table entry flags (internal — use public PTE_* from pagetable.h for user-visible flags) */
-#define PTE_ACCESSED 0x020ULL
-#define PTE_DIRTY    0x040ULL
-
+/* PTE_ACCESSED/PTE_DIRTY are now shared via pagetable.h (v4.5.1). */
 /*
  * PTE_STRUCT_FLAGS: flags for intermediate table entries (PML4, PDPT, PD).
  * Does NOT include PTE_DIRTY (bit 6) — that bit is reserved in non-PT entries
@@ -246,6 +244,40 @@ void rodata_protect(void) {
     log_printf(LOG_LEVEL_INFO, "pagetable: rodata protection enabled\n");
 }
 
+/* FIXED (v4.5.0): P2-GUARD-PAGE — the linker script reserves a 4KB guard
+ * page (__guard_page) between .bss and .stack, but nothing ever unmapped
+ * it, so the "guard page" was ordinary mapped memory and a stack overflow
+ * walked straight into it (audit finding; LIMITATIONS.md claimed the
+ * guard page as a BSS-001 fix).  Clear its PTE so a stack overflow faults
+ * instead of silently corrupting the region below the stack. */
+void guard_page_unmap(void) {
+    extern uint8_t __guard_page[];
+    uint64_t va = (uint64_t)(uintptr_t)__guard_page;
+
+    uint64_t pml4_idx = (va >> 39) & 0x1FF;
+    uint64_t pdpt_idx = (va >> 30) & 0x1FF;
+    uint64_t pd_idx   = (va >> 21) & 0x1FF;
+    uint64_t pt_idx   = (va >> 12) & 0x1FF;
+
+    uint64_t *pml4 = phys_to_virt(kernel_cr3);
+    if (!(pml4[pml4_idx] & PTE_PRESENT)) return;
+    uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_idx] & PTE_PRESENT)) return;
+    uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+    if (!(pd[pd_idx] & PTE_PRESENT)) return;
+
+    if (pd[pd_idx] & PTE_PS) {
+        if (!split_huge_page(pd, (int)pd_idx, va)) return;
+    }
+
+    uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
+    pt[pt_idx] = 0;  /* not present */
+    invlpg(va);
+
+    log_printf(LOG_LEVEL_INFO, "pagetable: guard page unmapped at %p\n",
+               (void *)va);
+}
+
 /* ================================================================
  * Helpers
  * ================================================================ */
@@ -383,6 +415,15 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         pml4[pml4_idx] = pdpt_phys | struct_flags;
     } else {
         pdpt_phys = entry & PTE_ADDR_MASK;
+        /* FIXED (v4.5.1): P0-USER-INTERMEDIATE — PML4[0]'s subtree is
+         * shared with the kernel identity map, whose intermediate
+         * entries lack PTE_USER.  A user mapping walking through them
+         * faults with code 0x15 (P=1,U=1,I=1) even though the leaf PTE
+         * is fine.  Upgrade the entry's USER bit in place; the leaves
+         * of the identity map still gate access, so this is safe. */
+        if ((flags & PTE_USER) && !(entry & PTE_USER)) {
+            pml4[pml4_idx] = entry | PTE_USER;
+        }
     }
 
     uint64_t *pdpt = phys_to_virt(pdpt_phys);
@@ -395,6 +436,11 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         pdpt[pdpt_idx] = pd_phys | struct_flags;
     } else {
         pd_phys = entry & PTE_ADDR_MASK;
+        /* FIXED (v4.5.1): P0-USER-INTERMEDIATE — same upgrade as the
+         * PML4 level above (shared kernel identity map PDPT). */
+        if ((flags & PTE_USER) && !(entry & PTE_USER)) {
+            pdpt[pdpt_idx] = entry | PTE_USER;
+        }
     }
 
     uint64_t *pd = phys_to_virt(pd_phys);
@@ -533,6 +579,10 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
 		pml4[pml4_idx] = pdpt_phys | struct_flags;
 	} else {
 		pdpt_phys = entry & PTE_ADDR_MASK;
+		/* FIXED (v4.5.1): P0-USER-INTERMEDIATE — same upgrade as map_page */
+		if ((flags & PTE_USER) && !(entry & PTE_USER)) {
+			pml4[pml4_idx] = entry | PTE_USER;
+		}
 	}
 
 	uint64_t *pdpt = phys_to_virt(pdpt_phys);
@@ -545,6 +595,10 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
 		pdpt[pdpt_idx] = pd_phys | struct_flags;
 	} else {
 		pd_phys = entry & PTE_ADDR_MASK;
+		/* FIXED (v4.5.1): P0-USER-INTERMEDIATE — same upgrade as map_page */
+		if ((flags & PTE_USER) && !(entry & PTE_USER)) {
+			pdpt[pdpt_idx] = entry | PTE_USER;
+		}
 	}
 
 	uint64_t *pd = phys_to_virt(pd_phys);
@@ -1071,7 +1125,6 @@ uint64_t clone_kernel_pml4(void) {
     return (uint64_t)(uintptr_t)newp;
 }
 
-/* ================================================================
 /*
  * user_page_present: Check if a user virtual address is mapped and
  * accessible in the current page table. Walks the 4-level page table
@@ -1122,6 +1175,23 @@ int vma_find(struct task_struct *task, uint64_t addr) {
 }
 
 /*
+ * FIXED (v4.5.0): P1-VMA-WRITE — vma_flags_at: return the VMA permission
+ * flags covering @addr, or 0 when the address is not in any VMA.  Used by
+ * the page-fault handler to enforce VM_WRITE on write faults (the lazy
+ * allocator previously mapped every faulting page RW regardless of the
+ * VMA's permissions, bypassing mprotect read-only protection).
+ */
+uint64_t vma_flags_at(struct task_struct *task, uint64_t addr) {
+    struct vm_area *vma = task->vm_areas;
+    while (vma) {
+        if (addr >= vma->vm_start && addr < vma->vm_end)
+            return vma->vm_flags;
+        vma = vma->next;
+    }
+    return 0;
+}
+
+/*
  * vma_register: Register a new VMA for a task.  The range [start, end)
  * must be page-aligned and within user space.
  *
@@ -1153,6 +1223,44 @@ int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_
 }
 
 /*
+ * FIXED (v4.5.1): PERF-BRK — brk-specific VMA registration.
+ *
+ * sys_brk/sys_sbrk re-register the heap range [0x70000000, new_brk)
+ * on EVERY expansion and every shrink.  With vma_register() each call
+ * prepended an overlapping duplicate node, so a malloc-heavy workload
+ * grew the VMA list by one node per brk() call and every munmap/msync/
+ * fork walk paid for it.  The brk range is special: it is a single
+ * contiguous growable region, so re-registration is idempotent:
+ *   - new_end <= current brk VMA end  -> nothing to do,
+ *   - new_end >  current brk VMA end  -> extend the node in place.
+ * This keeps the list at one node for the heap regardless of how often
+ * brk() is called.  Falls back to vma_register() if no brk VMA exists
+ * yet (first growth).  Not used for mmap/elf-loading ranges: those are
+ * distinct non-idempotent mappings and keep plain vma_register()
+ * semantics (a MAP_FIXED range inside an existing VMA must still get
+ * its own node for exact-match munmap).
+ */
+int vma_register_brk(struct task_struct *task, uint64_t new_end, uint64_t flags) {
+    if (!task) return -1;
+    if (new_end <= 0x70000000ULL || new_end > 0x00007FFFFFFFFFFFULL) return -1;
+
+    spin_lock((spinlock_t *)&task->vma_lock);
+    struct vm_area *walk = task->vm_areas;
+    while (walk) {
+        if (walk->vm_flags == flags && walk->vm_start <= 0x70000000ULL) {
+            /* The heap VMA covers 0x70000000: extend or keep. */
+            if (walk->vm_end < new_end) walk->vm_end = new_end;
+            spin_unlock((spinlock_t *)&task->vma_lock);
+            return 0;
+        }
+        walk = walk->next;
+    }
+    spin_unlock((spinlock_t *)&task->vma_lock);
+
+    return vma_register(task, 0x70000000ULL, new_end, flags);
+}
+
+/*
  * vma_free_all: Free all VMAs for a task.  Called on task exit.
  *
  * FIXED (v4.2.7): BUG-VMA-MERGE-ATOMIC — hold vma_lock while
@@ -1172,6 +1280,8 @@ void vma_free_all(struct task_struct *task) {
      * to avoid accessing freed memory. */
     while (vma) {
         struct vm_area *next = vma->next;
+        /* FIXED (v4.5.1): P1-MMAP-FILE — release the backing file ref */
+        if (vma->vm_file) vfs_close(vma->vm_file);
         kfree(vma);
         vma = next;
     }
@@ -1210,6 +1320,10 @@ int vma_clone(struct task_struct *parent, struct task_struct *child) {
         }
         memcpy(vma, src, sizeof(*vma));
         vma->next = NULL;
+        /* FIXED (v4.5.1): P1-MMAP-FILE — the child shares the backing
+         * file; take an extra reference so either side can unmap/free
+         * its VMA without yanking the file from under the other. */
+        if (vma->vm_file) vfs_file_dup(vma->vm_file);
         if (!head) {
             head = vma;
             tail = vma;
@@ -1251,7 +1365,7 @@ int vma_clone(struct task_struct *parent, struct task_struct *child) {
  *   bit 3 = RSVD (reserved bit violation)
  *   bit 4 = I/D (0 = data, 1 = instruction fetch)
  */
-void pf_handler_c(uint64_t error_code) {
+void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
     uint64_t cr2;
     asm volatile ("mov %%cr2, %0" : "=r"(cr2));
 
@@ -1271,8 +1385,12 @@ void pf_handler_c(uint64_t error_code) {
          * access rather than at mmap/brk time. */
         if (!user) {
             /* Kernel-space not-present fault is a bug */
-            log_printf(LOG_LEVEL_ERR, "Page fault: kernel not-present at CR2=%p (code=0x%x)\n",
-                       (void *)cr2, (unsigned int)error_code);
+            log_printf(LOG_LEVEL_ERR, "Page fault: kernel not-present at CR2=%p (code=0x%x) RIP=%p RSP=%p\n",
+                       (void *)cr2, (unsigned int)error_code, (void *)fault_rip, (void *)fault_rsp);
+            /* For faults inside a called function (e.g. memcpy), the
+             * caller's return address sits at the faulting RSP. */
+            log_printf(LOG_LEVEL_ERR, "Page fault: caller RA=%p\n",
+                       (void *)*(uint64_t *)(uintptr_t)fault_rsp);
             panic("Kernel page fault: not-present at CR2=%p\n", (void *)cr2);
             return;
         }
@@ -1296,9 +1414,21 @@ void pf_handler_c(uint64_t error_code) {
          * registered VMA.  Without this check, lazy allocation would
          * map any not-present page, bypassing guard pages for stack
          * overflow protection.  (BUG 3.1)
+         *
+         * FIXED (v4.5.0): P1-VMA-WRITE — additionally enforce the VMA's
+         * write permission: a write fault on a VM_READ-only VMA gets
+         * SIGSEGV instead of silently mapping the page RW.
          */
-        if (current && !vma_find(current, cr2)) {
+        uint64_t vma_flags = 0;
+        if (current) vma_flags = vma_flags_at(current, cr2);
+        if (!vma_flags) {
             log_printf(LOG_LEVEL_ERR, "Lazy alloc: address %p not in any VMA, sending SIGSEGV\n",
+                       (void *)cr2);
+            if (current) do_sys_kill(current->pid, SIGSEGV);
+            return;
+        }
+        if (write && !(vma_flags & VM_WRITE)) {
+            log_printf(LOG_LEVEL_ERR, "Lazy alloc: write to read-only VMA at %p, sending SIGSEGV\n",
                        (void *)cr2);
             do_sys_kill(current->pid, SIGSEGV);
             return;
@@ -1536,8 +1666,34 @@ smap_violation:
     }
 
 unhandled:
-    log_printf(LOG_LEVEL_ERR, "Page fault: unhandled at CR2=%p (code=0x%x)\n",
-               (void *)cr2, (unsigned int)error_code);
+    {
+        /* FIXED (v4.5.1): P1-PF-DIAG — dump the leaf PTE so NX vs U/S
+         * vs not-present instruction-fetch faults are diagnosable. */
+        uint64_t pml4_i = (cr2 >> 39) & 0x1FF;
+        uint64_t pdpt_i = (cr2 >> 30) & 0x1FF;
+        uint64_t pd_i   = (cr2 >> 21) & 0x1FF;
+        uint64_t pt_i   = (cr2 >> 12) & 0x1FF;
+        uint64_t cr3v = read_cr3();
+        uint64_t pte = 0;
+        uint64_t *pml4p = phys_to_virt(cr3v);
+        if (pml4p[pml4_i] & PTE_PRESENT) {
+            uint64_t *pdptp = phys_to_virt(pml4p[pml4_i] & PTE_ADDR_MASK);
+            if (pdptp[pdpt_i] & PTE_PRESENT) {
+                uint64_t *pdp = phys_to_virt(pdptp[pdpt_i] & PTE_ADDR_MASK);
+                if (pdp[pd_i] & PTE_PRESENT) {
+                    if (pdp[pd_i] & PTE_PS) {
+                        pte = pdp[pd_i];
+                    } else {
+                        uint64_t *ptp = phys_to_virt(pdp[pd_i] & PTE_ADDR_MASK);
+                        pte = ptp[pt_i];
+                    }
+                }
+            }
+        }
+        log_printf(LOG_LEVEL_ERR, "Page fault: unhandled at CR2=%p (code=0x%x) RIP=%p RSP=%p PTE=0x%llx\n",
+                   (void *)cr2, (unsigned int)error_code, (void *)fault_rip, (void *)fault_rsp,
+                   (unsigned long long)pte);
+    }
     panic("Unhandled page fault at CR2=%p\n", (void *)cr2);
 }
 
