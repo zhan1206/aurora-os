@@ -25,6 +25,7 @@
 #include "aslr.h"
 #include "rtc.h"
 #include "acpi.h"
+#include "sysv_ipc.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -5546,6 +5547,18 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_SCHED_GET_PRIORITY_MAX: ret = sys_sched_get_priority_max((int)a1); break;
         case SYS_SCHED_GET_PRIORITY_MIN: ret = sys_sched_get_priority_min((int)a1); break;
         case SYS_MODIFY_LDT: ret = sys_modify_ldt((int)a1, (void *)a2, (unsigned long)a3); break;
+        /* System V IPC (v4.5.1) */
+        case SYS_SHMGET: ret = sys_shmget((int)a1, (size_t)a2, (int)a3); break;
+        case SYS_SHMAT:  ret = sys_shmat((int)a1, (const void *)a2, (int)a3); break;
+        case SYS_SHMDT:  ret = sys_shmdt((const void *)a1); break;
+        case SYS_SHMCTL: ret = sys_shmctl((int)a1, (int)a2, (void *)a3); break;
+        case SYS_SEMGET: ret = sys_semget((int)a1, (int)a2, (int)a3); break;
+        case SYS_SEMOP:  ret = sys_semop((int)a1, (void *)a2, (unsigned)a3); break;
+        case SYS_SEMCTL: ret = sys_semctl((int)a1, (int)a2, (int)a3, (unsigned long)a4); break;
+        case SYS_MSGGET: ret = sys_msgget((int)a1, (int)a2); break;
+        case SYS_MSGSND: ret = sys_msgsnd((int)a1, (const void *)a2, (size_t)a3, (int)a4); break;
+        case SYS_MSGRCV: ret = sys_msgrcv((int)a1, (void *)a2, (size_t)a3, (long)a4, (int)a5); break;
+        case SYS_MSGCTL: ret = sys_msgctl((int)a1, (int)a2, (void *)a3); break;
         default:
             current->t_errno = ENOSYS;
             ret = -1;

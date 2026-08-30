@@ -1068,6 +1068,12 @@ void do_exit_current(int code) {
     /* Close all fds */
     fd_close_all(current);
 
+    /* System V IPC cleanup: drop shared-memory attaches (v4.5.1).
+     * Must run before vma_free_all/free_pagetable so the shared pages'
+     * PTEs are cleared and not double-freed. */
+    extern void sysv_ipc_exit(struct task_struct *t);
+    sysv_ipc_exit(current);
+
     /* FIXED (v4.1.4): Free all VMAs on exit (BUG 3.1) */
     vma_free_all(current);
 

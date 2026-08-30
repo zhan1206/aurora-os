@@ -2182,6 +2182,162 @@ static void test_ext2_write(void) {
     kfree(buf);
 }
 
+/* FIXED (v4.5.1): TST-019 — System V IPC (shared memory + semaphores +
+ * message queues).  Exercises the full lifecycle of each mechanism with
+ * its error paths (invalid id, underflow EAGAIN, empty ENOMSG). */
+static void test_sysv_ipc(void) {
+    log_printf(LOG_LEVEL_INFO, "--- System V IPC Tests ---\n");
+
+    /* ============ shared memory ============ */
+    long shmid = handle_syscall(SYS_SHMGET, IPC_PRIVATE, 4096, 0666 | IPC_CREAT, 0, 0, 0);
+    if (shmid >= 0) TEST_PASS("shm: shmget returns shmid");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] shmget ret=%ld errno=%d\n", shmid, current->t_errno);
+           TEST_FAIL("shm: shmget returns shmid"); }
+
+    long va = handle_syscall(SYS_SHMAT, shmid, 0, 0, 0, 0, 0);
+    if (va > 0) TEST_PASS("shm: shmat returns va");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] shmat ret=%ld errno=%d\n", va, current->t_errno);
+           TEST_FAIL("shm: shmat returns va"); }
+
+    if (va > 0) {
+        stac();
+        strcpy((char *)(uintptr_t)va, "hello shared memory");
+        clac();
+        stac();
+        int match = (strcmp((char *)(uintptr_t)va, "hello shared memory") == 0);
+        clac();
+        if (match) TEST_PASS("shm: write/read roundtrip");
+        else TEST_FAIL("shm: write/read roundtrip");
+    }
+
+    /* IPC_STAT: segsz + nattch */
+    {
+        void *sphys = alloc_page();
+        uint64_t suva = 0x10050000ULL;
+        map_user_page(get_kernel_cr3(), suva, (uint64_t)(uintptr_t)sphys, PTE_RW);
+        struct shmid_ds *ds = (struct shmid_ds *)(uintptr_t)suva;
+        long r = handle_syscall(SYS_SHMCTL, shmid, IPC_STAT, (uint64_t)(uintptr_t)ds, 0, 0, 0);
+        if (r == 0 && ds->shm_segsz == 4096) TEST_PASS("shm: IPC_STAT segsz");
+        else TEST_FAIL("shm: IPC_STAT segsz");
+        unmap_page(get_kernel_cr3(), suva);
+        free_page(sphys);
+    }
+
+    if (va > 0) {
+        long r = handle_syscall(SYS_SHMDT, va, 0, 0, 0, 0, 0);
+        if (r == 0) TEST_PASS("shm: shmdt");
+        else TEST_FAIL("shm: shmdt");
+    }
+
+    {
+        long r = handle_syscall(SYS_SHMAT, 99999, 0, 0, 0, 0, 0);
+        if (r == -1 && current->t_errno == EINVAL) TEST_PASS("shm: shmat invalid id -> EINVAL");
+        else TEST_FAIL("shm: shmat invalid id -> EINVAL");
+    }
+
+    {
+        long r = handle_syscall(SYS_SHMCTL, shmid, IPC_RMID, 0, 0, 0, 0);
+        if (r == 0) TEST_PASS("shm: IPC_RMID");
+        else TEST_FAIL("shm: IPC_RMID");
+    }
+
+    /* ============ semaphores ============ */
+    void *sphys = alloc_page();
+    uint64_t suva = 0x10050000ULL;
+    map_user_page(get_kernel_cr3(), suva, (uint64_t)(uintptr_t)sphys, PTE_RW);
+    struct sembuf *sops = (struct sembuf *)(uintptr_t)suva;
+
+    long semid = handle_syscall(SYS_SEMGET, IPC_PRIVATE, 1, 0666 | IPC_CREAT, 0, 0, 0);
+    if (semid >= 0) TEST_PASS("sem: semget returns semid");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] semget ret=%ld errno=%d\n", semid, current->t_errno);
+           TEST_FAIL("sem: semget returns semid"); }
+
+    sops[0].sem_num = 0; sops[0].sem_op = 1; sops[0].sem_flg = 0;
+    long r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
+    if (r == 0) TEST_PASS("sem: semop V (+1)");
+    else TEST_FAIL("sem: semop V (+1)");
+
+    r = handle_syscall(SYS_SEMCTL, semid, 0, GETVAL, 0, 0, 0);
+    if (r == 1) TEST_PASS("sem: GETVAL == 1 after V");
+    else TEST_FAIL("sem: GETVAL == 1 after V");
+
+    sops[0].sem_op = -1;
+    r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
+    if (r == 0) TEST_PASS("sem: semop P (-1)");
+    else TEST_FAIL("sem: semop P (-1)");
+
+    r = handle_syscall(SYS_SEMCTL, semid, 0, GETVAL, 0, 0, 0);
+    if (r == 0) TEST_PASS("sem: GETVAL == 0 after P");
+    else TEST_FAIL("sem: GETVAL == 0 after P");
+
+    r = handle_syscall(SYS_SEMCTL, semid, 0, SETVAL, 5, 0, 0);
+    if (r == 0) TEST_PASS("sem: SETVAL 5");
+    else TEST_FAIL("sem: SETVAL 5");
+
+    r = handle_syscall(SYS_SEMCTL, semid, 0, GETVAL, 0, 0, 0);
+    if (r == 5) TEST_PASS("sem: GETVAL == 5 after SETVAL");
+    else TEST_FAIL("sem: GETVAL == 5 after SETVAL");
+
+    sops[0].sem_op = -1; sops[0].sem_flg = IPC_NOWAIT;
+    r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
+    if (r == 0) TEST_PASS("sem: semop P NOWAIT (5->4)");
+    else TEST_FAIL("sem: semop P NOWAIT (5->4)");
+
+    sops[0].sem_op = -10;
+    r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
+    if (r == -1 && current->t_errno == EAGAIN) TEST_PASS("sem: semop underflow -> EAGAIN");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] semop underflow ret=%ld errno=%d\n", r, current->t_errno);
+           TEST_FAIL("sem: semop underflow -> EAGAIN"); }
+
+    r = handle_syscall(SYS_SEMCTL, semid, 0, IPC_RMID, 0, 0, 0);
+    if (r == 0) TEST_PASS("sem: IPC_RMID");
+    else TEST_FAIL("sem: IPC_RMID");
+
+    unmap_page(get_kernel_cr3(), suva);
+    free_page(sphys);
+
+    /* ============ message queues ============ */
+    void *mphys = alloc_page();
+    uint64_t muva = 0x10060000ULL;
+    map_user_page(get_kernel_cr3(), muva, (uint64_t)(uintptr_t)mphys, PTE_RW);
+    long *mtype_send = (long *)(uintptr_t)muva;
+    char *mtext_send = (char *)(uintptr_t)(muva + 8);
+    long *mtype_recv = (long *)(uintptr_t)(muva + 128);
+    char *mtext_recv = (char *)(uintptr_t)(muva + 136);
+
+    long msqid = handle_syscall(SYS_MSGGET, IPC_PRIVATE, 0666 | IPC_CREAT, 0, 0, 0, 0);
+    if (msqid >= 0) TEST_PASS("msg: msgget returns msqid");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] msgget ret=%ld errno=%d\n", msqid, current->t_errno);
+           TEST_FAIL("msg: msgget returns msqid"); }
+
+    *mtype_send = 1;
+    strcpy(mtext_send, "msg data");
+    r = handle_syscall(SYS_MSGSND, msqid, muva, 8, 0, 0, 0);
+    if (r == 0) TEST_PASS("msg: msgsnd");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] msgsnd ret=%ld errno=%d\n", r, current->t_errno);
+           TEST_FAIL("msg: msgsnd"); }
+
+    r = handle_syscall(SYS_MSGRCV, msqid, (uint64_t)(uintptr_t)mtype_recv, 8, 0, 0, 0);
+    if (r == 8) TEST_PASS("msg: msgrcv returns 8");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] msgrcv ret=%ld errno=%d\n", r, current->t_errno);
+           TEST_FAIL("msg: msgrcv returns 8"); }
+
+    if (*mtype_recv == 1 && strncmp(mtext_recv, "msg data", 8) == 0)
+        TEST_PASS("msg: msgrcv type + content");
+    else TEST_FAIL("msg: msgrcv type + content");
+
+    r = handle_syscall(SYS_MSGRCV, msqid, (uint64_t)(uintptr_t)mtype_recv, 8, 0, IPC_NOWAIT, 0);
+    if (r == -1 && current->t_errno == ENOMSG) TEST_PASS("msg: msgrcv empty -> ENOMSG");
+    else TEST_FAIL("msg: msgrcv empty -> ENOMSG");
+
+    r = handle_syscall(SYS_MSGCTL, msqid, IPC_RMID, 0, 0, 0, 0);
+    if (r == 0) TEST_PASS("msg: IPC_RMID");
+    else TEST_FAIL("msg: IPC_RMID");
+
+    unmap_page(get_kernel_cr3(), muva);
+    free_page(mphys);
+}
+
 /* FIXED (v4.4.0): TST-009 — Signal edge cases
  * FIXED (v4.5.0): BUILD-SELFTEST — uses do_sys_kill()/sys_sigprocmask()
  * directly; the kernel entry points set current->t_errno on error. */
@@ -2371,6 +2527,8 @@ void kernel_selftest(void) {
     test_epoll_ops();
     /* FIXED (v4.5.1): TST-018 — ext2 write path (P1-EXT2-WRITE) */
     test_ext2_write();
+    /* FIXED (v4.5.1): TST-019 — System V IPC (shm + sem + msg) */
+    test_sysv_ipc();
     /* FIXED (v4.4.0): TST-009 — Signal edge cases */
     test_signal_edge();
     /* FIXED (v4.4.0): TST-010 — Pipe edge cases */

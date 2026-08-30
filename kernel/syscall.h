@@ -203,6 +203,19 @@ enum {
     SYS_SCHED_GET_PRIORITY_MAX = 146,
     SYS_SCHED_GET_PRIORITY_MIN = 147,
     SYS_MODIFY_LDT   = 154,
+    /* System V IPC (v4.5.1): shared memory + semaphores + message queues
+     * (full implementation, no longer ENOSYS) */
+    SYS_SHMGET = 29,
+    SYS_SHMAT  = 30,
+    SYS_SHMCTL = 31,
+    SYS_SEMGET = 64,
+    SYS_SEMOP  = 65,
+    SYS_SEMCTL = 66,
+    SYS_SHMDT  = 67,
+    SYS_MSGGET = 68,
+    SYS_MSGSND = 69,
+    SYS_MSGRCV = 70,
+    SYS_MSGCTL = 71,
 };
 
 /* FIXED (v4.3.2): SEC-001 — prctl options */
@@ -401,5 +414,102 @@ long sys_setresuid(int ruid, int euid, int suid);
 long sys_setresgid(int rgid, int egid, int sgid);
 long sys_getresuid(int *ruid, int *euid, int *suid);
 long sys_getresgid(int *rgid, int *egid, int *sgid);
+
+/* ================================================================
+ * System V IPC ABI (v4.5.1)
+ * Linux x86_64-compatible structures and constants.
+ * ================================================================ */
+
+/* IPC creation flags (Linux-compatible octal) */
+#define IPC_CREAT   01000
+#define IPC_EXCL    02000
+#define IPC_NOWAIT  04000
+#define IPC_PRIVATE 0
+
+/* IPC control commands */
+#define IPC_RMID  0
+#define IPC_SET   1
+#define IPC_STAT  2
+
+/* Shared memory flags */
+#define SHM_RDONLY 010000
+#define SHM_RND    020000
+
+/* Semaphore flags & control commands */
+#define SEM_UNDO  010000
+#define GETNCNT   3
+#define GETZCNT   4
+#define GETVAL    5
+#define SETVAL    6
+#define GETALL    7
+#define SETALL    8
+#define GETPID    11
+#define SEMVMX    32767
+
+/* Message flags */
+#define MSG_NOERROR 010000
+#define MSG_EXCEPT  020000
+
+/* IPC permission structure (Linux ipc_perm, x86_64 layout) */
+struct ipc_perm {
+    int32_t  key;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t cuid;
+    uint32_t cgid;
+    uint16_t mode;
+    uint16_t __pad1;
+    uint16_t __seq;
+    uint16_t __pad2;
+    uint32_t __unused1;
+    uint32_t __unused2;
+};
+
+/* Semaphore operation (sembuf) — matches Linux x86_64 ABI */
+struct sembuf {
+    uint16_t sem_num;
+    int16_t  sem_op;
+    int16_t  sem_flg;
+};
+
+/* Shared memory descriptor (shmid_ds) */
+struct shmid_ds {
+    struct ipc_perm shm_perm;
+    size_t   shm_segsz;
+    uint64_t shm_atime;
+    uint64_t shm_dtime;
+    uint64_t shm_ctime;
+    int32_t  shm_cpid;
+    int32_t  shm_lpid;
+    uint32_t shm_nattch;
+};
+
+/* Semaphore descriptor (semid_ds) */
+struct semid_ds {
+    struct ipc_perm sem_perm;
+    uint64_t sem_otime;
+    uint64_t sem_ctime;
+    uint32_t sem_nsems;
+    uint32_t __unused;
+};
+
+/* Message queue descriptor (msqid_ds) */
+struct msqid_ds {
+    struct ipc_perm msg_perm;
+    uint64_t msg_stime;
+    uint64_t msg_rtime;
+    uint64_t msg_ctime;
+    uint64_t msg_cbytes;
+    uint64_t msg_qnum;
+    uint64_t msg_qbytes;
+    int32_t  msg_lspid;
+    int32_t  msg_lrpid;
+};
+
+/* Message buffer (msgbuf) — user passes mtext of msgsz bytes after mtype */
+struct msgbuf {
+    long  mtype;
+    char  mtext[1];
+};
 
 #endif /* SYSCALL_H */
