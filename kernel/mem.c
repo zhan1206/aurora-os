@@ -865,7 +865,17 @@ void free_pages(void *ptr, uint32_t order) {
 }
 
 void *alloc_page(void) {
-    return alloc_pages(0);
+    void *p = alloc_pages(0);
+    if (p) return p;
+    /*
+     * Out of memory: attempt to reclaim by swapping out an anonymous
+     * user page, then retry once.  swap_out_any() only frees pages
+     * (never allocates), so it cannot recurse back into alloc_page.
+     */
+    extern int swap_out_any(void);
+    if (swap_out_any() > 0)
+        p = alloc_pages(0);
+    return p;
 }
 
 void free_page(void *page) {

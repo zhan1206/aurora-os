@@ -731,8 +731,18 @@ static void do_cat(const char *path) {
         console_write(" kB\n");
         console_write("Buffers:        0 kB\n");
         console_write("Cached:         0 kB\n");
-        console_write("SwapTotal:      0 kB\n");
-        console_write("SwapFree:       0 kB\n");
+        /* Swap stats (v4.5.1): real swap subsystem statistics. */
+        {
+            extern void swap_get_stats(uint64_t *total, uint64_t *used);
+            uint64_t stotal = 0, sused = 0;
+            swap_get_stats(&stotal, &sused);
+            console_write("SwapTotal:       ");
+            print_uint64(stotal * 4);
+            console_write(" kB\n");
+            console_write("SwapFree:        ");
+            print_uint64((stotal - sused) * 4);
+            console_write(" kB\n");
+        }
         console_write_ansi(SGR_RESET);
         return;
     }

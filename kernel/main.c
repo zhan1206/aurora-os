@@ -351,6 +351,16 @@ void kernel_main(uint32_t magic, void *mb_info) {
     console_status_ok("Slab allocator (8 size classes)");
     BOOT_STEP();
 
+    /* System V swap: reserved backing store for page-out/page-in. */
+    {
+        extern int swap_init(void);
+        if (swap_init() == 0)
+            console_status_ok("Swap (64 slots, 256 KiB backing store)");
+        else
+            console_status_ok("Swap disabled (no backing store)");
+    }
+    BOOT_STEP();
+
     aslr_init();
     console_write_ansi(BOOT_OK_FG);
     console_write(STATUS_OK_STR);

@@ -230,8 +230,9 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
         }
     }
 
-    /* Register a VMA for the range (page-fault / fork / exit accounting). */
-    uint64_t vma_flags = VM_READ | (rdonly ? 0 : VM_WRITE);
+    /* Register a VMA for the range (page-fault / fork / exit accounting).
+     * VM_SHM marks it as shared memory so the swap subsystem skips it. */
+    uint64_t vma_flags = VM_READ | (rdonly ? 0 : VM_WRITE) | VM_SHM;
     vma_register(current, map_va, map_va + (uint64_t)npages * PAGE_SIZE, vma_flags);
 
     /* Record the attach so shmdt can locate the region by address. */

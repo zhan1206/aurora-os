@@ -32,6 +32,7 @@
 #include "sched.h"
 #include "perf.h"
 #include "vfs.h"       /* FIXED (v4.5.1): P1-MMAP-FILE — vfs_close/vfs_file_dup */
+#include "swap.h"      /* FIXED (v4.5.1): P2-SWAP — swap-in on page fault */
 #include <stdint.h>
 #include <string.h>
 
@@ -1379,6 +1380,37 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
     int user    = (error_code & 4) != 0;
 
     if (!present) {
+        /*
+         * FIXED (v4.5.1): P2-SWAP — if the leaf PTE is a swap entry
+         * (PRESENT=0, bit 62 set), page the data back in.  This runs
+         * BEFORE the !user panic because a kernel-mode STAC access to a
+         * swapped user page faults with U/S=0 (CPL-based, not PTE-based)
+         * yet still needs to be paged in.
+         */
+        {
+            uint64_t pml4_idx = (cr2 >> 39) & 0x1FF;
+            uint64_t pdpt_idx = (cr2 >> 30) & 0x1FF;
+            uint64_t pd_idx   = (cr2 >> 21) & 0x1FF;
+            uint64_t pt_idx   = (cr2 >> 12) & 0x1FF;
+            uint64_t entry = 0;
+            uint64_t *pml4 = phys_to_virt(read_cr3());
+            if (pml4[pml4_idx] & PTE_PRESENT) {
+                uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
+                if (pdpt[pdpt_idx] & PTE_PRESENT) {
+                    uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+                    if ((pd[pd_idx] & PTE_PRESENT) && !(pd[pd_idx] & PTE_PS)) {
+                        uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
+                        entry = pt[pt_idx];
+                    }
+                }
+            }
+            if (swap_pte_is_swap(entry)) {
+                if (swap_in(cr2) == 0)
+                    return;
+                /* swap-in failed (e.g. OOM): fall through to panic/SIGSEGV. */
+            }
+        }
+
         /* Lazy allocation: handle not-present faults in user space.
          * Allocate a zero-filled page and map it at the faulting address.
          * This is a standard optimization: pages are allocated on first

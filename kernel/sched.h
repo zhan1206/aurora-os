@@ -94,6 +94,7 @@ struct child_node {
 #define VM_WRITE      0x2
 #define VM_EXEC       0x4
 #define VM_GROWSDOWN  0x100   /* stack-like: grows downward on fault */
+#define VM_SHM        0x200   /* System V shared memory (swap must skip) */
 
 struct vm_area {
     uint64_t vm_start;        /* start address (page-aligned) */

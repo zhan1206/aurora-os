@@ -2338,6 +2338,59 @@ static void test_sysv_ipc(void) {
     free_page(mphys);
 }
 
+/* FIXED (v4.5.1): TST-020 — Swap (P2-SWAP).  Verifies the full
+ * page-out / page-in cycle end-to-end using an anonymous mmap page. */
+static void test_swap(void) {
+    log_printf(LOG_LEVEL_INFO, "--- Swap Tests ---\n");
+
+    extern void swap_get_stats(uint64_t *total, uint64_t *used);
+    extern int swap_out_vaddr(uint64_t vaddr);
+
+    uint64_t stotal = 0, sused = 0;
+    swap_get_stats(&stotal, &sused);
+    if (stotal == 0) {
+        log_printf(LOG_LEVEL_INFO, "  [SKIP] swap disabled (no backing store)\n");
+        return;
+    }
+    TEST_PASS("swap: backing store available");
+
+    /* mmap an anonymous page (prot=READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS). */
+    long va = handle_syscall(SYS_MMAP, 0, PAGE_SIZE, 3, 0x22, (uint64_t)-1, 0);
+    if (va <= 0) {
+        log_printf(LOG_LEVEL_ERR, "  [FAIL] swap mmap ret=%ld errno=%d\n", va, current->t_errno);
+        TEST_FAIL("swap: mmap anonymous page");
+        return;
+    }
+
+    stac();
+    strcpy((char *)(uintptr_t)va, "SWAP_TEST_DATA");
+    clac();
+
+    uint64_t used_before = 0, used_after = 0;
+    swap_get_stats(&stotal, &used_before);
+
+    int r = swap_out_vaddr((uint64_t)va);
+    if (r == 1) TEST_PASS("swap: page-out");
+    else { log_printf(LOG_LEVEL_ERR, "  [FAIL] swap page-out r=%d\n", r); TEST_FAIL("swap: page-out"); }
+
+    swap_get_stats(&stotal, &used_after);
+    if (used_after == used_before + 1) TEST_PASS("swap: slot allocated");
+    else TEST_FAIL("swap: slot allocated");
+
+    /* Read back — faults, pages in, restores the contents. */
+    stac();
+    int match = (strcmp((char *)(uintptr_t)va, "SWAP_TEST_DATA") == 0);
+    clac();
+    if (match) TEST_PASS("swap: page-in restores content");
+    else TEST_FAIL("swap: page-in restores content");
+
+    swap_get_stats(&stotal, &used_after);
+    if (used_after == used_before) TEST_PASS("swap: slot freed after page-in");
+    else TEST_FAIL("swap: slot freed after page-in");
+
+    handle_syscall(SYS_MUNMAP, va, PAGE_SIZE, 0, 0, 0, 0);
+}
+
 /* FIXED (v4.4.0): TST-009 — Signal edge cases
  * FIXED (v4.5.0): BUILD-SELFTEST — uses do_sys_kill()/sys_sigprocmask()
  * directly; the kernel entry points set current->t_errno on error. */
@@ -2529,6 +2582,8 @@ void kernel_selftest(void) {
     test_ext2_write();
     /* FIXED (v4.5.1): TST-019 — System V IPC (shm + sem + msg) */
     test_sysv_ipc();
+    /* FIXED (v4.5.1): TST-020 — Swap (page-out / page-in) */
+    test_swap();
     /* FIXED (v4.4.0): TST-009 — Signal edge cases */
     test_signal_edge();
     /* FIXED (v4.4.0): TST-010 — Pipe edge cases */

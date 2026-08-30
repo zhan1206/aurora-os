@@ -3382,8 +3382,14 @@ static long sys_sysinfo(struct sysinfo *info) {
     si.freeram = free;
     si.sharedram = 0;
     si.bufferram = 0;
-    si.totalswap = 0;
-    si.freeswap = 0;
+    /* Swap stats (v4.5.1): real swap subsystem statistics (bytes). */
+    {
+        extern void swap_get_stats(uint64_t *total, uint64_t *used);
+        uint64_t stotal = 0, sused = 0;
+        swap_get_stats(&stotal, &sused);
+        si.totalswap = stotal * PAGE_SIZE;
+        si.freeswap = (stotal - sused) * PAGE_SIZE;
+    }
 
     /* Count tasks */
     si.procs = 0;
