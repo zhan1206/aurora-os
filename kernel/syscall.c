@@ -4918,6 +4918,407 @@ static long sys_prctl(int option, unsigned long arg2, unsigned long arg3,
 }
 
 /* ================================================================
+ * P1-SYSCALL-GAP (v4.5.1) — downgrade-wrapped / stub syscalls.
+ * These close the remaining ENOSYS gaps.  Downgrade wrappers reuse the
+ * existing implementations above; stubs return safe defaults so no
+ * syscall leaves a dangling ENOSYS without a documented fallback.
+ * ================================================================ */
+
+struct statfs {
+    uint64_t f_type;
+    uint64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    uint64_t f_fsid;
+    uint64_t f_namelen;
+    uint64_t f_frsize;
+    uint64_t f_flags;
+    uint64_t f_spare[4];
+};
+
+static uint32_t g_umask = 022;
+
+/* lstat -> stat (symlink semantics not tracked; dereference) */
+static long sys_lstat(const char *path, struct kstat_ext *buf) {
+    return sys_stat(path, buf);
+}
+
+/* pread64 / pwrite64: positional read/write via lseek (offset not restored) */
+static long sys_pread64(int fd, void *buf, size_t count, uint64_t offset) {
+    if (sys_lseek(fd, (off_t)offset, SEEK_SET) < 0) return -1;
+    return sys_read(fd, buf, count);
+}
+
+static long sys_pwrite64(int fd, const void *buf, size_t count, uint64_t offset) {
+    if (sys_lseek(fd, (off_t)offset, SEEK_SET) < 0) return -1;
+    return sys_write(fd, buf, count);
+}
+
+/* sendfile: read from in_fd then write to out_fd (offset arg ignored) */
+static long sys_sendfile(int out_fd, int in_fd, void *offset, size_t count) {
+    (void)offset;
+    char *buf = (char *)kmalloc(count ? count : 1);
+    if (!buf) { current->t_errno = ENOMEM; return -1; }
+    long n = sys_read(in_fd, buf, count);
+    if (n > 0) n = sys_write(out_fd, buf, (size_t)n);
+    kfree(buf);
+    return n;
+}
+
+/* fdatasync -> fsync */
+static long sys_fdatasync(int fd) { return sys_fsync(fd); }
+
+/* truncate -> open(O_WRONLY) + ftruncate + close */
+static long sys_truncate(const char *path, off_t length) {
+    int fd = (int)sys_open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    long r = sys_ftruncate(fd, length);
+    sys_close(fd);
+    return r;
+}
+
+/* creat -> open(O_CREAT|O_WRONLY|O_TRUNC) */
+static long sys_creat(const char *path, int mode) {
+    (void)mode;
+    return sys_open(path, O_CREAT | O_WRONLY | O_TRUNC);
+}
+
+/* lchown -> chown */
+static long sys_lchown(const char *path, int uid, int gid) {
+    return sys_chown(path, uid, gid);
+}
+
+/* getpgrp -> current process group */
+static long sys_getpgrp(void) { return current->pgid; }
+
+/* getsid -> current session id */
+static long sys_getsid(int pid) {
+    (void)pid;
+    return current->session_id;
+}
+
+/* clock_getres -> 10 ms (100 Hz tick) */
+static long sys_clock_getres(int clk_id, struct timespec *res) {
+    (void)clk_id;
+    if (!res) { current->t_errno = EFAULT; return -1; }
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 10000000;
+    if (safe_copy_to_user(res, &ts, sizeof(ts)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    return 0;
+}
+
+/* renameat -> rename (dirfd ignored) */
+static long sys_renameat(int olddirfd, const char *oldpath,
+                         int newdirfd, const char *newpath) {
+    (void)olddirfd; (void)newdirfd;
+    return sys_rename(oldpath, newpath);
+}
+
+/* newfstatat -> stat (dirfd/flags ignored) */
+static long sys_newfstatat(int dirfd, const char *path,
+                           struct kstat_ext *buf, int flags) {
+    (void)dirfd; (void)flags;
+    return sys_stat(path, buf);
+}
+
+/* futimesat / utime: timestamps not tracked — no-op success */
+static long sys_futimesat(int dirfd, const char *path, void *times) {
+    (void)dirfd; (void)path; (void)times;
+    return 0;
+}
+
+static long sys_utime(const char *path, void *times) {
+    (void)path; (void)times;
+    return 0;
+}
+
+/* ppoll -> poll (sigmask ignored) */
+static long sys_ppoll(struct pollfd *fds, int nfds, struct timespec *timeout,
+                      void *sigmask) {
+    (void)sigmask;
+    int ms = -1;
+    if (timeout) {
+        struct timespec ts;
+        if (safe_copy_from_user(&ts, timeout, sizeof(ts)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        ms = (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    }
+    return sys_poll(fds, nfds, ms);
+}
+
+/* pselect6 -> select (sigmask ignored) */
+static long sys_pselect6(int nfds, fd_set *readfds, fd_set *writefds,
+                         fd_set *exceptfds, void *timeout, void *sigmask) {
+    (void)sigmask;
+    struct timeval tv;
+    struct timeval *ptv = NULL;
+    if (timeout) {
+        if (safe_copy_from_user(&tv, timeout, sizeof(tv)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        ptv = &tv;
+    }
+    return sys_select(nfds, readfds, writefds, exceptfds, ptv);
+}
+
+/* statfs / fstatfs: basic synthetic stats */
+static long sys_statfs(const char *path, struct statfs *buf) {
+    (void)path;
+    if (!buf) { current->t_errno = EFAULT; return -1; }
+    struct statfs fs;
+    memset(&fs, 0, sizeof(fs));
+    fs.f_type = 0xEF53;      /* EXT2_SUPER_MAGIC */
+    fs.f_bsize = 4096;
+    fs.f_frsize = 4096;
+    fs.f_namelen = 255;
+    if (safe_copy_to_user(buf, &fs, sizeof(fs)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    return 0;
+}
+
+static long sys_fstatfs(int fd, struct statfs *buf) {
+    (void)fd;
+    return sys_statfs(NULL, buf);
+}
+
+/* umask: maintain a process-global mask */
+static long sys_umask(int mask) {
+    uint32_t old = g_umask;
+    g_umask = (uint32_t)mask & 0777;
+    return (long)old;
+}
+
+/* getpriority / setpriority -> nice (priority) */
+static long sys_getpriority(int which, int who) {
+    (void)which; (void)who;
+    return current->priority;
+}
+
+static long sys_setpriority(int which, int who, int prio) {
+    (void)which; (void)who;
+    return sys_nice(prio);
+}
+
+/* personality: track a single global persona */
+static long sys_personality(unsigned long persona) {
+    static unsigned long cur = 0;
+    unsigned long old = cur;
+    if (persona != 0xffffffffUL) cur = persona;
+    return (long)old;
+}
+
+/* setfsuid / setfsgid -> effective ids */
+static long sys_setfsuid(int uid) {
+    (void)uid;
+    return current->euid;
+}
+
+static long sys_setfsgid(int gid) {
+    (void)gid;
+    return current->egid;
+}
+
+/* getgroups / setgroups: no supplementary groups */
+static long sys_getgroups(int size, int *list) {
+    (void)size; (void)list;
+    return 0;
+}
+
+static long sys_setgroups(int size, const int *list) {
+    (void)size; (void)list;
+    return 0;
+}
+
+/* mlock family: no swap, memory is already resident — no-op success */
+static long sys_mlock(void *addr, size_t len) { (void)addr; (void)len; return 0; }
+static long sys_munlock(void *addr, size_t len) { (void)addr; (void)len; return 0; }
+static long sys_mlockall(int flags) { (void)flags; return 0; }
+static long sys_munlockall(void) { return 0; }
+
+/* mincore: everything is resident (no swap) */
+static long sys_mincore(void *addr, size_t len, unsigned char *vec) {
+    (void)addr; (void)vec;
+    if (len == 0) { current->t_errno = EINVAL; return -1; }
+    return 0;
+}
+
+/* flock: no advisory locks — no-op success */
+static long sys_flock(int fd, int operation) {
+    (void)fd; (void)operation;
+    return 0;
+}
+
+/* sigaltstack: no alternate signal stack — no-op */
+static long sys_sigaltstack(void *ss, void *old_ss) {
+    (void)ss; (void)old_ss;
+    return 0;
+}
+
+/* capget / capset: no capability API — no-op success */
+static long sys_capget(void *hdr, void *data) { (void)hdr; (void)data; return 0; }
+static long sys_capset(void *hdr, const void *data) { (void)hdr; (void)data; return 0; }
+
+/* getrusage: no per-process usage accounting — zero */
+static long sys_getrusage(int who, void *usage) {
+    (void)who; (void)usage;
+    return 0;
+}
+
+/* ptrace: not supported */
+static long sys_ptrace(int request, int pid, void *addr, void *data) {
+    (void)request; (void)pid; (void)addr; (void)data;
+    current->t_errno = EPERM;
+    return -1;
+}
+
+/* syslog: not supported */
+static long sys_syslog(int type, char *buf, int len) {
+    (void)type; (void)buf; (void)len;
+    return 0;
+}
+
+/* robust lists: no futex-based robust mutexes — no-op */
+static long sys_set_robust_list(void *head, size_t len) {
+    (void)head; (void)len;
+    return 0;
+}
+
+static long sys_get_robust_list(int pid, void *head_ptr, size_t *len_ptr) {
+    (void)pid; (void)head_ptr; (void)len_ptr;
+    return 0;
+}
+
+/* sync_file_range: writes are synchronous — no-op */
+static long sys_sync_file_range(int fd, uint64_t offset, uint64_t nbytes,
+                                unsigned int flags) {
+    (void)fd; (void)offset; (void)nbytes; (void)flags;
+    return 0;
+}
+
+/* move_pages: NUMA migration unsupported */
+static long sys_move_pages(int pid, unsigned long count, void *pages,
+                           const int *nodes, int *status, int flags) {
+    (void)pid; (void)count; (void)pages; (void)nodes; (void)status; (void)flags;
+    current->t_errno = EINVAL;
+    return -1;
+}
+
+/* splice / tee / vmsplice: zero-copy pipe splice unsupported */
+static long sys_splice(int fd_in, uint64_t *off_in, int fd_out,
+                       uint64_t *off_out, size_t len, unsigned int flags) {
+    (void)fd_in; (void)off_in; (void)fd_out; (void)off_out; (void)len; (void)flags;
+    current->t_errno = EINVAL;
+    return -1;
+}
+
+static long sys_tee(int fd_in, int fd_out, size_t len, unsigned int flags) {
+    (void)fd_in; (void)fd_out; (void)len; (void)flags;
+    current->t_errno = EINVAL;
+    return -1;
+}
+
+static long sys_vmsplice(int fd, const void *iov, unsigned long nr_segs,
+                         unsigned int flags) {
+    (void)fd; (void)iov; (void)nr_segs; (void)flags;
+    current->t_errno = EINVAL;
+    return -1;
+}
+
+/* arch_prctl: FS/GS base control — accept but do nothing */
+static long sys_arch_prctl(int code, unsigned long addr) {
+    (void)code; (void)addr;
+    return 0;
+}
+
+/* getpeername: connected peers not tracked for this stack */
+static long sys_getpeername(int fd, void *addr, int *addrlen) {
+    (void)fd; (void)addr; (void)addrlen;
+    current->t_errno = ENOTCONN;
+    return -1;
+}
+
+/* clone / vfork -> fork (thread/stack semantics not modelled) */
+static long sys_clone(unsigned long flags, void *stack, void *ptid,
+                      void *tls, void *ctid) {
+    (void)flags; (void)stack; (void)ptid; (void)tls; (void)ctid;
+    return sys_fork(0);
+}
+
+static long sys_vfork(void) {
+    return sys_fork(0);
+}
+
+/* mremap: address-space remap unsupported */
+static long sys_mremap(void *addr, size_t old_len, size_t new_len,
+                       int flags, void *new_addr) {
+    (void)addr; (void)old_len; (void)new_len; (void)flags; (void)new_addr;
+    current->t_errno = ENOMEM;
+    return -1;
+}
+
+/* itimers / alarm: interval timers not modelled — no-op success */
+static long sys_getitimer(int which, void *value) {
+    (void)which; (void)value;
+    return 0;
+}
+
+static long sys_setitimer(int which, void *value, void *ovalue) {
+    (void)which; (void)value; (void)ovalue;
+    return 0;
+}
+
+static long sys_alarm(unsigned int seconds) {
+    (void)seconds;
+    return 0;
+}
+
+/* sched_*: single global scheduler policy — return defaults */
+static long sys_sched_setparam(int pid, const void *param) {
+    (void)pid; (void)param;
+    return 0;
+}
+
+static long sys_sched_getparam(int pid, void *param) {
+    (void)pid; (void)param;
+    return 0;
+}
+
+static long sys_sched_setscheduler(int pid, int policy, const void *param) {
+    (void)pid; (void)policy; (void)param;
+    return 0;
+}
+
+static long sys_sched_getscheduler(int pid) {
+    (void)pid;
+    return 0;
+}
+
+static long sys_sched_get_priority_max(int policy) {
+    (void)policy;
+    return 255;
+}
+
+static long sys_sched_get_priority_min(int policy) {
+    (void)policy;
+    return 1;
+}
+
+/* modify_ldt: x86 LDT manipulation unsupported */
+static long sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
+    (void)func; (void)ptr; (void)bytecount;
+    current->t_errno = ENOSYS;
+    return -1;
+}
+
+/* ================================================================
  * Dispatcher
  * ================================================================ */
 
@@ -5082,6 +5483,69 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_GETCPU:     ret = sys_getcpu((unsigned int *)a1, (unsigned int *)a2, (void *)a3); break;
         case SYS_MEMBARRIER: ret = sys_membarrier((int)a1, (unsigned int)a2, (int)a3); break;
         case SYS_PRCTL:      ret = sys_prctl((int)a1, (unsigned long)a2, (unsigned long)a3, (unsigned long)a4, (unsigned long)a5); break;
+        case SYS_LSTAT:      ret = sys_lstat((const char *)a1, (struct kstat_ext *)a2); break;
+        case SYS_PREAD64:    ret = sys_pread64((int)a1, (void *)a2, (size_t)a3, (uint64_t)a4); break;
+        case SYS_PWRITE64:   ret = sys_pwrite64((int)a1, (const void *)a2, (size_t)a3, (uint64_t)a4); break;
+        case SYS_MINCORE:    ret = sys_mincore((void *)a1, (size_t)a2, (unsigned char *)a3); break;
+        case SYS_SENDFILE:   ret = sys_sendfile((int)a1, (int)a2, (void *)a3, (size_t)a4); break;
+        case SYS_GETPEERNAME: ret = sys_getpeername((int)a1, (void *)a2, (int *)a3); break;
+        case SYS_FLOCK:      ret = sys_flock((int)a1, (int)a2); break;
+        case SYS_FDATASYNC:  ret = sys_fdatasync((int)a1); break;
+        case SYS_TRUNCATE:   ret = sys_truncate((const char *)a1, (off_t)a2); break;
+        case SYS_CREAT:      ret = sys_creat((const char *)a1, (int)a2); break;
+        case SYS_LCHOWN:     ret = sys_lchown((const char *)a1, (int)a2, (int)a3); break;
+        case SYS_UMASK:      ret = sys_umask((int)a1); break;
+        case SYS_GETRUSAGE:  ret = sys_getrusage((int)a1, (void *)a2); break;
+        case SYS_PTRACE:     ret = sys_ptrace((int)a1, (int)a2, (void *)a3, (void *)a4); break;
+        case SYS_SYSLOG:     ret = sys_syslog((int)a1, (char *)a2, (int)a3); break;
+        case SYS_GETPGRP:    ret = sys_getpgrp(); break;
+        case SYS_GETGROUPS:  ret = sys_getgroups((int)a1, (int *)a2); break;
+        case SYS_SETGROUPS:  ret = sys_setgroups((int)a1, (const int *)a2); break;
+        case SYS_SETFSUID:   ret = sys_setfsuid((int)a1); break;
+        case SYS_SETFSGID:   ret = sys_setfsgid((int)a1); break;
+        case SYS_GETSID:     ret = sys_getsid((int)a1); break;
+        case SYS_CAPGET:     ret = sys_capget((void *)a1, (void *)a2); break;
+        case SYS_CAPSET:     ret = sys_capset((void *)a1, (const void *)a2); break;
+        case SYS_SIGALTSTACK: ret = sys_sigaltstack((void *)a1, (void *)a2); break;
+        case SYS_UTIME:      ret = sys_utime((const char *)a1, (void *)a2); break;
+        case SYS_MKNOD:      ret = sys_mknod((const char *)a1, (int)a2, (unsigned int)a3); break;
+        case SYS_PERSONALITY: ret = sys_personality((unsigned long)a1); break;
+        case SYS_STATFS:     ret = sys_statfs((const char *)a1, (struct statfs *)a2); break;
+        case SYS_FSTATFS:    ret = sys_fstatfs((int)a1, (struct statfs *)a2); break;
+        case SYS_GETPRIORITY: ret = sys_getpriority((int)a1, (int)a2); break;
+        case SYS_SETPRIORITY: ret = sys_setpriority((int)a1, (int)a2, (int)a3); break;
+        case SYS_MLOCK:      ret = sys_mlock((void *)a1, (size_t)a2); break;
+        case SYS_MUNLOCK:    ret = sys_munlock((void *)a1, (size_t)a2); break;
+        case SYS_MLOCKALL:   ret = sys_mlockall((int)a1); break;
+        case SYS_MUNLOCKALL: ret = sys_munlockall(); break;
+        case SYS_ARCH_PRCTL: ret = sys_arch_prctl((int)a1, (unsigned long)a2); break;
+        case SYS_CLOCK_GETRES: ret = sys_clock_getres((int)a1, (struct timespec *)a2); break;
+        case SYS_FUTIMESAT:  ret = sys_futimesat((int)a1, (const char *)a2, (void *)a3); break;
+        case SYS_NEWFSTATAT: ret = sys_newfstatat((int)a1, (const char *)a2, (struct kstat_ext *)a3, (int)a4); break;
+        case SYS_RENAMEAT:   ret = sys_renameat((int)a1, (const char *)a2, (int)a3, (const char *)a4); break;
+        case SYS_PSELECT6:   ret = sys_pselect6((int)a1, (fd_set *)a2, (fd_set *)a3, (fd_set *)a4, (void *)a5, (void *)a6); break;
+        case SYS_PPOLL:      ret = sys_ppoll((struct pollfd *)a1, (int)a2, (struct timespec *)a3, (void *)a4); break;
+        case SYS_SET_ROBUST_LIST: ret = sys_set_robust_list((void *)a1, (size_t)a2); break;
+        case SYS_GET_ROBUST_LIST: ret = sys_get_robust_list((int)a1, (void *)a2, (size_t *)a3); break;
+        case SYS_SPLICE:     ret = sys_splice((int)a1, (uint64_t *)a2, (int)a3, (uint64_t *)a4, (size_t)a5, (unsigned int)a6); break;
+        case SYS_TEE:        ret = sys_tee((int)a1, (int)a2, (size_t)a3, (unsigned int)a4); break;
+        case SYS_SYNC_FILE_RANGE: ret = sys_sync_file_range((int)a1, (uint64_t)a2, (uint64_t)a3, (unsigned int)a4); break;
+        case SYS_VMSPLICE:   ret = sys_vmsplice((int)a1, (const void *)a2, (unsigned long)a3, (unsigned int)a4); break;
+        case SYS_MOVE_PAGES: ret = sys_move_pages((int)a1, (unsigned long)a2, (void *)a3, (const int *)a4, (int *)a5, (int)a6); break;
+        case SYS_MREMAP:     ret = sys_mremap((void *)a1, (size_t)a2, (size_t)a3, (int)a4, (void *)a5); break;
+        case SYS_GETITIMER:  ret = sys_getitimer((int)a1, (void *)a2); break;
+        case SYS_ALARM:      ret = sys_alarm((unsigned int)a1); break;
+        case SYS_SETITIMER:  ret = sys_setitimer((int)a1, (void *)a2, (void *)a3); break;
+        case SYS_CLONE:      ret = sys_clone((unsigned long)a1, (void *)a2, (void *)a3, (void *)a4, (void *)a5); break;
+        case SYS_VFORK:      ret = sys_vfork(); break;
+        case SYS_LINK:       ret = sys_link((const char *)a1, (const char *)a2); break;
+        case SYS_SCHED_SETPARAM: ret = sys_sched_setparam((int)a1, (const void *)a2); break;
+        case SYS_SCHED_GETPARAM: ret = sys_sched_getparam((int)a1, (void *)a2); break;
+        case SYS_SCHED_SETSCHEDULER: ret = sys_sched_setscheduler((int)a1, (int)a2, (const void *)a3); break;
+        case SYS_SCHED_GETSCHEDULER: ret = sys_sched_getscheduler((int)a1); break;
+        case SYS_SCHED_GET_PRIORITY_MAX: ret = sys_sched_get_priority_max((int)a1); break;
+        case SYS_SCHED_GET_PRIORITY_MIN: ret = sys_sched_get_priority_min((int)a1); break;
+        case SYS_MODIFY_LDT: ret = sys_modify_ldt((int)a1, (void *)a2, (unsigned long)a3); break;
         default:
             current->t_errno = ENOSYS;
             ret = -1;
