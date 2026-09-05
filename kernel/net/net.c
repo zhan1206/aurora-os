@@ -1094,12 +1094,12 @@ int udp_recvfrom(uint16_t port, void *buf, int max_len,
 /* ================================================================
  * TCP Layer
  * ================================================================ */
-#define MAX_TCP_SOCKETS 16
 #define TCP_RX_BUF_SIZE 4096
 #define TCP_MAX_SEGMENT 1460
 #define TCP_BACKLOG_MAX 8
 
 struct tcp_socket {
+    struct tcp_socket *next;   /* FIXED (v4.5.1): P2-TCP-DYNAMIC — linked-list link */
     int      id;
     int      in_use;
     int      state;
@@ -1112,7 +1112,7 @@ struct tcp_socket {
     uint32_t ack_num;      /* next expected sequence number */
     uint32_t rcv_nxt;      /* next sequence number expected on recv */
     uint32_t snd_una;      /* FIXED (v4.3.4): TCP-003 — first unacknowledged seq */
-    uint8_t  rx_buf[TCP_RX_BUF_SIZE];
+    uint8_t  *rx_buf;      /* FIXED (v4.5.1): P2-TCP-DYNAMIC — heap-allocated RX buffer */
     int      rx_len;
     /* FIXED (v4.3.4): TCP-002 — SACK state per connection */
     struct tcp_sack_state sack;
@@ -1133,11 +1133,47 @@ struct tcp_socket {
     int      tcp_nodelay;
 };
 
-static struct tcp_socket tcp_sockets[MAX_TCP_SOCKETS];
+/* FIXED (v4.5.1): P2-TCP-DYNAMIC — dynamic pool replaces the fixed
+ * tcp_sockets[16] array; sockets are kmalloc'd on demand and freed on
+ * close, removing the 16-connection ceiling. */
+static struct tcp_socket *tcp_sockets_head = NULL;
 static spinlock_t tcp_lock;
 static int tcp_next_id = 1;
 static uint32_t tcp_iss = 0; /* initial send sequence counter */
 static int syn_rate_count = 0;  /* FIXED (v4.2.9): BUG-SYN-FLOOD — per-poll-window SYN counter */
+
+/* Allocate a zeroed socket with its RX buffer and link it into the pool.
+ * Caller must hold tcp_lock. */
+static struct tcp_socket *tcp_socket_alloc(void) {
+    struct tcp_socket *s = kmalloc(sizeof(*s));
+    if (!s) return NULL;
+    memset(s, 0, sizeof(*s));
+    s->rx_buf = kmalloc(TCP_RX_BUF_SIZE);
+    if (!s->rx_buf) {
+        kfree(s);
+        return NULL;
+    }
+    s->in_use = 1;
+    s->next = tcp_sockets_head;
+    tcp_sockets_head = s;
+    return s;
+}
+
+/* Unlink and free a socket (and its RX buffer, and its congestion slot).
+ * Caller must hold tcp_lock. */
+static void tcp_socket_free(struct tcp_socket *s) {
+    if (!s) return;
+    struct tcp_socket **pp = &tcp_sockets_head;
+    while (*pp && *pp != s) pp = &(*pp)->next;
+    if (*pp) *pp = s->next;
+
+    /* Release the per-socket congestion-control state. */
+    extern void tcp_cong_socket_free(int sock_id);
+    tcp_cong_socket_free(s->id);
+
+    if (s->rx_buf) kfree(s->rx_buf);
+    kfree(s);
+}
 
 /*
  * FIXED (v4.1.8): Use TSC + large increment for better ISN randomness.
@@ -1154,10 +1190,10 @@ static uint32_t tcp_get_iss(void) {
 }
 
 static struct tcp_socket *tcp_find_socket(int id) {
-    int i;
-    for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-        if (tcp_sockets[i].in_use && tcp_sockets[i].id == id) {
-            return &tcp_sockets[i];
+    struct tcp_socket *s;
+    for (s = tcp_sockets_head; s; s = s->next) {
+        if (s->in_use && s->id == id) {
+            return s;
         }
     }
     return NULL;
@@ -1205,14 +1241,14 @@ static struct tcp_socket *tcp_find_by_addr(const uint8_t src_ip[4],
                                             uint16_t src_port,
                                             const uint8_t dst_ip[4],
                                             uint16_t dst_port) {
-    int i;
-    for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-        if (tcp_sockets[i].in_use &&
-            memcmp(tcp_sockets[i].local_ip, dst_ip, 4) == 0 &&
-            tcp_sockets[i].local_port == dst_port &&
-            memcmp(tcp_sockets[i].remote_ip, src_ip, 4) == 0 &&
-            tcp_sockets[i].remote_port == src_port) {
-            return &tcp_sockets[i];
+    struct tcp_socket *s;
+    for (s = tcp_sockets_head; s; s = s->next) {
+        if (s->in_use &&
+            memcmp(s->local_ip, dst_ip, 4) == 0 &&
+            s->local_port == dst_port &&
+            memcmp(s->remote_ip, src_ip, 4) == 0 &&
+            s->remote_port == src_port) {
+            return s;
         }
     }
     return NULL;
@@ -1280,27 +1316,23 @@ static int tcp_send_packet(struct tcp_socket *sock, uint8_t flags,
 int tcp_socket_create(void) {
     spin_lock(&tcp_lock);
 
-    int i;
-    for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-        if (!tcp_sockets[i].in_use) {
-            int id = tcp_next_id++;
-            if (tcp_next_id <= 0) tcp_next_id = 1;
-
-            memset(&tcp_sockets[i], 0, sizeof(tcp_sockets[i]));
-            tcp_sockets[i].id = id;
-            tcp_sockets[i].in_use = 1;
-            tcp_sockets[i].state = TCP_CLOSED;
-            /* FIXED (v4.5.1): P1-SOCKOPT — sensible option defaults */
-            tcp_sockets[i].so_sndbuf = TCP_RX_BUF_SIZE;
-            tcp_sockets[i].so_rcvbuf = TCP_RX_BUF_SIZE;
-
-            spin_unlock(&tcp_lock);
-            return id;
-        }
+    struct tcp_socket *s = tcp_socket_alloc();
+    if (!s) {
+        spin_unlock(&tcp_lock);
+        return -1;
     }
 
+    int id = tcp_next_id++;
+    if (tcp_next_id <= 0) tcp_next_id = 1;
+
+    s->id = id;
+    s->state = TCP_CLOSED;
+    /* FIXED (v4.5.1): P1-SOCKOPT — sensible option defaults */
+    s->so_sndbuf = TCP_RX_BUF_SIZE;
+    s->so_rcvbuf = TCP_RX_BUF_SIZE;
+
     spin_unlock(&tcp_lock);
-    return -1;
+    return id;
 }
 
 int tcp_bind(int sock, uint16_t port) {
@@ -1569,7 +1601,7 @@ int tcp_accept(int sock, uint8_t remote_ip[4], uint16_t *remote_port) {
             struct tcp_socket *accepted = tcp_find_socket(accepted_id);
             if (accepted) {
                 accepted->state = TCP_CLOSED;
-                accepted->in_use = 0;
+                tcp_socket_free(accepted);
             }
             spin_unlock(&tcp_lock);
             return -ETIMEDOUT;
@@ -1707,12 +1739,12 @@ void tcp_enter_fast_recovery(struct tcp_socket *sock) {
 }
 
 static struct tcp_socket *tcp_find_listener(uint16_t port) {
-    int i;
-    for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-        if (tcp_sockets[i].in_use &&
-            tcp_sockets[i].state == TCP_LISTEN &&
-            tcp_sockets[i].local_port == port) {
-            return &tcp_sockets[i];
+    struct tcp_socket *s;
+    for (s = tcp_sockets_head; s; s = s->next) {
+        if (s->in_use &&
+            s->state == TCP_LISTEN &&
+            s->local_port == port) {
+            return s;
         }
     }
     return NULL;
@@ -1830,14 +1862,14 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
                                                 dst_ip, dst_port);
     if (!sock) {
         /* Also try matching by just remote address (for SYN_SENT) */
-        int i;
-        for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-            if (tcp_sockets[i].in_use &&
-                tcp_sockets[i].local_port == dst_port &&
-                tcp_sockets[i].state == TCP_SYN_SENT &&
-                memcmp(tcp_sockets[i].remote_ip, src_ip, 4) == 0 &&
-                tcp_sockets[i].remote_port == src_port) {
-                sock = &tcp_sockets[i];
+        struct tcp_socket *ss;
+        for (ss = tcp_sockets_head; ss; ss = ss->next) {
+            if (ss->in_use &&
+                ss->local_port == dst_port &&
+                ss->state == TCP_SYN_SENT &&
+                memcmp(ss->remote_ip, src_ip, 4) == 0 &&
+                ss->remote_port == src_port) {
+                sock = ss;
                 break;
             }
         }
@@ -1868,31 +1900,23 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
             int new_id = tcp_next_id++;
             if (tcp_next_id <= 0) tcp_next_id = 1;
 
-            int slot = -1;
-            for (int i = 0; i < MAX_TCP_SOCKETS; i++) {
-                if (!tcp_sockets[i].in_use) {
-                    slot = i;
-                    break;
-                }
-            }
-            if (slot < 0) {
+            struct tcp_socket *new_sock = tcp_socket_alloc();
+            if (!new_sock) {
                 spin_unlock(&tcp_lock);
-                return;  /* No free socket slots */
+                return;  /* No memory for a new socket */
             }
 
-            memset(&tcp_sockets[slot], 0, sizeof(tcp_sockets[slot]));
-            tcp_sockets[slot].id = new_id;
-            tcp_sockets[slot].in_use = 1;
-            tcp_sockets[slot].state = TCP_SYN_RECEIVED;
-            memcpy(tcp_sockets[slot].local_ip, listener->local_ip, 4);
-            tcp_sockets[slot].local_port = dst_port;
-            memcpy(tcp_sockets[slot].remote_ip, src_ip, 4);
-            tcp_sockets[slot].remote_port = src_port;
-            tcp_sockets[slot].isn = tcp_get_iss();
-            tcp_sockets[slot].seq_num = tcp_sockets[slot].isn;
-            tcp_sockets[slot].ack_num = seq + 1;
-            tcp_sockets[slot].rcv_nxt = seq + 1;
-            tcp_sockets[slot].snd_una = tcp_sockets[slot].isn;  /* FIXED (v4.3.4): TCP-003 */
+            new_sock->id = new_id;
+            new_sock->state = TCP_SYN_RECEIVED;
+            memcpy(new_sock->local_ip, listener->local_ip, 4);
+            new_sock->local_port = dst_port;
+            memcpy(new_sock->remote_ip, src_ip, 4);
+            new_sock->remote_port = src_port;
+            new_sock->isn = tcp_get_iss();
+            new_sock->seq_num = new_sock->isn;
+            new_sock->ack_num = seq + 1;
+            new_sock->rcv_nxt = seq + 1;
+            new_sock->snd_una = new_sock->isn;  /* FIXED (v4.3.4): TCP-003 */
 
             /* Add to listener's pending queue */
             if (listener->pending_count < TCP_BACKLOG_MAX) {
@@ -1903,7 +1927,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
              * holding tcp_lock to prevent SMP race on socket fields.
              * Previously the lock was released before the packet was sent,
              * allowing another CPU to modify the socket state. */
-            tcp_send_packet(&tcp_sockets[slot], TCP_SYN | TCP_ACK, NULL, 0);
+            tcp_send_packet(new_sock, TCP_SYN | TCP_ACK, NULL, 0);
 
             spin_unlock(&tcp_lock);
             return;
@@ -1946,7 +1970,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         } else if (flags & TCP_RST) {
             sock->state = TCP_CLOSED;
             /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            sock->in_use = 0;
+            tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
         } else {
             spin_unlock(&tcp_lock);
@@ -1956,7 +1980,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
     case TCP_SYN_RECEIVED:
         if (flags & TCP_RST) {
             sock->state = TCP_CLOSED;
-            sock->in_use = 0;
+            tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
@@ -1994,7 +2018,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         if (flags & TCP_RST) {
             sock->state = TCP_CLOSED;
             /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            sock->in_use = 0;
+            tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
@@ -2049,8 +2073,8 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
             }
             /* Accept data */
             int copy_len = payload_len;
-            if (copy_len > (int)sizeof(sock->rx_buf) - sock->rx_len) {
-                copy_len = (int)sizeof(sock->rx_buf) - sock->rx_len;
+            if (copy_len > (int)TCP_RX_BUF_SIZE - sock->rx_len) {
+                copy_len = (int)TCP_RX_BUF_SIZE - sock->rx_len;
             }
             if (copy_len > 0) {
                 memcpy(sock->rx_buf + sock->rx_len, payload, (size_t)copy_len);
@@ -2072,7 +2096,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         if (flags & TCP_RST) {
             sock->state = TCP_CLOSED;
             /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            sock->in_use = 0;
+            tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
@@ -2095,7 +2119,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         if (flags & TCP_RST) {
             sock->state = TCP_CLOSED;
             /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            sock->in_use = 0;
+            tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
@@ -2120,7 +2144,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         if (flags & TCP_RST) {
             sock->state = TCP_CLOSED;
             /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            sock->in_use = 0;
+            tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
@@ -2128,7 +2152,7 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         if (flags & TCP_ACK) {
             sock->state = TCP_CLOSED;
             /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when connection closes */
-            sock->in_use = 0;
+            tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
         } else {
             spin_unlock(&tcp_lock);
@@ -2308,11 +2332,10 @@ void tcp_retransmit_timer(void) {
      * only fires when the socket has unacknowledged data (snd_una <
      * seq_num) that has been outstanding for at least one RTO.
      */
-    int i;
     uint64_t now = perf.uptime_ticks;
     spin_lock(&tcp_lock);
-    for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-        struct tcp_socket *s = &tcp_sockets[i];
+    struct tcp_socket *s;
+    for (s = tcp_sockets_head; s; s = s->next) {
         if (s->in_use &&
             s->state == TCP_ESTABLISHED &&
             s->snd_una < s->seq_num &&
@@ -2352,7 +2375,7 @@ void net_init(void) {
     memset(net_ifs, 0, sizeof(net_ifs));
     memset(arp_cache, 0, sizeof(arp_cache));
     memset(udp_sockets, 0, sizeof(udp_sockets));
-    memset(tcp_sockets, 0, sizeof(tcp_sockets));
+    tcp_sockets_head = NULL;   /* dynamic pool, initially empty */
     memset(loopback_queue, 0, sizeof(loopback_queue));
     memset(g_frag_queues, 0, sizeof(g_frag_queues));  /* FIXED (v4.3.4): IPV4-001 */
 
@@ -2478,28 +2501,31 @@ void net_poll(void) {
      * resource exhaustion.  (BUG C-10, C-11)
      */
     spin_lock(&tcp_lock);
-    for (i = 0; i < MAX_TCP_SOCKETS; i++) {
-        if (!tcp_sockets[i].in_use) continue;
-        if (tcp_sockets[i].state == TCP_SYN_RECEIVED) {
-            tcp_sockets[i].syn_recv_count++;
-            if (tcp_sockets[i].syn_recv_count > 500) {
-                log_printf(LOG_LEVEL_DEBUG, "tcp: SYN_RECV timeout sock=%d\n",
-                           tcp_sockets[i].id);
-                tcp_sockets[i].state = TCP_CLOSED;
-                tcp_sockets[i].in_use = 0;
+    struct tcp_socket *s = tcp_sockets_head;
+    while (s) {
+        struct tcp_socket *next = s->next;
+        if (s->state == TCP_SYN_RECEIVED) {
+            s->syn_recv_count++;
+            if (s->syn_recv_count > 500) {
+                log_printf(LOG_LEVEL_DEBUG, "tcp: SYN_RECV timeout sock=%d\n", s->id);
+                tcp_socket_free(s);
+                s = next;
+                continue;
             }
         }
         /*
          * FIXED (v4.1.8): Also clean up TIME_WAIT sockets.
          * (C-10: TIME_WAIT never cleaned)
          */
-        if (tcp_sockets[i].state == TCP_TIME_WAIT) {
-            tcp_sockets[i].time_wait_count++;
-            if (tcp_sockets[i].time_wait_count > 1000) {
-                tcp_sockets[i].state = TCP_CLOSED;
-                tcp_sockets[i].in_use = 0;
+        if (s->state == TCP_TIME_WAIT) {
+            s->time_wait_count++;
+            if (s->time_wait_count > 1000) {
+                tcp_socket_free(s);
+                s = next;
+                continue;
             }
         }
+        s = next;
     }
     spin_unlock(&tcp_lock);
 

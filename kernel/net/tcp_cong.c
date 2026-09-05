@@ -13,6 +13,7 @@
 #include "log.h"
 #include "string.h"
 #include "../smp.h"
+#include "../mem.h"   /* FIXED (v4.5.1): P2-TCP-DYNAMIC — kmalloc/kfree */
 #include <stdint.h>
 
 /* ================================================================
@@ -33,6 +34,7 @@
  * TCP Congestion State per Socket
  * ================================================================ */
 struct tcp_cong_data {
+    struct tcp_cong_data *next; /* FIXED (v4.5.1): P2-TCP-DYNAMIC — list link */
     uint32_t cwnd;           /* Congestion window (bytes) */
     uint32_t ssthresh;       /* Slow start threshold (bytes) */
     uint32_t rtt;            /* Smoothed round-trip time (ms) */
@@ -57,8 +59,9 @@ struct tcp_cong_data {
 /* ================================================================
  * Congestion data storage
  * ================================================================ */
-#define MAX_TCP_CONG_SOCKETS 16
-static struct tcp_cong_data tcp_cong_data[MAX_TCP_CONG_SOCKETS];
+/* FIXED (v4.5.1): P2-TCP-DYNAMIC — dynamic list replaces the fixed
+ * tcp_cong_data[16] array, so congestion state scales with sockets. */
+static struct tcp_cong_data *tcp_cong_head = NULL;
 static spinlock_t tcp_cong_lock;
 
 /* ================================================================
@@ -66,7 +69,7 @@ static spinlock_t tcp_cong_lock;
  * ================================================================ */
 void tcp_cong_init(void) {
     spin_init(&tcp_cong_lock);
-    memset(tcp_cong_data, 0, sizeof(tcp_cong_data));
+    tcp_cong_head = NULL;
 
     log_printf(LOG_LEVEL_INFO, "tcp_cong: TCP Reno congestion control initialized\n");
 }
@@ -77,46 +80,48 @@ void tcp_cong_init(void) {
 void tcp_cong_socket_init(int sock_id) {
     spin_lock(&tcp_cong_lock);
 
-    int i;
-    int slot = -1;
-
-    /* Find existing or free slot for this socket */
-    for (i = 0; i < MAX_TCP_CONG_SOCKETS; i++) {
-        if (tcp_cong_data[i].cwnd == 0 && tcp_cong_data[i].ssthresh == 0 &&
-            tcp_cong_data[i].srto == 0) {
-            if (slot < 0) slot = i;
-        }
+    /* Find existing congestion state, or allocate a fresh node. */
+    struct tcp_cong_data *cd = NULL;
+    for (struct tcp_cong_data *c = tcp_cong_head; c; c = c->next) {
+        if (c->sock_id == sock_id) { cd = c; break; }
+    }
+    if (!cd) {
+        cd = kmalloc(sizeof(*cd));
+        if (!cd) { spin_unlock(&tcp_cong_lock); return; }
+        memset(cd, 0, sizeof(*cd));
+        cd->sock_id = sock_id;
+        cd->next = tcp_cong_head;
+        tcp_cong_head = cd;
     }
 
-    if (slot < 0) {
-        /* FIXED (v4.2.9): BUG-TCP-OVERWRITE — Before overwriting by
-         * slot_id % MAX_TCP_CONG_SOCKETS, check if the target slot is
-         * still in use.  If it is, reject the new connection instead of
-         * silently corrupting an active congestion control state. */
-        int candidate = sock_id % MAX_TCP_CONG_SOCKETS;
-        if (tcp_cong_data[candidate].cwnd != 0) {
-            spin_unlock(&tcp_cong_lock);
-            return;
-        }
-        slot = candidate;
+    cd->cwnd = TCP_INITIAL_CWND;
+    cd->ssthresh = TCP_INITIAL_SSTHRESH;
+    cd->rtt = 0;
+    cd->rttvar = 0;
+    cd->srto = TCP_RTO_INITIAL;
+    cd->rtt_measuring = 0;
+    cd->dup_ack_count = 0;
+    cd->last_ack = 0;
+    cd->cong_state = TCP_CONG_SLOW_START;
+    cd->high_seq = 0;  /* FIXED (v4.3.4): TCP-003 */
+    cd->window_scale = 0;
+    cd->sack_ok = 0;
+    cd->timestamp_ok = 0;
+
+    spin_unlock(&tcp_cong_lock);
+}
+
+/* FIXED (v4.5.1): P2-TCP-DYNAMIC — release a socket's congestion state
+ * (called from tcp_socket_free in net.c when a socket is destroyed). */
+void tcp_cong_socket_free(int sock_id) {
+    spin_lock(&tcp_cong_lock);
+    struct tcp_cong_data **pp = &tcp_cong_head;
+    while (*pp && (*pp)->sock_id != sock_id) pp = &(*pp)->next;
+    if (*pp) {
+        struct tcp_cong_data *victim = *pp;
+        *pp = victim->next;
+        kfree(victim);
     }
-
-    memset(&tcp_cong_data[slot], 0, sizeof(tcp_cong_data[slot]));
-    tcp_cong_data[slot].cwnd = TCP_INITIAL_CWND;
-    tcp_cong_data[slot].ssthresh = TCP_INITIAL_SSTHRESH;
-    tcp_cong_data[slot].rtt = 0;
-    tcp_cong_data[slot].rttvar = 0;
-    tcp_cong_data[slot].srto = TCP_RTO_INITIAL;
-    tcp_cong_data[slot].rtt_measuring = 0;
-    tcp_cong_data[slot].dup_ack_count = 0;
-    tcp_cong_data[slot].last_ack = 0;
-    tcp_cong_data[slot].cong_state = TCP_CONG_SLOW_START;
-    tcp_cong_data[slot].high_seq = 0;  /* FIXED (v4.3.4): TCP-003 */
-    tcp_cong_data[slot].window_scale = 0;
-    tcp_cong_data[slot].sack_ok = 0;
-    tcp_cong_data[slot].timestamp_ok = 0;
-    tcp_cong_data[slot].sock_id = sock_id;  /* FIXED (v4.2.1): track socket ID for slot validation (BUG-NET-H6) */
-
     spin_unlock(&tcp_cong_lock);
 }
 
@@ -124,18 +129,10 @@ void tcp_cong_socket_init(int sock_id) {
  * Internal: Find congestion data for a socket
  * ================================================================ */
 static struct tcp_cong_data *tcp_cong_find_slot(int sock_id) {
-    int slot = sock_id % MAX_TCP_CONG_SOCKETS;
-    struct tcp_cong_data *cd = &tcp_cong_data[slot];
-    /*
-     * FIXED (v4.2.1): Validate that the slot belongs to this socket.
-     * If sock_id doesn't match and the slot is in use, it means two
-     * different sockets mapped to the same slot.  Return NULL to
-     * prevent cross-socket congestion control interference. (BUG-NET-H6)
-     */
-    if (cd->cwnd != 0 && cd->sock_id != 0 && cd->sock_id != sock_id) {
-        return NULL;  /* slot conflict */
+    for (struct tcp_cong_data *cd = tcp_cong_head; cd; cd = cd->next) {
+        if (cd->sock_id == sock_id) return cd;
     }
-    return cd;
+    return NULL;
 }
 
 /* ================================================================
