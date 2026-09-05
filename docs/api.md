@@ -1,10 +1,10 @@
 # AuroraOS 系统调用 API 文档
 
-<!-- NOTE: 18 syscalls are documented but not yet implemented. ~32 implemented syscalls are not yet documented. -->
+<!-- NOTE: 182 个 Linux ABI 编号全部实现（零 ENOSYS 缺口，v4.5.1）。本文档详细列出核心系统调用，完整列表见 kernel/syscall.h。 -->
 
 ## 1. 概述
 
-AuroraOS 提供 110 个兼容 Linux x86_64 ABI 的系统调用接口。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档完整列出所有系统调用，完整列表见 `kernel/syscall.h`。
+AuroraOS 提供 182 个兼容 Linux x86_64 ABI 的系统调用接口（另有自定义扩展如 `sbrk`/`getenv`/`setenv`/`acpi_shutdown`）。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档列出核心系统调用，完整列表见 `kernel/syscall.h`。
 
 ### 调用约定
 
@@ -567,6 +567,27 @@ int fcntl(int fd, int cmd, long arg);
 - `arg`: 命令参数
 
 **返回值**: 取决于 cmd，错误返回 -1
+
+---
+
+### 7.4 epoll 三件套 (v4.5.1) — 可扩展 I/O 事件通知
+
+```c
+int epoll_create(int size);                    /* SYS_EPOLL_CREATE (213) */
+int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);  /* (233) */
+int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout); /* (232) */
+```
+
+```c
+struct epoll_event {
+    uint32_t events;   /* EPOLLIN=0x1, EPOLLOUT=0x4, EPOLLERR=0x8, EPOLLHUP=0x10 */
+    uint64_t data;     /* 用户数据 */
+};
+```
+
+**操作**: `EPOLL_CTL_ADD`(1)/`EPOLL_CTL_DEL`(2)/`EPOLL_CTL_MOD`(3)
+
+**描述**: 一次注册、多次等待；底层复用 poll 的就绪探测语义，`timeout` 到期返回 0。
 
 ---
 
@@ -1754,78 +1775,112 @@ int clock_getres(int clock_id, struct timespec *res);
 
 ---
 
-## 24. 共享内存与 IPC（v4.2.6 新增）
+## 24. System V IPC（v4.5.1 完整实现）
 
-### 24.1 SYS_SHMAT (30) — 附加共享内存
+System V IPC 三件套（共享内存/信号量/消息队列）共 11 个 syscall，v4.5.1 起全部完整实现。
+
+### 24.1 SYS_SHMGET (29) — 获取共享内存段
+
+```c
+int shmget(key_t key, size_t size, int shmflg);
+```
+
+**参数**: `key` 键值（`IPC_PRIVATE=0` 新建）、`size` 段大小（页对齐）、`shmflg` 标志（`IPC_CREAT=0x200`/`IPC_EXCL=0x400`/权限位）
+
+**描述**: 查找或创建共享内存段；创建时分配物理页。
+
+**返回值**: 段 ID（shmid），错误返回 -1
+
+### 24.2 SYS_SHMAT (30) — 附加共享内存
 
 ```c
 void *shmat(int shmid, const void *shmaddr, int shmflg);
 ```
 
-**参数**:
-- `shmid`: 共享内存段 ID
-- `shmaddr`: 建议地址（NULL=自动选择）
-- `shmflg`: 附加标志（SHM_RDONLY=0x1000=只读）
+**参数**: `shmid` 段 ID、`shmaddr` 建议地址（NULL=自动）、`shmflg` 标志（`SHM_RDONLY=0x1000`）
 
-**描述**: 当前简化实现，支持基本共享内存附加。
+**描述**: 将段的物理页映射到调用进程地址空间（`map_page` + VMA 注册 + attach 记账）。
 
-**返回值**: 附加的虚拟地址，错误返回 -1
+**返回值**: 附加地址，错误返回 -1
 
----
-
-### 24.2 SYS_SHMDT (67) — 分离共享内存
+### 24.3 SYS_SHMDT (67) — 分离共享内存
 
 ```c
 int shmdt(const void *shmaddr);
 ```
 
-**参数**:
-- `shmaddr`: 共享内存附加地址
+**返回值**: 成功 0，错误 -1
 
-**返回值**: 成功返回 0，错误返回 -1
+### 24.4 SYS_SHMCTL (31) — 共享内存控制
 
----
+```c
+int shmctl(int shmid, int cmd, struct shmid_ds *buf);
+```
 
-### 24.3 SYS_SEMGET (64) — 获取信号量集
+**命令**: `IPC_STAT`/`IPC_SET`/`IPC_RMID`；`IPC_RMID` 在 `nattch==0` 时释放物理页。
+
+### 24.5 SYS_SEMGET (64) — 获取信号量集
 
 ```c
 int semget(key_t key, int nsems, int semflg);
 ```
 
-**参数**:
-- `key`: 信号量键值（IPC_PRIVATE=0=新建）
-- `nsems`: 信号量数量
-- `semflg`: 创建标志（IPC_CREAT=0x1000, IPC_EXCL=0x2000）
+**描述**: 创建或查找信号量数组（`uint16` 值数组）。
 
-**描述**: 当前简化实现，支持基本信号量集创建。
-
-**返回值**: 信号量集 ID，错误返回 -1
-
----
-
-### 24.4 SYS_SEMOP (65) — 信号量操作
+### 24.6 SYS_SEMOP (65) — 信号量操作
 
 ```c
 int semop(int semid, struct sembuf *sops, size_t nsops);
 ```
 
-**参数**:
-- `semid`: 信号量集 ID
-- `sops`: 操作数组
-- `nsops`: 操作数量
-
 **sembuf 结构体**:
 ```c
 struct sembuf {
     unsigned short sem_num;  /* 信号量编号 */
-    short sem_op;             /* 操作（-1=P, +1=V） */
-    short sem_flg;            /* 标志（SEM_UNDO=0x1000, IPC_NOWAIT=0x800） */
+    short sem_op;             /* >0=V, <0=P, 0=等零 */
+    short sem_flg;            /* IPC_NOWAIT=0x800, SEM_UNDO=0x1000 */
 };
 ```
 
-**返回值**: 成功返回 0，错误返回 -1
+**描述**: 原子执行整批操作；不可满足时阻塞（`IPC_NOWAIT` 返回 `EAGAIN`，信号返回 `EINTR`）。
 
----
+### 24.7 SYS_SEMCTL (66) — 信号量控制
+
+```c
+int semctl(int semid, int semnum, int cmd, unsigned long arg);
+```
+
+**命令**: `GETVAL`/`SETVAL`/`GETALL`/`SETALL`/`GETNCNT`/`GETZCNT`/`GETPID`/`IPC_STAT`/`IPC_SET`/`IPC_RMID`
+
+### 24.8 SYS_MSGGET (68) — 获取消息队列
+
+```c
+int msgget(key_t key, int msgflg);
+```
+
+### 24.9 SYS_MSGSND (69) — 发送消息
+
+```c
+int msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg);
+```
+
+**描述**: 消息入队（`long mtype` + 负载）；队列满时阻塞或 `IPC_NOWAIT` 返回 `EAGAIN`。
+
+### 24.10 SYS_MSGRCV (70) — 接收消息
+
+```c
+ssize_t msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg);
+```
+
+**描述**: 按类型出队（`msgtyp=0` 首个、`>0` 精确、`<0` 最低匹配）；空队列 `IPC_NOWAIT` 返回 `ENOMSG`；`MSG_NOERROR` 截断超长消息。
+
+### 24.11 SYS_MSGCTL (71) — 消息队列控制
+
+```c
+int msgctl(int msqid, int cmd, struct msqid_ds *buf);
+```
+
+**命令**: `IPC_STAT`/`IPC_SET`/`IPC_RMID`
 
 ## 25. 系统信息扩展（v4.2.6 新增）
 

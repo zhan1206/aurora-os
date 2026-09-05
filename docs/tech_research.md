@@ -54,7 +54,7 @@
 | 物理分配器 | Buddy 系统 | Buddy + Zone | Buddy |
 | 内核分配器 | Slab | SLUB | Slab |
 | 虚拟内存 | 4 级页表 | 5 级页表 | 2 级页表 |
-| 页面回收 | 无 | LRU + kswapd | 无 |
+| 页面回收 | swap 换页（内存后备） | LRU + kswapd | 无 |
 | 写时复制 | 支持 | 支持 | 支持 |
 
 **优化建议**: 参考 Linux 的 SLUB 分配器，合并小 slab 缓存以减少内存碎片；引入页面回收机制（LRU）以支持内存压力下的优雅降级。

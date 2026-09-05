@@ -69,7 +69,7 @@ The following items were reported as limitations but have been verified as fixed
 ## 可以正常工作的功能
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口)
-- 内核自检 (60+ 通过)
+- 内核自检 (196 项通过)
 - 内存管理 (Buddy + SLAB)
 - 5个基础文件系统 (ext2/fat32/ramfs/sysfs/devtmpfs) 挂载读写
 - 内核Shell (必须在恢复路径运行)
@@ -125,7 +125,7 @@ The following items were reported as limitations but have been verified as fixed
 ### 网络栈
 - ARP: 有10分钟超时老化机制 (v4.3.2) /* FIXED (v4.3.6) */
 - IPv4: 无分片重组、无 IP 选项
-- TCP: 自研实现（含 SACK (v4.3.4 TCP-002) + NewReno 拥塞控制 (v4.3.4 TCP-003)），为 16 连接、固定缓冲的简化实现，非生产级 /* FIXED (v4.5.1): 如实措辞 */
+- TCP: 自研实现（含 SACK (v4.3.4 TCP-002) + NewReno 拥塞控制 (v4.3.4 TCP-003)），为动态连接池、固定缓冲的简化实现，端到端数据通路未经真实网卡实测，非生产级 /* FIXED (v4.5.1): TCP 连接池已动态化（原 16 连接上限已移除） */
 - TCP 重传: 已接入 PIT 定时器，未经压力测试
 - IPv6: 最小实现（邻居表 + 老化）
 - DHCP: 有 REBIND，不完整
@@ -134,7 +134,7 @@ The following items were reported as limitations but have been verified as fixed
 - virtio_net: MMIO 驱动存在，未经实测
 
 ### 文件系统
-- EXT2: 无三重间接块，大文件不安全；目录 create/mkdir/unlink 未接入 ops /* FIXED (v4.5.0): DOC-EXT2 */
+- EXT2: 无三重间接块，大文件不安全；目录 create/mkdir/unlink/rmdir 已接入 VFS ops（v4.5.1），rename 降级返回 ENOSYS /* FIXED (v4.5.1): DOC-EXT2-WRITE */
 - FAT32: 簇链验证代码存在(fat32_valid_cluster)，未经压力测试
 - sysfs: 只读，SMAP bug 已修复 (v4.2.7 stac/clac + v4.3.3 copy_from_user) /* FIXED (v4.4.1) */
 - devtmpfs: /dev/usb/ 节点已创建 (v4.3.2)，v4.5.0 起 read 从 HID 事件队列取数 /* FIXED (v4.5.0) */
@@ -181,14 +181,12 @@ The following items were reported as limitations but have been verified as fixed
 | LIM-008 | GUI 无上层应用 | 未实现 |
 | LIM-009 | 无软中断/下半部（softirq 仅占位设计，可推迟工作已被 sleep guard 覆盖） | 未实现（有意延后：无运行时验证条件不冒险） |
 | LIM-010 | futex 超时/唤醒区分 | 已修复 (v4.5.1)：FUTEX-002 超时强制 + was_woken 区分；仍存差异：CLOCK_REALTIME 语义按单调 tick 解释、requeue 计数经 utime 槽（非标准） |
-| LIM-011 | swap / 内存热插拔不支持 | 未实现（未规划） |
+| LIM-011 | swap 换页（内存热插拔仍不支持） | 已实现 (v4.5.1)：匿名页换出/换入，内核保留内存后备（非磁盘交换分区） |
 
 ## 统计
 
 | 状态 | 数量 | 说明 |
 |------|------|------|
-| CRITICAL (不可用) | 4 | GUI 应用生态、三 RISC 完整移植、UEFI 运行期服务、swap |
-| PARTIAL (简化/未压测) | 9 | TCP(16连接)、virtio_net、KASLR(非全量-fPIE)、USB 外设、大文件 EXT2、SMP 压测、AF_UNIX 引用计数、DHCP、DNS 完整流程 |
-| 已修复 (v4.5.1) | — | 动态链接全链、fd 能力链路、SEEK_END、journal/fsck 故障注入、syscall_test 39 断言、fopen 全模式、O_TRUNC/O_APPEND、times 真实记账 |
-| 已修复 (v4.5.1, 本会话) | — | 身份 syscall 真实化(TST-015)、per-CPU 性能计数、sleep 扫描 guard、brk VMA 幂等、全树零警告、115 syscall 枚举/dispatch 全匹配、compositor 光标位图修复 |
-| 已修复 (v4.5.1, MCS 批次) | — | MCS 排队锁（含 3 处手写锁统一）、futex WAIT 超时强制(TST-016)、cpu_data 缓存行对齐、空壳函数扫描零命中 |
+| CRITICAL (不可用) | 3 | GUI 应用生态、三 RISC 完整移植、UEFI 运行期服务 |
+| PARTIAL (简化/未压测) | 9 | TCP(端到端未验证)、virtio_net、KASLR(非全量-fPIE)、USB 外设、大文件 EXT2、SMP 压测、AF_UNIX 引用计数、DHCP、DNS 完整流程 |
+| 已修复 (v4.5.1, 本会话) | — | epoll 三件套、ext2 写路径(create/mkdir/unlink/rmdir)、74 ENOSYS 缺口清零、System V IPC 三件套、swap 换页、TCP 连接池动态化、196 项自检全绿 |

@@ -381,11 +381,11 @@ WSL 全量构建（零告警）或 QEMU 运行断言；"零占位符、零 Mock"
 | 子系统 | 完成度 | 状态说明 |
 |--------|--------|---------|
 | 启动流程 | 95% | Multiboot1/2 + UEFI 桥接入口均可加载内核；UEFI 运行期服务未接线（boot/efi_main.c 已注明） |
-| 内存管理 | 95% | 伙伴系统 + slab + 四级分页 + COW + ASLR（栈/mmap/PIE）全部真实；无 swap |
+| 内存管理 | 95% | 伙伴系统 + slab + 四级分页 + COW + ASLR（栈/mmap/PIE）全部真实；swap 为内核保留内存后备（匿名页换出/换入，非磁盘交换分区） |
 | 进程管理 | 90% | VRFair 公平调度（红黑树）+ 五状态机 + fork(COW)/exec/waitpid/信号；SMP 已实现（per-CPU 队列+窃取），QEMU 单核验证为主 |
-| 文件系统 | 85% | VFS+dentry+LRU；RamFS/TMPFS 读写全量；ext2/FAT32/squashfs 读取 + ext2 journal/fsck；ext2 目录写入/创建未接入 |
+| 文件系统 | 90% | VFS+dentry+LRU；RamFS/TMPFS 读写全量；ext2/FAT32/squashfs 读取 + ext2 写路径（create/mkdir/unlink/rmdir）+ journal/fsck |
 | 设备驱动 | 85% | PS/2 键盘、VGA/ANSI、COM1、PIT/APIC、RTC/HPET、ACPI、PCI、virtio-blk/net、NVMe、xHCI 初始化；图形合成器为框架 |
-| 系统调用 | 111 编号 / 核心全真 | 基础/内存/文件/进程/信号/管道/时间/网络 socket 全链路真实；少数 POSIX 边角（name_to_handle_at 等）按约定返回 ENOSYS（如实标注） |
+| 系统调用 | 182 编号全实现 | 基础/内存/文件/进程/信号/管道/时间/网络 socket/IPC/epoll 全链路真实；零 ENOSYS 缺口 |
 | libc | 85% | printf(%d/%s/%x/%p/…)/malloc(brk)/文件流(fopen 全模式)/errno/全套 syscall 包装；无 scanf、无 setjmp |
 | Shell | 90% | 内核 Shell 38+ 命令 + 用户态 Shell 24 命令（真实 syscall 支撑，非写死输出） |
 
@@ -393,10 +393,10 @@ WSL 全量构建（零告警）或 QEMU 运行断言；"零占位符、零 Mock"
 
 | 限制项 | 限制原因 | 影响范围 | 当前替代方案 | 完整解决方案 | 优先级 | 预估工作量 |
 |--------|---------|---------|-------------|-------------|--------|-----------|
-| ext2 目录写入/创建未接入目录 ops | 需要目录项写回 + 位图分配 + journal 协调 | ext2 卷只读 | RamFS 主用（内嵌文件系统） | 实现 ext2 dir entry 写入与块位图分配 | 中 | 2-4 周 |
+| ext2 rename 未实现 | 跨目录 rename 需 inode 迁移 | ext2 卷 rename 降级 ENOSYS | create/mkdir/unlink/rmdir 已实现（v4.5.1） | 实现 ext2 rename（含跨目录） | 低 | 1-2 周 |
 | 无 SMP 实测 | AP 核调度已实现但 QEMU 回归以单核为主 | 多核路径缺少压力验证 | 单核 QEMU 启动 | 多核 QEMU 回归 + 锁压力测试 | 低 | 1-2 周 |
-| TCP 简化实现 | 16 连接、固定缓冲、无分段卸载 | 高并发网络不可用 | 基础 TCP/UDP/DHCP/DNS/ping | 动态 socket 表 + 可调缓冲 + 拥塞窗口调优 | 中 | 1-2 月 |
-| 无 swap | 需要页回写 + 交换区格式 + 缺页集成 | 内存耗尽即 OOM | 256MB 物理内存 + 回收 | 交换文件/分区 + LRU 页回收 | 低 | 2-3 月 |
+| TCP 端到端未实测 | 动态连接池已实现（v4.5.1），但无真实网卡测试环境 | 高并发网络未验证 | 基础 TCP/UDP/DHCP/DNS/ping | 网络压测框架 + 真实网卡验证 | 中 | 1-2 月 |
+| swap 为内存后备 | 需磁盘交换区 + 异步块 I/O | 内存耗尽时换出到内存（不省内存） | 匿名页换出/换入（内存后备） | 磁盘交换分区 + LRU 页回收 | 低 | 2-3 月 |
 | riscv64/aarch64/loongarch64 完整移植 | 需重写每架构的中断/MMU/驱动栈 | 仅 x86_64 可运行 | bootstrap-only 端口（诚实停机 + P3-24 构建报错） | 逐架构完整移植 | 低 | 3-6 月 |
 | UEFI 运行期服务 | 需要运行时服务映射 + 变量读写 + 退出引导服务管理 | UEFI 引导链非完整 | Multiboot 路径 + UEFI 桥接入口 | 完整 UEFI 引导链 | 低 | 2-4 周 |
 | 图形界面（鼠标/窗口合成） | 需要 HID 鼠标路由 + 输入焦点 + 字体渲染完善 | 控制台键盘驱动为主 | VGA 文本模式 + ANSI | 合成器 + 鼠标事件路由 + GUI 应用 | 低 | 1-2 月 |
@@ -407,7 +407,7 @@ WSL 全量构建（零告警）或 QEMU 运行断言；"零占位符、零 Mock"
 
 - **项目名称**：AuroraOS（工作树 v4.5.1）
 - **架构**：x86_64（长模式；riscv64/aarch64/loongarch64 为 bootstrap-only 端口）
-- **代码规模**：~62,000 行；内核 75 个 .c + 头文件 + arch/x86_64 汇编；用户态 libc/shell/ld.so 等
+- **代码规模**：~62,000 行；内核 81 个 .c + 76 个头文件 + arch/x86_64 汇编；用户态 libc/shell/ld.so 等
 - **自研判定**：✅ 100% 自研（三路血统终审 0 疑似借用；xv6/Linux 特征标识全树零命中；行业通用命名已如实说明）
 - **功能完整度**：核心子系统全部真实实现（见 7.3 完成度表）
 - **可运行性**：✅ QEMU 启动 → 用户态 Shell → 39/39 系统调用断言 + 动态链接实测全绿

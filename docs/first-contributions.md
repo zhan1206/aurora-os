@@ -31,15 +31,15 @@ AuroraOS 是一个**完全从零构建**的 x86_64 hobby 操作系统，所有�
 | 内存管理 | `kernel/mem.c`, `kernel/pagetable.c` | Buddy 伙伴系统 + Slab 分配器 + COW 写时复制 |
 | 进程管理 | `kernel/sched.c` | 五状态进程模型 + 轮转调度 + fork/exec |
 | 文件系统 | `kernel/vfs.c`, `kernel/ramfs.c`, `kernel/ext2.c` | VFS 抽象层 + RamFS + Ext2 支持 |
-| 系统调用 | `kernel/syscall.c`, `kernel/syscall.h` | 22 个系统调用，兼容 Linux x86_64 ABI |
-| 信号机制 | `kernel/signal.c` | POSIX 信号框架，5 种信号类型 |
+| 系统调用 | `kernel/syscall.c`, `kernel/syscall.h` | 182 个系统调用，兼容 Linux x86_64 ABI |
+| 信号机制 | `kernel/signal.c` | POSIX 信号框架，18 种信号类型 |
 | 设备驱动 | `kernel/console.c`, `kernel/keyboard.c`, `kernel/pit.c` | VGA 控制台、PS/2 键盘、PIT 定时器 |
 | 网络 | `kernel/netdev.c`, `kernel/virtio_net.c` | 网络设备抽象 + VirtIO 网络驱动 |
 | 安全 | `kernel/capability.c`, `kernel/seccomp.c`, `kernel/aslr.c` | 能力系统、Seccomp、ASLR 地址随机化 |
 
 ### 为什么 AuroraOS 是学习操作系统开发的绝佳项目？
 
-1. **代码量适中**：内核约 8,000 行 C 代码，单个开发者可以完整阅读和理解
+1. **代码量适中**：内核约 62,000 行 C 代码，模块边界清晰，便于按模块阅读和理解
 2. **模块化设计**：每个子系统都有清晰的接口边界，可以单独学习和修改
 3. **零依赖**：不依赖任何第三方内核代码，你能看到从硬件到应用层的完整实现
 4. **丰富的文档**：`docs/` 目录下有架构设计、API 文档、模块说明、调试报告

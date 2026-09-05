@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 <!-- FIXED (v4.3.0): DOC-README-COUNT -->
 [![Lines of Code](https://img.shields.io/badge/code-~62,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-40+-brightgreen)](kernel/selftest.c)
+[![Self Tests](https://img.shields.io/badge/tests-196-brightgreen)](kernel/selftest.c)
 [![Version](https://img.shields.io/badge/version-v4.5.1-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范  /* FIXED (v4.2.8): DOC-100% SELF-DEVELOPED */
@@ -21,16 +21,16 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot 引导 + UEFI 桥接入口；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、ASLR）；VRFair 公平调度（红黑树 vruntime）+ 五状态进程模型 + fork/waitpid；SYSENTER/SYSCALL 系统调用机制（115 个编号）；/* FIXED (v4.5.1): DOC-SYSCALL-COUNT — 111→115（SYS_SETREUID/SYS_SETREGID/… 枚举齐备） */VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读取；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块签名（自研 ECDSA P-256）；内核自检（40+ 组）+ 用户态 syscall_test（39 断言）
-- [ ] 待完善：磁盘持久化文件系统写入（ext2 创建/目录写入）；SMP 多核；TCP 生产级实现；GUI 图形界面；USB 外设（键盘/鼠标之外）
-- [ ] 未实现：完整 UEFI 引导链（运行期服务）；swap；网络 socket 到真实网卡的端到端数据通路验证
+- [x] 已实现：Multiboot 引导 + UEFI 桥接入口；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、ASLR）；VRFair 公平调度（红黑树 vruntime）+ 五状态进程模型 + fork/waitpid；SYSCALL 系统调用机制（182 个 Linux ABI 编号全覆盖，含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块签名（自研 ECDSA P-256）；内核自检（196 项）+ 用户态 syscall_test（39 断言）；swap 换页子系统
+- [ ] 待完善：TCP 端到端数据通路验证；SMP 多核实测；GUI 图形界面；USB 外设（键盘/鼠标之外）
+- [ ] 未实现：完整 UEFI 引导链（运行期服务）；网络 socket 到真实网卡的端到端数据通路验证
 
 **已知限制**：
 - 当前仅在 x86_64 上完整可用，QEMU 实测；riscv64/aarch64/loongarch64 为 bootstrap-only 端口（构建诚实报错、运行明确停机）
 - 根文件系统为 RamFS（内存文件系统），重启后数据不持久
-- TCP 栈为 16 连接、固定缓冲的简化实现；网络路径依赖 QEMU 网络后端
+- TCP 栈为动态连接池、固定缓冲的简化实现；端到端数据通路依赖 QEMU 网络后端，尚未实测
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
-- 无交换分区（swap），物理内存耗尽将触发 OOM
+- swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
 **自研声明**：
 本项目内核代码（引导、内存管理、进程调度、文件系统、驱动程序、libc、Shell、动态链接器）均为独立编写，未直接复制 Linux/FreeBSD/Minix/xv6 等开源操作系统的源代码实现（血统审计见 docs/self_development_audit.md）。硬件初始化参考了 Intel SDM / AMD64 APM 等公开规范；构建使用外部工具链（GCC/LD/GRUB2/QEMU），工具链不属于项目代码。
@@ -236,17 +236,19 @@ x86_64-elf-gdb build/kernel.elf \
 
 ```
 AuroraOS
-├── kernel/           # 内核源码（75 个 C 文件，72 个头文件，2 个汇编）
+├── kernel/           # 内核源码（81 个 C 文件，76 个头文件，2 个汇编）
 │   ├── entry.S       # Multiboot1 入口 + 32→64 位模式自切换
 │   ├── mem.c/h       # 伙伴系统物理页分配器 + Slab 内核堆
 │   ├── pagetable.c/h # x86_64 四级页表 + COW 写时复制
 │   ├── sched.c/h     # VRFair 调度器（CFS/EEVDF 启发式）+ 进程树 + 五状态机
-│   ├── syscall.c/h   # 115 个系统调用 + 6 参数 ABI
+│   ├── syscall.c/h   # 182 个 Linux ABI 系统调用 + 6 参数 ABI
+│   ├── sysv_ipc.c/h  # System V IPC（共享内存/信号量/消息队列）
+│   ├── swap.c/h      # swap 换页子系统
 │   ├── signal.c/h    # 信号：18 种宏 + 用户态 handler + sigreturn
 │   ├── vfs.c/h       # VFS 层 + dentry 缓存 + LRU 驱逐
 │   ├── console.c/h   # VGA 文本模式 + ANSI + 行编辑
 │   ├── keyboard.c    # PS/2 键盘驱动 + E0 键处理
-│   ├── selftest.c    # 内核自测试（40+ 组）
+│   ├── selftest.c    # 内核自测试（196 项）
 │   ├── acpi.c/h      # ACPI 表解析 + DSDT _S5 关机支持（v4.2.7）
 │   ├── kgdb.c/h      # KGDB 内核调试器 + GDB RSP 协议（v4.2.7）
 │   ├── usb/          # USB 子系统（xHCI 驱动 + USB 核心 + HID）（v4.2.7）
@@ -289,28 +291,29 @@ AuroraOS
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
 - **SMP 支持**: 多核 CPU 支持，per-CPU 运行队列，AP 核参与调度 + 任务窃取负载均衡 /* FIXED (v4.3.6): DOC-SMP — AP cores now participate in scheduling via ap_idle_loop + smp_steal_task (v4.3.4) */
 
-### 系统调用（115 个）
+### 系统调用（182 个 Linux ABI 编号全覆盖）
 
 | 类别 | 系统调用 |
 |------|----------|
-| I/O | `read`, `write`, `open`, `close`, `fstat`, `lseek`, `getdents`, `readv`, `writev`, `getdents64` |
-| 进程 | `fork`, `execve`, `exit`, `getpid`, `waitpid`, `clone`, `gettid`, `exit_group` |
-| 内存 | `mmap`, `mprotect`, `munmap`, `brk`, `sbrk`, `madvise` |
-| 信号 | `kill`, `sigaction`, `sigreturn`, `sigprocmask`, `tgkill` |
+| I/O | `read`, `write`, `open`, `close`, `fstat`, `lseek`, `getdents`, `readv`, `writev`, `getdents64`, `pread64`, `pwrite64`, `sendfile` |
+| 进程 | `fork`, `execve`, `exit`, `getpid`, `waitpid`, `clone`, `vfork`, `exit_group` |
+| 内存 | `mmap`, `mprotect`, `munmap`, `brk`, `sbrk`, `madvise`, `mremap`, `mincore` |
+| 信号 | `kill`, `sigaction`, `sigreturn`, `sigprocmask`, `tgkill`, `sigaltstack` |
 | 管道 | `pipe`, `pipe2` |
-| 文件描述符 | `dup`, `dup2`, `fcntl`, `select`, `poll` |
-| 文件系统 | `mkdir`, `rmdir`, `unlink`, `rename`, `chmod`, `stat`, `link`, `mknod`, `symlink`, `readlink`, `*at` 系列 |
+| 文件描述符 | `dup`, `dup2`, `fcntl`, `select`, `poll`, `epoll_create/ctl/wait`, `ppoll`, `pselect6` |
+| 文件系统 | `mkdir`, `rmdir`, `unlink`, `rename`, `chmod`, `stat`, `link`, `mknod`, `symlink`, `readlink`, `*at` 系列, `truncate`, `statfs` |
 | 网络 | `socket`, `bind`, `connect`, `listen`, `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `socketpair`, `getpeername` |
-| 时间 | `gettimeofday`, `nanosleep`, `times`, `clock_gettime` |
-| 设备控制 | `ioctl` |  /* FIXED (v4.5.0): DOC-MOUNT — mount/umount 系统调用不存在，挂载仅发生在启动期 (fs.c/main.c) */ |
-| 电源管理 | `acpi_shutdown`, `acpi_reboot` (v4.2.7) |
+| IPC | `shmget`, `shmat`, `shmdt`, `shmctl`, `semget`, `semop`, `semctl`, `msgget`, `msgsnd`, `msgrcv`, `msgctl` |
+| 时间 | `gettimeofday`, `nanosleep`, `times`, `clock_gettime`, `clock_getres` |
+| 设备控制 | `ioctl` |
+| 电源管理 | `acpi_shutdown`, `acpi_reboot` |
 
 详见 [docs/api.md](docs/api.md)。
 
 ### 文件系统
 - **VFS 层**: 统一文件系统接口，dentry 缓存 + LRU 回收
 - **RamFS**: 内存文件系统（读/写/创建/目录操作）
-- **EXT2**: 持久化文件系统（读/写/遍历 + 日志 + fsck；create/mkdir 尚未接入目录 ops） /* FIXED (v4.5.0): DOC-EXT2 */
+- **EXT2**: 持久化文件系统（读/写/遍历 + create/mkdir/unlink/rmdir + 日志 + fsck）
 - **devtmpfs**: 设备文件系统（受 CoolPotOS 启发）
   - `/dev/null` - 数据黑洞
   - `/dev/zero` - 零字节源
@@ -336,8 +339,8 @@ AuroraOS
   - `/proc/self/cmdline` - 当前进程命令行
 - **管道**: 匿名管道，环形缓冲区（4096 字节）
 
-### 网络栈 <!-- FIXED (v4.3.1): DOC-HONEST -->
-- **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + SACK + NewReno 拥塞控制；TCP 为 16 连接、固定缓冲的简化实现（见 LIMITATIONS.md） /* FIXED (v4.3.6): DOC-TCPIP — SACK (v4.3.4) + NewReno (v4.3.4) 已实现 */
+### 网络栈
+- **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + SACK + NewReno 拥塞控制；TCP 为动态连接池、固定缓冲的简化实现（端到端未实测，见 LIMITATIONS.md）
   - ARP（地址解析协议）
   - IPv4（互联网协议）
   - ICMP（互联网控制消息协议，含 ping 支持）
@@ -490,7 +493,7 @@ AuroraOS/
 ├── kernel/              # 内核源码
 │   ├── include/         # 公共头文件（theme, errno, portio, log, user_access 等）
 │   ├── usb/             # USB 子系统（xhci.c, usb.c, hid.c, xhci_dma.h）
-│   ├── *.c, *.h         # 核心模块（75 个 C 文件 + 72 个头文件）
+│   ├── *.c, *.h         # 核心模块（81 个 C 文件 + 76 个头文件）
 │   └── *.S              # 汇编文件（entry.S, irq_handler.S）
 ├── arch/                 # 多架构支持
 │   ├── x86_64/           # x86_64 架构汇编（10 个文件）
@@ -547,7 +550,7 @@ AuroraOS/
 
 ### 内核自测试
 
-项目内置 40 组自测试，在启动时自动运行：
+项目内置 196 项自测试，在启动时自动运行：
 
 ```
 ======== Kernel Self-Test ========

@@ -80,7 +80,7 @@
               │                       │                        │
               │  ┌─────────────────────────────────────────┐   │
               │  │  阶段 4: 自检与启动                       │   │
-              │  │  ├─ kernel_selftest()   — 16 项自检     │   │
+              │  │  ├─ kernel_selftest()   — 196 项自检    │   │
               │  │  ├─ create_task(task_fn1, task_fn2)      │   │
               │  │  └─ create_task(shell_main) — 启动 Shell │   │
               │  └─────────────────────────────────────────┘   │
@@ -937,7 +937,7 @@ kmain  │        │           │─串口初始化──┤
 │  sysctl_init()                  ~0.1ms      ~62.1ms    注册 12 项条目          │
 │  ramdisk_init(0) + fs_init()    ~5ms        ~67.1ms    磁盘创建 + ext2 挂载    │
 │  module_init()                  ~0.5ms      ~67.6ms    符号表初始化            │
-│  kernel_selftest()              ~20ms       ~87.6ms    16 项自测试             │
+│  kernel_selftest()              ~20ms       ~87.6ms    196 项自测试            │
 │  shell_main() 启动              ~2ms        ~89.6ms    登录提示显示            │
 │                                                                              │
 │  ────────────────────────────────────────────────────────────────────────   │
