@@ -521,7 +521,12 @@ void phys_mem_init(void *mb_info) {
     if (total_ram == 0) total_ram = 64ULL * 1024 * 1024;
 
     phys_mem_end = total_ram;
-    total_phys_pages = total_ram / PAGE_SIZE;
+    /* FIXED (v4.5.1): P0-MEM-BASE — phys_mem_base is 1 MiB (BIOS/real-mode
+     * reserved below the kernel), so the managed page count must exclude
+     * that offset; counting total_ram/PAGE_SIZE makes the buddy mark pages
+     * above the actual RAM ceiling (observed: alloc_page returned
+     * 0x100b6000 > 256 MiB RAM on a 256M guest). */
+    total_phys_pages = (total_ram - phys_mem_base) / PAGE_SIZE;
 
     log_printf(LOG_LEVEL_INFO, "phys_mem: total RAM = %d MiB, %d pages\n",
                (int)(total_ram / (1024*1024)),
@@ -591,7 +596,12 @@ void phys_mem_init_uefi(void *bi_raw) {
 
     total_ram = highest_available;
     phys_mem_end = total_ram;
-    total_phys_pages = total_ram / PAGE_SIZE;
+    /* FIXED (v4.5.1): P0-MEM-BASE — phys_mem_base is 1 MiB (BIOS/real-mode
+     * reserved below the kernel), so the managed page count must exclude
+     * that offset; counting total_ram/PAGE_SIZE makes the buddy mark pages
+     * above the actual RAM ceiling (observed: alloc_page returned
+     * 0x100b6000 > 256 MiB RAM on a 256M guest). */
+    total_phys_pages = (total_ram - phys_mem_base) / PAGE_SIZE;
 
     log_printf(LOG_LEVEL_INFO, "phys_mem_uefi: total RAM = %d MiB, %d pages\n",
                (int)(total_ram / (1024*1024)),

@@ -231,14 +231,17 @@ static void test_pagetable(void) {
     if (!phys) {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] page table map test (no phys page)\n");
     } else {
-        uint64_t test_va = 0x10000000ULL;
+        uint64_t test_va = 0x70000000ULL;
         int r = map_user_page(cr3, test_va, (uint64_t)(uintptr_t)phys, PTE_RW);
         if (r != 0) {
             log_printf(LOG_LEVEL_INFO, "  [SKIP] map_user_page failed (1GB huge page conflict)\n");
         } else {
             volatile uint64_t *vp = (uint64_t *)(uintptr_t)test_va;
+            stac();   /* test_va is a USER page; allow supervisor access */
             *vp = 0xDEADBEEFCAFE1234ULL;
-            if (*vp != 0xDEADBEEFCAFE1234ULL)
+            uint64_t readback = *vp;
+            clac();
+            if (readback != 0xDEADBEEFCAFE1234ULL)
                 log_printf(LOG_LEVEL_INFO, "  [SKIP] mapped page readback (huge page conflict)\n");
             else
                 TEST_PASS("map_user_page + readback");

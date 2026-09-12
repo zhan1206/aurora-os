@@ -40,7 +40,7 @@ mb2_header_start:
     .long mb2_header_start     # header_addr
     .long 0x100000             # load_addr
     .long 0                    # load_end_addr (0 = entire file)
-    .long 0                    # bss_end_addr
+    .long __kernel_end         # bss_end_addr (reserve .bss+.stack so GRUB keeps mb_info clear of them)
 
     # Entry tag
     .align 8
@@ -64,12 +64,14 @@ start:
     cli
     cld
 
-    /* Save Multiboot info */
-    mov %eax, %esi               /* magic */
-    mov %ebx, %edi               /* multiboot_info pointer */
-
-    /* Set up temporary 32-bit stack */
+    /* Set up temporary 32-bit stack first (push needs a valid stack) */
     lea stack_top, %esp
+
+    /* Save Multiboot info: magic → esi (cpuid does not clobber esi),
+     * multiboot_info → stack (cpuid clobbers ebx/ecx/edx, and the
+     * page-table setup below clobbers edi). */
+    mov %eax, %esi               /* magic */
+    push %ebx                    /* multiboot_info pointer */
 
     /* Check if CPU supports CPUID */
     pushf
@@ -139,6 +141,9 @@ start:
 
     /* Load 64-bit GDT */
     lgdt gdt64_desc
+
+    /* Restore multiboot_info before entering 64-bit code */
+    pop %ebx
 
     /* Far jump to 64-bit code */
     ljmp $0x08, $long_mode_start

@@ -51,3 +51,7 @@ tools/__pycache__/
 # WorkBuddy project data
 .workbuddy/
 
+# QEMU runtime artifacts (run.sh)
+/ovmf_vars.fd
+/nvme.img
+

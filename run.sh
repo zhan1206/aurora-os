@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# ================================================================
+# AuroraOS 参数化运行脚本（在 WSL / Linux 内运行）
+#
+# 用法:
+#   ./run.sh                 # 默认: Multiboot(GRUB BIOS) + 单核 + 无网络
+#   ./run.sh --uefi          # UEFI (OVMF) 引导
+#   ./run.sh --net           # 加 virtio-net + user 网络 + 端口转发
+#   ./run.sh --nvme          # 加 NVMe 磁盘 (nvme.img)
+#   ./run.sh --smp 8         # 8 核 (内核 MAX_CPUS=8)
+#   ./run.sh --all           # 全开: net + nvme + smp 8
+#   ./run.sh --gui           # 图形窗口 (默认 -nographic)
+#
+# 说明:
+#   * QEMU 内置 multiboot 加载器 (-kernel) 拒绝 64 位 ELF，故 Multiboot
+#     路径必须走 GRUB2 + ISO (-cdrom os.iso)。
+#   * OVMF 路径用 -bios OVMF_CODE_4M.fd (vars 易失)，从同一 ISO 的
+#     UEFI 引导菜单启动。
+# ================================================================
+set -euo pipefail
+
+# ---- 默认参数 ----
+BOOT=multiboot     # multiboot | uefi
+SMP=1
+NET=0
+NVME=0
+MEM=256M
+GUI=0
+ISO=os.iso
+NVME_IMG=nvme.img
+OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.fd
+OVMF_VARS=ovmf_vars.fd
+QEMU=${QEMU:-qemu-system-x86_64}
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  exit 0
+}
+
+# ---- 解析参数 ----
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --uefi)        BOOT=uefi; shift ;;
+    --smp)         SMP="$2"; shift 2 ;;
+    --net)         NET=1; shift ;;
+    --nvme)        NVME=1; shift ;;
+    --all)         NET=1; NVME=1; SMP=8; shift ;;
+    --mem)         MEM="$2"; shift 2 ;;
+    --gui)         GUI=1; shift ;;
+    --help|-h)     usage ;;
+    *) echo "错误: 未知参数 '$1'"; usage ;;
+  esac
+done
+
+# ---- 构建 ISO ----
+echo "==> 构建 ISO ($BOOT 引导)..."
+make iso >/dev/null 2>&1 || { echo "make iso 失败"; exit 1; }
+
+# ---- 组装 QEMU 参数 ----
+QEMU_ARGS=( "$QEMU" -m "$MEM" -smp "$SMP" -cpu max )
+
+# 网络
+if [[ $NET -eq 1 ]]; then
+  QEMU_ARGS+=(
+    -device virtio-net-pci,netdev=n0
+    -netdev user,id=n0,hostfwd=tcp::5555-:7,hostfwd=udp::5556-:7
+  )
+  echo "==> 网络: virtio-net + user netdev (tcp::5555->guest:7, udp::5556->guest:7)"
+fi
+
+# NVMe
+if [[ $NVME -eq 1 ]]; then
+  [[ -f "$NVME_IMG" ]] || { echo "==> 创建 NVMe 镜像 $NVME_IMG (64M)"; qemu-img create -f raw "$NVME_IMG" 64M >/dev/null; }
+  QEMU_ARGS+=(
+    -drive file="$NVME_IMG",if=none,id=d0
+    -device nvme,drive=d0,serial=T0
+  )
+  echo "==> NVMe: $NVME_IMG"
+fi
+
+# 引导方式
+case "$BOOT" in
+  uefi)
+    [[ -f "$OVMF_CODE" && -f "$OVMF_VARS_SRC" ]] || { echo "错误: 找不到 OVMF 固件 (需安装 ovmf)"; exit 1; }
+    [[ -f "$OVMF_VARS" ]] || cp "$OVMF_VARS_SRC" "$OVMF_VARS"
+    QEMU_ARGS+=(
+      -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE"
+      -drive if=pflash,format=raw,file="$OVMF_VARS"
+    )
+    echo "==> 引导: UEFI (OVMF)"
+    ;;
+  multiboot)
+    echo "==> 引导: Multiboot (GRUB BIOS)"
+    ;;
+esac
+
+QEMU_ARGS+=( -cdrom "$ISO" )
+
+# 显示模式
+if [[ $GUI -eq 0 ]]; then
+  QEMU_ARGS+=( -nographic -no-reboot )
+fi
+
+echo "==> 启动: ${QEMU_ARGS[*]}"
+exec "${QEMU_ARGS[@]}"
