@@ -398,7 +398,7 @@ static void virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
 static void virtio_pci_notify_queue(struct virtio_blk_dev *dev,
                                     uint16_t queue_idx) {
     if (dev->is_legacy) {
-        outb((uint16_t)(dev->pci->bars[0] & PCI_BAR_IO_MASK) + 16, queue_idx);
+        outw((uint16_t)(dev->pci->bars[0] & PCI_BAR_IO_MASK) + 0x10, queue_idx);
         return;
     }
     uint32_t off = dev->notify_off_multiplier * queue_idx;

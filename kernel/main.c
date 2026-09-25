@@ -555,15 +555,16 @@ void kernel_main(uint32_t magic, void *mb_info) {
     BOOT_STEP();
 
     /* === Phase 3.6: Network Stack === */
-    net_init();
-    console_status_ok("TCP/IP network stack (ARP/IPv4/ICMP/UDP/TCP)");
-    BOOT_STEP();
-
-    /* FIXED (v4.5.0): P1-DEADLINKS — virtio-net had no caller, so the
-     * network stack ran with loopback only.  Probe the NIC after the
-     * stack is up (netdev registration path). */
+    /* FIXED (v4.5.1): P2-NET-ORDER — probe virtio-net BEFORE net_init so
+     * eth0 is already in the netdev list when net_init walks it into the
+     * net_ifs table.  Previously the NIC was probed after the stack came
+     * up, so the stack ran with loopback only and DHCP had no NIC. */
     DRIVER_INIT("virtio-net", virtio_net_init);
     console_status_ok("virtio-net driver (PCI probe)");
+    BOOT_STEP();
+
+    net_init();
+    console_status_ok("TCP/IP network stack (ARP/IPv4/ICMP/UDP/TCP)");
     BOOT_STEP();
 
     /* === Phase 3.7: FAT32 Filesystem === */

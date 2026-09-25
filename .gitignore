@@ -55,3 +55,4 @@ tools/__pycache__/
 /ovmf_vars.fd
 /nvme.img
 
+/net_dump.pcap

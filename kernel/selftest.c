@@ -1836,12 +1836,18 @@ static void test_identity_syscalls(void) {
 
     if (mapped) {
         int *p = (int *)(uintptr_t)uva;
+        stac();
         p[0] = -1; p[1] = -1; p[2] = -1;
-        if (sys_getresuid(&p[0], &p[1], &p[2]) == 0 &&
-            p[0] == 1234 && p[1] == 5678 && p[2] == 9012)
-            TEST_PASS("identity: getresuid copies to user memory");
-        else
+        clac();
+        if (sys_getresuid(&p[0], &p[1], &p[2]) == 0) {
+            stac();
+            int ok = (p[0] == 1234 && p[1] == 5678 && p[2] == 9012);
+            clac();
+            if (ok) TEST_PASS("identity: getresuid copies to user memory");
+            else    TEST_FAIL("identity: getresuid copies to user memory");
+        } else {
             TEST_FAIL("identity: getresuid copies to user memory");
+        }
     } else {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] identity getresuid user-copy (no page)\n");
     }
@@ -1863,11 +1869,18 @@ static void test_identity_syscalls(void) {
         TEST_FAIL("identity: setuid sets real+effective");
     if (mapped) {
         int *p = (int *)(uintptr_t)uva;
+        stac();
         p[0] = -1; p[1] = -1; p[2] = -1;
-        if (sys_getresuid(&p[0], &p[1], &p[2]) == 0 && p[0] == 7 && p[1] == 7 && p[2] == 7)
-            TEST_PASS("identity: setuid updates saved id");
-        else
+        clac();
+        if (sys_getresuid(&p[0], &p[1], &p[2]) == 0) {
+            stac();
+            int ok = (p[0] == 7 && p[1] == 7 && p[2] == 7);
+            clac();
+            if (ok) TEST_PASS("identity: setuid updates saved id");
+            else    TEST_FAIL("identity: setuid updates saved id");
+        } else {
             TEST_FAIL("identity: setuid updates saved id");
+        }
     }
 
     /* setgid family: same storage semantics. */
@@ -1879,11 +1892,18 @@ static void test_identity_syscalls(void) {
         TEST_FAIL("identity: setresgid stored + getters follow");
     if (mapped) {
         int *p = (int *)(uintptr_t)uva;
+        stac();
         p[0] = -1; p[1] = -1; p[2] = -1;
-        if (sys_getresgid(&p[0], &p[1], &p[2]) == 0 && p[0] == 100 && p[1] == 200 && p[2] == 300)
-            TEST_PASS("identity: getresgid copies to user memory");
-        else
+        clac();
+        if (sys_getresgid(&p[0], &p[1], &p[2]) == 0) {
+            stac();
+            int ok = (p[0] == 100 && p[1] == 200 && p[2] == 300);
+            clac();
+            if (ok) TEST_PASS("identity: getresgid copies to user memory");
+            else    TEST_FAIL("identity: getresgid copies to user memory");
+        } else {
             TEST_FAIL("identity: getresgid copies to user memory");
+        }
     }
 
     /* setregid(-1, -1): both unchanged, still succeeds. */
@@ -1906,6 +1926,27 @@ static void test_identity_syscalls(void) {
     if (phys) free_page(phys);
 }
 
+/* ================================================================
+ * FIXED (v4.5.1): P2-SMAP-SELFTEST — helper to touch user pages from
+ * the self-test under SMAP.  Several tests map a user page with
+ * map_user_page() and then read/write it directly (to exercise
+ * copy_to_user / futex / epoll / IPC / swap).  With -cpu max (SMAP on)
+ * those direct accesses fault; these wrappers bracket each access
+ * with stac/clac.
+ * ================================================================ */
+static inline uint32_t u32_load(volatile uint32_t *uaddr) {
+    stac(); uint32_t v = *uaddr; clac(); return v;
+}
+static inline void u32_store(volatile uint32_t *uaddr, uint32_t v) {
+    stac(); *uaddr = v; clac();
+}
+static inline uint64_t u64_load(volatile uint64_t *uaddr) {
+    stac(); uint64_t v = *uaddr; clac(); return v;
+}
+static inline void u64_store(volatile uint64_t *uaddr, uint64_t v) {
+    stac(); *uaddr = v; clac();
+}
+
 /* FIXED (v4.5.1): TST-016 — Futex semantics (FUTEX-002)
  * Verifies FUTEX_WAIT answer value check (EAGAIN), zero-timeout
  * (ETIMEDOUT), deadline enforcement (short WAIT times out), BITSET
@@ -1923,7 +1964,7 @@ static void test_futex_ops(void) {
         return;
     }
     int *p = (int *)(uintptr_t)uva;
-    p[0] = 0;
+    u32_store((volatile uint32_t *)p, 0);
 
     /* Value mismatch: WAIT returns EAGAIN immediately. */
     long ret = handle_syscall(SYS_futex, uva,
@@ -1934,7 +1975,8 @@ static void test_futex_ops(void) {
 
     /* Zero timeout: WAIT returns ETIMEDOUT immediately. */
     struct timespec *ts0 = (struct timespec *)(uintptr_t)(uva + 16);
-    ts0->tv_sec = 0; ts0->tv_nsec = 0;
+    u64_store((volatile uint64_t *)&ts0->tv_sec, 0);
+    u64_store((volatile uint64_t *)&ts0->tv_nsec, 0);
     ret = handle_syscall(SYS_futex, uva, (uint64_t)0 /* FUTEX_WAIT */, 0,
                          (uint64_t)(uintptr_t)ts0, 0, 0);
     if (ret == -1 && current->t_errno == ETIMEDOUT) TEST_PASS("futex: zero timeout -> ETIMEDOUT");
@@ -1955,7 +1997,8 @@ static void test_futex_ops(void) {
      * with ETIMEDOUT (a few ticks later).  Requires the scheduler;
      * skipped when scheduling is unavailable. */
     if (current && current->state == TASK_RUNNING) {
-        ts0->tv_sec = 0; ts0->tv_nsec = 20000000;   /* 20 ms = 2 ticks */
+        u64_store((volatile uint64_t *)&ts0->tv_sec, 0);
+        u64_store((volatile uint64_t *)&ts0->tv_nsec, 20000000);   /* 20 ms = 2 ticks */
         ret = handle_syscall(SYS_futex, uva, (uint64_t)0 /* FUTEX_WAIT */, 0,
                              (uint64_t)(uintptr_t)ts0, 0, 0);
         if (ret == -1 && current->t_errno == ETIMEDOUT) TEST_PASS("futex: short WAIT times out -> ETIMEDOUT");
@@ -2005,8 +2048,8 @@ static void test_epoll_ops(void) {
     else TEST_FAIL("epoll: ctl NULL event -> EFAULT");
 
     /* epoll_ctl ADD fd 3 */
-    ev->events = EPOLLIN;
-    ev->data = 0x1234;
+    u32_store(&ev->events, EPOLLIN);
+    u64_store(&ev->data, 0x1234);
     ret = handle_syscall(SYS_EPOLL_CTL, epfd, EPOLL_CTL_ADD, 3,
                          (uint64_t)(uintptr_t)ev, 0, 0);
     if (ret == 0) TEST_PASS("epoll: ctl ADD fd3");
@@ -2025,7 +2068,7 @@ static void test_epoll_ops(void) {
     else TEST_FAIL("epoll: ctl MOD unregistered -> ENOENT");
 
     /* epoll_ctl MOD registered fd -> 0 */
-    ev->events = EPOLLIN | EPOLLOUT;
+    u32_store(&ev->events, EPOLLIN | EPOLLOUT);
     ret = handle_syscall(SYS_EPOLL_CTL, epfd, EPOLL_CTL_MOD, 3,
                          (uint64_t)(uintptr_t)ev, 0, 0);
     if (ret == 0) TEST_PASS("epoll: ctl MOD fd3");
@@ -2220,7 +2263,10 @@ static void test_sysv_ipc(void) {
         map_user_page(get_kernel_cr3(), suva, (uint64_t)(uintptr_t)sphys, PTE_RW);
         struct shmid_ds *ds = (struct shmid_ds *)(uintptr_t)suva;
         long r = handle_syscall(SYS_SHMCTL, shmid, IPC_STAT, (uint64_t)(uintptr_t)ds, 0, 0, 0);
-        if (r == 0 && ds->shm_segsz == 4096) TEST_PASS("shm: IPC_STAT segsz");
+        stac();
+        uint64_t segsz = ds->shm_segsz;
+        clac();
+        if (r == 0 && segsz == 4096) TEST_PASS("shm: IPC_STAT segsz");
         else TEST_FAIL("shm: IPC_STAT segsz");
         unmap_page(get_kernel_cr3(), suva);
         free_page(sphys);
@@ -2255,7 +2301,9 @@ static void test_sysv_ipc(void) {
     else { log_printf(LOG_LEVEL_ERR, "  [FAIL] semget ret=%ld errno=%d\n", semid, current->t_errno);
            TEST_FAIL("sem: semget returns semid"); }
 
+    stac();
     sops[0].sem_num = 0; sops[0].sem_op = 1; sops[0].sem_flg = 0;
+    clac();
     long r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
     if (r == 0) TEST_PASS("sem: semop V (+1)");
     else TEST_FAIL("sem: semop V (+1)");
@@ -2264,7 +2312,9 @@ static void test_sysv_ipc(void) {
     if (r == 1) TEST_PASS("sem: GETVAL == 1 after V");
     else TEST_FAIL("sem: GETVAL == 1 after V");
 
+    stac();
     sops[0].sem_op = -1;
+    clac();
     r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
     if (r == 0) TEST_PASS("sem: semop P (-1)");
     else TEST_FAIL("sem: semop P (-1)");
@@ -2281,12 +2331,16 @@ static void test_sysv_ipc(void) {
     if (r == 5) TEST_PASS("sem: GETVAL == 5 after SETVAL");
     else TEST_FAIL("sem: GETVAL == 5 after SETVAL");
 
+    stac();
     sops[0].sem_op = -1; sops[0].sem_flg = IPC_NOWAIT;
+    clac();
     r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
     if (r == 0) TEST_PASS("sem: semop P NOWAIT (5->4)");
     else TEST_FAIL("sem: semop P NOWAIT (5->4)");
 
+    stac();
     sops[0].sem_op = -10;
+    clac();
     r = handle_syscall(SYS_SEMOP, semid, suva, 1, 0, 0, 0);
     if (r == -1 && current->t_errno == EAGAIN) TEST_PASS("sem: semop underflow -> EAGAIN");
     else { log_printf(LOG_LEVEL_ERR, "  [FAIL] semop underflow ret=%ld errno=%d\n", r, current->t_errno);
@@ -2313,8 +2367,10 @@ static void test_sysv_ipc(void) {
     else { log_printf(LOG_LEVEL_ERR, "  [FAIL] msgget ret=%ld errno=%d\n", msqid, current->t_errno);
            TEST_FAIL("msg: msgget returns msqid"); }
 
+    stac();
     *mtype_send = 1;
     strcpy(mtext_send, "msg data");
+    clac();
     r = handle_syscall(SYS_MSGSND, msqid, muva, 8, 0, 0, 0);
     if (r == 0) TEST_PASS("msg: msgsnd");
     else { log_printf(LOG_LEVEL_ERR, "  [FAIL] msgsnd ret=%ld errno=%d\n", r, current->t_errno);
@@ -2325,7 +2381,11 @@ static void test_sysv_ipc(void) {
     else { log_printf(LOG_LEVEL_ERR, "  [FAIL] msgrcv ret=%ld errno=%d\n", r, current->t_errno);
            TEST_FAIL("msg: msgrcv returns 8"); }
 
-    if (*mtype_recv == 1 && strncmp(mtext_recv, "msg data", 8) == 0)
+    stac();
+    long mtype_ok = *mtype_recv;
+    int mtext_ok = strncmp(mtext_recv, "msg data", 8) == 0;
+    clac();
+    if (mtype_ok == 1 && mtext_ok)
         TEST_PASS("msg: msgrcv type + content");
     else TEST_FAIL("msg: msgrcv type + content");
 

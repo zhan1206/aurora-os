@@ -163,13 +163,31 @@ static int dhcp_build_option(uint8_t *buf, uint8_t type, uint8_t len,
 }
 
 /* ================================================================
+ * dhcp_get_interface - pick the first real (non-loopback) interface
+ *
+ * FIXED (v4.5.1): P2-DHCP-IFACE — DHCP previously bound interface 0
+ * (loopback), so DISCOVER never left the host.  Walk the interface
+ * table and pick the first named non-"lo" interface with a netdev.
+ * ================================================================ */
+static struct net_if *dhcp_get_interface(void) {
+    int count = net_get_interface_count();
+    for (int i = 0; i < count; i++) {
+        struct net_if *iface = net_get_interface(i);
+        if (iface && iface->netdev && strcmp(iface->name, "lo") != 0) {
+            return iface;
+        }
+    }
+    return net_get_interface(0);
+}
+
+/* ================================================================
  * dhcp_send_discover - Send DHCP DISCOVER broadcast
  *
  * FIXED (v4.2.2): Renamed from dhcp_discover() to dhcp_send_discover().
  * This is now called from the async state machine in dhcp_poll().
  * ================================================================ */
 static int dhcp_send_discover(void) {
-    struct net_if *iface = net_get_interface(0);
+    struct net_if *iface = dhcp_get_interface();
     if (!iface) {
         log_printf(LOG_LEVEL_ERR, "dhcp: no network interface\n");
         return -1;
@@ -211,9 +229,12 @@ static int dhcp_send_discover(void) {
 
     /* Broadcast to 255.255.255.255:67 */
     uint8_t broadcast[4] = { 255, 255, 255, 255 };
+    /* FIXED (v4.5.1): P2-DHCP-SRCIP — DISCOVER must source from 0.0.0.0
+     * (no IP configured yet), not the pre-assigned 10.0.2.15. */
+    uint8_t zero_ip[4] = { 0, 0, 0, 0 };
 
-    int ret = udp_send(DHCP_CLIENT_PORT, broadcast, DHCP_SERVER_PORT,
-                       pkt, (uint16_t)(sizeof(struct dhcp_hdr) + opt_len));
+    int ret = udp_send_src(zero_ip, DHCP_CLIENT_PORT, broadcast, DHCP_SERVER_PORT,
+                           pkt, (uint16_t)(sizeof(struct dhcp_hdr) + opt_len));
     kfree(pkt);
 
     if (ret < 0) {
@@ -264,7 +285,7 @@ static int dhcp_find_option(const uint8_t *pkt, int pkt_len,
  * This is now called from the async state machine in dhcp_poll().
  * ================================================================ */
 static int dhcp_send_request(void) {
-    struct net_if *iface = net_get_interface(0);
+    struct net_if *iface = dhcp_get_interface();
     if (!iface) return -1;
 
     int pkt_len = (int)sizeof(struct dhcp_hdr) + 128;
@@ -336,7 +357,7 @@ static int dhcp_send_request(void) {
  * (implicit declaration + "static follows non-static" errors). */
 static int dhcp_send_rebind(void);
 static int dhcp_send_renew(void) {
-    struct net_if *iface = net_get_interface(0);
+    struct net_if *iface = dhcp_get_interface();
     if (!iface) return -1;
 
     /* Use the original server IP, not broadcast */
@@ -414,7 +435,7 @@ static int dhcp_send_renew(void) {
  * Identifier), so any server can respond with an ACK.
  * ================================================================ */
 static int dhcp_send_rebind(void) {
-    struct net_if *iface = net_get_interface(0);
+    struct net_if *iface = dhcp_get_interface();
     if (!iface) return -1;
 
     int pkt_len = (int)sizeof(struct dhcp_hdr) + 128;
@@ -482,7 +503,7 @@ static int dhcp_send_rebind(void) {
  * ================================================================ */
 static void dhcp_configure_interface(const uint8_t *buf, int len) {
     struct dhcp_hdr *dhcp = (struct dhcp_hdr *)buf;
-    struct net_if *iface = net_get_interface(0);
+    struct net_if *iface = dhcp_get_interface();
     if (!iface) return;
 
     /* Set IP address */
@@ -606,7 +627,7 @@ void dhcp_start(void) {
      * When no network interface is available (e.g., QEMU without -netdev),
      * DHCP cannot send DISCOVER.  This is not a fatal error — the system
      * can still boot and use loopback. */
-    if (!net_get_interface(0)) {
+    if (!dhcp_get_interface()) {
         log_printf(LOG_LEVEL_INFO, "dhcp: no network interface available, skipping DHCP\n");
         log_printf(LOG_LEVEL_INFO, "dhcp: use loopback (127.0.0.1) for local networking\n");
         return;  /* FIXED (v4.3.5): BUG-NEW-09 — not a fatal error */
@@ -782,7 +803,7 @@ void dhcp_poll(void) {
                            "dhcp: lease expired, releasing IP and reinitializing\n");
                 /* Clear IP and restart from scratch */
                 {
-                    struct net_if *iface = net_get_interface(0);
+                    struct net_if *iface = dhcp_get_interface();
                     if (iface) {
                         memset(iface->ip, 0, 4);
                     }
@@ -1069,7 +1090,7 @@ void dhcp_poll(void) {
                            DHCP_MAX_RETRIES);
                 /* Clear the IP and restart from scratch */
                 {
-                    struct net_if *iface = net_get_interface(0);
+                    struct net_if *iface = dhcp_get_interface();
                     if (iface) {
                         memset(iface->ip, 0, 4);
                         memset(iface->netmask, 0, 4);

@@ -128,6 +128,12 @@ static int ipv4_send_raw(struct net_if *iface, uint8_t *packet,
      * don't need a MAC address. */
     if (dst_ip[0] == 127) {
         memset(dst_mac, 0, 6);
+    } else if (dst_ip[0] == 255 && dst_ip[1] == 255 &&
+               dst_ip[2] == 255 && dst_ip[3] == 255) {
+        /* FIXED (v4.5.1): P2-BROADCAST — 255.255.255.255 is a broadcast;
+         * use the broadcast MAC directly instead of ARP'ing for it
+         * (DHCP DISCOVER must go out as a broadcast frame). */
+        memset(dst_mac, 0xFF, 6);
     } else {
         if (arp_lookup(dst_ip, dst_mac) != 0) {
             return -1;
@@ -361,7 +367,17 @@ static struct net_if *net_if_find_by_ip(const uint8_t ip[4]) {
             return &net_ifs[i];
         }
     }
-    /* If no exact match, return the first UP interface on the same subnet */
+    /* FIXED (v4.5.1): P2-IFACE-SEL — skip loopback when picking a
+     * fallback interface, so broadcast/unicast to off-subnet hosts
+     * (DHCP 255.255.255.255, DNS 8.8.8.8) go out a real NIC (eth0)
+     * instead of being swallowed by loopback. */
+    for (i = 0; i < net_if_count; i++) {
+        if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev &&
+            strcmp(net_ifs[i].name, "lo") != 0) {
+            return &net_ifs[i];
+        }
+    }
+    /* Fallback: any UP interface (loopback-only system). */
     for (i = 0; i < net_if_count; i++) {
         if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev) {
             return &net_ifs[i];
@@ -679,6 +695,46 @@ int ip_send(const uint8_t dst_ip[4], uint8_t protocol,
     return ret;
 }
 
+/* FIXED (v4.5.1): P2-DHCP-SRCIP — send an IPv4 packet with an explicit
+ * source IP (DHCP DISCOVER must use 0.0.0.0, not the configured 10.0.2.15). */
+int ip_send_src(const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                uint8_t protocol, const void *data, uint16_t len) {
+    if (!data && len > 0) return -1;
+
+    struct net_if *iface = net_if_find_by_ip(dst_ip);
+    if (!iface) {
+        if (net_if_count > 0) iface = &net_ifs[0];
+        else return -1;
+    }
+    if (!iface->netdev) return -1;
+
+    if (len > 65535 - sizeof(struct ipv4_hdr)) {
+        len = 65535 - (uint16_t)sizeof(struct ipv4_hdr);
+    }
+    int total = (int)(sizeof(struct ipv4_hdr) + len);
+    uint8_t *packet = (uint8_t *)kmalloc((size_t)total);
+    if (!packet) return -1;
+
+    struct ipv4_hdr *ip = (struct ipv4_hdr *)packet;
+    ip->version_ihl = 0x45;
+    ip->dscp_ecn = 0;
+    ip->total_len = htons((uint16_t)total);
+    ip->id = htons(ip_id_atomic_inc());
+    ip->flags_frag = 0;
+    ip->ttl = 64;
+    ip->protocol = protocol;
+    ip->checksum = 0;
+    memcpy(ip->src_ip, src_ip, 4);
+    memcpy(ip->dst_ip, dst_ip, 4);
+
+    ip->checksum = ip_checksum(ip, (int)sizeof(struct ipv4_hdr));
+    memcpy(packet + sizeof(struct ipv4_hdr), data, len);
+
+    int ret = ipv4_fragment_and_send(iface, packet, (uint16_t)total, dst_ip, protocol);
+    kfree(packet);
+    return ret;
+}
+
 static void ip_handle_packet(struct net_device *netdev,
                               const uint8_t *data, int len) {
     if (len < (int)sizeof(struct ipv4_hdr)) return;
@@ -988,6 +1044,28 @@ int udp_send(uint16_t src_port, const uint8_t dst_ip[4],
                                       packet, total);
 
     int ret = ip_send(dst_ip, IP_PROTO_UDP, packet, (uint16_t)total);
+    kfree(packet);
+    return ret;
+}
+
+/* FIXED (v4.5.1): P2-DHCP-SRCIP — UDP send with an explicit source IP
+ * (DHCP DISCOVER must source from 0.0.0.0 before the lease is bound). */
+int udp_send_src(const uint8_t src_ip[4], uint16_t src_port,
+                 const uint8_t dst_ip[4], uint16_t dst_port,
+                 const void *data, uint16_t len) {
+    int total = (int)(sizeof(struct udp_hdr) + len);
+    uint8_t *packet = (uint8_t *)kmalloc((size_t)total);
+    if (!packet) return -1;
+
+    struct udp_hdr *udp = (struct udp_hdr *)packet;
+    udp->src_port = htons(src_port);
+    udp->dst_port = htons(dst_port);
+    udp->length = htons((uint16_t)total);
+    udp->checksum = 0;
+    memcpy(packet + sizeof(struct udp_hdr), data, len);
+    udp->checksum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_UDP, packet, total);
+
+    int ret = ip_send_src(src_ip, dst_ip, IP_PROTO_UDP, packet, (uint16_t)total);
     kfree(packet);
     return ret;
 }

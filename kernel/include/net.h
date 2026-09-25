@@ -355,10 +355,15 @@ int arp_lookup(const uint8_t ip[4], uint8_t mac_out[6]);
 /* IPv4 */
 int ip_send(const uint8_t dst_ip[4], uint8_t protocol,
             const void *data, uint16_t len);
+int ip_send_src(const uint8_t src_ip[4], const uint8_t dst_ip[4],
+                uint8_t protocol, const void *data, uint16_t len);
 
 /* UDP */
 int udp_send(uint16_t src_port, const uint8_t dst_ip[4],
              uint16_t dst_port, const void *data, uint16_t len);
+int udp_send_src(const uint8_t src_ip[4], uint16_t src_port,
+                 const uint8_t dst_ip[4], uint16_t dst_port,
+                 const void *data, uint16_t len);
 
 /* TCP */
 int  tcp_socket_create(void);

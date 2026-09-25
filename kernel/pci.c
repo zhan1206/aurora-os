@@ -47,15 +47,12 @@ uint32_t pci_read_config32(uint8_t bus, uint8_t device, uint8_t function,
                            uint8_t offset) {
     uint32_t addr = pci_make_addr(bus, device, function, offset);
     spin_lock(&pci_config_lock);
-    outb(PCI_CONFIG_ADDR, (uint8_t)(addr & 0xFF));
-    outb(PCI_CONFIG_ADDR + 1, (uint8_t)((addr >> 8) & 0xFF));
-    outb(PCI_CONFIG_ADDR + 2, (uint8_t)((addr >> 16) & 0xFF));
-    outb(PCI_CONFIG_ADDR + 3, (uint8_t)((addr >> 24) & 0xFF));
-    /* Using 32-bit inl via two 16-bit reads on x86 properly */
-    uint32_t lo = (uint32_t)inb(PCI_CONFIG_DATA)
-               | ((uint32_t)inb(PCI_CONFIG_DATA + 1) << 8)
-               | ((uint32_t)inb(PCI_CONFIG_DATA + 2) << 16)
-               | ((uint32_t)inb(PCI_CONFIG_DATA + 3) << 24);
+    /* FIXED (v4.5.1): P2-PCI-32BIT — 0xCF8/0xCFC are 32-bit I/O ports and
+     * must be accessed with outl/inl.  The previous outb/inb byte-wise
+     * access returned a fixed garbage vendor:device (0x1111:0x3331), so
+     * PCI enumeration never saw virtio-net/virtio-blk. */
+    outl(PCI_CONFIG_ADDR, addr);
+    uint32_t lo = inl(PCI_CONFIG_DATA);
     spin_unlock(&pci_config_lock);
     return lo;
 }
@@ -76,14 +73,8 @@ void pci_write_config32(uint8_t bus, uint8_t device, uint8_t function,
                         uint8_t offset, uint32_t value) {
     uint32_t addr = pci_make_addr(bus, device, function, offset);
     spin_lock(&pci_config_lock);
-    outb(PCI_CONFIG_ADDR, (uint8_t)(addr & 0xFF));
-    outb(PCI_CONFIG_ADDR + 1, (uint8_t)((addr >> 8) & 0xFF));
-    outb(PCI_CONFIG_ADDR + 2, (uint8_t)((addr >> 16) & 0xFF));
-    outb(PCI_CONFIG_ADDR + 3, (uint8_t)((addr >> 24) & 0xFF));
-    outb(PCI_CONFIG_DATA, (uint8_t)(value & 0xFF));
-    outb(PCI_CONFIG_DATA + 1, (uint8_t)((value >> 8) & 0xFF));
-    outb(PCI_CONFIG_DATA + 2, (uint8_t)((value >> 16) & 0xFF));
-    outb(PCI_CONFIG_DATA + 3, (uint8_t)((value >> 24) & 0xFF));
+    outl(PCI_CONFIG_ADDR, addr);
+    outl(PCI_CONFIG_DATA, value);
     spin_unlock(&pci_config_lock);
 }
 
