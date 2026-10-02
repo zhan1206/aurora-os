@@ -492,7 +492,44 @@ uint8_t console_get_attr(void) {
 /* ================================================================
  * Character output
  * ================================================================ */
+/* DBG-MS (temporary): locate the source of the 'M' output storm.  Emits
+ * the immediate caller's return address the first few times an 'M' byte
+ * is written, and rate-limits the storm so boot can continue. */
+static void dbg_ms_str(const char *s) {
+    extern void serial_echo(char c);
+    while (*s) serial_echo(*s++);
+}
+static void dbg_ms_hex(uint64_t v) {
+    extern void serial_echo(char c);
+    char t[17];
+    int n = 0;
+    if (!v) { serial_echo('0'); return; }
+    while (v && n < 16) {
+        int d = (int)(v & 0xF);
+        t[n++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+        v >>= 4;
+    }
+    while (n) serial_echo(t[--n]);
+}
+
 void console_putc(char c) {
+    {
+        static int ms = 0;
+        if (c == 'M') {
+            if (ms < 3) {
+                dbg_ms_str("\n<<M-CALLER ra0=");
+                dbg_ms_hex((uint64_t)(uintptr_t)__builtin_return_address(0));
+                dbg_ms_str(" ra1=");
+                dbg_ms_hex((uint64_t)(uintptr_t)__builtin_return_address(1));
+                dbg_ms_str(">>\n");
+            }
+            ms++;
+            if (ms > 80) return;
+        } else {
+            ms = 0;
+        }
+    }
+
     /* If redirection is active, capture output to buffer instead of screen */
     if (g_redirect_active && g_redirect_buf) {
         if (g_redirect_len < CONSOLE_REDIRECT_BUF_SIZE - 1) {
