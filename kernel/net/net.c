@@ -312,36 +312,44 @@ static uint16_t tcp_udp_checksum(const uint8_t src_ip[4],
     pseudo.protocol = protocol;
     pseudo.length = htons((uint16_t)len);
 
+    /*
+     * FIXED (v4.5.1): P2-CSUM-BYTESEX — accumulate 16-bit words in NETWORK
+     * byte order (RFC 1071), not host byte order.  The previous code summed
+     * raw host-order words (little-endian on x86), which produced a
+     * checksum that no other TCP/IP stack (or QEMU's SLiRP) would accept,
+     * so every UDP/TCP datagram the kernel sent was silently dropped —
+     * DHCP DISCOVER went out but no OFFER ever came back.
+     * Words are assembled big-endian by hand; the folded result is
+     * byte-swapped on return so the value is correct ON THE WIRE.
+     */
     uint32_t sum = 0;
-    /* FIXED (v4.5.1): P2-NET-PACKED — extract 16-bit words with
-     * memcpy() instead of casting the packed pseudo-header to an
-     * aligned uint16_t* (no unaligned-pointer UB, and GCC 13 no
-     * longer accepts the void* detour as a silencer). */
+    /* Pseudo-header: src/dst IP + zero + protocol + length (all network
+     * byte order fields, length already htons()'d above). */
     for (int i = 0; i < (int)sizeof(pseudo) / 2; i++) {
-        uint16_t w;
-        memcpy(&w, (const uint8_t *)&pseudo + (size_t)i * 2, sizeof(w));
-        sum += w;
+        const uint8_t *p = (const uint8_t *)&pseudo + (size_t)i * 2;
+        sum += ((uint16_t)p[0] << 8) | (uint16_t)p[1];
     }
 
     const uint8_t *bp = (const uint8_t *)data;
     int remaining = len;
     while (remaining > 1) {
-        uint16_t w;
-        memcpy(&w, bp, sizeof(w));
-        sum += w;
+        sum += ((uint16_t)bp[0] << 8) | (uint16_t)bp[1];
         bp += 2;
         remaining -= 2;
     }
     if (remaining > 0) {
-        /* FIXED (v4.2.7): BUG-TCP-CSUM-ODD — Same odd-byte padding
-         * fix as in checksum_calc above. */
+        /* RFC 1071: the trailing odd byte is the high byte of the last
+         * 16-bit word (zero low byte). */
         sum += ((uint16_t)*bp) << 8;
     }
 
     while (sum >> 16) {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    return (uint16_t)(~sum);
+    /* Convert the big-endian checksum into the stored representation:
+     * network byte order means the high byte goes to the first byte. */
+    uint16_t csum_be = (uint16_t)(~sum);
+    return (uint16_t)(((csum_be & 0xFF) << 8) | ((csum_be >> 8) & 0xFF));
 }
 
 /* ================================================================
@@ -753,10 +761,33 @@ static void ip_handle_packet(struct net_device *netdev,
     /* Check if packet is for us */
     int i;
     int for_us = 0;
-    for (i = 0; i < net_if_count; i++) {
+    /*
+     * FIXED (v4.5.1): P2-IP-BROADCAST — accept limited broadcasts.
+     * DHCP replies (OFFER/ACK) are sent to 255.255.255.255 while the
+     * client still has no address, so the old exact-match-on-interface-IP
+     * test dropped every DHCP reply (RX worked, DHCP still never
+     * completed).  Broadcasts are for us, and so are frames addressed to
+     * the interface's own subnet broadcast (derived from netmask).
+     */
+    if (ip->dst_ip[0] == 255 && ip->dst_ip[1] == 255 &&
+        ip->dst_ip[2] == 255 && ip->dst_ip[3] == 255) {
+        for_us = 1;
+    }
+    for (i = 0; !for_us && i < net_if_count; i++) {
         if (memcmp(net_ifs[i].ip, ip->dst_ip, 4) == 0) {
             for_us = 1;
             break;
+        }
+        uint8_t bcast[4];
+        for (int b = 0; b < 4; b++) {
+            bcast[b] = (uint8_t)(net_ifs[i].ip[b] | ~net_ifs[i].netmask[b]);
+        }
+        if (net_ifs[i].netmask[0] != 0 || net_ifs[i].netmask[1] != 0 ||
+            net_ifs[i].netmask[2] != 0 || net_ifs[i].netmask[3] != 0) {
+            if (memcmp(bcast, ip->dst_ip, 4) == 0) {
+                for_us = 1;
+                break;
+            }
         }
     }
     if (!for_us) return;
@@ -1872,33 +1903,32 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         pseudo.tcp_length = htons((uint16_t)len);
 
         /*
-         * FIXED (v4.2.5): BUG-TCP-CSUM-ENDIAN — tcp_udp_checksum() sums
-         * raw 16-bit values (already in network byte order from htons()).
-         * The verification code must NOT use ntohs() on each word, and
-         * the final result must NOT be wrapped with htons(), or the
-         * computed checksum will not match what tcp_udp_checksum() produced.
+         * FIXED (v4.2.5): BUG-TCP-CSUM-ENDIAN — tcp_udp_checksum() now
+         * accumulates 16-bit words in network byte order (RFC 1071) and
+         * returns the wire representation; this inline verifier must use
+         * the same big-endian word assembly.
          */
         /* Compute checksum: pseudo-header (12) + raw packet data (len) */
         uint32_t sum = 0;
-        /* P2-NET-PACKED: memcpy-based word extraction, no unaligned
-         * pointer casts (GCC 13 rejects the void* detour). */
+        /* P2-NET-PACKED: byte-wise extraction, no unaligned casts. */
         for (int i = 0; i < 6; i++) {
-            uint16_t w;
-            memcpy(&w, (const uint8_t *)&pseudo + (size_t)i * 2, sizeof(w));
-            sum += w;
+            const uint8_t *p = (const uint8_t *)&pseudo + (size_t)i * 2;
+            sum += ((uint16_t)p[0] << 8) | (uint16_t)p[1];
         }
         /* Add TCP header + payload, skipping the checksum field */
         const uint8_t *bp = (const uint8_t *)data;
         for (int i = 0; i < len / 2; i++) {
-            uint16_t w;
-            memcpy(&w, bp + (size_t)i * 2, sizeof(w));
             if (i == 8) continue;  /* Skip checksum field (offset 16-17) */
-            sum += w;
+            sum += ((uint16_t)bp[(size_t)i * 2] << 8) |
+                   (uint16_t)bp[(size_t)i * 2 + 1];
         }
         if (len & 1) sum += ((uint16_t)data[len - 1]) << 8;
         /* Fold carry */
         while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
         computed_csum = (uint16_t)(~sum);
+        /* Convert to the wire representation, matching the sender. */
+        computed_csum = (uint16_t)(((computed_csum & 0xFF) << 8) |
+                                   ((computed_csum >> 8) & 0xFF));
     }
     if (received_csum != 0 && computed_csum != received_csum) {
         /* Checksum mismatch — silently drop */

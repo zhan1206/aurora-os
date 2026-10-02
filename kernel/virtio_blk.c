@@ -50,6 +50,11 @@ struct virtio_blk_dev {
     /* Transport type */
     int is_legacy;
 
+    /* Legacy (0.9.5 transitional) BAR0 I/O port base.  Legacy virtio
+     * exposes device_features/guest_features/status/queue_* in BAR0,
+     * accessed via in/out, NOT via PCI config space or MMIO. */
+    uint16_t legacy_io_base;
+
     /* MMIO base addresses for modern transport */
     volatile uint32_t *common_cfg;
     volatile uint32_t *notify_cfg;
@@ -293,8 +298,8 @@ int virtq_get_buf(struct virtq *vq, uint32_t *len) {
 
 static uint8_t virtio_pci_read_device_status(struct virtio_blk_dev *dev) {
     if (dev->is_legacy) {
-        return pci_read_config8(dev->pci->bus, dev->pci->device,
-                                dev->pci->function, 0x14);
+        /* Legacy status is an I/O port at BAR0 + 0x12 (NOT PCI config 0x14). */
+        return inb((uint16_t)(dev->legacy_io_base + 0x12));
     }
     /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
@@ -305,8 +310,7 @@ static uint8_t virtio_pci_read_device_status(struct virtio_blk_dev *dev) {
 static void virtio_pci_write_device_status(struct virtio_blk_dev *dev,
                                            uint8_t status) {
     if (dev->is_legacy) {
-        pci_write_config8(dev->pci->bus, dev->pci->device,
-                          dev->pci->function, 0x14, status);
+        outb((uint16_t)(dev->legacy_io_base + 0x12), status);
         return;
     }
     mmio_write8(&((volatile uint8_t *)dev->common_cfg)
@@ -324,8 +328,8 @@ static void virtio_pci_add_status(struct virtio_blk_dev *dev, uint8_t bit) {
 static uint64_t virtio_pci_read_device_features(struct virtio_blk_dev *dev) {
     uint64_t features = 0;
     if (dev->is_legacy) {
-        features = pci_read_config32(dev->pci->bus, dev->pci->device,
-                                     dev->pci->function, 0x00);
+        /* Legacy device_features is an I/O port at BAR0 + 0x00. */
+        features = inl((uint16_t)(dev->legacy_io_base + 0x00));
         return features;
     }
     /* Select feature page 0 */
@@ -344,8 +348,8 @@ static uint64_t virtio_pci_read_device_features(struct virtio_blk_dev *dev) {
 static void virtio_pci_write_driver_features(struct virtio_blk_dev *dev,
                                              uint64_t features) {
     if (dev->is_legacy) {
-        pci_write_config32(dev->pci->bus, dev->pci->device,
-                           dev->pci->function, 0x04, (uint32_t)features);
+        /* Legacy guest_features is an I/O port at BAR0 + 0x04. */
+        outl((uint16_t)(dev->legacy_io_base + 0x04), (uint32_t)features);
         return;
     }
     mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL / 4], 0);
@@ -361,7 +365,46 @@ static void virtio_pci_write_driver_features(struct virtio_blk_dev *dev,
 static void virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
                                        uint16_t queue_idx) {
     if (dev->is_legacy) {
-        /* Legacy: queue info is in the BAR */
+        /* FIXED (v4.5.1): P2-VIRTIO-LEGACY — legacy virtqueue via BAR0 I/O.
+         * queue_select + queue_size + queue_pfn at 0x0E/0x0C/0x08.  The
+         * legacy transport derives avail/used from the single desc address,
+         * so they must be CONTIGUOUS with the used ring 4096-aligned
+         * (virtq_init kmalloc's them separately — fine for modern MMIO,
+         * wrong for legacy). */
+        outw((uint16_t)(dev->legacy_io_base + 0x0E), queue_idx);
+        uint16_t queue_size = inw((uint16_t)(dev->legacy_io_base + 0x0C));
+        if (queue_size > VIRTIO_VQ_MAX_SIZE) queue_size = VIRTIO_VQ_MAX_SIZE;
+        if (queue_size == 0) queue_size = VIRTIO_VQ_MAX_SIZE;
+
+        size_t desc_size  = sizeof(struct virtq_desc) * queue_size;
+        size_t avail_size = 6 + 2 * (size_t)queue_size;
+        size_t used_size  = 6 + 8 * (size_t)queue_size;
+        size_t avail_off  = desc_size;
+        size_t used_off   = (avail_off + avail_size + 4095) & ~4095ULL;
+        size_t total      = used_off + used_size;
+
+        uint8_t *base = kmalloc(total);
+        if (!base) return;
+        memset(base, 0, total);
+
+        struct virtq *vq = &dev->vq;
+        vq->num = queue_size;
+        vq->free_head = 0;
+        vq->last_used_idx = 0;
+        vq->queue_index = queue_idx;
+        vq->desc  = (struct virtq_desc *)base;
+        vq->avail = (struct virtq_avail *)(base + avail_off);
+        vq->used  = (struct virtq_used *)(base + used_off);
+        vq->desc_phys  = (uint64_t)(uintptr_t)base;
+        vq->avail_phys = vq->desc_phys + avail_off;
+        vq->used_phys  = vq->desc_phys + used_off;
+
+        for (uint32_t i = 0; i + 1 < queue_size; i++)
+            vq->desc[i].next = (uint16_t)(i + 1);
+        vq->desc[queue_size - 1].next = 0;
+
+        outl((uint16_t)(dev->legacy_io_base + 0x08),
+             (uint32_t)(vq->desc_phys >> 12));
         return;
     }
 
@@ -535,11 +578,10 @@ static int virtio_device_init(struct virtio_blk_dev *dev) {
             dev->blk_size = 512;
         }
     } else if (dev->is_legacy) {
-        /* Legacy: read capacity from BAR */
-        uint32_t cap_lo = pci_read_config32(dev->pci->bus, dev->pci->device,
-                                            dev->pci->function, 0x14 + 0);
-        uint32_t cap_hi = pci_read_config32(dev->pci->bus, dev->pci->device,
-                                            dev->pci->function, 0x14 + 4);
+        /* FIXED (v4.5.1): P2-VIRTIO-LEGACY — legacy device config lives in
+         * BAR0 I/O at 0x14 (not PCI config).  capacity is the first 8 bytes. */
+        uint32_t cap_lo = inl((uint16_t)(dev->legacy_io_base + 0x14));
+        uint32_t cap_hi = inl((uint16_t)(dev->legacy_io_base + 0x14 + 4));
         dev->capacity = ((uint64_t)cap_hi << 32) | cap_lo;
         dev->blk_size = 512;
     }
@@ -689,6 +731,13 @@ static int virtio_blk_probe_device(struct pci_device *pci) {
     if (dev_id >= 0x1000 && dev_id <= 0x103F) {
         dev->is_legacy = 1;
         log_printf(LOG_LEVEL_INFO, "virtio-blk: legacy device detected\n");
+    }
+
+    /* FIXED (v4.5.1): P2-VIRTIO-LEGACY — legacy devices expose their
+     * whole interface in BAR0 I/O.  Map it so the status/feature/queue
+     * helpers can reach it. */
+    if (dev->is_legacy) {
+        dev->legacy_io_base = (uint16_t)(pci->bars[0] & PCI_BAR_IO_MASK);
     }
 
     /* Enable bus mastering and memory space */
