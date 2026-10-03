@@ -97,9 +97,15 @@ void log_set_level(int level) {
 void log_vprintf(int level, const char *fmt, va_list ap) {
     if (level > current_level) return;
 
-    char buf[512];
+    static char buf[512];
     int n = 0;
     const char *p = fmt;
+    /* Bounded single-byte append.  Every write into buf[] must go through
+     * this macro — the previous code wrote inside format-handler loops
+     * without re-checking the buffer limit, which let a single %d/%u/%x
+     * near the end of the 512-byte buffer overrun into the saved return
+     * address and corrupt the call stack (the "M-storm" boot crash). */
+#define LPUT(c) do { if (n < (int)sizeof(buf) - 1) buf[n++] = (char)(c); } while (0)
 
     while (*p && n < (int)sizeof(buf) - 1) {
         if (*p == '%') {
@@ -129,7 +135,7 @@ void log_vprintf(int level, const char *fmt, va_list ap) {
                 while (*s && n < (int)sizeof(buf) - 1) buf[n++] = *s++;
             } else if (*p == 'c') {
                 char c = (char)va_arg(ap, int);
-                buf[n++] = c;
+                LPUT(c);
             } else if (*p == 'd') {
                 int64_t v;
                 if (long_mod == 2)      v = va_arg(ap, int64_t);
@@ -146,7 +152,7 @@ void log_vprintf(int level, const char *fmt, va_list ap) {
                     if (neg) { neg = 0; width--; }
                     width--;
                 }
-                for (int i = tn - 1; i >= 0; --i) buf[n++] = tmp[i];
+                for (int i = tn - 1; i >= 0; --i) LPUT(tmp[i]);
             } else if (*p == 'u') {
                 uint64_t v;
                 if (long_mod == 2)      v = va_arg(ap, uint64_t);
@@ -163,7 +169,7 @@ void log_vprintf(int level, const char *fmt, va_list ap) {
                     buf[n++] = '0';
                     width--;
                 }
-                for (int i = tn - 1; i >= 0; --i) buf[n++] = tmp[i];
+                for (int i = tn - 1; i >= 0; --i) LPUT(tmp[i]);
             } else if (*p == 'x' || *p == 'p') {
                 uint64_t v;
                 if (long_mod == 2)      v = va_arg(ap, uint64_t);
@@ -175,26 +181,27 @@ void log_vprintf(int level, const char *fmt, va_list ap) {
                     const char *hex = "0123456789abcdef";
                     tmp[tn++] = hex[v & 0xF]; v >>= 4;
                 }
-                if (*p == 'p') { buf[n++] = '0'; buf[n++] = 'x'; }
+                if (*p == 'p') { LPUT('0'); LPUT('x'); }
                 /* Zero-padding for hex */
                 while (zero_pad && tn < width && n < (int)sizeof(buf) - 1) {
                     buf[n++] = '0';
                     width--;
                 }
-                for (int i = tn - 1; i >= 0; --i) buf[n++] = tmp[i];
+                for (int i = tn - 1; i >= 0; --i) LPUT(tmp[i]);
             } else {
                 /* Unknown format specifier: output literal */
-                buf[n++] = '%';
-                if (zero_pad) buf[n++] = '0';
+                LPUT('%');
+                if (zero_pad) LPUT('0');
                 /* width digits already consumed by parser, output them back */
-                if (*p) buf[n++] = *p;
+                if (*p) LPUT(*p);
             }
             if (*p) p++;
         } else {
-            buf[n++] = *p++;
+            LPUT(*p++);
         }
     }
     buf[n] = '\0';
+#undef LPUT
 
     /* Write to ring buffer */
     log_ring_write(buf, n);

@@ -511,25 +511,11 @@ static void dbg_ms_hex(uint64_t v) {
     }
     while (n) serial_echo(t[--n]);
 }
+/* expose for console_write diagnostic */
+void dbg_ms_str_pub(const char *s) { dbg_ms_str(s); }
+void dbg_ms_hex_pub(uint64_t v) { dbg_ms_hex(v); }
 
 void console_putc(char c) {
-    {
-        static int ms = 0;
-        if (c == 'M') {
-            if (ms < 3) {
-                dbg_ms_str("\n<<M-CALLER ra0=");
-                dbg_ms_hex((uint64_t)(uintptr_t)__builtin_return_address(0));
-                dbg_ms_str(" ra1=");
-                dbg_ms_hex((uint64_t)(uintptr_t)__builtin_return_address(1));
-                dbg_ms_str(">>\n");
-            }
-            ms++;
-            if (ms > 80) return;
-        } else {
-            ms = 0;
-        }
-    }
-
     /* If redirection is active, capture output to buffer instead of screen */
     if (g_redirect_active && g_redirect_buf) {
         if (g_redirect_len < CONSOLE_REDIRECT_BUF_SIZE - 1) {
@@ -585,6 +571,32 @@ static spinlock_t console_write_lock = {0};
 
 void console_write(const char *s) {
     spin_lock(&console_write_lock);
+    /* DBG-MS2: if the string is M-heavy, dump its pointer + prefix to serial */
+    {
+        static int mhit = 0;
+        if (s && mhit < 5) {
+            int mcount = 0;
+            for (size_t i = 0; s[i] && i < 200; ++i) if (s[i] == 'M') mcount++;
+            if (mcount >= 10) {
+                extern void serial_echo(char c);
+                dbg_ms_str("\n<<CW ptr=");
+                dbg_ms_hex((uint64_t)(uintptr_t)s);
+                dbg_ms_str(" m=");
+                char t[16]; int tn=0, v=mcount;
+                if (!v) t[tn++]='0';
+                while (v) { t[tn++]='0'+(v%10); v/=10; }
+                while (tn) serial_echo(t[--tn]);
+                dbg_ms_str(" : ");
+                for (size_t i = 0; s[i] && i < 64; ++i) {
+                    char c = s[i];
+                    if (c >= 32 && c < 127) serial_echo(c);
+                    else { serial_echo('.'); }
+                }
+                dbg_ms_str(">>\n");
+                mhit++;
+            }
+        }
+    }
     for (size_t i = 0; s && s[i]; ++i) console_putc(s[i]);
     spin_unlock(&console_write_lock);
 }
