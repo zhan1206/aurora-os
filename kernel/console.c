@@ -492,28 +492,6 @@ uint8_t console_get_attr(void) {
 /* ================================================================
  * Character output
  * ================================================================ */
-/* DBG-MS (temporary): locate the source of the 'M' output storm.  Emits
- * the immediate caller's return address the first few times an 'M' byte
- * is written, and rate-limits the storm so boot can continue. */
-static void dbg_ms_str(const char *s) {
-    extern void serial_echo(char c);
-    while (*s) serial_echo(*s++);
-}
-static void dbg_ms_hex(uint64_t v) {
-    extern void serial_echo(char c);
-    char t[17];
-    int n = 0;
-    if (!v) { serial_echo('0'); return; }
-    while (v && n < 16) {
-        int d = (int)(v & 0xF);
-        t[n++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
-        v >>= 4;
-    }
-    while (n) serial_echo(t[--n]);
-}
-/* expose for console_write diagnostic */
-void dbg_ms_str_pub(const char *s) { dbg_ms_str(s); }
-void dbg_ms_hex_pub(uint64_t v) { dbg_ms_hex(v); }
 
 void console_putc(char c) {
     /* If redirection is active, capture output to buffer instead of screen */
@@ -571,32 +549,6 @@ static spinlock_t console_write_lock = {0};
 
 void console_write(const char *s) {
     spin_lock(&console_write_lock);
-    /* DBG-MS2: if the string is M-heavy, dump its pointer + prefix to serial */
-    {
-        static int mhit = 0;
-        if (s && mhit < 5) {
-            int mcount = 0;
-            for (size_t i = 0; s[i] && i < 200; ++i) if (s[i] == 'M') mcount++;
-            if (mcount >= 10) {
-                extern void serial_echo(char c);
-                dbg_ms_str("\n<<CW ptr=");
-                dbg_ms_hex((uint64_t)(uintptr_t)s);
-                dbg_ms_str(" m=");
-                char t[16]; int tn=0, v=mcount;
-                if (!v) t[tn++]='0';
-                while (v) { t[tn++]='0'+(v%10); v/=10; }
-                while (tn) serial_echo(t[--tn]);
-                dbg_ms_str(" : ");
-                for (size_t i = 0; s[i] && i < 64; ++i) {
-                    char c = s[i];
-                    if (c >= 32 && c < 127) serial_echo(c);
-                    else { serial_echo('.'); }
-                }
-                dbg_ms_str(">>\n");
-                mhit++;
-            }
-        }
-    }
     for (size_t i = 0; s && s[i]; ++i) console_putc(s[i]);
     spin_unlock(&console_write_lock);
 }

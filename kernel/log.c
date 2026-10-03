@@ -97,14 +97,19 @@ void log_set_level(int level) {
 void log_vprintf(int level, const char *fmt, va_list ap) {
     if (level > current_level) return;
 
-    static char buf[512];
+    /* Stack buffer, NOT static: log_vprintf is reentrant.  A timer IRQ
+     * (pit_handler's watchdog) can call log_printf while a normal caller
+     * is mid-format; a shared static buffer would then be clobbered
+     * underneath the interrupted call, spewing garbage (the "M-storm").
+     * The LPUT bound below still prevents the original stack overrun. */
+    char buf[512];
     int n = 0;
     const char *p = fmt;
     /* Bounded single-byte append.  Every write into buf[] must go through
      * this macro — the previous code wrote inside format-handler loops
      * without re-checking the buffer limit, which let a single %d/%u/%x
      * near the end of the 512-byte buffer overrun into the saved return
-     * address and corrupt the call stack (the "M-storm" boot crash). */
+     * address and corrupt the call stack. */
 #define LPUT(c) do { if (n < (int)sizeof(buf) - 1) buf[n++] = (char)(c); } while (0)
 
     while (*p && n < (int)sizeof(buf) - 1) {

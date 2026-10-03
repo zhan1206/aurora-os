@@ -20,10 +20,6 @@
 #include "perf.h"
 #include "rtc.h"
 
-/* DBG-WATCHDOG (temporary): BSP progress + AP trampoline marker from timer IRQ */
-extern volatile int g_apic_step;
-static volatile uint64_t g_wd_tick = 0;
-
 /* FIXED (v4.2.8): BUG-TCP-RETRANSMIT — TCP retransmit timer */
 extern void tcp_retransmit_timer(void);
 
@@ -59,21 +55,7 @@ void pit_irq_c_handler(void *rsp) {
 
     /* Update uptime ticks */
     uint64_t tick = __sync_fetch_and_add(&perf.uptime_ticks, 1);
-
-    /* DBG-WATCHDOG every ~1s */
-    g_wd_tick++;
-    if ((g_wd_tick % 100) == 0) {
-        extern volatile uint64_t g_ap_stack_top, g_ap_entry_stored;
-        uint64_t *t = (uint64_t *)0x83D0;
-        log_printf(LOG_LEVEL_INFO, "DBG-WD tick=%llu step=%d marker=0x%x "
-                   "stack=0x%llx ent=0x%llx slot=0x%llx\n",
-                   (unsigned long long)tick, g_apic_step,
-                   *(volatile uint8_t *)0x4F4,
-                   (unsigned long long)g_ap_stack_top,
-                   (unsigned long long)g_ap_entry_stored,
-                   (unsigned long long)t[0]);
-    }
-
+    (void)tick;
 
     /* Update RTC uptime counter */
     rtc_tick_update();
