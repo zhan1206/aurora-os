@@ -632,6 +632,12 @@ void kernel_main(uint32_t magic, void *mb_info) {
          * cheap) xHCI event ring whenever the CPU is otherwise idle —
          * which is exactly when a user is typing. */
         hid_poll();
+        /* FIXED (v4.5.2): P2-DHCP-POLL — net_poll() had no periodic
+         * caller in the boot path, so the async DHCP state machine never
+         * advanced past DISCOVER_SENT and the NIC never got an IP.  Drive
+         * it from the idle loop (non-blocking; processes RX and steps
+         * dhcp_poll()) so the OFFER/ACK completes on a real network. */
+        net_poll();
         /* FIXED (v4.5.1): P0-USHELL — feed serial terminal input into
          * the console line editor (QEMU -nographic / a COM1 terminal). */
         console_poll_serial();

@@ -64,6 +64,12 @@ static uint8_t  dhcp_offered_ip[4];
 static uint8_t  dhcp_server_ip[4];
 static int      dhcp_initialized = 0;
 
+/* FIXED (v4.5.2): P2-DHCP-SOCK — the client never bound a UDP socket to
+ * port 68, so udp_handle_packet() had no matching socket to enqueue
+ * OFFER/ACK into and every reply was silently dropped (RX worked, DHCP
+ * still timed out).  Hold the socket slot for the lifetime of the client. */
+static int      dhcp_sock = -1;
+
 /*
  * FIXED (v4.2.2): Async state machine tracking.
  */
@@ -138,6 +144,15 @@ int dhcp_init(void) {
     memset(dhcp_offered_ip, 0, 4);
     memset(dhcp_server_ip, 0, 4);
     dhcp_initialized = 1;
+
+    /* FIXED (v4.5.2): P2-DHCP-SOCK — bind a UDP socket to the client port
+     * so the RX path delivers OFFER/ACK into our receive queue. */
+    if (dhcp_sock < 0) {
+        dhcp_sock = udp_socket_create();
+        if (dhcp_sock >= 0) {
+            udp_socket_bind(dhcp_sock, DHCP_CLIENT_PORT);
+        }
+    }
 
     /* FIXED (v4.2.2): Reset async state machine */
     dhcp_state = DHCP_IDLE;
