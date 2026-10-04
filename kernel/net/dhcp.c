@@ -754,6 +754,23 @@ static int dhcp_try_receive_ack(uint8_t *buf_out, int buf_size, int *len_out) {
 }
 
 /* ================================================================
+ * dhcp_is_bound / dhcp_is_active — state queries for the boot wait
+ *
+ * FIXED (v4.5.2): P2-DHCP-BOOTWAIT — the caller can give DHCP a
+ * bounded window to complete during boot instead of relying solely
+ * on the idle loop (which runs only after boot finishes).
+ * ================================================================ */
+int dhcp_is_bound(void) {
+    return dhcp_state == DHCP_BOUND;
+}
+
+int dhcp_is_active(void) {
+    /* IDLE means either "not started yet" or "no usable interface" —
+     * in both cases there is nothing to wait for. */
+    return dhcp_state != DHCP_IDLE;
+}
+
+/* ================================================================
  * dhcp_poll - Periodic DHCP state machine tick
  *
  * FIXED (v4.2.2): Completely rewritten as an async state machine.

@@ -454,6 +454,8 @@ int dhcp_init(void);
 void dhcp_start(void);  /* FIXED (v4.2.2): Async DHCP state machine entry */
 void dhcp_poll(void);   /* FIXED (v4.1.9): Periodic lease renewal check */
                         /* FIXED (v4.2.2): Now also advances async state machine */
+int  dhcp_is_bound(void);   /* FIXED (v4.5.2): 1 once an address is acquired */
+int  dhcp_is_active(void);  /* FIXED (v4.5.2): 1 while the client is running */
 
 /* DNS */
 int  dns_query(const char *hostname, uint8_t ip_out[4]);

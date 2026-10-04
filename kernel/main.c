@@ -565,6 +565,27 @@ void kernel_main(uint32_t magic, void *mb_info) {
 
     net_init();
     console_status_ok("TCP/IP network stack (ARP/IPv4/ICMP/UDP/TCP)");
+
+    /*
+     * FIXED (v4.5.2): P2-DHCP-BOOTWAIT — give the async DHCP client a
+     * bounded window to acquire an address before the network self-tests
+     * run, so they exercise a real route instead of failing early.
+     * net_poll() drives the state machine synchronously; interrupts are
+     * already enabled and the 100 Hz PIT advances perf.uptime_ticks, so
+     * the deadline is real.  schedule() is intentionally NOT called (the
+     * bootstrap task does not exist yet) and the loop always terminates.
+     */
+    {
+        uint64_t deadline = perf.uptime_ticks + 300;  /* <= ~3 s at 100 Hz */
+        while (dhcp_is_active() && !dhcp_is_bound() &&
+               perf.uptime_ticks < deadline) {
+            net_poll();
+            asm volatile ("pause" ::: "memory");
+        }
+        if (dhcp_is_bound()) {
+            console_status_ok("DHCP lease acquired");
+        }
+    }
     BOOT_STEP();
 
     /* === Phase 3.7: FAT32 Filesystem === */

@@ -635,11 +635,31 @@ void ap_entry(void) {
  * and its own TSS (for IST stack pointers).
  * ================================================================ */
 
+/* ================================================================
+ * AP-startup progress marker (physical 0x4F4)
+ *
+ * Written by the 16/32-bit trampoline as it climbs through real mode,
+ * protected mode and long mode, then read by the BSP to see how far an
+ * AP got.  The address is routed through a volatile integer before the
+ * dereference: GCC's -Warray-bounds otherwise treats the hardcoded
+ * constant as dereferencing a zero-sized object at address zero and
+ * emits a false positive ("source object is likely at address zero").
+ * ================================================================ */
+static uint8_t ap_marker_get(void) {
+    volatile uintptr_t a = 0x4F4;
+    return *(volatile uint8_t *)a;
+}
+
+static void ap_marker_set(uint8_t v) {
+    volatile uintptr_t a = 0x4F4;
+    *(volatile uint8_t *)a = v;
+}
+
 static void smp_init_percpu(int cpu_id) {
     struct cpu_data *cpu = &cpu_data[cpu_id];
 
     /* DBG-MARKER-5: AP reached 64-bit C code (smp_init_percpu) */
-    *(volatile uint8_t *)0x4F4 = 5;
+    ap_marker_set(5);
 
     /* Initialize per-CPU TSS (zeroed by memset in ap_entry) */
     /* The TSS IST fields will be set up later when stacks are allocated */
@@ -1039,18 +1059,18 @@ void smp_init(void *mb_info) {
             if (timeout == 5000) {
                 g_apic_step = 12;
                 log_printf(LOG_LEVEL_INFO, "smp: online-wait halfway, marker=0x%x\n",
-                           *(volatile uint8_t *)0x4F4);
+                           ap_marker_get());
             }
         }
         g_apic_step = 13;
         log_printf(LOG_LEVEL_INFO, "smp: online-wait done, count=%u marker=0x%x\n",
-                   (unsigned int)ap_online_count, *(volatile uint8_t *)0x4F4);
+                   (unsigned int)ap_online_count, ap_marker_get());
 
         if (timeout <= 0) {
             log_printf(LOG_LEVEL_WARN, "smp: CPU %d failed to start (timeout)\n", i);
             log_printf(LOG_LEVEL_WARN,
                        "smp: trampoline phase marker at 0x4F4 = %d\n",
-                       *(volatile uint8_t *)0x4F4);
+                       ap_marker_get());
         }
     }
 
