@@ -22,6 +22,9 @@
 static int eth_send(struct net_device *netdev, const uint8_t *dst_mac,
                     uint16_t ethertype, const void *data, int len);
 static inline uint64_t get_uptime_ms(void);
+/* FIXED (v4.5.2): P2-ARP-PENDING — defined below, used by ipv4_send_raw(). */
+static void arp_pending_add(struct net_device *netdev, const uint8_t ip[4],
+                            const uint8_t *pkt, uint16_t len);
 /* tcp_cong_socket_init() is defined in tcp_cong.c (non-static). */
 void tcp_cong_socket_init(int sock_id);
 
@@ -136,7 +139,13 @@ static int ipv4_send_raw(struct net_if *iface, uint8_t *packet,
         memset(dst_mac, 0xFF, 6);
     } else {
         if (arp_lookup(dst_ip, dst_mac) != 0) {
-            return -1;
+            /* FIXED (v4.5.2): P2-ARP-PENDING — arp_lookup() already
+             * broadcast a request, but the old code dropped the packet
+             * here, so the first unicast to any unresolved host (the DNS
+             * query, a TCP SYN) was always lost.  Hold it and resend when
+             * the reply arrives.  Report success: the packet is accepted. */
+            arp_pending_add(iface->netdev, dst_ip, packet, total_len);
+            return 0;
         }
     }
     return eth_send(iface->netdev, dst_mac, ETH_IPV4, packet, total_len);
@@ -536,6 +545,97 @@ static void arp_cache_age(void) {
     spin_unlock(&arp_lock);
 }
 
+/* ================================================================
+ * Pending-packet queue for unresolved next hops (P2-ARP-PENDING)
+ *
+ * FIXED (v4.5.2): When ipv4_send_raw() cannot resolve the destination
+ * MAC it used to drop the packet outright, so the first unicast to any
+ * host (a DNS query, a TCP SYN) was always lost while arp_lookup()
+ * asynchronously broadcast the request.  Instead, hold the built IP
+ * packet here and resend it from arp_handle_packet() the moment the
+ * reply caches the mapping.
+ * ================================================================ */
+#define ARP_PEND_MAX         16
+#define ARP_PEND_MAX_LEN     1600          /* one MTU-sized Ethernet payload */
+#define ARP_PEND_TIMEOUT_MS  5000          /* drop if unresolved for 5 s */
+
+struct arp_pending {
+    int                in_use;
+    uint8_t            dst_ip[4];
+    struct net_device *netdev;
+    uint16_t           len;
+    uint8_t           *data;       /* built IPv4 packet (no Ethernet header) */
+    uint64_t           queued_ms;
+};
+static struct arp_pending arp_pending[ARP_PEND_MAX];
+static spinlock_t arp_pend_lock;
+
+static void arp_pending_add(struct net_device *netdev, const uint8_t ip[4],
+                            const uint8_t *pkt, uint16_t len) {
+    if (!netdev || !pkt || len == 0 || len > ARP_PEND_MAX_LEN) return;
+
+    uint8_t *copy = (uint8_t *)kmalloc(len);
+    if (!copy) return;
+    memcpy(copy, pkt, len);
+
+    spin_lock(&arp_pend_lock);
+    for (int i = 0; i < ARP_PEND_MAX; i++) {
+        if (!arp_pending[i].in_use) {
+            arp_pending[i].in_use = 1;
+            memcpy(arp_pending[i].dst_ip, ip, 4);
+            arp_pending[i].netdev = netdev;
+            arp_pending[i].len = len;
+            arp_pending[i].data = copy;
+            arp_pending[i].queued_ms = get_uptime_ms();
+            spin_unlock(&arp_pend_lock);
+            return;
+        }
+    }
+    spin_unlock(&arp_pend_lock);
+    kfree(copy);
+    log_printf(LOG_LEVEL_WARN,
+               "arp: pending queue full, dropping packet to %d.%d.%d.%d\n",
+               ip[0], ip[1], ip[2], ip[3]);
+}
+
+/* Resend every packet queued for this IP once its MAC is known. */
+static void arp_pending_flush(const uint8_t ip[4], const uint8_t mac[6]) {
+    for (int i = 0; i < ARP_PEND_MAX; i++) {
+        struct net_device *nd = NULL;
+        uint8_t *data = NULL;
+        uint16_t len = 0;
+
+        spin_lock(&arp_pend_lock);
+        struct arp_pending *p = &arp_pending[i];
+        if (p->in_use && memcmp(p->dst_ip, ip, 4) == 0) {
+            nd = p->netdev;
+            data = p->data;
+            len = p->len;
+            memset(p, 0, sizeof(*p));   /* detach: slot freed before send */
+        }
+        spin_unlock(&arp_pend_lock);
+
+        if (nd && data) {
+            eth_send(nd, mac, ETH_IPV4, data, len);
+            kfree(data);
+        }
+    }
+}
+
+/* Drop packets that never resolved (called from arp_cache_age()). */
+static void arp_pending_age(void) {
+    uint64_t now = get_uptime_ms();
+    spin_lock(&arp_pend_lock);
+    for (int i = 0; i < ARP_PEND_MAX; i++) {
+        struct arp_pending *p = &arp_pending[i];
+        if (p->in_use && (now - p->queued_ms) > ARP_PEND_TIMEOUT_MS) {
+            kfree(p->data);
+            memset(p, 0, sizeof(*p));
+        }
+    }
+    spin_unlock(&arp_pend_lock);
+}
+
 static void arp_send_request(struct net_if *iface, const uint8_t target_ip[4]) {
     uint8_t packet[sizeof(struct eth_hdr) + sizeof(struct arp_hdr)];
     uint8_t broadcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -616,6 +716,9 @@ static void arp_handle_packet(const uint8_t *data, int len) {
     } else if (oper == ARP_REPLY) {
         /* Cache the mapping */
         arp_cache_add(arp->spa, arp->sha);
+        /* FIXED (v4.5.2): P2-ARP-PENDING — deliver any packets that were
+         * queued while this mapping was unresolved. */
+        arp_pending_flush(arp->spa, arp->sha);
     }
 }
 
@@ -2594,6 +2697,10 @@ void net_poll(void) {
      * (H-20: ARP cache no aging)
      */
     arp_cache_age();
+
+    /* FIXED (v4.5.2): P2-ARP-PENDING — drop queued packets whose ARP
+     * resolution never completed, so they cannot leak. */
+    arp_pending_age();
 
     /* FIXED (v4.2.9): BUG-IPV6-NEIGH — Age out stale IPv6 neighbor
      * cache entries to prevent the cache from filling up with

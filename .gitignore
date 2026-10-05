@@ -55,4 +55,5 @@ tools/__pycache__/
 /ovmf_vars.fd
 /nvme.img
 
-/net_dump.pcap
+# QEMU filter-dump / socket capture artifacts
+*.pcap
