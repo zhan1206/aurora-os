@@ -459,6 +459,12 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
      * the DNS server to not respond.  (BUG C-8)
      * FIXED (v4.5.0): P0-24 — per-query port (was a fixed static port). */
     uint16_t q_src_port = dns_ephemeral_port();
+    /* FIXED (v4.5.2): P2-DNS-SOCKET — bind a UDP socket to the ephemeral
+     * port so the reply can be delivered.  udp_send() does not register a
+     * socket, so udp_handle_packet() had nothing to enqueue the reply into
+     * and every lookup timed out even though the answer came back. */
+    int dns_sock = udp_socket_create();
+    if (dns_sock >= 0) udp_socket_bind(dns_sock, q_src_port);
     ret = udp_send(q_src_port, dns_server_ip, DNS_PORT, pkt, (uint16_t)total_len);
     /* Save the query ID for matching the response (before kfree) */
     uint16_t sent_id = ntohs(hdr->id);
@@ -467,6 +473,7 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
     if (ret < 0) {
         log_printf(LOG_LEVEL_ERR, "dns: failed to send query for %s\n",
                    hostname);
+        if (dns_sock >= 0) udp_socket_close(dns_sock);
         return -1;
     }
 
@@ -499,6 +506,7 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
         if (ancount > 32) ancount = 32;
         if (ancount == 0) {
             log_printf(LOG_LEVEL_ERR, "dns: no answer for %s\n", hostname);
+            if (dns_sock >= 0) udp_socket_close(dns_sock);
             return -1;
         }
 
@@ -599,6 +607,7 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
                                "dns: resolved %s -> %d.%d.%d.%d\n",
                                hostname,
                                ip_out[0], ip_out[1], ip_out[2], ip_out[3]);
+                    if (dns_sock >= 0) udp_socket_close(dns_sock);
                     return 0;
                 }
             }
@@ -609,5 +618,6 @@ int dns_query(const char *hostname, uint8_t ip_out[4]) {
     }
 
     log_printf(LOG_LEVEL_ERR, "dns: timeout for %s\n", hostname);
+    if (dns_sock >= 0) udp_socket_close(dns_sock);
     return -1;
 }

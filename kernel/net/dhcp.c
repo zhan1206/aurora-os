@@ -542,6 +542,12 @@ static void dhcp_configure_interface(const uint8_t *buf, int len) {
     uint8_t dns[4];
     if (dhcp_find_option(buf, len, DHCP_OPT_DNS, dns, 4) == 4) {
         memcpy(iface->dns_server, dns, 4);
+        /* FIXED (v4.5.2): P2-DNS-SERVER — propagate the DHCP-learned DNS
+         * server to the DNS resolver.  Previously dns.c kept its hardcoded
+         * 8.8.8.8 default, so queries went to a public resolver that QEMU's
+         * SLiRP does not proxy (its ARP never resolved) and every lookup
+         * timed out. */
+        dns_set_server(dns);
     }
 
     /*
