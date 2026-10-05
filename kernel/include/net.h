@@ -405,6 +405,7 @@ int  tcp_getopt(int id, int optname, int *val);
 /* Socket name resolution */
 int  tcp_getsockname(int sock, uint8_t local_ip[4], uint16_t *local_port);
 int  tcp_getpeername(int sock, uint8_t remote_ip[4], uint16_t *remote_port);
+int  tcp_is_connected(int sock);  /* FIXED (v4.5.2): P2-TCP-CONNSTATE */
 
 /* Utility */
 struct net_if *net_get_interface(int index);

@@ -123,12 +123,18 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
     {
         int retry;
         for (retry = 0; retry < 50 && timeout_remaining > 0; retry++) {
+            /* FIXED (v4.5.2): P2-TCP-CONNSTATE — yield so the SYN-ACK
+             * actually has time to arrive.  A tight net_poll() loop
+             * finished in microseconds before the reply came back, so the
+             * socket was still SYN_SENT when we fell through to send(). */
+            schedule();
             net_poll();
             timeout_remaining--;
-            uint8_t peer_ip[4];
-            uint16_t peer_port;
-            if (tcp_getpeername(sock, peer_ip, &peer_port) == 0) {
-                /* Socket is connected */
+            /* FIXED (v4.5.2): P2-TCP-CONNSTATE — wait for the 3-way
+             * handshake to complete.  tcp_getpeername() returns the peer
+             * regardless of state, so polling it broke out immediately
+             * and tcp_send() hit a SYN_SENT socket. */
+            if (tcp_is_connected(sock)) {
                 break;
             }
         }

@@ -138,13 +138,25 @@ static int ipv4_send_raw(struct net_if *iface, uint8_t *packet,
          * (DHCP DISCOVER must go out as a broadcast frame). */
         memset(dst_mac, 0xFF, 6);
     } else {
-        if (arp_lookup(dst_ip, dst_mac) != 0) {
+        /* FIXED (v4.5.2): P2-GATEWAY — route off-subnet destinations via
+         * the interface gateway.  Previously every unicast ARP'd the
+         * destination IP directly, so anything outside 10.0.2.0/24 (e.g.
+         * example.com -> 198.18.8.75) never resolved and TCP connect
+         * hung.  On-link hosts resolve directly; off-link go via gateway. */
+        int on_link =
+            ((iface->ip[0] & iface->netmask[0]) == (dst_ip[0] & iface->netmask[0])) &&
+            ((iface->ip[1] & iface->netmask[1]) == (dst_ip[1] & iface->netmask[1])) &&
+            ((iface->ip[2] & iface->netmask[2]) == (dst_ip[2] & iface->netmask[2])) &&
+            ((iface->ip[3] & iface->netmask[3]) == (dst_ip[3] & iface->netmask[3]));
+        const uint8_t *next_hop = on_link ? dst_ip : iface->gateway;
+
+        if (arp_lookup(next_hop, dst_mac) != 0) {
             /* FIXED (v4.5.2): P2-ARP-PENDING — arp_lookup() already
              * broadcast a request, but the old code dropped the packet
              * here, so the first unicast to any unresolved host (the DNS
              * query, a TCP SYN) was always lost.  Hold it and resend when
              * the reply arrives.  Report success: the packet is accepted. */
-            arp_pending_add(iface->netdev, dst_ip, packet, total_len);
+            arp_pending_add(iface->netdev, next_hop, packet, total_len);
             return 0;
         }
     }
@@ -1882,6 +1894,20 @@ int tcp_getpeername(int sock, uint8_t remote_ip[4], uint16_t *remote_port) {
     *remote_port = s->remote_port;
     spin_unlock(&tcp_lock);
     return 0;
+}
+
+/* FIXED (v4.5.2): P2-TCP-CONNSTATE — expose whether the socket finished
+ * the 3-way handshake.  http_get() previously polled tcp_getpeername()
+ * which returns the peer regardless of state, so it broke out of the wait
+ * loop immediately and tcp_send() hit a SYN_SENT socket and returned
+ * EAGAIN.  Callers must wait on this instead. */
+int tcp_is_connected(int sock) {
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_find_socket(sock);
+    int r = (s && (s->state == TCP_ESTABLISHED ||
+                   s->state == TCP_CLOSE_WAIT)) ? 1 : 0;
+    spin_unlock(&tcp_lock);
+    return r;
 }
 
 /* FIXED (v4.3.4): TCP-002 — Parse SACK option from TCP header */
