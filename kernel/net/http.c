@@ -6,6 +6,7 @@
 #include "log.h"
 #include "string.h"
 #include "../mem.h"
+#include "../sched.h"   /* FIXED (v4.5.2): P2-TCP-CONNSTATE — schedule() */
 #include <stdint.h>
 
 /* ================================================================

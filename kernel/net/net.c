@@ -1569,10 +1569,15 @@ int tcp_bind(int sock, uint16_t port) {
 
     s->local_port = port;
 
-    /* Use the first available interface's IP */
+    /* FIXED (v4.5.2): P2-TCP-BIND-IFACE — use the first non-loopback
+     * UP interface's IP.  The old loop grabbed net_ifs[0] which is
+     * loopback (127.0.0.1), so accepted sockets got local_ip 127.0.0.1
+     * and never matched the real dest 10.0.2.15 in tcp_find_by_addr(),
+     * stalling the passive-open handshake. */
     int i;
     for (i = 0; i < net_if_count; i++) {
-        if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev) {
+        if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev &&
+            strcmp(net_ifs[i].name, "lo") != 0) {
             memcpy(s->local_ip, net_ifs[i].ip, 4);
             break;
         }
@@ -1816,7 +1821,12 @@ int tcp_accept(int sock, uint8_t remote_ip[4], uint16_t *remote_port) {
                 return -ECONNRESET;
             }
             spin_unlock(&tcp_lock);
-            schedule();  /* FIXED (v4.3.3): TCP-001 — yield while waiting for handshake */
+            /* FIXED (v4.5.2): P2-TCP-ACCEPT-POLL — poll the network here so
+             * the handshake ACK is actually processed.  schedule() alone just
+             * yields; with no other task reliably calling net_poll() the
+             * accepted socket stayed in SYN_RECEIVED and accept() timed out. */
+            net_poll();
+            schedule();
         }
 
         if (!established) {
@@ -2780,4 +2790,75 @@ void net_poll(void) {
      * without blocking the kernel.
      */
     dhcp_poll();
+}
+
+/* ================================================================
+ * P2-ECHO-SERVER — in-guest echo service on port 7 (TCP + UDP)
+ *
+ * run.sh forwards host tcp::5555 and udp::5556 to guest port 7, so a
+ * host reaches this service via `nc 127.0.0.1 5555` (TCP) or
+ * `nc -u 127.0.0.1 5556` (UDP).  This exercises the passive-open path
+ * (listen/accept + recvfrom) that stage 1's outbound-only tests did not
+ * cover.  Runs as a standalone task so the host can connect any time.
+ * ================================================================ */
+void echo_server_task(void) {
+    log_printf(LOG_LEVEL_INFO, "echo: server starting on port 7 (TCP+UDP)\n");
+
+    int tcp_sock = tcp_socket_create();
+    if (tcp_sock >= 0) {
+        if (tcp_bind(tcp_sock, 7) != 0 ||
+            tcp_listen(tcp_sock, TCP_BACKLOG_MAX) != 0) {
+            tcp_close(tcp_sock);
+            tcp_sock = -1;
+        }
+    }
+
+    int udp_sock = udp_socket_create();
+    if (udp_sock >= 0) {
+        udp_socket_bind(udp_sock, 7);
+    }
+
+    uint8_t buf[2048];
+    for (;;) {
+        net_poll();
+
+        /* TCP echo: accept one connection and echo it for a bounded
+         * number of rounds, then close. */
+        if (tcp_sock >= 0) {
+            uint8_t peer_ip[4];
+            uint16_t peer_port;
+            int conn = tcp_accept(tcp_sock, peer_ip, &peer_port);
+            if (conn >= 0) {
+                log_printf(LOG_LEVEL_INFO,
+                           "echo: TCP connection from %d.%d.%d.%d:%d\n",
+                           peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3],
+                           peer_port);
+                for (int round = 0; round < 64; round++) {
+                    net_poll();
+                    int n = tcp_recv(conn, buf, (int)sizeof(buf));
+                    if (n > 0) {
+                        tcp_send(conn, buf, n);
+                    }
+                    schedule();
+                }
+                tcp_close(conn);
+            }
+        }
+
+        /* UDP echo: reflect each datagram back to its source. */
+        if (udp_sock >= 0) {
+            uint8_t src_ip[4];
+            uint16_t src_port;
+            int n = udp_recvfrom(7, buf, (int)sizeof(buf), src_ip, &src_port);
+            if (n > 0) {
+                log_printf(LOG_LEVEL_INFO,
+                           "echo: UDP %d bytes from %d.%d.%d.%d:%d\n",
+                           n, src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                           src_port);
+                udp_send(7, src_ip, src_port, buf, (uint16_t)n);
+            }
+        }
+
+        schedule();
+    }
 }

@@ -348,6 +348,7 @@ struct dns_header {
  * ================================================================ */
 void net_init(void);
 void net_poll(void);
+void echo_server_task(void);  /* FIXED (v4.5.2): P2-ECHO-SERVER — port 7 echo */
 
 /* ARP */
 int arp_lookup(const uint8_t ip[4], uint8_t mac_out[6]);

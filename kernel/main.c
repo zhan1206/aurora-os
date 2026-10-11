@@ -641,6 +641,13 @@ void kernel_main(uint32_t magic, void *mb_info) {
      * launches demo tasks.  kernel_main() enters the idle loop. */
     create_task(bootstrap_task);
 
+    /* FIXED (v4.5.2): P2-ECHO-SERVER — start the in-guest echo service
+     * (port 7 TCP+UDP) as a background task.  run.sh hostfwds host
+     * tcp::5555/udp::5556 to guest port 7 so a host can reach it and
+     * exercise the passive-open path (listen/accept/recvfrom).  Started
+     * after bootstrap so it doesn't race boot-time lock nesting. */
+    create_task(echo_server_task);
+
     /* Idle loop: call schedule() to yield to
      * runnable tasks, then HLT with interrupts enabled.  When the timer
      * interrupt fires, schedule_tick() sets need_resched, and the
