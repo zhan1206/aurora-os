@@ -242,12 +242,35 @@ typedef struct mcs_holder {
     spinlock_t *lock;
     uint32_t    node;      /* slot id + 1; only valid when enqueued != 0 */
     uint32_t    enqueued;  /* 1 = this frame owns the node in the chain */
-    uint32_t    closed;    /* 1 = released out of order; freed when it reaches the top */
+    uint32_t    closed;    /* preserved for diagnostics/back-compat: always 0 */
     void       *owner;     /* task that pushed this frame (NULL before per-CPU
                             * current_task tracking is live) */
+    void       *caller;    /* return address in the acquiring caller */
 } mcs_holder_t;
 
 extern mcs_holder_t mcs_holders[MAX_CPUS][MCS_SLOTS_PER_CPU];
+
+/* Per-CPU bitmap of allocated holder slots.
+ *
+ * FIXED (v4.7.0): the previous design used cpu_data[cpu].mcs_depth as a
+ * LIFO stack top and allocated slot #depth.  That is only correct while
+ * every unlock happens before any newer lock on the same CPU is released.
+ * Preemption breaks that assumption: task A takes L1 (slot 0), is
+ * preempted; task B takes L2 (slot 1) and unlocks it (slot 1 is "closed"
+ * but not at the top once A takes another lock); A then takes L3 (slot 2)
+ * and so on.  A closed frame can only be reclaimed when it reaches the
+ * top, so two interleaving tasks push the depth upward forever.  Net
+ * effect observed on real boots: the DHCP give-up path (net_poll called
+ * from several tasks) exhausted all 32 slots after a few seconds, called
+ * mcs_lock_panic(), which called log_printf() -> console lock -> another
+ * allocation failure -> recursive panic until the bootstrap stack hit
+ * its guard page (#DF, ~1 in 8 boots).
+ *
+ * Slots are now allocated from a bitmap and freed individually at unlock,
+ * independent of release order, so the only way to exhaust them is to
+ * genuinely hold 32 locks at once (which the panic reporter now proves
+ * by dumping every frame). */
+extern uint32_t mcs_slot_used[MAX_CPUS];
 
 /* Debug breadcrumb: last lock entered/left per CPU.  -- */
 extern volatile const void *mcs_dbg_last_lock[MAX_CPUS];
@@ -264,33 +287,51 @@ static inline void *mcs_current_owner(int cpu) {
     return (void *)cpu_data[cpu].current_task;   /* early boot: usually NULL */
 }
 
-/* FIXED (v4.6.0): RPT-§5.5 — allocate a holder-stack slot atomically.  The
- * old read-modify-write of cpu_data[cpu].mcs_depth could hand the same slot
- * to two frames when a nested IRQ hit the two-instruction window. */
+/* FIXED (v4.7.0): allocate ANY free holder slot instead of slot #depth.
+ * The bitmap CAS keeps two contexts (nested IRQ) from claiming the same
+ * slot; mcs_depth is now only a diagnostic count of held slots. */
 static inline uint32_t mcs_slot_alloc(int cpu) {
-    uint32_t d = __atomic_fetch_add(&cpu_data[cpu].mcs_depth, 1,
-                                    __ATOMIC_ACQ_REL);
-    if (d >= MCS_SLOTS_PER_CPU) {
-        /* Nesting invariant violated: park loudly instead of corrupting the
-         * node table. */
-        (void)__atomic_sub_fetch(&cpu_data[cpu].mcs_depth, 1, __ATOMIC_RELEASE);
-        mcs_lock_panic(0, d, 3);
+    for (;;) {
+        uint32_t used = __atomic_load_n(&mcs_slot_used[cpu], __ATOMIC_ACQUIRE);
+        int idx = -1;
+        for (uint32_t i = 0; i < MCS_SLOTS_PER_CPU; i++) {
+            if (!(used & (1u << i))) { idx = (int)i; break; }
+        }
+        if (idx < 0) {
+            /* Genuinely 32 held locks: dump the holders and stop.  This
+             * path must not log through the console (see smp.c). */
+            mcs_lock_panic(0, __atomic_load_n(&cpu_data[cpu].mcs_depth,
+                                              __ATOMIC_ACQUIRE), 3);
+        }
+        if (__atomic_compare_exchange_n(&mcs_slot_used[cpu], &used,
+                                        used | (1u << idx), 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            (void)__atomic_add_fetch(&cpu_data[cpu].mcs_depth, 1,
+                                     __ATOMIC_RELAXED);
+            return ((uint32_t)cpu << MCS_DEPTH_BITS) | (uint32_t)idx;
+        }
     }
-    return ((uint32_t)cpu << MCS_DEPTH_BITS) | d;
 }
 
-/* Release a slot that was reserved but never published into the holder
- * stack (spin_trylock failure path). */
-static inline void mcs_slot_release(int cpu) {
-    (void)__atomic_sub_fetch(&cpu_data[cpu].mcs_depth, 1, __ATOMIC_RELEASE);
+/* Release a holder slot (successful or failed acquisition). */
+static inline void mcs_slot_free(int cpu, uint32_t id) {
+    uint32_t idx = id & (MCS_SLOTS_PER_CPU - 1);
+    (void)__atomic_and_fetch(&mcs_slot_used[cpu], ~(1u << idx),
+                             __ATOMIC_RELEASE);
+    (void)__atomic_sub_fetch(&cpu_data[cpu].mcs_depth, 1, __ATOMIC_RELAXED);
+}
+
+/* Back-compat name used by the trylock failure path. */
+static inline void mcs_slot_release(int cpu, uint32_t id) {
+    mcs_slot_free(cpu, id);
 }
 
 /* Push the bookkeeping frame for the given slot index (slot id & mask). */
 static inline void mcs_holder_push(int cpu, spinlock_t *lock, uint32_t node,
                                    uint32_t enqueued, void *owner,
-                                   uint32_t depth_idx) {
+                                   uint32_t depth_idx, void *caller) {
     if (depth_idx >= MCS_SLOTS_PER_CPU) {
-        mcs_lock_panic_at(node, depth_idx, 4, lock, __builtin_return_address(0));
+        mcs_lock_panic_at(node, depth_idx, 4, lock, caller);
     }
     mcs_holder_t *h = &mcs_holders[cpu][depth_idx];
     h->lock      = lock;
@@ -298,24 +339,19 @@ static inline void mcs_holder_push(int cpu, spinlock_t *lock, uint32_t node,
     h->enqueued  = enqueued;
     h->closed    = 0;
     h->owner     = owner;
+    h->caller    = caller;
 }
 
-/* Pop every frame at the top of the stack that is already closed.  Frames
- * closed by an out-of-order unlock are therefore reclaimed as soon as the
- * frames that were pushed after them are gone. */
-static inline void mcs_holder_pop(int cpu) {
-    for (;;) {
-        uint32_t d = __atomic_load_n(&cpu_data[cpu].mcs_depth, __ATOMIC_ACQUIRE);
-        if (d == 0 || d > MCS_SLOTS_PER_CPU) return;
-        mcs_holder_t *h = &mcs_holders[cpu][d - 1];
-        if (!h->closed) return;
-        h->lock     = 0;
-        h->node     = 0;
-        h->enqueued = 0;
-        h->closed   = 0;
-        h->owner    = 0;
-        (void)__atomic_sub_fetch(&cpu_data[cpu].mcs_depth, 1, __ATOMIC_RELEASE);
-    }
+/* Drop a frame when its slot is released.  The slot index is authoritative
+ * (it is allocated per acquisition), so no stack ordering is involved. */
+static inline void mcs_holder_clear(int cpu, uint32_t id) {
+    mcs_holder_t *h = &mcs_holders[cpu][id & (MCS_SLOTS_PER_CPU - 1)];
+    h->lock     = 0;
+    h->node     = 0;
+    h->enqueued = 0;
+    h->closed   = 0;
+    h->owner    = 0;
+    h->caller   = 0;
 }
 
 static inline void spin_init(spinlock_t *lock) {
@@ -348,11 +384,12 @@ static inline void mcs_irq_restore(uint64_t flags) {
  * same CPU is NOT recursive for the new task (which must queue). */
 static inline int mcs_held_by_this_context(int cpu, const spinlock_t *lock) {
     void *owner = mcs_current_owner(cpu);
-    uint32_t d = __atomic_load_n(&cpu_data[cpu].mcs_depth, __ATOMIC_ACQUIRE);
-    if (d > MCS_SLOTS_PER_CPU) d = MCS_SLOTS_PER_CPU;
-    for (uint32_t i = 0; i < d; i++) {
+    uint32_t used = __atomic_load_n(&mcs_slot_used[cpu], __ATOMIC_ACQUIRE);
+    if (!used) return 0;
+    for (uint32_t i = 0; i < MCS_SLOTS_PER_CPU; i++) {
+        if (!(used & (1u << i))) continue;
         mcs_holder_t *h = &mcs_holders[cpu][i];
-        if (!h->closed && h->lock == lock && h->enqueued && h->owner == owner) {
+        if (h->lock == lock && h->enqueued && h->owner == owner) {
             return 1;
         }
     }
@@ -376,12 +413,13 @@ static inline void spin_lock(spinlock_t *lock) {
     mcs_dbg_last_lock[cpu] = lock;
 
     void *owner = mcs_current_owner(cpu);
+    void *caller = __builtin_return_address(0);
 
     if (mcs_held_by_this_context(cpu, lock)) {
         /* Recursion: one bookkeeping frame, no chain node. */
         uint32_t my = mcs_slot_alloc(cpu);
-        mcs_holder_push(cpu, lock, 0, 0, owner,
-                        my & (MCS_SLOTS_PER_CPU - 1));
+        mcs_holder_push(cpu, lock, my + 1, 0, owner,
+                        my & (MCS_SLOTS_PER_CPU - 1), caller);
         return;
     }
 
@@ -412,7 +450,7 @@ static inline void spin_lock(spinlock_t *lock) {
             }
         }
     }
-    mcs_holder_push(cpu, lock, my + 1, 1, owner, depth_idx);
+    mcs_holder_push(cpu, lock, my + 1, 1, owner, depth_idx, caller);
 }
 
 /* Release an MCS queued lock.
@@ -427,40 +465,56 @@ static inline void spin_unlock(spinlock_t *lock) {
     mcs_dbg_last_lock[cpu] = lock;
 
     void *owner = mcs_current_owner(cpu);
-    uint32_t d = __atomic_load_n(&cpu_data[cpu].mcs_depth, __ATOMIC_ACQUIRE);
-    if (d == 0 || d > MCS_SLOTS_PER_CPU) {
-        mcs_lock_panic_at(__atomic_load_n(&lock->word, __ATOMIC_ACQUIRE), d, 6,
+    uint32_t used = __atomic_load_n(&mcs_slot_used[cpu], __ATOMIC_ACQUIRE);
+    if (!used) {
+        mcs_lock_panic_at(__atomic_load_n(&lock->word, __ATOMIC_ACQUIRE), 0, 6,
                           lock, __builtin_return_address(0));
     }
 
-    /* Find this task's frame for this lock (top-down). */
+    /* Find this task's frame for this lock.  Slots are allocated from a
+     * bitmap (not a LIFO stack), so scan every used slot.  A recursive
+     * acquisition (enqueued == 0) must be released before the real chain
+     * node, otherwise an unlock could hand the lock over while a
+     * bookkeeping frame for it still exists. */
     int idx = -1;
-    for (int i = (int)d - 1; i >= 0; --i) {
+    int rec_idx = -1;
+    for (int i = 0; i < MCS_SLOTS_PER_CPU; i++) {
+        if (!(used & (1u << i))) continue;
         mcs_holder_t *h = &mcs_holders[cpu][i];
-        if (!h->closed && h->lock == lock && h->owner == owner) { idx = i; break; }
+        if (h->lock != lock || h->owner != owner) continue;
+        if (!h->enqueued) { rec_idx = i; break; }
+        if (idx < 0) idx = i;
     }
+    if (rec_idx >= 0) idx = rec_idx;
     if (idx < 0) {
         /* Unbalanced unlock (releasing a lock this task does not hold): a
          * caller bug, named precisely. */
-        mcs_lock_panic_at(__atomic_load_n(&lock->word, __ATOMIC_ACQUIRE), d, 7,
-                          lock, __builtin_return_address(0));
+        mcs_lock_panic_at(__atomic_load_n(&lock->word, __ATOMIC_ACQUIRE),
+                          __atomic_load_n(&cpu_data[cpu].mcs_depth,
+                                          __ATOMIC_ACQUIRE),
+                          7, lock, __builtin_return_address(0));
     }
 
     mcs_holder_t *h = &mcs_holders[cpu][idx];
+    uint32_t my = h->node;                  /* slot id + 1 */
+    if (my == 0) {
+        mcs_lock_panic_at(__atomic_load_n(&lock->word, __ATOMIC_ACQUIRE),
+                          (unsigned)idx, 8, lock,
+                          __builtin_return_address(0));
+    }
+    mcs_slot_t *n = mcs_node_of(my - 1);
+
     if (!h->enqueued) {
         /* Recursive frame: it never owned a chain node. */
-        h->closed = 1;
-        mcs_holder_pop(cpu);
+        mcs_holder_clear(cpu, my - 1);
+        mcs_slot_free(cpu, my - 1);
         return;
     }
 
-    uint32_t my = h->node;                  /* slot id + 1 */
-    mcs_slot_t *n = mcs_node_of(my - 1);
-
     /* Fast path: still the tail and nobody queued behind us -> free. */
     if (__sync_bool_compare_and_swap(&lock->word, my, 0)) {
-        h->closed = 1;
-        mcs_holder_pop(cpu);
+        mcs_holder_clear(cpu, my - 1);
+        mcs_slot_free(cpu, my - 1);
         return;
     }
 
@@ -478,15 +532,16 @@ static inline void spin_unlock(spinlock_t *lock) {
                 log_trace("MCS: unlock %p hand-off waiting (word=0x%x depth=%u)\n",
                           (void *)lock,
                           __atomic_load_n(&lock->word, __ATOMIC_ACQUIRE),
-                          (unsigned)d);
+                          (unsigned)__atomic_load_n(&cpu_data[cpu].mcs_depth,
+                                                    __ATOMIC_ACQUIRE));
                 warnings++;
             }
             budget = MCS_WAIT_BUDGET;   /* keep waiting, do not panic */
         }
     }
     __atomic_store_n(&mcs_node_of(succ - 1)->locked, 0, __ATOMIC_RELEASE);
-    h->closed = 1;
-    mcs_holder_pop(cpu);
+    mcs_holder_clear(cpu, my - 1);
+    mcs_slot_free(cpu, my - 1);
 }
 
 /* Non-blocking acquire: 1 on success, 0 if anyone (including this task)
@@ -502,10 +557,11 @@ static inline int spin_trylock(spinlock_t *lock) {
     __atomic_store_n(&n->next, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&n->locked, 0, __ATOMIC_RELEASE);
     if (!__sync_bool_compare_and_swap(&lock->word, 0, my + 1)) {
-        mcs_slot_release(cpu);
+        mcs_slot_release(cpu, my);
         return 0;
     }
-    mcs_holder_push(cpu, lock, my + 1, 1, mcs_current_owner(cpu), depth_idx);
+    mcs_holder_push(cpu, lock, my + 1, 1, mcs_current_owner(cpu), depth_idx,
+                    __builtin_return_address(0));
     return 1;
 }
 

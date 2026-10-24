@@ -70,9 +70,12 @@
  * ================================================================ */
 #define VIRTIO_PCI_COMMON_DFSELECT        0x00
 #define VIRTIO_PCI_COMMON_DF              0x04
-#define VIRTIO_PCI_COMMON_GUEST_FEATURE   0x08
+/* FIXED (v4.7.0): the select/feature pair was swapped.  Per virtio 1.0
+ * §4.1.4.3 driver_feature_select is at 0x08 and driver_feature at 0x0C;
+ * the old constants wrote the low feature word into the selector. */
 #define VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL \
-                                          0x0C
+                                          0x08
+#define VIRTIO_PCI_COMMON_GUEST_FEATURE   0x0C
 #define VIRTIO_PCI_COMMON_MSIX_CONFIG     0x10
 #define VIRTIO_PCI_COMMON_NUM_QUEUES      0x12
 #define VIRTIO_PCI_COMMON_DEVICE_STATUS   0x14

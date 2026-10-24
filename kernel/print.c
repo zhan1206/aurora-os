@@ -109,18 +109,23 @@ void printk_console_ready(void) {
 
 void printk(const char *s) {
     if (!s) return;
+    if (console_ready) {
+        /* FIXED (v4.7.0): one console_write() call per message instead of
+         * one console_putc() per byte.  console_putc() only serialises the
+         * individual cell write, so two CPUs printing at the same time
+         * interleaved inside a line (SMP boot logs came out as
+         * "smp: onsmp: CPU 1 (Lline-wait done...").  console_write()
+         * holds console_write_lock (IRQs off) across the whole string, so
+         * a log line is now atomic with respect to other printk users. */
+        console_write(s);
+        return;
+    }
     for (int i = 0; s[i]; ++i) {
-        if (console_ready) {
-            /* console_putc() also mirrors to serial when mirroring is
-             * on — do not emit the byte twice. */
-            console_putc(s[i]);
-        } else {
-            /* FIXED (v4.6.0): RPT-§15.2 — raw serial output before the
-             * console exists needs CRLF; a bare LF left the cursor at
-             * the start of the next line only on Unix-style terminals. */
-            if (s[i] == '\n') serial_putc('\r');
-            serial_putc(s[i]);
-        }
+        /* FIXED (v4.6.0): RPT-§15.2 — raw serial output before the
+         * console exists needs CRLF; a bare LF left the cursor at
+         * the start of the next line only on Unix-style terminals. */
+        if (s[i] == '\n') serial_putc('\r');
+        serial_putc(s[i]);
     }
 }
 

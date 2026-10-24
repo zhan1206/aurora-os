@@ -44,6 +44,7 @@
 #include "sysv_ipc.h"
 #include "mem.h"
 #include "pagetable.h"
+#include "aslr.h"              /* ASLR_MMAP_BASE / ASLR_MMAP_LIMIT */
 #include "signal.h"
 #include "perf.h"
 #include <string.h>
@@ -224,9 +225,23 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
             spin_unlock(&shm_lock); current->t_errno = EINVAL; return -1;
         }
     } else {
-        if (current->mmap_base == 0) current->mmap_base = 0x7F0000000000ULL;
-        map_va = current->mmap_base;
-        current->mmap_base += (uint64_t)npages * PAGE_SIZE;
+        /* FIXED (v4.7.0): the default address is the same mmap region
+         * sys_mmap() uses (ASLR_MMAP_BASE, well below the stack) and the
+         * range is checked against the task's VMAs.  The hard-coded
+         * 0x7F0000000000 duplicate was the old top-of-window base; once
+         * sys_mmap() started at ASLR_MMAP_BASE, attaching a segment here
+         * pushed current->mmap_base ABOVE the region limit and every
+         * later mmap failed with ENOMEM ("swap: mmap anonymous page"). */
+        if (current->mmap_base == 0) current->mmap_base = ASLR_MMAP_BASE;
+        map_va = vma_find_gap(current, current->mmap_base,
+                              (uint64_t)npages * PAGE_SIZE,
+                              ASLR_MMAP_LIMIT);
+        if (map_va == 0) {
+            spin_unlock(&shm_lock);
+            current->t_errno = ENOMEM;
+            return -1;
+        }
+        current->mmap_base = map_va + (uint64_t)npages * PAGE_SIZE;
     }
     if (map_va + (uint64_t)npages * PAGE_SIZE < map_va ||
         map_va + (uint64_t)npages * PAGE_SIZE > 0x00007FFFFFFFFFFFULL) {

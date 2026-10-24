@@ -1853,6 +1853,23 @@ static void do_exit_cmd(const char *args) {
  * ================================================================ */
 static void do_login(void) {
     char line[256];
+    char pw[72];
+
+    /*
+     * FIXED (v4.7.0): the login screen used to accept any username equal to
+     * "root" or "guest" and never asked for a password — there was no
+     * authentication at all (audit M-3).  "root" now requires a password;
+     * "guest" stays password-less (documented, and it is the account the
+     * automated smoke tests use).  The password itself is never stored:
+     * only SHA-256("AuroraOS-login-v1:" + password) is compiled in, using
+     * the kernel's own SHA-256 (module_sign.c).  The default root password
+     * is documented in README.md ("aurora"); change it by replacing the
+     * hash below.  Input is masked by the console line editor.
+     */
+    extern void aurora_sha256(const void *data, size_t len, uint8_t out[32]);
+    extern void console_set_echo_mask(int on);
+    static const char root_pw_hash[65] =
+        "e788f2d17ed69fa128a222f1138800a9202348b2a82011b91c28891baa9f88f5";
 
     /* Read RTC for real-time display */
     char time_str[16];
@@ -1904,8 +1921,45 @@ static void do_login(void) {
 
     for (;;) {
         int len = console_getline(line, sizeof(line));
-        if (len > 0 && strcmp(line, "root") == 0) break;
-        if (len > 0 && strcmp(line, "guest") == 0) break;
+        if (len > 0 && (strcmp(line, "root") == 0 || strcmp(line, "guest") == 0)) {
+            if (strcmp(line, "guest") == 0) break;
+            int ok = 0;
+            for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+                console_write("\n  Password: ");
+                console_set_echo_mask(1);
+                int n = 0;
+                while (n == 0) {
+                    n = console_getline(pw, sizeof(pw));
+                    if (n == 0) yield();
+                }
+                console_set_echo_mask(0);
+                console_putc('\n');
+
+                char salted[96];
+                static const char salt[] = "AuroraOS-login-v1:";
+                size_t sl = sizeof(salt) - 1;
+                size_t pl = strlen(pw);
+                if (pl > sizeof(salted) - sl - 1) pl = sizeof(salted) - sl - 1;
+                memcpy(salted, salt, sl);
+                memcpy(salted + sl, pw, pl);
+                salted[sl + pl] = '\0';
+
+                uint8_t digest[32];
+                aurora_sha256(salted, sl + pl, digest);
+                static const char hx[] = "0123456789abcdef";
+                char hex[65];
+                for (int i = 0; i < 32; i++) {
+                    hex[i * 2]     = hx[digest[i] >> 4];
+                    hex[i * 2 + 1] = hx[digest[i] & 0x0F];
+                }
+                hex[64] = '\0';
+                if (strcmp(hex, root_pw_hash) == 0) ok = 1;
+                else console_write("  Incorrect password\n");
+            }
+            if (ok) break;
+            console_write("  Username: ");
+            continue;
+        }
         if (len > 0) {
             console_write_ansi(LOGIN_ERROR_FG);
             console_write("  Invalid user. Try 'guest' or 'root'");

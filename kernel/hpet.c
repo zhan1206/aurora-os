@@ -30,6 +30,14 @@ struct acpi_hpet {
 uint64_t hpet_base_addr = 0;
 static uint64_t hpet_period_fs = 0;  /* femtoseconds per tick */
 
+/* FIXED (v4.7.0): HPET MMIO is at 0xFED00000, i.e. above the 1 GiB
+ * identity map, so phys_to_virt() on it dereferenced an unmapped address.
+ * The v4.6.0 code noticed the range problem and then just disabled HPET
+ * (a WARN during every boot).  Map the page into the kernel's high half
+ * exactly like the LAPIC does, and address the timer through that. */
+#define HPET_VIRT_BASE 0xFFFF8000FED00000ULL
+static volatile uint64_t *hpet_regs = NULL;
+
 /* HPET registers */
 #define HPET_CAP     0x00
 #define HPET_CFG     0x10
@@ -52,14 +60,26 @@ int hpet_init(void) {
         return -ENODEV;
     }
 
+    uint64_t hpet_phys_page = hpet_base_addr & ~0xFFFULL;
     if (hpet_base_addr >= KERNEL_PHYS_MAX) {
-        log_printf(LOG_LEVEL_WARN, "hpet: HPET address 0x%llx out of identity-mapped range\n",
-                   (unsigned long long)hpet_base_addr);
-        hpet_base_addr = 0;
-        return -ENXIO;
+        /* Above the identity map: map the MMIO page explicitly. */
+        if (map_page(get_kernel_cr3(), HPET_VIRT_BASE, hpet_phys_page,
+                     PTE_PRESENT | PTE_RW | PTE_NX) != 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "hpet: cannot map HPET at 0x%llx, using PIT\n",
+                       (unsigned long long)hpet_base_addr);
+            hpet_base_addr = 0;
+            return -ENXIO;
+        }
+        hpet_regs = (volatile uint64_t *)(uintptr_t)
+                    (HPET_VIRT_BASE + (hpet_base_addr & 0xFFFULL));
+        log_printf(LOG_LEVEL_INFO, "hpet: mapped 0x%llx at %p\n",
+                   (unsigned long long)hpet_base_addr, (void *)hpet_regs);
+    } else {
+        hpet_regs = (volatile uint64_t *)(uintptr_t)phys_to_virt(hpet_base_addr);
     }
 
-    volatile uint64_t *hpet = (volatile uint64_t *)phys_to_virt(hpet_base_addr);
+    volatile uint64_t *hpet = hpet_regs;
 
     /* Read capabilities */
     uint64_t cap = hpet[HPET_CAP / 8];
@@ -78,9 +98,8 @@ int hpet_init(void) {
 
 /* FIXED (v4.3.3): HPET-001 — Get HPET counter value */
 uint64_t hpet_get_counter(void) {
-    if (!hpet_base_addr) return 0;
-    volatile uint64_t *hpet = (volatile uint64_t *)phys_to_virt(hpet_base_addr);
-    return hpet[HPET_COUNTER / 8];
+    if (!hpet_regs) return 0;
+    return hpet_regs[HPET_COUNTER / 8];
 }
 
 /* FIXED (v4.3.3): HPET-001 — Convert HPET ticks to nanoseconds.

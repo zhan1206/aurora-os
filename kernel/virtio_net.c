@@ -12,6 +12,7 @@
 #include "include/string.h"
 #include "include/errno.h"
 #include "mem.h"
+#include "pagetable.h"      /* FIXED (v4.7.0): MMIO BAR mapping */
 #include <stdint.h>
 
 /* ================================================================
@@ -24,11 +25,17 @@
 #define VIRTIO_NET_RX_QUEUE        0
 #define VIRTIO_NET_TX_QUEUE        1
 #define VIRTIO_NET_MAX_PACKET      1514
-/* virtio-net header is 10 bytes without VIRTIO_NET_F_MRG_RXBUF
- * (which this driver does not negotiate).  struct virtio_net_hdr in
- * virtio.h has a trailing num_buffers field for mergeable RX, so its
- * sizeof is 12; the wire format here is 10. */
-#define VIRTIO_NET_HDR_LEN         10
+/* FIXED (v4.7.0): the header size depends on the transport.
+ *
+ * Legacy (virtio 0.9.5): 10 bytes (num_buffers exists only with
+ * VIRTIO_NET_F_MRG_RXBUF, which this driver never negotiates).
+ * Modern (VIRTIO_F_VERSION_1): 12 bytes — the num_buffers field is part
+ * of the header unconditionally.  Using 10 on a modern device shifted
+ * every received frame by two bytes (the Ethernet header began with the
+ * num_buffers field, so all MAC checks failed and DHCP never saw an
+ * OFFER) and shifted every transmitted frame the same way. */
+#define VIRTIO_NET_HDR_LEN_LEGACY  10
+#define VIRTIO_NET_HDR_LEN_MODERN  12
 
 /* VirtIO PCI capability vendor-specific CFG type */
 #define VIRTIO_PCI_CAP_VENDOR_CFG  0x09
@@ -73,6 +80,7 @@ struct virtio_net_dev {
      * only valid in the device config space when their feature bit was
      * accepted) and per-queue serialization locks. */
     uint64_t features;
+    uint32_t hdr_len;          /* 10 (legacy) or 12 (modern) */
     int have_mac;
     int have_mtu;
     spinlock_t tx_lock;
@@ -135,6 +143,42 @@ static inline void mmio_write64(volatile uint64_t *addr, uint64_t val) {
     *addr = val;
 }
 
+/*
+ * FIXED (v4.7.0): byte-offset accessors for the modern common
+ * configuration.
+ *
+ * Half of the virtio common-cfg fields are 16-bit and live at 2-byte
+ * aligned, but NOT 4-byte aligned, offsets (queue_select at 0x16,
+ * queue_msix_vector at 0x1A, queue_notify_off at 0x1E).  The driver
+ * addressed everything as `common_cfg[offset / 4]`, which truncates:
+ * `[0x16 / 4]` is `[5]` = byte 0x14, so `queue_select` was never written.
+ * Every queue setup therefore programmed QUEUE 0: the RX queue ended up
+ * with the TX ring addresses (no buffers -> QEMU: "receive queue contains
+ * no in buffers") and TX queue 1 was never enabled (every send failed).
+ * All accesses now go through explicit byte offsets.
+ */
+static inline uint8_t cfg_read8(struct virtio_net_dev *d, uint32_t off) {
+    return *(volatile uint8_t *)((uint8_t *)d->common_cfg + off);
+}
+static inline void cfg_write8(struct virtio_net_dev *d, uint32_t off, uint8_t v) {
+    mmio_mb();
+    *(volatile uint8_t *)((uint8_t *)d->common_cfg + off) = v;
+}
+static inline uint16_t cfg_read16(struct virtio_net_dev *d, uint32_t off) {
+    return *(volatile uint16_t *)((uint8_t *)d->common_cfg + off);
+}
+static inline void cfg_write16(struct virtio_net_dev *d, uint32_t off, uint16_t v) {
+    mmio_mb();
+    *(volatile uint16_t *)((uint8_t *)d->common_cfg + off) = v;
+}
+static inline uint32_t cfg_read32(struct virtio_net_dev *d, uint32_t off) {
+    return *(volatile uint32_t *)((uint8_t *)d->common_cfg + off);
+}
+static inline void cfg_write32(struct virtio_net_dev *d, uint32_t off, uint32_t v) {
+    mmio_mb();
+    *(volatile uint32_t *)((uint8_t *)d->common_cfg + off) = v;
+}
+
 /* ================================================================
  * VirtIO PCI Transport Helpers
  * ================================================================ */
@@ -143,8 +187,7 @@ static uint8_t virtio_pci_read_device_status(struct virtio_net_dev *dev) {
     if (dev->is_legacy) {
         return inb((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_STATUS));
     }
-    return mmio_read8(&((volatile uint8_t *)dev->common_cfg)
-                       [VIRTIO_PCI_COMMON_DEVICE_STATUS]);
+    return cfg_read8(dev, VIRTIO_PCI_COMMON_DEVICE_STATUS);
 }
 
 static void virtio_pci_write_device_status(struct virtio_net_dev *dev,
@@ -153,8 +196,7 @@ static void virtio_pci_write_device_status(struct virtio_net_dev *dev,
         outb((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_STATUS), status);
         return;
     }
-    mmio_write8(&((volatile uint8_t *)dev->common_cfg)
-                [VIRTIO_PCI_COMMON_DEVICE_STATUS], status);
+    cfg_write8(dev, VIRTIO_PCI_COMMON_DEVICE_STATUS, status);
 }
 
 static void virtio_pci_add_status(struct virtio_net_dev *dev, uint8_t bit) {
@@ -169,10 +211,10 @@ static uint64_t virtio_pci_read_device_features(struct virtio_net_dev *dev) {
         features = inl((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_DEV_FEATURES));
         return features;
     }
-    mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_DFSELECT / 4], 0);
-    features = mmio_read32(&dev->common_cfg[VIRTIO_PCI_COMMON_DF / 4]);
-    mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_DFSELECT / 4], 1);
-    features |= ((uint64_t)mmio_read32(&dev->common_cfg[VIRTIO_PCI_COMMON_DF / 4])) << 32;
+    cfg_write32(dev, VIRTIO_PCI_COMMON_DFSELECT, 0);
+    features = cfg_read32(dev, VIRTIO_PCI_COMMON_DF);
+    cfg_write32(dev, VIRTIO_PCI_COMMON_DFSELECT, 1);
+    features |= ((uint64_t)cfg_read32(dev, VIRTIO_PCI_COMMON_DF)) << 32;
     return features;
 }
 
@@ -183,12 +225,12 @@ static void virtio_pci_write_driver_features(struct virtio_net_dev *dev,
              (uint32_t)features);
         return;
     }
-    mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL / 4], 0);
-    mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE / 4],
-                 (uint32_t)(features & 0xFFFFFFFF));
-    mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL / 4], 1);
-    mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE / 4],
-                 (uint32_t)(features >> 32));
+    cfg_write32(dev, VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL, 0);
+    cfg_write32(dev, VIRTIO_PCI_COMMON_GUEST_FEATURE,
+                (uint32_t)(features & 0xFFFFFFFF));
+    cfg_write32(dev, VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL, 1);
+    cfg_write32(dev, VIRTIO_PCI_COMMON_GUEST_FEATURE,
+                (uint32_t)(features >> 32));
 }
 
 /*
@@ -218,10 +260,9 @@ static int virtio_pci_setup_virtqueue(struct virtio_net_dev *dev,
         return 0;
     }
 
-    mmio_write16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_SELECT / 4],
-                 queue_idx);
+    cfg_write16(dev, VIRTIO_PCI_COMMON_QUEUE_SELECT, queue_idx);
 
-    queue_size = mmio_read16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_SIZE / 4]);
+    queue_size = cfg_read16(dev, VIRTIO_PCI_COMMON_QUEUE_SIZE);
     if (queue_size < 2) {
         log_printf(LOG_LEVEL_WARN, "virtio-net: queue %u unavailable (size=%u)\n",
                    (unsigned)queue_idx, (unsigned)queue_size);
@@ -231,17 +272,34 @@ static int virtio_pci_setup_virtqueue(struct virtio_net_dev *dev,
 
     if (virtq_init(vq, queue_size) != 0) return -ENOMEM;
     vq->queue_index = queue_idx;
-    vq->notify_off =
-        mmio_read16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_NOTIFY_OFF / 4]);
+    vq->notify_off = cfg_read16(dev, VIRTIO_PCI_COMMON_QUEUE_NOTIFY_OFF);
 
-    mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_DESC / 4],
-                 vq->desc_phys);
-    mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_AVAIL / 4],
-                 vq->avail_phys);
-    mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_USED / 4],
-                 vq->used_phys);
+    /* FIXED (v4.6.0): RPT-§11.2 — the virtio spec defines the queue address
+     * registers as separate 32-bit LO/HI fields.  The old code issued one
+     * unaligned 64-bit MMIO store; on real devices that can be split into
+     * two accesses in the wrong order. */
+    cfg_write32(dev, VIRTIO_PCI_COMMON_QUEUE_DESC, (uint32_t)vq->desc_phys);
+    cfg_write32(dev, VIRTIO_PCI_COMMON_QUEUE_DESC + 4,
+                (uint32_t)(vq->desc_phys >> 32));
+    cfg_write32(dev, VIRTIO_PCI_COMMON_QUEUE_AVAIL, (uint32_t)vq->avail_phys);
+    cfg_write32(dev, VIRTIO_PCI_COMMON_QUEUE_AVAIL + 4,
+                (uint32_t)(vq->avail_phys >> 32));
+    cfg_write32(dev, VIRTIO_PCI_COMMON_QUEUE_USED, (uint32_t)vq->used_phys);
+    cfg_write32(dev, VIRTIO_PCI_COMMON_QUEUE_USED + 4,
+                (uint32_t)(vq->used_phys >> 32));
 
-    mmio_write16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_ENABLE / 4], 1);
+    cfg_write16(dev, VIRTIO_PCI_COMMON_QUEUE_ENABLE, 1);
+    {
+        uint16_t en = cfg_read16(dev, VIRTIO_PCI_COMMON_QUEUE_ENABLE);
+        log_printf(LOG_LEVEL_INFO,
+                   "virtio-net: q%u size=%u en=%u desc=0x%llx avail=0x%llx used=0x%llx notify_off=%u mult=%u\n",
+                   (unsigned)queue_idx, (unsigned)queue_size, (unsigned)en,
+                   (unsigned long long)vq->desc_phys,
+                   (unsigned long long)vq->avail_phys,
+                   (unsigned long long)vq->used_phys,
+                   (unsigned)vq->notify_off,
+                   (unsigned)dev->notify_off_multiplier);
+    }
     return 0;
 }
 
@@ -262,7 +320,45 @@ static void virtio_pci_notify_queue(struct virtio_net_dev *dev,
 
 /* ================================================================
  * VirtIO PCI Capability Parsing
+ *
+ * FIXED (v4.7.0): PCI MMIO BARs are NOT inside the 1 GiB identity map.
+ * QEMU places the modern virtio BAR around 0xFE000000 (or in 64-bit
+ * space), and the driver used to dereference the raw BAR value as a
+ * pointer: the first register write took a kernel #PF at CR2=0xfe000014
+ * and panicked the boot (the same reason DHCP/TCP "never worked" with a
+ * modern transport).  Each capability's MMIO pages are now mapped into
+ * the kernel's shared MMIO window, and only the mapped address is used.
  * ================================================================ */
+#define VIRTIO_MMIO_WINDOW_BASE   0xFFFF8000E0000000ULL
+#define VIRTIO_MMIO_WINDOW_STRIDE 0x100000ULL   /* 1 MiB per BAR */
+#define VIRTIO_MMIO_WINDOW_MAX    0x80000ULL    /* keep windows disjoint */
+
+static void *virtio_map_bar_window(uint32_t bar_idx, uint64_t bar_base,
+                                   uint32_t cap_off, uint32_t cap_len) {
+    if (cap_off >= VIRTIO_MMIO_WINDOW_MAX) return NULL;
+    if (cap_len == 0) cap_len = 1;
+    if (cap_len > VIRTIO_MMIO_WINDOW_MAX - cap_off)
+        cap_len = VIRTIO_MMIO_WINDOW_MAX - cap_off;
+
+    uint64_t bar_aligned = bar_base & ~0xFFFULL;
+    uint64_t phys = bar_base + cap_off;
+    uint64_t first = phys & ~0xFFFULL;
+    uint64_t end = (phys + cap_len + 0xFFFULL) & ~0xFFFULL;
+    uint64_t win = VIRTIO_MMIO_WINDOW_BASE +
+                   (uint64_t)bar_idx * VIRTIO_MMIO_WINDOW_STRIDE;
+
+    for (uint64_t p = first; p < end; p += PAGE_SIZE) {
+        uint64_t v = win + (p - bar_aligned);
+        if (map_page(get_kernel_cr3(), v, p,
+                     PTE_PRESENT | PTE_RW | PTE_NX | PTE_PCD | PTE_PWT) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-net: cannot map BAR%u MMIO page pa=0x%llx\n",
+                       (unsigned)bar_idx, (unsigned long long)p);
+            return NULL;
+        }
+    }
+    return (void *)(uintptr_t)(win + (phys - bar_aligned));
+}
 
 static int virtio_net_parse_caps(struct virtio_net_dev *dev) {
     uint8_t cap_ptr = pci_find_capability(dev->pci, PCI_CAP_ID_VENDOR);
@@ -282,6 +378,8 @@ static int virtio_net_parse_caps(struct virtio_net_dev *dev) {
                                             dev->pci->function, (uint8_t)(cap_ptr + 4));
         uint32_t offset  = pci_read_config32(dev->pci->bus, dev->pci->device,
                                              dev->pci->function, (uint8_t)(cap_ptr + 8));
+        uint32_t length  = pci_read_config32(dev->pci->bus, dev->pci->device,
+                                             dev->pci->function, (uint8_t)(cap_ptr + 12));
 
         if (cap_vndr != VIRTIO_PCI_CAP_VENDOR_CFG) {
             cap_ptr = cap_next;
@@ -307,7 +405,12 @@ static int virtio_net_parse_caps(struct virtio_net_dev *dev) {
             cap_ptr = cap_next;
             continue;
         }
-        uintptr_t mmio_base = (uintptr_t)(bar_val & ~0xFULL) + offset;
+        uint64_t bar_base = bar_val & ~0xFULL;
+        void *mmio_base = virtio_map_bar_window(bar_idx, bar_base, offset, length);
+        if (!mmio_base) {
+            cap_ptr = cap_next;
+            continue;
+        }
 
         switch (cfg_type) {
         case VIRTIO_PCI_CAP_COMMON_CFG:
@@ -345,6 +448,11 @@ static int virtio_net_parse_caps(struct virtio_net_dev *dev) {
  * ================================================================ */
 
 static int virtio_net_device_init(struct virtio_net_dev *dev) {
+    /* FIXED (v4.7.0): pick the wire header size for this transport before
+     * any ring is sized or any frame is framed (see the constants above). */
+    dev->hdr_len = dev->is_legacy ? VIRTIO_NET_HDR_LEN_LEGACY
+                                  : VIRTIO_NET_HDR_LEN_MODERN;
+
     /* Step 1: Reset */
     virtio_pci_write_device_status(dev, 0);
     (void)virtio_pci_read_device_status(dev);
@@ -429,7 +537,7 @@ static int virtio_net_device_init(struct virtio_net_dev *dev) {
     if (dev->have_mtu && dev->device_cfg) {
         struct virtio_net_config *cfg = (struct virtio_net_config *)dev->device_cfg;
         uint16_t mtu = cfg->mtu;
-        if (mtu >= 68 && mtu >= (VIRTIO_NET_HDR_LEN + 60)) {
+        if (mtu >= 68 && mtu >= (dev->hdr_len + 60)) {
             dev->netdev.mtu = mtu;
         }
     }
@@ -438,12 +546,12 @@ static int virtio_net_device_init(struct virtio_net_dev *dev) {
      * buffer submitted on its own (the driver does not negotiate
      * VIRTIO_NET_F_MRG_RXBUF). */
     for (uint32_t i = 0; i < dev->rx_vq.num && i < VIRTIO_VQ_MAX_SIZE; i++) {
-        void *buf = kmalloc(VIRTIO_NET_HDR_LEN + VIRTIO_NET_MAX_PACKET);
+        void *buf = kmalloc(dev->hdr_len + VIRTIO_NET_MAX_PACKET);
         if (!buf) break;
 
         int idx = virtq_add_descriptor(&dev->rx_vq,
                                        (uint64_t)(uintptr_t)buf,
-                                       VIRTIO_NET_HDR_LEN + VIRTIO_NET_MAX_PACKET,
+                                       dev->hdr_len + VIRTIO_NET_MAX_PACKET,
                                        VIRTQ_DESC_F_WRITE);
         if (idx < 0) {
             kfree(buf);
@@ -476,11 +584,11 @@ static int virtio_net_send(struct net_device *netdev, const void *data,
 
     /* Allocate a copy of the packet, prefixed with the virtio-net
      * header the device expects on every TX descriptor. */
-    size_t total = VIRTIO_NET_HDR_LEN + (size_t)len;
+    size_t total = dev->hdr_len + (size_t)len;
     void *pkt_buf = kmalloc(total);
     if (!pkt_buf) return -ENOMEM;
-    memset(pkt_buf, 0, VIRTIO_NET_HDR_LEN);
-    memcpy((uint8_t *)pkt_buf + VIRTIO_NET_HDR_LEN, data, (size_t)len);
+    memset(pkt_buf, 0, dev->hdr_len);
+    memcpy((uint8_t *)pkt_buf + dev->hdr_len, data, (size_t)len);
 
     /*
      * FIXED (v4.6.0): RPT-§10.7 — serialize submit/poll, and wait for the
@@ -572,15 +680,15 @@ static int virtio_net_recv(struct net_device *netdev, void *buf, int max_len) {
      * header unconditionally and could read past the buffer (or copy a
      * bogus length) on a malformed completion.
      */
-    if (used_len < VIRTIO_NET_HDR_LEN ||
-        used_len > VIRTIO_NET_HDR_LEN + (uint32_t)VIRTIO_NET_MAX_PACKET) {
+    if (used_len < dev->hdr_len ||
+        used_len > dev->hdr_len + (uint32_t)VIRTIO_NET_MAX_PACKET) {
         log_printf(LOG_LEVEL_ERR,
                    "virtio_net: implausible RX length %u\n", (unsigned)used_len);
-        used_len = VIRTIO_NET_HDR_LEN;
+        used_len = dev->hdr_len;
     }
 
-    const uint8_t *frame = (const uint8_t *)rx_buf + VIRTIO_NET_HDR_LEN;
-    int frame_len = (int)used_len - VIRTIO_NET_HDR_LEN;
+    const uint8_t *frame = (const uint8_t *)rx_buf + dev->hdr_len;
+    int frame_len = (int)used_len - (int)dev->hdr_len;
     int copy_len = frame_len;
     if (copy_len > max_len) copy_len = max_len;
     if (copy_len > 0) {
@@ -591,7 +699,7 @@ static int virtio_net_recv(struct net_device *netdev, void *buf, int max_len) {
      * at the new descriptor id. */
     int new_idx = virtq_add_descriptor(&dev->rx_vq,
                                        (uint64_t)(uintptr_t)rx_buf,
-                                       VIRTIO_NET_HDR_LEN + VIRTIO_NET_MAX_PACKET,
+                                       dev->hdr_len + VIRTIO_NET_MAX_PACKET,
                                        VIRTQ_DESC_F_WRITE);
     if (new_idx >= 0) {
         dev->rx_buffers[new_idx] = rx_buf;
@@ -645,9 +753,50 @@ static int virtio_net_probe_device(struct pci_device *pci) {
     dev->is_legacy = 0;
 
     uint16_t dev_id = pci->device_id;
-    if (dev_id >= 0x1000 && dev_id <= 0x103F) {
-        dev->is_legacy = 1;
-        log_printf(LOG_LEVEL_INFO, "virtio-net: legacy device detected\n");
+    int modern_capable = 0;
+
+    /*
+     * FIXED (v4.7.0): do not decide the transport from the device id alone.
+     *
+     * QEMU's default virtio-net-pci is a TRANSITIONAL device: device id
+     * 0x1000 (legacy range) but with the full modern PCI capability set.
+     * The v4.6.0 "legacy fallback" classified it as legacy from the id and
+     * switched the whole driver to the QUEUE_PFN path, which QEMU 10 no
+     * longer services the way the driver assumed: the very first DHCP
+     * DISCOVER timed out, the device was marked dead, and DHCP/TCP/UDP
+     * were all dead ("network works" was never true on that build).
+     *
+     * Policy: parse the modern capabilities first.  If a common config
+     * capability exists, use the modern transport regardless of the id
+     * (this is what the spec's "transitional" means).  Only a device with
+     * no usable modern capability falls back to legacy I/O; a modern-only
+     * device (id >= 0x1040) that fails capability parsing is an error
+     * instead of a bogus legacy attempt.
+     */
+    if (dev_id >= 0x1040) {
+        dev->is_legacy = 0;
+        modern_capable = 1;   /* must succeed, no legacy fallback */
+    } else if (dev_id >= 0x1000 && dev_id <= 0x103F) {
+        dev->is_legacy = 0;   /* try modern first */
+    } else {
+        log_printf(LOG_LEVEL_WARN,
+                   "virtio-net: unexpected device id 0x%04x, trying modern\n",
+                   dev_id);
+    }
+
+    if (!dev->is_legacy) {
+        if (virtio_net_parse_caps(dev) == 0) {
+            log_printf(LOG_LEVEL_INFO, "virtio-net: using modern (PCI capability) transport\n");
+        } else if (modern_capable) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-net: modern-only device without usable capabilities\n");
+            kfree(dev);
+            return -1;
+        } else {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-net: no modern capabilities, using legacy I/O\n");
+            dev->is_legacy = 1;
+        }
     }
 
     if (dev->is_legacy) {
@@ -669,13 +818,7 @@ static int virtio_net_probe_device(struct pci_device *pci) {
     pci_write_config16(pci->bus, pci->device, pci->function,
                        PCI_CONFIG_COMMAND, cmd);
 
-    if (!dev->is_legacy) {
-        if (virtio_net_parse_caps(dev) != 0) {
-            log_printf(LOG_LEVEL_DEBUG,
-                       "virtio-net: failed to parse PCI caps, trying legacy\n");
-            dev->is_legacy = 1;
-        }
-    }
+    /* Transport selection and capability parsing already happened above. */
 
     if (virtio_net_device_init(dev) != 0) {
         log_printf(LOG_LEVEL_WARN, "virtio-net: device init failed\n");

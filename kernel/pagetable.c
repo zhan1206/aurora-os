@@ -1615,6 +1615,43 @@ int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_
 }
 
 /*
+ * FIXED (v4.7.0): vma_find_gap — find a free user range of @len bytes at or
+ * above @start, below @limit, skipping every registered VMA.
+ *
+ * sys_mmap() used to hand out current->mmap_base blindly.  The ASLR window
+ * for mmap ([0x7F0000000000, 0x7FFFFFFFFFFF]) completely covered the stack
+ * ASLR region ([0x7FFFF0000000, 0x7FFFF3FFF000]) and nothing checked for
+ * overlap, so a draw near the top of the window could place an anonymous
+ * mapping on top of the user stack (or an ELF segment).  The mapping then
+ * either replaced the stack PTEs or was later unmapped by the stack guard,
+ * and the first user write faulted at an address with no VMA.  The caller
+ * now walks its existing VMAs and only accepts a gap.
+ */
+uint64_t vma_find_gap(struct task_struct *task, uint64_t start, uint64_t len,
+                      uint64_t limit) {
+    if (!task || len == 0) return 0;
+    if (start >= limit) return 0;
+
+    uint64_t addr = start;
+    for (int guard = 0; guard < 512; guard++) {
+        if (addr >= limit || len > limit - addr) return 0;
+
+        uint64_t conflict_end = 0;
+        spin_lock((spinlock_t *)&task->vma_lock);
+        for (struct vm_area *v = task->vm_areas; v; v = v->next) {
+            if (addr < v->vm_end && addr + len > v->vm_start) {
+                if (v->vm_end > conflict_end) conflict_end = v->vm_end;
+            }
+        }
+        spin_unlock((spinlock_t *)&task->vma_lock);
+
+        if (conflict_end == 0) return addr;
+        addr = (conflict_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    }
+    return 0;
+}
+
+/*
  * FIXED (v4.5.1): PERF-BRK — brk-specific VMA registration.
  *
  * sys_brk/sys_sbrk re-register the heap range [0x70000000, new_brk)

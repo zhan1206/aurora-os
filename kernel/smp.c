@@ -68,6 +68,11 @@ mcs_slot_t mcs_nodes[MAX_CPUS][MCS_SLOTS_PER_CPU];
  * comment on mcs_holder_t in mcs_lock.h. */
 mcs_holder_t mcs_holders[MAX_CPUS][MCS_SLOTS_PER_CPU];
 
+/* FIXED (v4.7.0): per-CPU bitmap of allocated holder slots (see the long
+ * comment in mcs_lock.h).  Allocation is independent of release order, so
+ * preempted tasks can no longer inflate the lock depth without bound. */
+uint32_t mcs_slot_used[MAX_CPUS];
+
 /* Set once the BSP has programmed IA32_GS_BASE.  Until then a `%gs:0`
  * read would dereference whatever the firmware left in GS (under UEFI
  * that is firmware memory, not zero), so the lock layer refuses to touch
@@ -96,16 +101,17 @@ extern volatile int g_apic_step;
 extern volatile uint64_t g_ap_stack_top;
 extern volatile uint64_t g_ap_entry_stored;
 
+/* FIXED (v4.7.0): this used to call log_printf() from the lock-failure
+ * path.  log_printf() takes the console lock, which on a saturated slot
+ * table fails to allocate a holder slot again -> mcs_lock_panic() again,
+ * recursively, ~512 bytes of stack per round until the bootstrap stack
+ * hit its guard page and the machine double-faulted (#DF) with the MCS
+ * message half printed (1 boot in 8, seen right after the DHCP give-up
+ * path).  The reporter now goes through the same lock-free serial path
+ * as mcs_lock_panic_at(), which by construction cannot recurse. */
 void mcs_lock_panic(unsigned int word, unsigned int depth, int stage) {
-    log_printf(LOG_LEVEL_ERR,
-               "MCS LOCK PANIC: stage=%d lock_word=0x%x cpu=%d depth=%u\n",
-               stage, word, (int)current_cpu_id(), depth);
-    for (int i = 0; i < num_cpus; i++) {
-        log_printf(LOG_LEVEL_ERR,
-                   "  cpu%d: online=%d depth=%u\n",
-                   i, cpu_data[i].online, cpu_data[i].mcs_depth);
-    }
-    for (;;) asm volatile ("cli; hlt" ::: "memory");
+    mcs_lock_panic_at(word, depth, stage, NULL,
+                      __builtin_return_address(0));
 }
 
 /* Lock-free decimal/hex append used by the panic reporter below: it must
@@ -154,24 +160,47 @@ void mcs_lock_panic_at(unsigned int word, unsigned int depth, int stage,
     b[n] = '\0';
     serial_trace(b);
 
-    /* Per-CPU lock state, so the wedge is diagnosable from the log. */
-    for (int i = 0; i < MAX_CPUS && i < 8; i++) {
+    /* Per-CPU lock state, so the wedge is diagnosable from the log.
+     * FIXED (v4.7.0): dump every allocated slot (bitmap + frame), not just
+     * index 0 — when the table really is full, the output names all 32
+     * holders (lock, caller, owner) instead of a single stale frame. */
+    for (int i = 0; i < MAX_CPUS; i++) {
+        uint32_t used = __atomic_load_n(&mcs_slot_used[i], __ATOMIC_RELAXED);
         n = 0;
         n = mcs_panic_put(b, n, "  cpu", (int)sizeof(b));
         n = mcs_panic_num(b, n, (uint64_t)(unsigned)i, 10, 1, (int)sizeof(b));
         n = mcs_panic_put(b, n, ": online=", (int)sizeof(b));
         n = mcs_panic_num(b, n, (uint64_t)(unsigned)cpu_data[i].online, 10, 1, (int)sizeof(b));
-        n = mcs_panic_put(b, n, " depth=", (int)sizeof(b));
-        n = mcs_panic_num(b, n, (uint64_t)cpu_data[i].mcs_depth, 10, 1, (int)sizeof(b));
-        n = mcs_panic_put(b, n, " held[0]=0x", (int)sizeof(b));
-        n = mcs_panic_num(b, n, (uint64_t)(uintptr_t)mcs_holders[i][0].lock, 16, 1, (int)sizeof(b));
-        n = mcs_panic_put(b, n, " node=", (int)sizeof(b));
-        n = mcs_panic_num(b, n, (uint64_t)mcs_holders[i][0].node, 10, 1, (int)sizeof(b));
-        n = mcs_panic_put(b, n, " enq=", (int)sizeof(b));
-        n = mcs_panic_num(b, n, (uint64_t)mcs_holders[i][0].enqueued, 10, 1, (int)sizeof(b));
+        n = mcs_panic_put(b, n, " held=", (int)sizeof(b));
+        unsigned held = 0;
+        for (uint32_t s2 = 0; s2 < MCS_SLOTS_PER_CPU; s2++) {
+            if (used & (1u << s2)) held++;
+        }
+        n = mcs_panic_num(b, n, (uint64_t)held, 10, 1, (int)sizeof(b));
         n = mcs_panic_put(b, n, "\n", (int)sizeof(b));
         b[n] = '\0';
         serial_trace(b);
+
+        for (uint32_t s = 0; s < MCS_SLOTS_PER_CPU; s++) {
+            if (!(used & (1u << s))) continue;
+            mcs_holder_t *h = &mcs_holders[i][s];
+            n = 0;
+            n = mcs_panic_put(b, n, "    slot", (int)sizeof(b));
+            n = mcs_panic_num(b, n, (uint64_t)s, 10, 1, (int)sizeof(b));
+            n = mcs_panic_put(b, n, " lock=0x", (int)sizeof(b));
+            n = mcs_panic_num(b, n, (uint64_t)(uintptr_t)h->lock, 16, 1, (int)sizeof(b));
+            n = mcs_panic_put(b, n, " caller=0x", (int)sizeof(b));
+            n = mcs_panic_num(b, n, (uint64_t)(uintptr_t)h->caller, 16, 1, (int)sizeof(b));
+            n = mcs_panic_put(b, n, " node=", (int)sizeof(b));
+            n = mcs_panic_num(b, n, (uint64_t)h->node, 10, 1, (int)sizeof(b));
+            n = mcs_panic_put(b, n, " enq=", (int)sizeof(b));
+            n = mcs_panic_num(b, n, (uint64_t)h->enqueued, 10, 1, (int)sizeof(b));
+            n = mcs_panic_put(b, n, " owner=0x", (int)sizeof(b));
+            n = mcs_panic_num(b, n, (uint64_t)(uintptr_t)h->owner, 16, 1, (int)sizeof(b));
+            n = mcs_panic_put(b, n, "\n", (int)sizeof(b));
+            b[n] = '\0';
+            serial_trace(b);
+        }
     }
     for (;;) asm volatile ("cli; hlt" ::: "memory");
 }
@@ -795,14 +824,27 @@ void ap_entry(void) {
      * a triple fault that reset the machine.  The AP reaches
      * lapic_init() a few lines below anyway. */
     struct cpu_data *cpu = &cpu_data[cpu_id];
-    memset(cpu, 0, sizeof(*cpu));
-    /* Restore the self pointer first: mcs_lock_cpu_id() uses it to decide
-     * whether GS is trustworthy, and until it is valid any lock taken here
-     * would be accounted to CPU 0. */
+    /* FIXED (v4.7.0): do NOT memset the whole slot.  The BSP publishes
+     * self/cpu_id/lapic_id for this CPU before the SIPI; wiping them threw
+     * away the MADT LAPIC id and then re-read the *global* lapic id cache,
+     * which holds whichever CPU last ran lapic_init() — the BSP.  Every AP
+     * therefore advertised the BSP's LAPIC id, every IPI (including TLB
+     * shootdown) was delivered to CPU 0, and no AP ever acknowledged a
+     * shootdown: SMP boots wedged at 43% with "tlb: ACK timeout ...
+     * ack=0" forever.  Field-by-field init also removes the window in
+     * which the BSP's pre-published self pointer disappeared. */
+    int my_lapic_id = cpu->lapic_id;
+    if (my_lapic_id == 0) my_lapic_id = lapic_get_cached_id();
     cpu->self = cpu;  /* FIXED (v4.3.9): BOOT-02 — set self pointer at GS:0 */
     cpu->cpu_id = cpu_id;
-    cpu->lapic_id = lapic_get_cached_id();
-    cpu->tsc_freq = 0;  /* will be calibrated later */
+    cpu->lapic_id = my_lapic_id;
+    cpu->current_task = NULL;
+    cpu->online = 0;
+    cpu->mcs_depth = 0;
+    cpu->kernel_stack = 0;
+    cpu->user_rsp_save = 0;
+    memset(cpu->gdt, 0, sizeof(cpu->gdt));
+    memset(cpu->tss, 0, sizeof(cpu->tss));
     smp_set_gs_bases(cpu);
 
     /* Set up our own GDT and TSS */
@@ -826,6 +868,14 @@ void ap_entry(void) {
      * lapic_vbase is already mapped by the BSP; this just enables
      * the LAPIC for this specific CPU. */
     lapic_init();
+
+    /* FIXED (v4.7.0): record the hardware id this CPU actually read, so
+     * cpu_data[].lapic_id is authoritative (the pre-SIPI value comes from
+     * the MADT and the global cache is only a fallback). */
+    {
+        int hw_lapic_id = (int)lapic_read_id();
+        if (hw_lapic_id != 0 || my_lapic_id == 0) cpu->lapic_id = hw_lapic_id;
+    }
 
     /* Initialize LAPIC timer for this CPU */
     lapic_timer_init(100);  /* 100 Hz */

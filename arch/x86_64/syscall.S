@@ -116,14 +116,31 @@ syscall_return_point:
     movq (%rsp), %rax
     movq %rax, %gs:208
 
+    /*
+     * FIXED (v4.7.0): skip the two tail slots BEFORE restoring the
+     * registers.  This was the actual return-value corruption: the pops
+     * started at slot 0 (user RSP), so RAX came back as the user stack
+     * pointer instead of the syscall result, RDX got the result, and
+     * R11 (SYSRET's RFLAGS source) got the user's R9.  Every syscall
+     * whose return value userspace looked at was wrong while its side
+     * effects were correct — getpid() returned the stack address,
+     * mkdir()/gettimeofday() looked non-zero on success, errno was
+     * never set (the value was below -4095), and mmap() "succeeded" with
+     * the stack pointer as the mapping address (first write -> SIGSEGV).
+     * The `add $16` used to sit after the pops, where it only fixed the
+     * final stack pointer, not the register slots.
+     */
+    add $16, %rsp
+
     /* Restore the 13 general-purpose registers (pop in reverse push
-     * order).  The two extra slots (user RSP / user RIP) are below them
-     * and are consumed by the `add $16` after the pops. */
+     * order).  Push order at entry was ... rdi, rdx, rcx, rax, so the
+     * pops must be rax, rcx, rdx, then RDI, then RSI (the old sequence
+     * popped rsi before rdi and silently swapped the two). */
     pop %rax
     pop %rcx
     pop %rdx
-    pop %rsi
     pop %rdi
+    pop %rsi
     pop %r8
     pop %r9
     pop %r10
@@ -132,16 +149,6 @@ syscall_return_point:
     pop %r13
     pop %r14
     pop %r15
-
-    /* FIXED (v4.6.0): RPT-§8.1 — the frame's two tail slots (user RSP /
-     * user RIP) must be skipped here, before entering the exit window.
-     * The old comment claimed an `add $16` existed "after the pops" but
-     * the instruction had been dropped: `mov -TF_BYTES(%rsp),%rsp` then
-     * read 16 bytes below the frame (stale kernel stack) and returned to
-     * user mode with a garbage RSP, so the first user task #PF'd at its
-     * own bogus stack address.  After 13 pops RSP points at slot 1;
-     * skipping 16 bytes lands exactly on the kernel stack top. */
-    add $16, %rsp
 
     /*
      * FIXED (v4.6.0): RPT-§8.1 — close the exit window:

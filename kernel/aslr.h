@@ -31,6 +31,11 @@
 /* Base address for mmap allocations (0x70000000000 = 7TB) */
 #define ASLR_MMAP_BASE    0x70000000000ULL
 
+/* Upper bound of the mmap/SHM region.  Kept below ASLR_STACK_BASE so a
+ * mapping can never be placed on top of the user stack, no matter how
+ * large the process's mmap area grows. */
+#define ASLR_MMAP_LIMIT   0x7F0000000000ULL
+
 /* Base address for user stack (0x7FFFF0000000 = 128TB - 1GB) */
 #define ASLR_STACK_BASE   0x7FFFF0000000ULL
 

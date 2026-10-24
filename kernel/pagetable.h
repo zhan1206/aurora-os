@@ -27,6 +27,8 @@
 #define PTE_PRESENT    0x001ULL
 #define PTE_RW         0x002ULL
 #define PTE_USER       0x004ULL
+#define PTE_PWT        0x008ULL  /* FIXED (v4.7.0): write-through (MMIO) */
+#define PTE_PCD        0x010ULL  /* FIXED (v4.7.0): cache-disable (MMIO) */
 #define PTE_ACCESSED   0x020ULL  /* FIXED (v4.5.1): shared with pagetable.c */
 #define PTE_DIRTY      0x040ULL  /* FIXED (v4.5.1): dirty bit (leaf PTEs) */
 #define PTE_PS         0x080ULL  /* Page Size (2MB in PD, 1GB in PDPT) */
@@ -201,6 +203,10 @@ void vma_free_all(struct task_struct *task);
 int vma_clone(struct task_struct *parent, struct task_struct *child);
 /* Check if an address falls within any registered VMA.  (BUG 4.8) */
 int vma_find(struct task_struct *task, uint64_t addr);
+/* FIXED (v4.7.0): find a free range [start, start+len) below limit,
+ * skipping every registered VMA.  Returns the chosen base or 0. */
+uint64_t vma_find_gap(struct task_struct *task, uint64_t start, uint64_t len,
+                      uint64_t limit);
 /* FIXED (v4.5.0): P1-VMA-WRITE — permission flags of the VMA covering addr (0 if none). */
 uint64_t vma_flags_at(struct task_struct *task, uint64_t addr);
 /* FIXED (v4.5.0): P2-GUARD-PAGE — unmap the linker-reserved stack guard page. */

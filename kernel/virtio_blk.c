@@ -428,12 +428,18 @@ static int virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
         return 0;
     }
 
-    /* Select the queue */
-    mmio_write16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_SELECT / 4],
-                 queue_idx);
+    /*
+     * FIXED (v4.7.0): byte-offset access.  virtio's common configuration
+     * has 16-bit fields at 2-byte aligned (not 4-byte aligned) offsets;
+     * `common_cfg[0x16 / 4]` is byte 0x14, so queue_select was never
+     * written and every queue setup programmed queue 0 (the same bug that
+     * broke virtio-net's modern transport).  See virtio_net.c.
+     */
+    volatile uint8_t *cc = (volatile uint8_t *)dev->common_cfg;
+    mmio_write16((volatile uint16_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_SELECT), queue_idx);
     __sync_synchronize();
 
-    queue_size = mmio_read16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_SIZE / 4]);
+    queue_size = mmio_read16((volatile uint16_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_SIZE));
     if (queue_size < 2) {
         log_printf(LOG_LEVEL_WARN, "virtio-blk: queue %u unavailable (size=%u)\n",
                    (unsigned)queue_idx, (unsigned)queue_size);
@@ -444,21 +450,25 @@ static int virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
     if (virtq_init(&dev->vq, queue_size) != 0) return -ENOMEM;
     dev->vq.queue_index = queue_idx;
     dev->vq.notify_off =
-        mmio_read16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_NOTIFY_OFF / 4]);
+        mmio_read16((volatile uint16_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_NOTIFY_OFF));
 
-    /* Set descriptor table address */
-    mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_DESC / 4],
-                 dev->vq.desc_phys);
-    /* Set available ring address */
-    mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_AVAIL / 4],
-                 dev->vq.avail_phys);
-    /* Set used ring address */
-    mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_USED / 4],
-                 dev->vq.used_phys);
+    /* Set descriptor table address (separate 32-bit LO/HI registers) */
+    mmio_write32((volatile uint32_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_DESC),
+                 (uint32_t)dev->vq.desc_phys);
+    mmio_write32((volatile uint32_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_DESC + 4),
+                 (uint32_t)(dev->vq.desc_phys >> 32));
+    mmio_write32((volatile uint32_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_AVAIL),
+                 (uint32_t)dev->vq.avail_phys);
+    mmio_write32((volatile uint32_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_AVAIL + 4),
+                 (uint32_t)(dev->vq.avail_phys >> 32));
+    mmio_write32((volatile uint32_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_USED),
+                 (uint32_t)dev->vq.used_phys);
+    mmio_write32((volatile uint32_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_USED + 4),
+                 (uint32_t)(dev->vq.used_phys >> 32));
     __sync_synchronize();
 
     /* Enable the queue */
-    mmio_write16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_ENABLE / 4], 1);
+    mmio_write16((volatile uint16_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_ENABLE), 1);
     __sync_synchronize();
     return 0;
 }

@@ -9,6 +9,41 @@
 
 ---
 
+## v4.7.0 (2026-10-24) — 动态正确性修复批次（真实验证报告 C-1…C-4）
+
+针对 2026-10-24 第三方全真实验证报告（QEMU 实机、27+ 次引导、中断级跟踪）暴露的
+四个一票否决缺陷与全部 High/Medium/Low 项。逐条根因、代码位置与本地实测数据见
+[docs/FIX_REPORT-v4.7.0.md](docs/FIX_REPORT-v4.7.0.md)。
+
+- **修复（C-1·引导 #DF）**：MCS 槽位从"深度栈"改为每 CPU 位图分配，解锁即释放，
+  跨任务抢占不再无限抬高深度；`mcs_lock_panic` 改为纯串口无锁报告器并转储全部
+  持有帧，消除"panic → log_printf → 再 panic"的递归爆栈
+- **修复（C-2·SMP 死锁）**：AP 不再 memset 掉 MADT 写入的 `lapic_id`，也不再被
+  全局缓存覆盖为 BSP 的 ID；IPI 终于送达目标核，TLB shootdown 的 ACK 正常返回
+- **修复（C-3/H-1/H-2·syscall 返回链）**：`syscall.S` 返回路径在弹寄存器前
+  漏了 `add $16`，`pop %rax` 取到的是用户 RSP，导致所有路径类 syscall 返回
+  栈地址、errno 永不设置、mmap 把栈顶当地址返回（写入即 SIGSEGV）、第二次
+  `exec` 的 `iretq` 以 #GP 失败；同时修正 RSI/RDI 弹栈顺序
+- **修复（H-2·mmap/VMA）**：mmap 窗口改为 `ASLR_MMAP_BASE` 起、上限
+  `ASLR_MMAP_LIMIT`（低于栈 ASLR），新增 `vma_find_gap()` 按已有 VMA 找空洞；
+  `shmat` 默认地址复用同一逻辑
+- **修复（C-4·virtio-net）**：modern capability 优先（transitional 设备不再误走
+  legacy）；PCI BAR 显式映射进内核高半区（原先直接解引用 0xFE000000 物理地址
+  触发内核 #PF）；`queue_select`/`queue_notify_off` 改按字节偏移访问（原
+  `[off/4]` 截断导致所有队列配置写到 queue 0）；modern 头长度改为 12 字节；
+  修正 `driver_feature_select`/`driver_feature` 偏移；virtio-blk 同类问题一并修复
+- **修复（H-4）**：`printk` 整行持有控制台写锁，SMP 日志不再字符级交错
+- **修复（M/L）**：`%p` 按 64 位指针取参；登录增加口令（root 默认 `aurora`，
+  仅存 SHA-256，输入掩码；guest 无密码）；mkdir/rmdir/unlink 保留精确 errno；
+  HPET 的 0xFED00000 MMIO 显式映射（不再 WARN 后禁用）
+- **验证**：单核引导 10/10、SMP4 3/3、SMP8 2/2 跑完 206 项自检；连续
+  `exec /hello` + `/cat` 无崩溃；`syscall_test` 0 失败；DHCP 获取 10.0.2.15，
+  宿主 TCP echo 回显正确；release/debug 构建零警告
+- **说明**：AP 参与任务调度仍未启用（README 与 LIMITATIONS 保持如实描述）；
+  本轮只做本地提交，未推送 GitHub
+
+---
+
 ## v4.6.0 (2026-10-24) — 深度审查修复批次
 
 按 2026-10 深度审查报告（514 项：24 Critical / 111 High / 198 Medium / 181 Low）修复

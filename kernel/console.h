@@ -58,6 +58,9 @@ void console_init_fb(uint64_t fb_addr, uint32_t width, uint32_t height,
 
 void console_putc(char c);
 void console_write(const char *s);
+/* FIXED (v4.7.0): mask typed characters (password entry).  While enabled the
+ * line editor echoes '*' and ignores escape/arrow editing. */
+void console_set_echo_mask(int on);
 
 /* Raw cell write with explicit VGA attribute */
 void console_putc_attr(int row, int col, char c, uint8_t attr);

@@ -783,6 +783,15 @@ void console_init(void) {
 static char inbuf[INBUF_SIZE];
 static int  inbuf_len    = 0;   /* current length of line */
 static int  inbuf_cursor = 0;   /* cursor position within line (0..inbuf_len) */
+
+/* FIXED (v4.7.0): password entry mode — see console_input_char(). */
+static int console_echo_masked = 0;
+
+void console_set_echo_mask(int on) {
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
+    console_echo_masked = on ? 1 : 0;
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
+}
 /*
  * FIXED (v4.6.0): RPT-§15.1 — a completed line used to stay in inbuf
  * while it awaited console_getline(); the next keystroke (the shell loop
@@ -911,6 +920,40 @@ void console_input_char(char c) {
      * keyboard IRQ walk into the editor while a task was editing. */
     uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
 
+    /*
+     * FIXED (v4.7.0): password mode.  The login prompt needs a line whose
+     * characters are NOT echoed; masking at the output stage after the
+     * line was collected (console_getline) would be too late, because the
+     * editor echoes every keystroke as it arrives.  In this mode the
+     * editor stores the characters, echoes one '*', ignores escape/arrow
+     * editing, and erases one column per backspace.
+     */
+    if (console_echo_masked) {
+        if (c == '\r' || c == '\n') goto submit_line;
+        if (c == '\b') {
+            if (inbuf_cursor > 0) {
+                inbuf_len--;
+                inbuf_cursor--;
+                console_putc('\b');
+                console_putc(' ');
+                console_putc('\b');
+            }
+            spin_unlock_irqrestore_ex(&inbuf_lock, irq);
+            return;
+        }
+        if (c < ' ' || c == 0x7f) {   /* ignore control/ESC bytes */
+            spin_unlock_irqrestore_ex(&inbuf_lock, irq);
+            return;
+        }
+        if (inbuf_len < INBUF_SIZE - 1) {
+            inbuf[inbuf_len++] = c;
+            inbuf_cursor = inbuf_len;
+            console_putc('*');
+        }
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
+        return;
+    }
+
     /* --- Escape sequence state machine --- */
     if (esc_state == ESC_STATE_NORMAL && c == '\x1b') {
         esc_state = ESC_STATE_ESC;
@@ -1024,6 +1067,7 @@ void console_input_char(char c) {
 
     /* --- Normal character processing --- */
     if (c == '\r' || c == '\n') {
+submit_line:
         console_putc('\n');
         /* FIXED (v4.6.0): RPT-§15.1 — hand the finished line to the
          * reader FIFO before resetting the editor, so later keystrokes

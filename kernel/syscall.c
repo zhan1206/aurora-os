@@ -718,53 +718,36 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
         map_va = (uint64_t)(uintptr_t)addr;
     } else {
         /*
-         * FIXED (v4.2.8): SEC-ASLR — ASLR randomization for mmap base.
+         * FIXED (v4.7.0): pick the address from a range that can never
+         * collide with the user stack or the ELF image, and verify the
+         * chosen gap against the task's VMAs.
          *
-         * Use ChaCha20 CSPRNG to randomize the mmap base within the
-         * window available below the canonical user limit (~1.1 TB;
-         * see P0-MMAP-ASLR-RANGE).  Each process gets a unique random
-         * base on its first mmap call, and subsequent calls advance
-         * linearly from that base to prevent overlapping mappings.
-         *
-         * The randomization uses the ChaCha20 CSPRNG for cryptographically
-         * secure offsets, making it harder for attackers to predict
-         * library/data mapping addresses.
-         *
-         * Previously, mmap always returned a fixed base (0x60000000),
-         * making ASLR completely ineffective for anonymous mappings.
+         * The old window was [0x7F0000000000, 0x7FFFFFFFFFFF] — it fully
+         * covered the stack ASLR region at 0x7FFFF0000000 and nothing
+         * checked for overlap, so an unlucky draw could put an anonymous
+         * mapping on top of the stack.  The mmap area now starts at
+         * ASLR_MMAP_BASE (7 TB, the same constant aslr.h already
+         * documented; the hard-coded duplicate is gone) with at most 1 GB
+         * of ASLR jitter, and grows upward to a hard ceiling well below
+         * the stack.  vma_find_gap() skips anything already registered.
          */
         if (current->mmap_base == 0) {
-            /* ASLR: randomize mmap base.
-             * FIXED (v4.5.1): P0-MMAP-ASLR-RANGE — the base sits only
-             * ~1.1 TB below the canonical user limit, but the old code
-             * added a full 30-bit << 12 offset (up to ~4.4 TB), so a
-             * valid CSPRNG draw could place the base ABOVE the user
-             * limit (observed: 0x81BC9F0A5000) — and because a failed
-             * mmap still advanced mmap_base, EVERY subsequent mmap in
-             * that process failed with ENOMEM.  Modulo the offset into
-             * the actually-available window below the limit. */
-            uint64_t mmap_base = 0x7F0000000000ULL;
-            {
-                uint8_t rnd[8];
-                if (chacha20_random_bytes(rnd, sizeof(rnd)) == 0) {
-                    uint64_t rand_val = *(uint64_t *)rnd;
-                    uint64_t window = 0x7FFFFFFFFFFFULL - 0x7F0000000000ULL;
-                    uint64_t off = ((rand_val & 0x3FFFFFFF) << 12) %
-                                   (window & ~0xFFFULL);
-                    mmap_base += off;
-                }
+            uint64_t mmap_base = ASLR_MMAP_BASE;
+            uint8_t rnd[8];
+            if (chacha20_random_bytes(rnd, sizeof(rnd)) == 0) {
+                uint64_t rand_val = *(uint64_t *)rnd;
+                mmap_base += (rand_val & 0x3FFFFULL) << 12;  /* <= 1 GiB */
             }
             current->mmap_base = mmap_base;
-            if (current->mmap_base == 0) current->mmap_base = ASLR_MMAP_BASE;
         }
-        map_va = current->mmap_base;
-        /* FIXED (v4.2.9): BUG-MMAP-OVERFLOW — Check mmap_base accumulation
-         * for overflow into kernel space before incrementing. */
-        if (current->mmap_base + length < current->mmap_base ||
-            current->mmap_base + length > 0x7FFFFFFFFFFFULL) {
-            current->mmap_base = 0x7F0000000000ULL; /* Reset */
+        map_va = vma_find_gap(current, current->mmap_base,
+                              num_pages * PAGE_SIZE, ASLR_MMAP_LIMIT);
+        if (map_va == 0) {
+            if (backing) vfs_close(backing);
+            current->t_errno = ENOMEM;
+            return -1;
         }
-        current->mmap_base += num_pages * PAGE_SIZE;
+        current->mmap_base = map_va + num_pages * PAGE_SIZE;
     }
 
     /* Reject mappings that would overlap kernel space.
@@ -2518,7 +2501,15 @@ static long sys_mkdir(const char *path, int mode) {
     kpath[len] = '\0';
 
     int ret = vfs_mkdir(kpath);
-    if (ret < 0) { current->t_errno = EEXIST; return -1; }
+    if (ret < 0) {
+        /* FIXED (v4.7.0): vfs_mkdir() already sets the precise error
+         * (ENOENT, ENOTDIR, EROFS, EACCES, ENAMETOOLONG).  The old code
+         * overwrote every failure with EEXIST, hiding ENOSPC/EINVAL and
+         * sending userspace into "it already exists" handling for
+         * unrelated errors. */
+        if (current->t_errno == 0) current->t_errno = EACCES;
+        return -1;
+    }
     return 0;
 }
 
@@ -2615,7 +2606,12 @@ static long sys_rmdir(const char *path) {
     kpath[len] = '\0';
 
     int ret = vfs_rmdir(kpath);
-    if (ret < 0) { current->t_errno = ENOTEMPTY; return -1; }
+    if (ret < 0) {
+        /* FIXED (v4.7.0): keep the VFS's specific errno (ENOENT, ENOTDIR,
+         * ENOTEMPTY, EACCES) instead of forcing ENOTEMPTY on every error. */
+        if (current->t_errno == 0) current->t_errno = EACCES;
+        return -1;
+    }
     return 0;
 }
 
@@ -2630,7 +2626,12 @@ static long sys_unlink(const char *path) {
     kpath[len] = '\0';
 
     int ret = vfs_unlink(kpath);
-    if (ret < 0) { current->t_errno = ENOENT; return -1; }
+    if (ret < 0) {
+        /* FIXED (v4.7.0): keep the VFS's specific errno (ENOENT, EISDIR,
+         * EACCES, EROFS) instead of forcing ENOENT on every error. */
+        if (current->t_errno == 0) current->t_errno = ENOENT;
+        return -1;
+    }
     return 0;
 }
 

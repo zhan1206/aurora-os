@@ -9,7 +9,7 @@
      numbers are authoritative. -->
 [![Lines of Code](https://img.shields.io/badge/code-~88,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.6.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.7.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -73,6 +73,9 @@ cd aurora-os
 make iso
 make run
 ```
+
+> **登录**：`root` 需要密码（默认 `aurora`，见 `kernel/shell.c` 中的
+> SHA-256 常量，替换该哈希即可改密）；`guest` 无密码，供自动化冒烟使用。
 
 ---
 

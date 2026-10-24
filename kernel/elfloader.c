@@ -788,6 +788,29 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
     }
 
     /*
+     * FIXED (v4.7.0): register the user stack VMA.
+     *
+     * The stack pages are mapped here, but no VMA ever covered them for
+     * exec'd programs (create_user_task_from_entry() only registers the
+     * VMA for the two-page fallback stack it allocates itself).  The
+     * missing VMA was invisible until fork(): fork write-protects every
+     * writable user page for COW, and the first stack write afterwards
+     * takes the "present + write" fault path, where vma_flags_at()
+     * returns 0 and the fault is turned into SIGSEGV.  Registering the
+     * region also makes stack growth and guard-page checks consistent
+     * with the fallback path (VM_GROWSDOWN).
+     */
+    {
+        extern struct task_struct *current;
+        extern int vma_register(struct task_struct *task, uint64_t start,
+                                uint64_t end, uint64_t flags);
+        if (current) {
+            vma_register(current, stack_bottom, stack_top,
+                         VM_READ | VM_WRITE | VM_GROWSDOWN);
+        }
+    }
+
+    /*
      * Stack layout (high to low):
      *   [envp strings] [argv strings]
      *   [alignment padding to 16 bytes]

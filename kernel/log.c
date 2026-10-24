@@ -221,11 +221,25 @@ void log_vprintf(int level, const char *fmt, va_list ap) {
                 if (left_align) for (int k = 0; k < pad; k++) LPUT(' ');
             } else if (*p == 'x' || *p == 'p') {
                 uint64_t v;
-                if (long_mod == 2)      v = va_arg(ap, uint64_t);
-                else if (long_mod == 1) v = va_arg(ap, unsigned long);
-                /* FIXED (v4.6.0): RPT-§15.2 — default %x argument is
-                 * unsigned int, not unsigned long (same promotion bug). */
-                else                    v = va_arg(ap, unsigned int);
+                if (*p == 'p') {
+                    /* FIXED (v4.7.0): %p takes a pointer (64-bit here).
+                     * The v4.6.0 length-modifier fix routed %p through the
+                     * "no modifier = unsigned int" rule, so every address
+                     * logged through %p was truncated to its low 32 bits
+                     * (stack tops, fault addresses, VMA bases), which made
+                     * the very logs used for debugging lie.  A pointer is
+                     * always fetched at full width, with or without a
+                     * modifier. */
+                    v = (uint64_t)(uintptr_t)va_arg(ap, void *);
+                } else if (long_mod == 2) {
+                    v = va_arg(ap, uint64_t);
+                } else if (long_mod == 1) {
+                    v = va_arg(ap, unsigned long);
+                } else {
+                    /* FIXED (v4.6.0): RPT-§15.2 — default %x argument is
+                     * unsigned int, not unsigned long (same promotion bug). */
+                    v = va_arg(ap, unsigned int);
+                }
                 char tmp[32]; int tn = 0;
                 if (v == 0) tmp[tn++] = '0';
                 while (v && tn < (int)sizeof(tmp) - 1) {

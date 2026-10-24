@@ -11,7 +11,7 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      6
+#define AURORAOS_MINOR      7
 #define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
@@ -21,10 +21,11 @@
  * History: the tree carried v4.5.2 fix annotations while still reporting
  * v4.5.1 here, and CHANGELOG.md had no v4.5.2 entry at all, so one source
  * tree answered "what version is this?" three different ways (audit
- * finding V-10).  v4.6.0 is the deep-audit repair release: every FIXED
- * annotation added by this pass carries that version, and this header is
- * the only place that spells the version out. */
-#define AURORAOS_VERSION    "AuroraOS v4.6.0"
+ * finding V-10).  v4.6.0 was the deep-audit repair release; v4.7.0 is the
+ * dynamic-correctness release that fixes the boot-time panic, the SMP TLB
+ * deadlock, syscall return values, the second-exec crash and the
+ * virtio-net transport. */
+#define AURORAOS_VERSION    "AuroraOS v4.7.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE
