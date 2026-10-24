@@ -10,6 +10,8 @@
 #include "include/theme.h"
 #include "include/version.h"
 #include "include/net.h"
+#include "netdev.h"  /* FIXED (v4.5.2): R-02 — netdev_get_first() for the
+                      * virtio-net init status (no NIC => not "OK") */
 #include "include/fat32.h"
 #include "layout.h"
 #include "mem.h"
@@ -34,6 +36,7 @@
 #include "module.h"
 #include "rtc.h"
 #include "cmdline.h"
+#include "include/panic.h"
 #include "drm.h"
 #include "nvme.h"
 #include "kgdb.h"
@@ -54,15 +57,96 @@ int g_anim_enabled    = 1;
  * FIXED (v4.4.5): P3-03 — Driver error recovery: count failures,
  * log diagnostics.  Previously all drivers silently skipped on
  * failure without any diagnostic information.
+ *
+ * FIXED (v4.5.2): R-02 — the counters were permanently zero and every
+ * driver printed OK regardless of reality: on QEMU's default machine
+ * (no NVMe, no xHCI, no virtio-blk) the log claimed "NVMe OK",
+ * "xHCI USB OK" and "virtio-blk OK", and "driver: init complete
+ * (0 errors, 0 skipped)" never changed.  Driver init is now reported from
+ * the driver's own outcome:
+ *
+ *   DRV_STATUS_READY  (1)  : subsystem initialized and usable -> [  OK  ]
+ *   DRV_STATUS_ABSENT (0)  : no matching hardware             -> [ WARN ] (never OK)
+ *   DRV_STATUS_FAILED (-1) : hardware matched, init failed    -> [ FAIL ]
+ *
+ * Each driver records its outcome in <driver>_get_status() (defined in the
+ * driver translation unit: nvme.c, virtio_blk.c, usb/xhci.c).  Those
+ * prototypes are declared locally here because the driver headers are
+ * outside this fix's write scope; the status ABI is the three values above.
  */
-static int g_driver_init_errors = 0;
-static int g_driver_init_skipped = 0;
+#define DRV_STATUS_FAILED  (-1)
+#define DRV_STATUS_ABSENT    0
+#define DRV_STATUS_READY     1
 
-#define DRIVER_INIT(name, fn) do { \
-    log_printf(LOG_LEVEL_INFO, "driver: initializing %s...\n", name); \
-    (fn)(); \
-    log_printf(LOG_LEVEL_INFO, "driver: %s OK\n", name); \
-} while(0)
+extern int nvme_get_status(void);
+extern int virtio_blk_get_status(void);
+extern int xhci_get_status(void);
+
+static int g_driver_init_ok     = 0;   /* DRV_STATUS_READY  */
+static int g_driver_init_absent = 0;   /* DRV_STATUS_ABSENT */
+static int g_driver_init_failed = 0;   /* DRV_STATUS_FAILED */
+
+/* Report one driver's REAL outcome: serial log + console status + counters. */
+#define DRIVER_REPORT(name, status, ok_msg, absent_msg, fail_msg) do { \
+    int _drv_st = (status); \
+    if (_drv_st == DRV_STATUS_READY) { \
+        log_printf(LOG_LEVEL_INFO, "driver: %s ready\n", (name)); \
+        console_status_ok(ok_msg); \
+        g_driver_init_ok++; \
+    } else if (_drv_st == DRV_STATUS_ABSENT) { \
+        log_printf(LOG_LEVEL_INFO, \
+                   "driver: %s absent (no matching hardware)\n", (name)); \
+        console_status_warn(absent_msg); \
+        g_driver_init_absent++; \
+    } else { \
+        log_printf(LOG_LEVEL_ERR, "driver: %s FAILED\n", (name)); \
+        console_status_error(fail_msg); \
+        g_driver_init_failed++; \
+    } \
+} while (0)
+
+/* Run a driver's init entry point, then report its own status query. */
+#define DRIVER_INIT(name, init_fn, status_fn, ok_msg, absent_msg, fail_msg) do { \
+    log_printf(LOG_LEVEL_INFO, "driver: initializing %s...\n", (name)); \
+    (init_fn)(); \
+    DRIVER_REPORT(name, (status_fn)(), ok_msg, absent_msg, fail_msg); \
+} while (0)
+
+/*
+ * FIXED (v4.5.2): R-02 — status shims.
+ *
+ * hid_init() and virtio_net_init() live in translation units owned by
+ * parallel work, so their outcome is derived from the kernel state they
+ * produce (an enumerated USB device / a registered netdev) rather than from
+ * a new driver API.  PCI and ACPI are derived from their own exported
+ * queries.  None of these may report READY without evidence.
+ */
+static int g_pci_device_count = 0;
+
+static int pci_probe_status(void) {
+    int n = 0;
+    for (struct pci_device *d = pci_get_device_list(); d; d = d->next) n++;
+    g_pci_device_count = n;
+    /* Every PCI machine has at least a host bridge; zero enumerated devices
+     * means the enumeration itself failed. */
+    return n > 0 ? DRV_STATUS_READY : DRV_STATUS_FAILED;
+}
+
+static int hid_probe_status(void) {
+    /* No USB device enumerated => nothing for the HID layer to drive. */
+    return usb_device_list() ? DRV_STATUS_READY : DRV_STATUS_ABSENT;
+}
+
+static int virtio_net_probe_status(void) {
+    /* No netdev registered => the NIC probe found nothing. */
+    return netdev_get_first() ? DRV_STATUS_READY : DRV_STATUS_ABSENT;
+}
+
+static int acpi_probe_status(void) {
+    if (!acpi_get_rsdp()) return DRV_STATUS_ABSENT;   /* no RSDP on this firmware */
+    if (!acpi_get_madt() || !acpi_find_table("FACP")) return DRV_STATUS_FAILED;
+    return DRV_STATUS_READY;
+}
 
 #define AURORA_COPY     "(c) 2026 AuroraOS Contributors — MIT License"
 
@@ -134,22 +218,46 @@ static void boot_print_logo(void) {
 }
 
 /* ================================================================
- * Demo tasks
+ * Demo GUI windows (opt-in)
+ *
+ * FIXED (v4.6.0): RPT-§15.5 — the demo windows and the two demo tasks
+ * used to be unconditional steps of the production boot path.  They are
+ * an interactive demonstration, not a boot requirement, so they now run
+ * only when the kernel command line contains the `demo` flag
+ * (e.g. GRUB: `linux /boot/auroraos.elf demo`).  The shell task itself
+ * remains part of the normal boot: it is the system console.
  * ================================================================ */
-static void task_fn1(void) {
-    for (int i = 0; i < 5; ++i) {
-        log_printf(LOG_LEVEL_INFO, "task1 running iter=%d\n", i);
-        yield();
-    }
-    do_exit_current(0);
-}
+static void bootstrap_demo_windows(void) {
+    struct drm_window *shell_win = drm_window_create(50, 50, 400, 300, "Shell");
+    struct drm_window *welcome_win = drm_window_create(200, 150, 350, 200, "Welcome");
 
-static void task_fn2(void) {
-    for (int i = 0; i < 5; ++i) {
-        log_printf(LOG_LEVEL_INFO, "task2 running iter=%d\n", i);
-        yield();
+    if (welcome_win) {
+        void *fb = drm_window_get_fb(welcome_win);
+        if (fb) {
+            drm_fill_rect(fb, welcome_win->width * 4, 0, 0,
+                          welcome_win->width, welcome_win->height, 0x003E2E2E);
+            drm_fill_rect(fb, welcome_win->width * 4, 20, 30,
+                          welcome_win->width - 40, 40, 0x002E3E5E);
+            drm_fill_rect(fb, welcome_win->width * 4, 20, 90,
+                          welcome_win->width - 40, 80, 0x003E2E4E);
+        }
+        drm_window_mark_dirty(welcome_win);
     }
-    do_exit_current(0);
+
+    if (shell_win) {
+        void *fb = drm_window_get_fb(shell_win);
+        if (fb) {
+            drm_fill_rect(fb, shell_win->width * 4, 0, 0,
+                          shell_win->width, shell_win->height, 0x002E2E3E);
+            drm_fill_rect(fb, shell_win->width * 4, 10, 10,
+                          shell_win->width - 20, 20, 0x003E3E5E);
+            drm_fill_rect(fb, shell_win->width * 4, 10, 40,
+                          shell_win->width - 20, shell_win->height - 50, 0x002E3E3E);
+        }
+        drm_window_mark_dirty(shell_win);
+    }
+
+    if (welcome_win) drm_window_raise(welcome_win);
 }
 
 /* ================================================================
@@ -165,46 +273,16 @@ static void bootstrap_task(void) {
     /* === Phase 4: Self-test & Launch === */
     kernel_selftest();
 
-    /* GUI (v4.2.6) — Create demo windows */
-    {
-        struct drm_window *shell_win = drm_window_create(50, 50, 400, 300, "Shell");
-        struct drm_window *welcome_win = drm_window_create(200, 150, 350, 200, "Welcome");
-
-        if (welcome_win) {
-            void *fb = drm_window_get_fb(welcome_win);
-            if (fb) {
-                drm_fill_rect(fb, welcome_win->width * 4, 0, 0,
-                              welcome_win->width, welcome_win->height, 0x003E2E2E);
-                drm_fill_rect(fb, welcome_win->width * 4, 20, 30,
-                              welcome_win->width - 40, 40, 0x002E3E5E);
-                drm_fill_rect(fb, welcome_win->width * 4, 20, 90,
-                              welcome_win->width - 40, 80, 0x003E2E4E);
-            }
-            drm_window_mark_dirty(welcome_win);
-        }
-
-        if (shell_win) {
-            void *fb = drm_window_get_fb(shell_win);
-            if (fb) {
-                drm_fill_rect(fb, shell_win->width * 4, 0, 0,
-                              shell_win->width, shell_win->height, 0x002E2E3E);
-                drm_fill_rect(fb, shell_win->width * 4, 10, 10,
-                              shell_win->width - 20, 20, 0x003E3E5E);
-                drm_fill_rect(fb, shell_win->width * 4, 10, 40,
-                              shell_win->width - 20, shell_win->height - 50, 0x002E3E3E);
-            }
-            drm_window_mark_dirty(shell_win);
-        }
-
-        if (welcome_win) drm_window_raise(welcome_win);
-
+    /* FIXED (v4.6.0): RPT-§15.5 — demonstration UI is opt-in (`demo`
+     * kernel cmdline flag), not a side effect of every boot. */
+    if (cmdline_has_flag("demo")) {
+        bootstrap_demo_windows();
         drm_compositor_render();
         drm_compositor_swap();
+        log_printf(LOG_LEVEL_INFO, "demo: GUI windows created (cmdline flag `demo`)\n");
     }
 
-    /* Demo tasks */
-    create_task(task_fn1);
-    create_task(task_fn2);
+    /* The interactive shell is the system console: always started. */
     create_task(shell_main);
 
     /* Bootstrap task done — exit so the idle task takes over */
@@ -241,8 +319,16 @@ void kernel_main(uint32_t magic, void *mb_info) {
     /* Stack protector must be initialized before any C code with stack arrays */
     stack_protect_init();
 
-    /* Initialize kernel command line */
+    /* Initialize kernel command line.
+     * FIXED (v4.6.0): RPT-§15.5 — seed a default, then replace it with the
+     * REAL bootloader command line.  The old code always installed the
+     * following literal string, so every GRUB/UEFI `linux ... foo=bar`
+     * option was silently ignored (a documented-but-dead feature). */
     cmdline_init("auroraos console=tty0 root=/dev/ram0 quiet");
+    if (!is_uefi) {
+        cmdline_parse_multiboot(magic, mb_info);
+    }
+    log_printf(LOG_LEVEL_INFO, "kernel cmdline: %s\n", cmdline_get());
 
     /* FIXED (v4.5.1): P0-LOG-LEVEL — DEBUG is fine for early boot (no
      * scheduler yet), but keeping it on past scheduler start floods the
@@ -310,11 +396,19 @@ void kernel_main(uint32_t magic, void *mb_info) {
     console_write_ansi(SGR_RESET);
     console_vpad(1);
 
-    int boot_step = 0, boot_total = 25;  /* +3 for PCI, xHCI, HID (v4.2.6) */
+    /*
+     * FIXED (v4.6.0): RPT-§15.5 — boot_total was 25 while this function
+     * issues 30 BOOT_STEP() calls, so the progress bar displayed 120%.
+     * Keep the total equal to the number of steps and clamp the computed
+     * percentage defensively (a step added later must never overflow it).
+     */
+    int boot_step = 0, boot_total = 30;
     #define BOOT_STEP() do { \
         boot_step++; \
+        int _pct = boot_step * 100 / boot_total; \
+        if (_pct > 100) _pct = 100; \
         console_write_ansi(BOOT_PROGRESS_FILL); \
-        console_draw_progress_bar_styled(boot_step * 100 / boot_total, 40, \
+        console_draw_progress_bar_styled(_pct, 40, \
             BOOT_PROGRESS_FILL, BOOT_PROGRESS_BG, CLR_MUTED, BOOT_PROGRESS_FILL); \
         console_write_ansi(SGR_RESET); \
         console_putc('\n'); \
@@ -373,29 +467,19 @@ void kernel_main(uint32_t magic, void *mb_info) {
     BOOT_STEP();
 
     /*
-     * FIXED (v4.1.9): Initialize KASLR after ASLR is ready.
-     * KASLR uses the ChaCha20 CSPRNG to randomize the kernel heap
-     * base address and module load addresses.  (H-30: KASLR)
+     * FIXED (v4.1.9): Initialize the kernel-ASLR decision point after ASLR
+     * is ready.
+     *
+     * FIXED (v4.6.0): RPT-§5.4 — the banner below used to print
+     * "KASLR initialized (slide=0x...)" although no kernel slide was ever
+     * applied (kaslr_apply() had no caller; mem-core now makes that
+     * explicit: kaslr_get_slide() always 0, kaslr_apply_slide() identity,
+     * kaslr_init() itself warns "KASLR: not applied").  The boot log must
+     * not keep claiming a security feature that does not exist, so the
+     * status line now reports the honest state.
      */
     kaslr_init();
-    console_write_ansi(BOOT_OK_FG);
-    console_write(STATUS_OK_STR);
-    console_write_ansi(SGR_RESET);
-    console_putc(' ');
-    console_write("KASLR initialized (slide=");
-    {
-        char slide_buf[32];
-        uint64_t slide = kaslr_get_slide();
-        console_write("0x");
-        for (int nib = 60; nib >= 0; nib -= 4) {
-            int val = (int)((slide >> nib) & 0xF);
-            slide_buf[15 - nib/4] = (char)(val < 10 ? '0' + val : 'a' + val - 10);
-        }
-        slide_buf[16] = '\0';
-        console_write(slide_buf);
-    }
-    console_write(")");
-    console_putc('\n');
+    console_status_warn("KASLR: not applied (kernel is not relocatable/PIE)");
     BOOT_STEP();
 
     page_table_init();
@@ -419,9 +503,28 @@ void kernel_main(uint32_t magic, void *mb_info) {
      * Initialize ACPI subsystem after memory and page tables are ready.
      * ACPI discovers RSDP, parses RSDT/XSDT, caches MADT and FADT.
      * This must be called before smp_init() which uses MADT data.
+     *
+     * FIXED (v4.5.2): R-02 — this used to print "[  OK  ] ACPI (MADT + FADT
+     * parsed)" unconditionally, so on UEFI the line "acpi: no RSDP found
+     * (ACPI unavailable)" was immediately followed by an OK for the same
+     * subsystem.  The status now comes from what acpi_init() actually
+     * cached: no RSDP => absent (WARN), RSDP but no MADT/FADT => FAILED.
      */
+    log_printf(LOG_LEVEL_INFO, "driver: initializing ACPI...\n");
     acpi_init();
-    console_status_ok("ACPI (MADT + FADT parsed)");
+    /*
+     * NOTE (R-02, v4.5.2): the ABSENT text must not claim the firmware has no
+     * RSDP — under the GRUB/OVMF path the RSDP is reachable through the
+     * Multiboot2 ACPI tag (smp_init logs "smp: found RSDP via Multiboot2
+     * tag" while acpi_init()'s own legacy BIOS-area scan finds nothing).
+     * State only what this subsystem verified: its scan found no RSDP, so
+     * MADT/FADT were not parsed and ACPI-dependent features (S5 shutdown,
+     * FADT reset) are unavailable.
+     */
+    DRIVER_REPORT("ACPI", acpi_probe_status(),
+                  "ACPI (MADT + FADT parsed)",
+                  "ACPI unavailable (acpi_init found no RSDP)",
+                  "ACPI incomplete (RSDP found, MADT/FADT missing)");
     BOOT_STEP();
 
     printk_console_ready();
@@ -498,9 +601,13 @@ void kernel_main(uint32_t magic, void *mb_info) {
     console_status_ok("Stack guard page unmapped");
     BOOT_STEP();
 
-    /* KGDB (v4.2.6) - Initialize kernel debugger after IDT is set up */
+    /* KGDB (v4.2.6) - Initialize kernel debugger after IDT is set up.
+     * FIXED (v4.5.2): R-10 — the status line used to hardcode "KGDB v4.2.6"
+     * while the banner reports AURORAOS_VERSION, so one boot log carried two
+     * different version claims.  The version now comes only from
+     * include/version.h; the historical tag stays in the comment above. */
     kgdb_init();
-    console_status_ok("KGDB v4.2.6 (breakpoints, single-step, backtrace)");
+    console_status_ok("KGDB (breakpoints, single-step, backtrace)");
     BOOT_STEP();
 
     pit_init(100);
@@ -520,28 +627,47 @@ void kernel_main(uint32_t magic, void *mb_info) {
     BOOT_STEP();
 
     /* PCI enumeration - must be called before any PCI driver */
-    DRIVER_INIT("PCI", pci_init);
-    console_status_ok("PCI bus enumeration");
+    {
+        log_printf(LOG_LEVEL_INFO, "driver: initializing PCI...\n");
+        pci_init();
+        int pci_st = pci_probe_status();
+        log_printf(LOG_LEVEL_INFO, "PCI: %d device(s) enumerated\n",
+                   g_pci_device_count);
+        DRIVER_REPORT("PCI", pci_st,
+                      "PCI bus enumeration",
+                      "PCI: no devices enumerated",
+                      "PCI bus enumeration FAILED");
+    }
     BOOT_STEP();
 
-    DRIVER_INIT("NVMe", nvme_init);
-    console_status_ok("NVMe driver (PCI enumeration)");
+    /* FIXED (v4.5.2): R-02 — status from the driver, not assumed. */
+    DRIVER_INIT("NVMe", nvme_init, nvme_get_status,
+                "NVMe driver (PCI enumeration)",
+                "NVMe: no controller present",
+                "NVMe driver FAILED (controller found, init failed)");
     BOOT_STEP();
 
     /* FIXED (v4.5.0): P1-DEADLINKS — virtio-blk had no caller; probe it
      * right after PCI enumeration so its block devices exist before the
      * filesystem layer mounts. */
-    DRIVER_INIT("virtio-blk", virtio_blk_init);
-    console_status_ok("virtio-blk driver (PCI probe)");
+    DRIVER_INIT("virtio-blk", virtio_blk_init, virtio_blk_get_status,
+                "virtio-blk driver (PCI probe)",
+                "virtio-blk: no block device present",
+                "virtio-blk driver FAILED (device matched, init failed)");
     BOOT_STEP();
 
     /* USB (v4.2.6) - xHCI controller and HID driver */
-    DRIVER_INIT("xHCI USB", xhci_init);
-    console_status_ok("xHCI USB controller");
+    DRIVER_INIT("xHCI USB", xhci_init, xhci_get_status,
+                "xHCI USB controller",
+                "xHCI: no USB 3.0 controller present",
+                "xHCI driver FAILED (controller found, init failed)");
     BOOT_STEP();
 
-    DRIVER_INIT("HID", hid_init);
-    console_status_ok("USB HID driver (keyboard/mouse)");
+    /* FIXED (v4.5.2): R-02 — HID is only "OK" when a USB device exists. */
+    DRIVER_INIT("HID", hid_init, hid_probe_status,
+                "USB HID driver (keyboard/mouse)",
+                "USB HID: no USB device present",
+                "USB HID driver FAILED");
     BOOT_STEP();
 
     /* === Phase 3.5: File System === */
@@ -559,8 +685,10 @@ void kernel_main(uint32_t magic, void *mb_info) {
      * eth0 is already in the netdev list when net_init walks it into the
      * net_ifs table.  Previously the NIC was probed after the stack came
      * up, so the stack ran with loopback only and DHCP had no NIC. */
-    DRIVER_INIT("virtio-net", virtio_net_init);
-    console_status_ok("virtio-net driver (PCI probe)");
+    DRIVER_INIT("virtio-net", virtio_net_init, virtio_net_probe_status,
+                "virtio-net driver (PCI probe)",
+                "virtio-net: no virtio NIC present",
+                "virtio-net driver FAILED");
     BOOT_STEP();
 
     net_init();
@@ -618,9 +746,14 @@ void kernel_main(uint32_t magic, void *mb_info) {
     /*
      * FIXED (v4.4.5): P3-03 — Driver init summary: report how many
      * drivers were initialized, skipped, or failed with errors.
+     * FIXED (v4.5.2): R-02 — the old line printed two counters that were
+     * never incremented ("0 errors, 0 skipped") while the log above it
+     * claimed OK for absent hardware.  These three counters are now
+     * incremented by DRIVER_REPORT() from real per-driver outcomes.
      */
-    log_printf(LOG_LEVEL_INFO, "driver: init complete (%d errors, %d skipped)\n",
-               g_driver_init_errors, g_driver_init_skipped);
+    log_printf(LOG_LEVEL_INFO,
+               "driver: init complete (%d ready, %d absent, %d failed)\n",
+               g_driver_init_ok, g_driver_init_absent, g_driver_init_failed);
 
     #undef BOOT_STEP
 
@@ -630,6 +763,22 @@ void kernel_main(uint32_t magic, void *mb_info) {
     console_write_centered("[ System Ready ]");
     console_write_ansi(SGR_RESET);
     console_vpad(2);
+
+    /* ================================================================
+     * FIXED (v4.6.0): RPT-§15.3/§15.5 — the boot sequence completed, so
+     * clear the persistent panic counter: the "halt after 3 consecutive
+     * panics" loop breaker only counts panics that happen before a boot
+     * managed to reach this point.
+     * ================================================================ */
+    {
+        int previous = panic_get_boot_count();
+        panic_reset_boot_count();
+        if (previous > 0) {
+            log_printf(LOG_LEVEL_INFO,
+                       "panic: persistent counter cleared (previous boot had %d panic(s))\n",
+                       previous);
+        }
+    }
 
     /* Separator */
     console_draw_hr(SEP_LINE);

@@ -1,5 +1,8 @@
 # AuroraOS 跨系统技术研究分析报告
 
+> **历史快照（v4.6.0 标注）**: 本报告是 2026-07-09 的技术调研记录，对比结论与路线建议
+> 不代表当前实现状态；现行状态见 README/LIMITATIONS/completion_status。
+
 > 研究日期: 2026-07-09  
 > 对比系统: Linux Kernel, CoolPotOS, Xv6, MINIX3, Redox  
 > 研究范围: 架构设计、性能优化、安全防护、资源管理

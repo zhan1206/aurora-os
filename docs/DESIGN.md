@@ -1,6 +1,9 @@
 <!-- FIXED (v4.3.6): DOC-001 -->
 # AuroraOS Architecture Design Decisions
 
+> 文档基线 v4.6.0：第 1、2、5、6 节按代码事实重写（模块签名默认开发公钥、
+> AP 不执行任务、seccomp 64 位边界、KASLR 未实现）。
+
 ## 1. Module Signing: ECDSA P-256
 
 ### Decision
@@ -17,35 +20,43 @@ Use ECDSA on the NIST P-256 (secp256r1) curve for kernel module signature verifi
 - SHA-256 hash of module data
 - ECDSA_verify(P256, pubkey, SHA-256(data), (r, s))
 - Solinas reduction for fast modular arithmetic
-- Runtime key generation at boot (module_sign_init)
+- Compile-time public key, injectable via `-DMODULE_PUBKEY_QX0..QY3`
+  (`build/pubkey.h`, generated offline by `tools/module_sign.py --emit-header`)
 - Enabled via `-DMODULE_SIGN_CHECK` in Makefile
+- **Default key is the unprovisioned development value (0xDEADBEEF...)**, so
+  verification fails closed until a real key is injected.  Earlier revisions
+  generated a key pair at boot and discarded the private half; that made every
+  externally-signed module unloadable, so it was removed (v4.6.0, RPT-§4.10/§16.4).
 
 ### Limitations
-- Private key management is external (signing tool not included)
+- Private key management is external (`tools/module_sign.py` performs signing
+  offline; private keys must never be committed)
 - No CRL/revocation mechanism
 - No key rotation support
 
-## 2. SMP Scheduling: Per-CPU Runqueues
+## 2. SMP Scheduling: Starter APs, Single Scheduling CPU
 
 ### Decision
-Each CPU has its own runqueue with task stealing for load balancing.
+APs are started and kept alive (they take interrupts and their per-CPU data is
+initialized), but **only the BSP runs the scheduler**.  Per-CPU runqueues and
+task stealing are not wired up.
 
 ### Rationale
-- Per-CPU queues avoid lock contention on the global runqueue
-- Task stealing is simple and effective for hobby OS scale
-- AP cores participate in full scheduling (not just idle)
+- The task-placement / load-balancing protocol is not finished; pretending to
+  balance load would silently drop or duplicate runnable tasks.
+- Honest behavior beats a half-migrated task: `ap_idle_loop()` parks the AP in a
+  halt loop and the boot banner/LIMITATIONS say so.
 
 ### Implementation
 - File: `kernel/smp.c`
-- `per_cpu_rq[NCPU]`: per-CPU runqueues
-- `ap_idle_loop()`: AP cores call schedule() + smp_steal_task()
-- `smp_steal_task()`: steals highest-vruntime task from CPU0
-- IPI for TLB shootdown and reschedule
+- `per_cpu_rq[NCPU]` and `smp_steal_task()` exist but are **not wired** (dead code)
+- `ap_idle_loop()`: AP halts/parks and services interrupts; it does not schedule
+- IPI for TLB shootdown and reschedule is implemented
 
 ### Limitations
+- No multi-core task execution (single scheduling CPU)
 - No NUMA awareness
 - No CFS-style load tracking across CPUs
-- Task stealing only from CPU0 (not from other APs)
 
 ## 3. TCP Congestion Control: NewReno
 
@@ -98,23 +109,30 @@ Per-task seccomp filter using BPF bytecode, installed via prctl(PR_SET_SECCOMP).
 - File: `kernel/seccomp.c`
 - `prctl(PR_SET_SECCOMP, filter_ptr)` installs filter
 - `seccomp_check(task, syscall_num, args)` called at syscall entry
+- Bounds/limit comparisons are 64-bit (v4.6.0 fixed a 32-bit wrap that let
+  oversized syscall-number/instruction-pointer values bypass the checks)
 - Returns SECCOMP_RET_ALLOW or SECCOMP_RET_KILL
+- Scope: only tasks that install a filter are filtered; there is no TSYNC or
+  thread-inheritance model
 
-## 6. KASLR: Kernel Address Space Layout Randomization
+## 6. KASLR: Deliberately Not Implemented
 
 ### Decision
-Randomize kernel .text, .data, heap, stack, and module base addresses.
+Do **not** randomize the kernel .text/.data base.  Only user-space ASLR (stack,
+mmap base, PIE load base) is implemented.
 
 ### Rationale
-- Makes ROP/JOP attacks harder
-- ChaCha20-based random number generation
-- Slide capped to available physical memory
+- The kernel is linked as a non-PIE image at a fixed physical address and is
+  identity-mapped; there is no `.rela.dyn` processing at boot.
+- Generating a "kernel slide" that nothing consumes produced a false security
+  claim (the boot banner used to announce KASLR).  Honest reporting replaces it.
 
 ### Implementation
 - File: `kernel/aslr.c`
-- `kaslr_randomize_kernel_base()`: randomizes .text/.data within 0-510MB
-- New PML4 mapping with random offset
-- Fallback to fixed address if not enough RAM
+- `kaslr_init()` logs `KASLR: not applied — ...` and leaves `kaslr_offset = 0`
+- `kaslr_get_slide()` returns 0; `kaslr_apply_slide()` is the identity
+- A real implementation needs: PIE kernel link, random physical load address,
+  and relocation processing — tracked as future work, not claimed today.
 
 ## 7. User Memory Access: Safe Copy Wrappers
 

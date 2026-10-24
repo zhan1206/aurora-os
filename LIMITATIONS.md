@@ -1,6 +1,13 @@
-# AuroraOS 已知限制 (v4.5.1)
+# AuroraOS 已知限制 (v4.6.0)
 
-## Audit Trail (v4.5.1)
+## v4.6.0 审计修订说明
+
+本版按 2026-10 深度审查报告逐条复核了本文档与代码事实，删除了四处被审查报告点名的
+不实声明（KASLR 文本/数据随机化、AP 参与调度 + 任务窃取、模块签名默认可用、
+多架构可构建），并把安全机制的生效范围写成可核对的口径。v4.6.0 的逐条修复记录见
+`docs/FIX_REPORT-v4.6.0.md`。
+
+## Audit Trail (v4.5.1，历史记录)
 
 The following items were reported as limitations but have been verified as fixed:
 
@@ -15,7 +22,7 @@ The following items were reported as limitations but have been verified as fixed
 | brk O(n) VMA re-register | 每次 brk 都重新注册 VMA | v4.5.1 | PERF-BRK：vma_register_brk 原地扩展/幂等，O(1) |
 | Kernel build warnings | 21 条 warning | v4.5.1 | WARN-CLEAN：acpi pkg_len 真实跳过、kaslr 死代码删除、compositor 位图 [20][2]、widget 参数标注 |
 | ld-so not integrated | "未集成到 exec" | v4.5.1 | elfloader.c: PT_INTERP + exec_elf_interp；QEMU `exec /dynhello` 实测动态链接 OK |
-| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 用户态 Shell 24 命令（内核 Shell 59+），全部真实 syscall 支撑 |
+| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 用户态 Shell 24 命令；内核 Shell `cmd_table` 42 个条目（含 la/ll 别名，唯一命令 40 个，v4.6.0 核对） |
 | USB nested comments | "编译失败" | v4.4.0 | 6 files fixed |
 | seccomp "always passes" | "始终通过" | v4.3.2 | seccomp_check() in syscall entry |
 | Capability "not enforced" | "未接入" | v4.3.2 + v4.5.1 | cap_check() in setuid/setgid/chown；fd 能力全链路（v4.5.1） |
@@ -68,11 +75,11 @@ The following items were reported as limitations but have been verified as fixed
 
 ## 可以正常工作的功能
 
-- x86_64 引导 (Multiboot1/2 + UEFI 桥接入口)
-- 内核自检 (196 项通过)
+- x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
+- 内核自检（最近一次参考运行 206 项断言全 PASS；实际数字以启动横幅为准）
 - 内存管理 (Buddy + SLAB)
-- 5个基础文件系统 (ext2/fat32/ramfs/sysfs/devtmpfs) 挂载读写
-- 内核Shell (必须在恢复路径运行)
+- 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）
+- 内核Shell (必须在恢复路径运行；42 个命令条目)
 - PIT + APIC 基础中断
 - ACPI 关机 (SLP_TYP 回退)
 
@@ -102,25 +109,36 @@ The following items were reported as limitations but have been verified as fixed
 - 鼠标光标无法联动（HID驱动存在，GUI未接入）
 - 无任何 GUI 应用
 - compositor 于 v4.5.1 起为真实合成器（back buffer + 窗口树 + render/swap + 演示窗口），仍无上层应用生态
-- 内核 Shell 支持 59+ 个命令
+- 内核 Shell 支持 42 个命令条目（含 la/ll 别名）
 
 ### 多架构
-- RISC-V64 / ARM64 / LoongArch64: bootstrap-only 端口，kmain 直接 halt（诚实降级，构建逐文件报错）
-- 真正可用的架构只有 x86_64
+- aarch64 / RISC-V64 / LoongArch64：**占位骨架**（仅有少量启动/上下文/页表头文件），
+  不可构建、不可运行；`ARCH=` 不是受支持的构建入口，真正可用的架构只有 x86_64
+  <!-- TODO(Lead): boot-arch 模块将给出多架构最终结论；若与本段不同，以 boot-arch 结论为准 -->
 
 ### 安全子系统
-- seccomp: BPF 解释器 + prctl(PR_SET_SECCOMP) 安装路径已接通 (v4.5.0)，seccomp_check 在位图+BPF 两级强制 /* FIXED (v4.5.0) */
-- Capability: kill/setuid/setgid/chown 按 uid 与能力位强制 (v4.5.0)；fd 能力系统自 v4.5.1 起接入 open/read/write/lseek/ioctl/close 全链路（CAP_* MAGIC 校验） /* FIXED (v4.5.1) */
-- 模块签名: ECDSA P-256 (secp256r1) 公钥验证，默认开启（MODULE_DEV_MODE=0，fail-closed）；需构建期注入公钥 (-DMODULE_PUBKEY_QX0..QY3) /* FIXED (v4.5.0) */
-- KASLR: 仅堆/栈/模块随机化，.text/.data 已随机化 (v4.3.4) /* FIXED (v4.3.6) */
-- SMAP/SMEP: CPUID检测后启用，QEMU默认不支持
-- Stack Protector: 工作中；栈 guard page 已真实 unmap (v4.5.0) /* FIXED (v4.5.0) */
+- seccomp: BPF 解释器 + prctl(PR_SET_SECCOMP) 安装路径已接通；位图 384 位 + BPF 两级
+  强制，边界比较为 64 位（v4.6.0 修复 32 位回绕）。仅对已安装过滤器的任务生效，
+  无 TSYNC/多线程过滤继承模型
+- Capability: 满能力仅 init 进程；其余进程从 0 能力起步，fork/exec 不继承；
+  kill/setuid/setgid/chown 按 uid 与能力位强制；fd 表六类标签分离（FILE/CAP/
+  CONSOLE/UNIX/UDP/TCP），不再把标签当 cap_entry* 解引用（v4.6.0）
+- 模块签名: ECDSA P-256 验证路径真实（RFC 6979 向量通过），但**默认构建嵌入的是
+  未开通的开发公钥**（0xDEADBEEF...），因此 `mod load` 默认 fail-closed；生产必须用
+  `tools/module_sign.py --emit-header` + `-DMODULE_PUBKEY_QX0..QY3` 注入真实公钥重建内核
+- KASLR: **未实现**。内核是非 PIE、固定物理地址镜像，没有重定位处理，`kaslr_offset`
+  恒为 0，启动日志打印 `KASLR: not applied`；只有用户态 ASLR（栈/mmap/PIE 基址）生效
+- SMAP/SMEP: 按 CPUID 能力启用（CR4.SMEP/SMAP + STAC/CLAC）；QEMU 需 `-cpu max` 才能
+  暴露这些特性，不支持时按能力降级（文档不再写"QEMU 默认不支持"）
+- Stack Protector: 工作中；栈 guard page 已真实 unmap (v4.5.0)
 
 ### 调度器与 SMP
-- CPU0 + AP 核均参与调度 (v4.3.4 SMP-001) /* FIXED (v4.3.6) */
-- AP 核运行 ap_idle_loop + schedule() (v4.3.4) /* FIXED (v4.3.6) */
-- 负载均衡: 任务窃取 smp_steal_task (v4.3.4) /* FIXED (v4.3.6) */
-- VMPair/CFS/EVDF 代码存在，受 BUG-CURRENT-NULL 影响 (已修复 BSS-001) /* FIXED (v4.3.6) */
+- CPU0（BSP）调度所有任务；AP 上线并响应中断，但 `ap_idle_loop` 只做停泊/时钟门控，
+  **不执行任务**，`schedule()` 不会在 AP 上选取任务（v4.6.0 复核）
+- per-CPU 运行队列/任务窃取（`smp_steal_task`）为未接线的死代码，文档不再宣称
+  "AP 核均参与调度 / 负载均衡已启用"
+- 调度器就绪队列为 vruntime 红黑树（min-vruntime 优先），不存在"O(n) 扫描并计划迁移
+  红黑树"的现状（v4.6.0 更正）
 
 ### 网络栈
 - ARP: 有10分钟超时老化机制 (v4.3.2) /* FIXED (v4.3.6) */
@@ -131,7 +149,8 @@ The following items were reported as limitations but have been verified as fixed
 - DHCP: 有 REBIND，不完整
 - DNS: 有 LRU cache/TTL，解析流程不完整
 - AF_UNIX: ~800行，STREAM/DGRAM/close 有，引用计数有已知问题
-- virtio_net: MMIO 驱动存在，未经实测
+- virtio_net: virtio-net-pci 驱动；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主
+  客户端端到端实测（KVM/TCG），真实物理网卡未验证；收包为 O(n) 扫描
 
 ### 文件系统
 - EXT2: 无三重间接块，大文件不安全；目录 create/mkdir/unlink/rmdir 已接入 VFS ops（v4.5.1），rename 降级返回 ENOSYS /* FIXED (v4.5.1): DOC-EXT2-WRITE */
@@ -150,7 +169,7 @@ The following items were reported as limitations but have been verified as fixed
 - NVMe: BARRIER/CID/PRP 修过 6 处，未经实测
 
 ### 用户态 / ELF / 动态链接
-- 内核 Shell: 59+ 个命令；用户态 Shell（v4.5.1 重写）24 命令（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用） /* FIXED (v4.5.1) */
+- 内核 Shell: 42 个命令条目（含 la/ll 别名，唯一命令 40 个）；用户态 Shell（v4.5.1 重写）24 命令（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用）
 - 动态链接器 ld-so: 自研 ~1000 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定），QEMU 实测 `exec /dynhello` 输出 `dynamic link OK (libdyn.so)` /* FIXED (v4.5.1) */
 - 自研 libc: printf（%d/%s/%x/%p/%0Nd/%ll 等）/malloc(brk)/文件流（fopen 全模式）/errno/全套系统调用包装（mmap/munmap/msync/lseek/fstat/pipe/dup/getdents/uid/access/times/getcwd 等）；无 scanf、无 setjmp /* FIXED (v4.5.1) */
 - 用户态程序：hello、shell、syscall_test（39 断言）、dynhello + libdyn.so + ld.so /* FIXED (v4.5.1) */
@@ -158,7 +177,8 @@ The following items were reported as limitations but have been verified as fixed
 ### 内核模块系统
 - mod load: 需要签名，签名为 ECDSA P-256 公钥验证 (v4.2.0) /* FIXED (v4.3.6) */
 - mod unload: 基于引用计数的安全卸载 (v4.3.3 MOD-003) /* FIXED (v4.3.6) */
-- mod_sample.c: 已接入构建系统 (v4.3.3 MOD-004) /* FIXED (v4.3.6) */
+- 示例模块: `modules/mod_hello.c`，`make modules` 生成 `build/modules/mod_hello.ko`
+  （未签名；默认开发公钥下 `mod load` fail-closed，需签名并注入对应公钥）
 
 ### 引导与硬件初始化
 - Multiboot2: entry.S 含 MB2 头，grub.cfg 使用 multiboot2 指令 /* FIXED (v4.5.0): DOC-MB2 — 旧描述 "ISO 走 Multiboot1" 已过时 */
@@ -171,7 +191,7 @@ The following items were reported as limitations but have been verified as fixed
 
 | 编号 | 限制 | 状态 |
 |------|------|------|
-| LIM-001 | SMAP/SMEP 依 CPUID 启用（QEMU 默认 CPU 不含） | 已按能力启用 |
+| LIM-001 | SMAP/SMEP 依 CPUID 启用（QEMU 需 `-cpu max` 才暴露） | 已按能力启用 |
 | LIM-002 | SEEK_END 仅 RamFS 有效 | 已修复 (v4.5.1)：SEEK_END 统一走 inode->size |
 | LIM-003 | EXT2 三重间接块不支持 | 未修复 |
 | LIM-004 | VIRTIO_NET O(n) 扫描 | 性能差 |
@@ -188,5 +208,5 @@ The following items were reported as limitations but have been verified as fixed
 | 状态 | 数量 | 说明 |
 |------|------|------|
 | CRITICAL (不可用) | 3 | GUI 应用生态、三 RISC 完整移植、UEFI 运行期服务 |
-| PARTIAL (简化/未压测) | 9 | TCP(端到端未验证)、virtio_net、KASLR(非全量-fPIE)、USB 外设、大文件 EXT2、SMP 压测、AF_UNIX 引用计数、DHCP、DNS 完整流程 |
-| 已修复 (v4.5.1, 本会话) | — | epoll 三件套、ext2 写路径(create/mkdir/unlink/rmdir)、74 ENOSYS 缺口清零、System V IPC 三件套、swap 换页、TCP 连接池动态化、196 项自检全绿 |
+| PARTIAL (简化/未压测) | 9 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 外设、大文件 EXT2、SMP 多核任务调度(未启用)、AF_UNIX 引用计数、DHCP、DNS 完整流程 |
+| 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/FIX_REPORT-v4.6.0.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准 |

@@ -10,6 +10,7 @@
 #include "include/portio.h"
 #include "include/log.h"
 #include "include/string.h"
+#include "include/errno.h"
 #include "mem.h"
 #include <stdint.h>
 
@@ -25,20 +26,15 @@
 /* VirtIO PCI capability vendor-specific CFG type */
 #define VIRTIO_PCI_CAP_VENDOR_CFG      0x09
 
-/* ================================================================
- * VirtIO PCI Capability Structure (in PCI config space)
- * ================================================================ */
-struct virtio_pci_cap {
-    uint8_t  cap_vndr;
-    uint8_t  cap_next;
-    uint8_t  cap_len;
-    uint8_t  cfg_type;
-    uint8_t  bar;
-    uint8_t  id;
-    uint8_t  padding[2];
-    uint32_t offset;
-    uint32_t length;
-};
+/* Legacy BAR0 register offsets (I/O port space) */
+#define VIRTIO_LEGACY_DEV_FEATURES     0x00
+#define VIRTIO_LEGACY_GUEST_FEATURES   0x04
+#define VIRTIO_LEGACY_QUEUE_PFN        0x08
+#define VIRTIO_LEGACY_QUEUE_NUM        0x0C
+#define VIRTIO_LEGACY_QUEUE_SELECT     0x0E
+#define VIRTIO_LEGACY_QUEUE_NOTIFY     0x10
+#define VIRTIO_LEGACY_STATUS           0x12
+#define VIRTIO_LEGACY_CONFIG           0x14
 
 /* ================================================================
  * VirtIO Block Device Private Data
@@ -50,9 +46,7 @@ struct virtio_blk_dev {
     /* Transport type */
     int is_legacy;
 
-    /* Legacy (0.9.5 transitional) BAR0 I/O port base.  Legacy virtio
-     * exposes device_features/guest_features/status/queue_* in BAR0,
-     * accessed via in/out, NOT via PCI config space or MMIO. */
+    /* Legacy (0.9.5 transitional) BAR0 I/O port base. */
     uint16_t legacy_io_base;
 
     /* MMIO base addresses for modern transport */
@@ -68,9 +62,18 @@ struct virtio_blk_dev {
     struct virtq vq;
     int vq_ready;
 
+    /* FIXED (v4.6.0): RPT-§10.7 — set when an I/O timed out and the
+     * device may still be DMAing from descriptors/buffers it was given.
+     * Once dead the driver refuses all further requests and never frees
+     * the outstanding buffers (they are intentionally leaked). */
+    int dead;
+
+    /* Serializes request submission + completion reaping. */
+    spinlock_t io_lock;
+
     /* Device configuration */
-    uint64_t capacity;
-    uint32_t blk_size;
+    uint64_t capacity;      /* in 512-byte sectors, per the VirtIO spec */
+    uint32_t blk_size;      /* logical block size advertised to the OS */
     int read_only;
 
     /* Discovery */
@@ -78,6 +81,16 @@ struct virtio_blk_dev {
 };
 
 static struct virtio_blk_dev *blk_dev_list = NULL;
+
+/*
+ * FIXED (v4.5.2): R-02 — real init outcome for the boot log.
+ *   0 = absent (no matching PCI device), 1 = ready, -1 = failed.
+ */
+static int g_virtio_blk_status = 0;
+static int g_virtio_blk_seen = 0;     /* matching PCI devices seen */
+static int g_virtio_blk_ready = 0;    /* devices that finished init */
+
+int virtio_blk_get_status(void) { return g_virtio_blk_status; }
 
 /* ================================================================
  * MMIO Access Helpers
@@ -119,48 +132,80 @@ static inline void mmio_write64(volatile uint64_t *addr, uint64_t val) {
  * Virtqueue Management
  * ================================================================ */
 
-void virtq_init(struct virtq *vq, uint32_t queue_size) {
-    if (queue_size > VIRTIO_VQ_MAX_SIZE) queue_size = VIRTIO_VQ_MAX_SIZE;
+/*
+ * FIXED (v4.6.0): RPT-§10.7 — the virtqueue rings are one contiguous,
+ * page-aligned allocation instead of three independent kmalloc() blocks:
+ *   - the legacy transport derives avail/used from the single descriptor
+ *     address and requires a 4096-byte aligned used ring;
+ *   - the modern transport requires 16-byte aligned descriptors, 2-byte
+ *     aligned avail and 4-byte aligned used rings.
+ * alloc_pages() gives physically contiguous (identity-mapped) memory, so
+ * the addresses handed to the device are valid DMA addresses.
+ * Returns 0, -EINVAL (bad size) or -ENOMEM.
+ */
+int virtq_init(struct virtq *vq, uint32_t queue_size) {
+    if (!vq) return -EINVAL;
+
+    memset(vq, 0, sizeof(*vq));
+    if (queue_size < 2 || queue_size > VIRTIO_VQ_MAX_SIZE) return -EINVAL;
 
     vq->num = queue_size;
-    vq->free_head = 0;
-    vq->last_used_idx = 0;
-    vq->queue_index = 0;
+    spin_init(&vq->lock);
 
-    /* Allocate descriptor table */
-    size_t desc_size = sizeof(struct virtq_desc) * queue_size;
-    vq->desc = (struct virtq_desc *)kmalloc(desc_size);
-    if (!vq->desc) return;
-    memset(vq->desc, 0, desc_size);
+    size_t desc_size  = sizeof(struct virtq_desc) * (size_t)queue_size;
+    size_t avail_size = 6 + 2 * (size_t)queue_size;  /* flags+idx+ring+used_event */
+    size_t used_size  = 6 + 8 * (size_t)queue_size;  /* flags+idx+ring+avail_event */
+    size_t avail_off  = (desc_size + 15) & ~(size_t)15;
+    size_t used_off   = (avail_off + avail_size + 4095) & ~(size_t)4095;
+    size_t total      = used_off + used_size;
 
-    /* Allocate available ring */
-    size_t avail_size = sizeof(struct virtq_avail);
-    vq->avail = (struct virtq_avail *)kmalloc(avail_size);
-    if (!vq->avail) { kfree(vq->desc); vq->desc = NULL; return; }
-    memset(vq->avail, 0, avail_size);
+    uint32_t order = 0;
+    while (((size_t)PAGE_SIZE << order) < total && order < MAX_ORDER) order++;
+    if (((size_t)PAGE_SIZE << order) < total) return -ENOMEM;
 
-    /* Allocate used ring */
-    size_t used_size = sizeof(struct virtq_used);
-    vq->used = (struct virtq_used *)kmalloc(used_size);
-    if (!vq->used) { kfree(vq->desc); kfree(vq->avail); vq->desc = NULL; vq->avail = NULL; return; }
-    memset(vq->used, 0, used_size);
+    void *mem = alloc_pages(order);
+    if (!mem) return -ENOMEM;
+    memset(mem, 0, (size_t)PAGE_SIZE << order);
 
-    /* Initialize free descriptor chain */
-    for (uint32_t i = 0; i < queue_size - 1; i++) {
+    vq->ring_mem   = mem;
+    vq->ring_order = order;
+    vq->desc  = (struct virtq_desc *)mem;
+    vq->avail = (struct virtq_avail *)((uint8_t *)mem + avail_off);
+    vq->used  = (struct virtq_used  *)((uint8_t *)mem + used_off);
+
+    /* Identity-mapped kernel memory: virtual == physical for DMA. */
+    vq->desc_phys  = (uint64_t)(uintptr_t)mem;
+    vq->avail_phys = vq->desc_phys + (uint64_t)avail_off;
+    vq->used_phys  = vq->desc_phys + (uint64_t)used_off;
+
+    /*
+     * FIXED (v4.6.0): RPT-§10.7 — terminate the free list with the
+     * sentinel value `num`, not 0.  Descriptor 0 is a perfectly valid
+     * chain member, and the old "0 means end" convention made a fully
+     * allocated pool wrap around and hand out descriptor 0 again,
+     * silently corrupting a live chain and eventually exhausting the
+     * queue for good.
+     */
+    for (uint32_t i = 0; i + 1 < queue_size; i++) {
         vq->desc[i].next = (uint16_t)(i + 1);
     }
-    vq->desc[queue_size - 1].next = 0;
+    vq->desc[queue_size - 1].next = (uint16_t)queue_size;  /* end sentinel */
     vq->free_head = 0;
+    vq->last_used_idx = 0;
+    return 0;
+}
 
-    /* Store "physical" addresses (identity-mapped) */
-    vq->desc_phys  = (uint64_t)(uintptr_t)vq->desc;
-    vq->avail_phys = (uint64_t)(uintptr_t)vq->avail;
-    vq->used_phys  = (uint64_t)(uintptr_t)vq->used;
+void virtq_free(struct virtq *vq) {
+    if (!vq) return;
+    if (vq->ring_mem) {
+        free_pages(vq->ring_mem, vq->ring_order);
+    }
+    memset(vq, 0, sizeof(*vq));
 }
 
 int virtq_add_descriptor(struct virtq *vq, uint64_t addr, uint32_t len,
                          uint16_t flags) {
-    if (vq->free_head >= vq->num) return -1;
+    if (!vq || !vq->desc || vq->free_head >= vq->num) return -1;
 
     uint32_t idx = vq->free_head;
     vq->free_head = vq->desc[idx].next;
@@ -175,80 +220,79 @@ int virtq_add_descriptor(struct virtq *vq, uint64_t addr, uint32_t len,
 
 int virtq_add_chain(struct virtq *vq, uint64_t *addrs, uint32_t *lens,
                     uint16_t *flags, uint32_t num) {
-    if (num == 0) return -1;
+    if (!vq || !addrs || !lens || !flags || num == 0) return -1;
 
     int first = -1;
-    int prev = -1;
-
-    /*
-     * FIXED (v4.2.5): BUG-VIRTIO-LEAK — track allocated descriptor indices
-     * so that on failure we can properly return them to the free list.
-     * The previous cleanup code used sequential indices j=0..i-1, but
-     * virtq_add_descriptor pops from vq->free_head, which follows the
-     * free list chain — indices are NOT sequential.  The old code reset
-     * wrong descriptors, leaking the actually-allocated ones.
-     */
-    uint16_t alloc_ids[8];  /* track up to 8 descriptors in a chain */
-    uint32_t alloc_count = 0;
+    uint16_t prev = 0;
 
     for (uint32_t i = 0; i < num; i++) {
         int idx = virtq_add_descriptor(vq, addrs[i], lens[i], flags[i]);
         if (idx < 0) {
             /*
-             * FIXED (v4.2.5): BUG-VIRTIO-LEAK — return allocated
-             * descriptors to the free list.  Prepend the chain of
-             * allocated descriptors (in reverse order) to free_head.
-             * This restores the free list to its state before the
-             * failed chain allocation.
+             * FIXED (v4.6.0): RPT-§10.7 — roll the partial chain back by
+             * following the NEXT links from the head.  The old code only
+             * tracked 8 descriptors and then reset the wrong indices when
+             * the free list was not sequential.
              */
-            for (uint32_t j = alloc_count; j > 0; j--) {
-                uint16_t desc_id = alloc_ids[j - 1];
-                vq->desc[desc_id].flags = 0;
-                vq->desc[desc_id].next  = (uint16_t)vq->free_head;
-                vq->free_head = desc_id;
+            if (first >= 0) {
+                uint16_t cur = (uint16_t)first;
+                for (uint32_t j = 0; j < i; j++) {
+                    struct virtq_desc *d = &vq->desc[cur];
+                    uint16_t nxt = d->next;
+                    d->flags = 0;
+                    d->next  = (uint16_t)vq->free_head;
+                    vq->free_head = cur;
+                    cur = nxt;
+                }
             }
             return -1;
         }
-
-        if (alloc_count < 8) {
-            alloc_ids[alloc_count++] = (uint16_t)idx;
-        }
-
-        if (first < 0) first = idx;
-        if (prev >= 0) {
+        if (first < 0) {
+            first = idx;
+        } else {
             vq->desc[prev].flags |= VIRTQ_DESC_F_NEXT;
             vq->desc[prev].next = (uint16_t)idx;
         }
-        prev = idx;
+        prev = (uint16_t)idx;
     }
 
     return first;
 }
 
 void virtq_kick(struct virtq *vq, uint16_t head) {
-    /* FIXED (v4.2.1): Use mfence (CPU memory barrier) instead of
-     * compiler barrier only.  The compiler barrier ("" ::: "memory")
-     * only prevents compiler reordering but not CPU reordering.
-     * MMIO writes to device memory require a full memory fence to
-     * ensure the descriptor chain is visible to the device before
-     * the available ring update.  (BUG-DRV-H6) */
+    if (!vq || !vq->avail || vq->num == 0) return;
+
+    /* FIXED (v4.6.0): RPT-§10.7 — the descriptor chain and the avail ring
+     * slot must be visible before the index update that publishes them;
+     * the barrier also orders them against the subsequent MMIO notify. */
     asm volatile ("mfence" ::: "memory");
 
-    /* Place the descriptor head in the available ring.
-     * Bug #5 fix: use the actual head descriptor index, not avail->idx. */
-    vq->avail->ring[vq->avail->idx % vq->num] = head;
-    vq->avail->idx++;
+    uint16_t idx = vq->avail->idx;
+    vq->avail->ring[idx % vq->num] = head;
+    asm volatile ("mfence" ::: "memory");
+    vq->avail->idx = (uint16_t)(idx + 1);
+    asm volatile ("mfence" ::: "memory");
 }
 
 int virtq_get_buf(struct virtq *vq, uint32_t *len) {
-    if (vq->last_used_idx == vq->used->idx) {
+    if (!vq || !vq->used || !vq->desc || vq->num == 0) return -1;
+
+    uint16_t used_idx = vq->used->idx;
+    if (used_idx == vq->last_used_idx) {
         return -1;  /* No buffer available */
     }
+    /* A completion count that jumped by more than the ring size means the
+     * device wrote a bogus index; refuse instead of walking wild memory. */
+    if ((uint16_t)(used_idx - vq->last_used_idx) > (uint16_t)vq->num) {
+        log_printf(LOG_LEVEL_ERR,
+                   "virtq_get_buf: used idx jump (%u -> %u, num=%u)\n",
+                   (unsigned)vq->last_used_idx, (unsigned)used_idx,
+                   (unsigned)vq->num);
+        return -1;
+    }
 
-    uint16_t used_idx = (uint16_t)(vq->last_used_idx % vq->num);
-    struct virtq_used_elem *elem = &vq->used->ring[used_idx];
-
-    if (len) *len = elem->len;
+    uint16_t slot = (uint16_t)(vq->last_used_idx % vq->num);
+    struct virtq_used_elem *elem = &vq->used->ring[slot];
 
     /* Bounds check: elem->id must be within the descriptor table */
     if (elem->id >= vq->num) {
@@ -257,17 +301,18 @@ int virtq_get_buf(struct virtq *vq, uint32_t *len) {
         return -1;
     }
 
+    uint32_t head = elem->id;
+    if (len) *len = elem->len;
+
     /*
-     * FIXED (v4.2.7): BUG-VIRTIO-GETBUF — return all descriptors in the
-     * completed chain to the free list.  Previously only the head
-     * descriptor was returned, leaking the rest of the chain descriptors
-     * and eventually exhausting the descriptor pool.
+     * FIXED (v4.6.0): RPT-§10.7 — descriptor 0 is a legal chain member, so
+     * a chain ends only where VIRTQ_DESC_F_NEXT is clear.  The old
+     * "next == 0" test stopped early and leaked the rest of the chain,
+     * draining the pool and eventually failing every I/O.
      */
     {
-        uint32_t desc_id = elem->id;
-        uint32_t current = desc_id;
+        uint32_t current = head;
         uint32_t desc_count = 0;
-
         while (current < vq->num && desc_count < vq->num) {
             struct virtq_desc *desc = &vq->desc[current];
             uint16_t flags = desc->flags;
@@ -279,17 +324,14 @@ int virtq_get_buf(struct virtq *vq, uint32_t *len) {
             vq->free_head = current;
             desc_count++;
 
-            /* Follow the chain: stop when no NEXT flag or next is 0 */
-            if (!(flags & VIRTQ_DESC_F_NEXT) || next == 0) {
-                break;
-            }
+            if (!(flags & VIRTQ_DESC_F_NEXT)) break;
+            if (next >= vq->num) break;
             current = next;
         }
     }
 
-    vq->last_used_idx++;
-
-    return (int)(elem->id);
+    vq->last_used_idx = (uint16_t)(vq->last_used_idx + 1);
+    return (int)head;
 }
 
 /* ================================================================
@@ -298,10 +340,8 @@ int virtq_get_buf(struct virtq *vq, uint32_t *len) {
 
 static uint8_t virtio_pci_read_device_status(struct virtio_blk_dev *dev) {
     if (dev->is_legacy) {
-        /* Legacy status is an I/O port at BAR0 + 0x12 (NOT PCI config 0x14). */
-        return inb((uint16_t)(dev->legacy_io_base + 0x12));
+        return inb((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_STATUS));
     }
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
     return mmio_read8(&((volatile uint8_t *)dev->common_cfg)
                        [VIRTIO_PCI_COMMON_DEVICE_STATUS]);
@@ -310,12 +350,11 @@ static uint8_t virtio_pci_read_device_status(struct virtio_blk_dev *dev) {
 static void virtio_pci_write_device_status(struct virtio_blk_dev *dev,
                                            uint8_t status) {
     if (dev->is_legacy) {
-        outb((uint16_t)(dev->legacy_io_base + 0x12), status);
+        outb((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_STATUS), status);
         return;
     }
     mmio_write8(&((volatile uint8_t *)dev->common_cfg)
                 [VIRTIO_PCI_COMMON_DEVICE_STATUS], status);
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
 }
 
@@ -328,18 +367,15 @@ static void virtio_pci_add_status(struct virtio_blk_dev *dev, uint8_t bit) {
 static uint64_t virtio_pci_read_device_features(struct virtio_blk_dev *dev) {
     uint64_t features = 0;
     if (dev->is_legacy) {
-        /* Legacy device_features is an I/O port at BAR0 + 0x00. */
-        features = inl((uint16_t)(dev->legacy_io_base + 0x00));
+        features = inl((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_DEV_FEATURES));
         return features;
     }
     /* Select feature page 0 */
     mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_DFSELECT / 4], 0);
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
     features = mmio_read32(&dev->common_cfg[VIRTIO_PCI_COMMON_DF / 4]);
     /* Select feature page 1 */
     mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_DFSELECT / 4], 1);
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
     features |= ((uint64_t)mmio_read32(&dev->common_cfg[VIRTIO_PCI_COMMON_DF / 4])) << 32;
     return features;
@@ -348,8 +384,8 @@ static uint64_t virtio_pci_read_device_features(struct virtio_blk_dev *dev) {
 static void virtio_pci_write_driver_features(struct virtio_blk_dev *dev,
                                              uint64_t features) {
     if (dev->is_legacy) {
-        /* Legacy guest_features is an I/O port at BAR0 + 0x04. */
-        outl((uint16_t)(dev->legacy_io_base + 0x04), (uint32_t)features);
+        outl((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_GUEST_FEATURES),
+             (uint32_t)features);
         return;
     }
     mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL / 4], 0);
@@ -358,67 +394,57 @@ static void virtio_pci_write_driver_features(struct virtio_blk_dev *dev,
     mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE_SEL / 4], 1);
     mmio_write32(&dev->common_cfg[VIRTIO_PCI_COMMON_GUEST_FEATURE / 4],
                  (uint32_t)(features >> 32));
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
 }
 
-static void virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
-                                       uint16_t queue_idx) {
+/*
+ * Set up one virtqueue.  Returns 0 on success, negative on error.
+ *
+ * FIXED (v4.6.0): RPT-§11.2 — the old helper ignored virtq_init()'s
+ * allocation failure and unconditionally set vq_ready=1, so the first I/O
+ * dereferenced a NULL descriptor table.  It now reports failure and only
+ * the caller flips the ready flag.  The modern notify offset is also read
+ * from QUEUE_NOTIFY_OFF instead of assuming it equals the queue index.
+ */
+static int virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
+                                      uint16_t queue_idx) {
+    uint32_t queue_size;
+
     if (dev->is_legacy) {
-        /* FIXED (v4.5.1): P2-VIRTIO-LEGACY — legacy virtqueue via BAR0 I/O.
-         * queue_select + queue_size + queue_pfn at 0x0E/0x0C/0x08.  The
-         * legacy transport derives avail/used from the single desc address,
-         * so they must be CONTIGUOUS with the used ring 4096-aligned
-         * (virtq_init kmalloc's them separately — fine for modern MMIO,
-         * wrong for legacy). */
-        outw((uint16_t)(dev->legacy_io_base + 0x0E), queue_idx);
-        uint16_t queue_size = inw((uint16_t)(dev->legacy_io_base + 0x0C));
-        if (queue_size > VIRTIO_VQ_MAX_SIZE) queue_size = VIRTIO_VQ_MAX_SIZE;
-        if (queue_size == 0) queue_size = VIRTIO_VQ_MAX_SIZE;
+        outw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_SELECT),
+             queue_idx);
+        queue_size = inw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_NUM));
+        if (queue_size == 0 || queue_size > VIRTIO_VQ_MAX_SIZE) {
+            queue_size = VIRTIO_VQ_MAX_SIZE;
+        }
 
-        size_t desc_size  = sizeof(struct virtq_desc) * queue_size;
-        size_t avail_size = 6 + 2 * (size_t)queue_size;
-        size_t used_size  = 6 + 8 * (size_t)queue_size;
-        size_t avail_off  = desc_size;
-        size_t used_off   = (avail_off + avail_size + 4095) & ~4095ULL;
-        size_t total      = used_off + used_size;
+        if (virtq_init(&dev->vq, queue_size) != 0) return -ENOMEM;
+        dev->vq.queue_index = queue_idx;
+        dev->vq.notify_off  = queue_idx;   /* legacy: queue index itself */
 
-        uint8_t *base = kmalloc(total);
-        if (!base) return;
-        memset(base, 0, total);
-
-        struct virtq *vq = &dev->vq;
-        vq->num = queue_size;
-        vq->free_head = 0;
-        vq->last_used_idx = 0;
-        vq->queue_index = queue_idx;
-        vq->desc  = (struct virtq_desc *)base;
-        vq->avail = (struct virtq_avail *)(base + avail_off);
-        vq->used  = (struct virtq_used *)(base + used_off);
-        vq->desc_phys  = (uint64_t)(uintptr_t)base;
-        vq->avail_phys = vq->desc_phys + avail_off;
-        vq->used_phys  = vq->desc_phys + used_off;
-
-        for (uint32_t i = 0; i + 1 < queue_size; i++)
-            vq->desc[i].next = (uint16_t)(i + 1);
-        vq->desc[queue_size - 1].next = 0;
-
-        outl((uint16_t)(dev->legacy_io_base + 0x08),
-             (uint32_t)(vq->desc_phys >> 12));
-        return;
+        /* Legacy queue address: descriptor table physical address >> 12. */
+        outl((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_PFN),
+             (uint32_t)(dev->vq.desc_phys >> 12));
+        return 0;
     }
 
     /* Select the queue */
     mmio_write16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_SELECT / 4],
                  queue_idx);
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
 
-    uint16_t queue_size = mmio_read16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_SIZE / 4]);
+    queue_size = mmio_read16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_SIZE / 4]);
+    if (queue_size < 2) {
+        log_printf(LOG_LEVEL_WARN, "virtio-blk: queue %u unavailable (size=%u)\n",
+                   (unsigned)queue_idx, (unsigned)queue_size);
+        return -EINVAL;
+    }
     if (queue_size > VIRTIO_VQ_MAX_SIZE) queue_size = VIRTIO_VQ_MAX_SIZE;
 
-    virtq_init(&dev->vq, queue_size);
+    if (virtq_init(&dev->vq, queue_size) != 0) return -ENOMEM;
     dev->vq.queue_index = queue_idx;
+    dev->vq.notify_off =
+        mmio_read16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_NOTIFY_OFF / 4]);
 
     /* Set descriptor table address */
     mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_DESC / 4],
@@ -429,25 +455,33 @@ static void virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
     /* Set used ring address */
     mmio_write64((volatile uint64_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_USED / 4],
                  dev->vq.used_phys);
+    __sync_synchronize();
 
     /* Enable the queue */
     mmio_write16((volatile uint16_t *)&dev->common_cfg[VIRTIO_PCI_COMMON_QUEUE_ENABLE / 4], 1);
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
     __sync_synchronize();
-
-    dev->vq_ready = 1;
+    return 0;
 }
 
 static void virtio_pci_notify_queue(struct virtio_blk_dev *dev,
                                     uint16_t queue_idx) {
     if (dev->is_legacy) {
-        outw((uint16_t)(dev->pci->bars[0] & PCI_BAR_IO_MASK) + 0x10, queue_idx);
+        outw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_NOTIFY),
+             queue_idx);
         return;
     }
-    uint32_t off = dev->notify_off_multiplier * queue_idx;
-    /* FIXED (v4.2.5): BUG-VIRTIO-BARRIER */
+    if (!dev->notify_cfg) return;
+    /*
+     * FIXED (v4.6.0): RPT-§11.2 — the notify address is
+     * notify_cfg + notify_off_multiplier * QUEUE_NOTIFY_OFF of the selected
+     * queue (read at setup time), and the value written is the queue index.
+     * The old code multiplied by the queue index, which only works when
+     * every queue's notify offset happens to equal its index.
+     */
+    uint32_t off = dev->notify_off_multiplier * (uint32_t)dev->vq.notify_off;
     __sync_synchronize();
-    mmio_write16((volatile uint16_t *)((uintptr_t)dev->notify_cfg + off), queue_idx);
+    mmio_write16((volatile uint16_t *)((uintptr_t)dev->notify_cfg + off),
+                 dev->vq.queue_index);
 }
 
 /* ================================================================
@@ -461,25 +495,45 @@ static int virtio_pci_parse_caps(struct virtio_blk_dev *dev) {
         return -1;
     }
 
-    while (cap_ptr) {
+    /* Bounded walk: a malformed capability chain must not hang the boot. */
+    for (int guard = 0; cap_ptr && guard < 64; guard++) {
         uint8_t cap_vndr = pci_read_config8(dev->pci->bus, dev->pci->device,
                                             dev->pci->function, cap_ptr);
         uint8_t cap_next = pci_read_config8(dev->pci->bus, dev->pci->device,
-                                            dev->pci->function, cap_ptr + 1);
+                                            dev->pci->function, (uint8_t)(cap_ptr + 1));
         uint8_t cfg_type = pci_read_config8(dev->pci->bus, dev->pci->device,
-                                            dev->pci->function, cap_ptr + 3);
+                                            dev->pci->function, (uint8_t)(cap_ptr + 3));
         uint8_t bar_idx  = pci_read_config8(dev->pci->bus, dev->pci->device,
-                                            dev->pci->function, cap_ptr + 4);
+                                            dev->pci->function, (uint8_t)(cap_ptr + 4));
         uint32_t offset  = pci_read_config32(dev->pci->bus, dev->pci->device,
-                                             dev->pci->function, cap_ptr + 8);
+                                             dev->pci->function, (uint8_t)(cap_ptr + 8));
 
-        /* If cap_vndr != 0x09, this is not a VirtIO capability, skip */
         if (cap_vndr != VIRTIO_PCI_CAP_VENDOR_CFG) {
             cap_ptr = cap_next;
             continue;
         }
 
-        uint32_t bar_base = dev->pci->bars[bar_idx] & PCI_BAR_MEM_MASK;
+        /*
+         * FIXED (v4.6.0): RPT-§11.2 — validate the BAR index and keep the
+         * full 64-bit BAR address (the old 32-bit PCI_BAR_MEM_MASK
+         * truncated BARs above 4 GiB and indexed bars[] blindly).
+         */
+        if (bar_idx >= PCI_MAX_BARS) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: capability BAR index %u out of range\n",
+                       (unsigned)bar_idx);
+            cap_ptr = cap_next;
+            continue;
+        }
+        uint64_t bar_val = dev->pci->bars[bar_idx];
+        if (bar_val == 0 || (bar_val & PCI_BAR_IO)) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: capability BAR %u is not configured\n",
+                       (unsigned)bar_idx);
+            cap_ptr = cap_next;
+            continue;
+        }
+        uint64_t bar_base = bar_val & ~0xFULL;
         uintptr_t mmio_base = (uintptr_t)bar_base + offset;
 
         switch (cfg_type) {
@@ -488,9 +542,9 @@ static int virtio_pci_parse_caps(struct virtio_blk_dev *dev) {
             break;
         case VIRTIO_PCI_CAP_NOTIFY_CFG:
             dev->notify_cfg = (volatile uint32_t *)mmio_base;
-            /* Read notify_off_multiplier from the cap */
+            /* notify_off_multiplier is the 4 bytes after the generic cap. */
             dev->notify_off_multiplier = pci_read_config32(dev->pci->bus,
-                dev->pci->device, dev->pci->function, cap_ptr + 16);
+                dev->pci->device, dev->pci->function, (uint8_t)(cap_ptr + 16));
             break;
         case VIRTIO_PCI_CAP_ISR_CFG:
             dev->isr_cfg = (volatile uint32_t *)mmio_base;
@@ -502,6 +556,7 @@ static int virtio_pci_parse_caps(struct virtio_blk_dev *dev) {
             break;
         }
 
+        if (cap_next == cap_ptr) break;   /* corrupt chain */
         cap_ptr = cap_next;
     }
 
@@ -562,26 +617,36 @@ static int virtio_device_init(struct virtio_blk_dev *dev) {
         return -1;
     }
 
-    /* Step 6: Setup virtqueue */
-    virtio_pci_setup_virtqueue(dev, 0);
+    /* Step 6: Setup virtqueue 0 */
+    if (virtio_pci_setup_virtqueue(dev, 0) != 0) {
+        log_printf(LOG_LEVEL_WARN, "virtio-blk: virtqueue setup failed\n");
+        return -1;
+    }
+    dev->vq_ready = 1;
 
     /* Step 7: DRIVER_OK */
     virtio_pci_add_status(dev, VIRTIO_STATUS_DRIVER_OK);
 
     /* Read device configuration */
+    dev->blk_size = 512;
     if (dev->device_cfg) {
         struct virtio_blk_config *cfg = (struct virtio_blk_config *)dev->device_cfg;
         dev->capacity = cfg->capacity;
         if (driver_features & VIRTIO_BLK_F_BLK_SIZE) {
-            dev->blk_size = cfg->blk_size;
-        } else {
-            dev->blk_size = 512;
+            uint32_t bs = cfg->blk_size;
+            /* VirtIO 1.0: 512..4096, power of two. */
+            if (bs >= 512 && bs <= 4096 && (bs & (bs - 1)) == 0) {
+                dev->blk_size = bs;
+            } else {
+                log_printf(LOG_LEVEL_WARN,
+                           "virtio-blk: implausible blk_size %u, using 512\n",
+                           (unsigned)bs);
+                dev->blk_size = 512;
+            }
         }
     } else if (dev->is_legacy) {
-        /* FIXED (v4.5.1): P2-VIRTIO-LEGACY — legacy device config lives in
-         * BAR0 I/O at 0x14 (not PCI config).  capacity is the first 8 bytes. */
-        uint32_t cap_lo = inl((uint16_t)(dev->legacy_io_base + 0x14));
-        uint32_t cap_hi = inl((uint16_t)(dev->legacy_io_base + 0x14 + 4));
+        uint32_t cap_lo = inl((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_CONFIG));
+        uint32_t cap_hi = inl((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_CONFIG + 4));
         dev->capacity = ((uint64_t)cap_hi << 32) | cap_lo;
         dev->blk_size = 512;
     }
@@ -599,115 +664,149 @@ static int virtio_device_init(struct virtio_blk_dev *dev) {
 
 static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
                             uint64_t sector, void *data, uint32_t count) {
-    if (!dev->vq_ready) return -1;
-    if (dev->read_only && type == VIRTIO_BLK_T_OUT) return -1;
+    if (!dev || !dev->vq_ready || dev->dead) return -EIO;
+    if (!data || count == 0) return -EINVAL;
+    if (dev->read_only && type == VIRTIO_BLK_T_OUT) return -EIO;
 
-    uint32_t sectors_to_io = count;
-    if (sectors_to_io == 0) return 0;
+    /* The protocol counts sectors in 512-byte units. */
+    uint32_t sector_shift = 0;
+    if (dev->blk_size > 512) {
+        uint32_t units = dev->blk_size / 512;
+        while ((1U << sector_shift) < units) sector_shift++;
+    }
 
-    /* Allocate request header */
+    uint64_t proto_sector = sector << sector_shift;
+    uint64_t data_len_u64 = (uint64_t)count * (uint64_t)dev->blk_size;
+    if (data_len_u64 > UINT32_MAX) return -EINVAL;
+
+    /* Capacity is in 512-byte sectors. */
+    if (dev->capacity != 0) {
+        uint64_t end = proto_sector + ((uint64_t)count << sector_shift);
+        if (end > dev->capacity) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-blk: I/O beyond capacity (sector=%llu, count=%u)\n",
+                       (unsigned long long)proto_sector, (unsigned)count);
+            return -EINVAL;
+        }
+    }
+
+    /*
+     * FIXED (v4.6.0): RPT-§10.7 — the request header and status byte are
+     * device-owned DMA buffers while the request is outstanding.  On a
+     * timeout they are leaked (the device may still write the status byte)
+     * and the device is marked dead so nothing reuses the virtqueue.
+     */
     struct virtio_blk_req_header *req =
         (struct virtio_blk_req_header *)kmalloc(sizeof(*req));
     uint8_t *status_byte = (uint8_t *)kmalloc(1);
-
     if (!req || !status_byte) {
         if (req) kfree(req);
         if (status_byte) kfree(status_byte);
-        return -1;
+        return -ENOMEM;
     }
 
-    /* Build the request */
     req->type     = type;
     req->reserved = 0;
-    req->sector   = sector;
+    req->sector   = proto_sector;
+    *status_byte  = 0xFF;
 
-    /* Build descriptor chain */
     uint64_t addrs[3];
     uint32_t lens[3];
     uint16_t flags_to_use[3];
 
-    /* Descriptor 0: request header (device-read) */
+    /* Descriptor 0: request header (device reads) */
     addrs[0] = (uint64_t)(uintptr_t)req;
-    lens[0]  = sizeof(*req);
-    flags_to_use[0] = 0;  /* device reads */
-
-    /* Descriptor 1: data buffer (device-write for read, device-read for write) */
+    lens[0]  = (uint32_t)sizeof(*req);
+    flags_to_use[0] = 0;
+    /* Descriptor 1: data buffer */
     addrs[1] = (uint64_t)(uintptr_t)data;
-    {
-        uint64_t data_len = (uint64_t)sectors_to_io * dev->blk_size;
-        if (data_len > UINT32_MAX) {
-            kfree(req);
-            kfree(status_byte);
-            return -1;
-        }
-        lens[1] = (uint32_t)data_len;
-    }
+    lens[1]  = (uint32_t)data_len_u64;
     flags_to_use[1] = (type == VIRTIO_BLK_T_IN) ? VIRTQ_DESC_F_WRITE : 0;
-
-    /* Descriptor 2: status byte (device-write) */
+    /* Descriptor 2: status byte (device writes) */
     addrs[2] = (uint64_t)(uintptr_t)status_byte;
     lens[2]  = 1;
     flags_to_use[2] = VIRTQ_DESC_F_WRITE;
 
+    spin_lock(&dev->io_lock);
+
     int head = virtq_add_chain(&dev->vq, addrs, lens, flags_to_use, 3);
     if (head < 0) {
+        spin_unlock(&dev->io_lock);
         kfree(req);
         kfree(status_byte);
-        return -1;
+        return -EIO;
     }
 
-    /* Submit to device */
     virtq_kick(&dev->vq, (uint16_t)head);
     virtio_pci_notify_queue(dev, 0);
 
-    /* Wait for completion (poll used ring) */
-    int timeout = 1000000;
-    while (virtq_get_buf(&dev->vq, NULL) < 0 && timeout > 0) {
-        timeout--;
+    /* Wait for this request's completion (matched by descriptor head). */
+    uint64_t start_tsc = virtio_rdtsc();
+    uint64_t spins = 0;
+    int completed = 0;
+    uint32_t used_len = 0;
+    for (;;) {
+        int done = virtq_get_buf(&dev->vq, &used_len);
+        if (done >= 0) {
+            if (done == head) {
+                completed = 1;
+                break;
+            }
+            /* A stale completion from an earlier request; discard it. */
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: stale completion (got %d, want %d)\n",
+                       done, head);
+            continue;
+        }
+        if (virtio_deadline_expired(start_tsc, VIRTIO_TIMEOUT_MS) ||
+            ++spins > VIRTIO_SPIN_MAX_ITER) {
+            break;
+        }
         asm volatile ("pause" ::: "memory");
     }
 
-    if (timeout <= 0) {
-        /* FIXED (v4.2.1): Don't immediately free buffers on timeout.
-         * The device may still be DMA-ing to these buffers.  Instead,
-         * mark them as leaked and log a warning.  A proper fix would
-         * reset the device before freeing, but that requires
-         * significant infrastructure.  (BUG-DRV-H7) */
-        log_printf(LOG_LEVEL_WARN, "virtio-blk: I/O timeout — buffers leaked\n");
-        /* Do NOT free req or status_byte — device may still access them */
-        return -1;
+    if (!completed) {
+        /*
+         * FIXED (v4.6.0): RPT-§10.7 — the device may still DMA into these
+         * buffers: never free them, take the device out of service.
+         */
+        dev->dead = 1;
+        dev->vq_ready = 0;
+        spin_unlock(&dev->io_lock);
+        log_printf(LOG_LEVEL_ERR,
+                   "virtio-blk: I/O timeout; device marked dead, buffers leaked\n");
+        return -ETIMEDOUT;
     }
 
-    int result = (*status_byte == VIRTIO_BLK_S_OK) ? 0 : -1;
+    int result = (*status_byte == VIRTIO_BLK_S_OK) ? 0 : -EIO;
+    if (result != 0) {
+        log_printf(LOG_LEVEL_WARN, "virtio-blk: device status 0x%02x\n",
+                   (unsigned)*status_byte);
+    }
+
+    spin_unlock(&dev->io_lock);
 
     kfree(req);
     kfree(status_byte);
-
     return result;
 }
 
-/* FIXED (v4.4.4): P2-12 — Block device: use bdev->priv instead of
- * global singleton.  Each virtio_blk_dev is accessed through its
- * block_device's priv field, enabling multiple virtio-blk devices. */
-
 static int virtio_blk_read(struct block_device *bdev, void *buf, uint64_t sector, int count) {
     struct virtio_blk_dev *dev = (struct virtio_blk_dev *)bdev->priv;
-    if (!dev) return -1;
+    if (!dev || count <= 0) return -EINVAL;
     return virtio_blk_do_io(dev, VIRTIO_BLK_T_IN, sector, buf,
                             (uint32_t)count);
 }
 
 static int virtio_blk_write(struct block_device *bdev, const void *buf, uint64_t sector, int count) {
     struct virtio_blk_dev *dev = (struct virtio_blk_dev *)bdev->priv;
-    if (!dev) return -1;
+    if (!dev || count <= 0) return -EINVAL;
     return virtio_blk_do_io(dev, VIRTIO_BLK_T_OUT, sector,
                             (void *)buf, (uint32_t)count);
 }
 
 int virtio_blk_get_capacity(struct virtio_blk_dev *dev) {
     if (!dev) return -1;
-    /* Bug #39: dev->capacity is uint64_t; converting to int is UB if >2^31-1.
-     * Cap at 0x7FFFFFFF (INT_MAX) to avoid undefined behavior on large disks. */
     if (dev->capacity > 0x7FFFFFFFULL) return 0x7FFFFFFF;
     return (int)dev->capacity;
 }
@@ -716,28 +815,39 @@ int virtio_blk_get_capacity(struct virtio_blk_dev *dev) {
  * Device Probing
  * ================================================================ */
 
+static void virtio_blk_dev_cleanup(struct virtio_blk_dev *dev) {
+    if (!dev) return;
+    if (!dev->dead) {
+        virtq_free(&dev->vq);
+    }
+    kfree(dev);
+}
+
 static int virtio_blk_probe_device(struct pci_device *pci) {
     struct virtio_blk_dev *dev =
         (struct virtio_blk_dev *)kmalloc(sizeof(*dev));
     if (!dev) return -1;
 
     memset(dev, 0, sizeof(*dev));
+    spin_init(&dev->io_lock);
     dev->pci = pci;
     dev->blk_size = 512;
     dev->is_legacy = 0;
 
-    /* Check if legacy (transitional device) */
     uint16_t dev_id = pci->device_id;
     if (dev_id >= 0x1000 && dev_id <= 0x103F) {
         dev->is_legacy = 1;
         log_printf(LOG_LEVEL_INFO, "virtio-blk: legacy device detected\n");
     }
 
-    /* FIXED (v4.5.1): P2-VIRTIO-LEGACY — legacy devices expose their
-     * whole interface in BAR0 I/O.  Map it so the status/feature/queue
-     * helpers can reach it. */
     if (dev->is_legacy) {
-        dev->legacy_io_base = (uint16_t)(pci->bars[0] & PCI_BAR_IO_MASK);
+        uint64_t bar0 = pci->bars[0];
+        if (!(bar0 & PCI_BAR_IO)) {
+            log_printf(LOG_LEVEL_WARN, "virtio-blk: legacy BAR0 is not an I/O BAR\n");
+            kfree(dev);
+            return -1;
+        }
+        dev->legacy_io_base = (uint16_t)(bar0 & PCI_BAR_IO_MASK);
     }
 
     /* Enable bus mastering and memory space */
@@ -748,7 +858,6 @@ static int virtio_blk_probe_device(struct pci_device *pci) {
                        PCI_CONFIG_COMMAND, cmd);
 
     if (!dev->is_legacy) {
-        /* Parse PCI capabilities to find config areas */
         if (virtio_pci_parse_caps(dev) != 0) {
             log_printf(LOG_LEVEL_DEBUG,
                        "virtio-blk: failed to parse PCI caps, trying legacy\n");
@@ -756,35 +865,60 @@ static int virtio_blk_probe_device(struct pci_device *pci) {
         }
     }
 
-    /* Initialize the device */
     if (virtio_device_init(dev) != 0) {
         log_printf(LOG_LEVEL_WARN, "virtio-blk: device init failed\n");
         kfree(dev);
         return -1;
     }
 
-    /* Setup block device */
+    /*
+     * Setup block device.  FIXED (v4.6.0): RPT-§10.7 — unique names
+     * (vda, vdb, ...): block_dev_register() now rejects duplicate names,
+     * and the old code always used "vda".
+     */
     dev->bdev.name[0] = '\0';
     {
-        const char *name = "vda";
+        static int vd_index = 0;
+        char name[8];
+        name[0] = 'v';
+        name[1] = 'd';
+        if (vd_index < 26) {
+            name[2] = (char)('a' + vd_index);
+            name[3] = '\0';
+        } else {
+            name[2] = (char)('a' + (vd_index % 26));
+            name[3] = (char)('0' + (vd_index / 26) % 10);
+            name[4] = '\0';
+        }
+        vd_index++;
         size_t len = strlen(name);
-        if (len < sizeof(dev->bdev.name) - 1) {
+        if (len < sizeof(dev->bdev.name)) {
             memcpy(dev->bdev.name, name, len + 1);
         }
     }
+    /*
+     * The block layer works in dev->blk_size units; VirtIO reports the
+     * capacity in 512-byte sectors.
+     */
+    uint64_t total_blocks = dev->capacity;
+    if (dev->blk_size > 512) {
+        total_blocks = dev->capacity / (dev->blk_size / 512);
+    }
     dev->bdev.block_size    = dev->blk_size;
-    dev->bdev.total_sectors = dev->capacity;
+    dev->bdev.total_sectors = total_blocks;
     dev->bdev.read          = virtio_blk_read;
     dev->bdev.write         = virtio_blk_write;
     dev->bdev.ioctl         = NULL;
-    dev->bdev.priv          = (void *)dev;  /* FIXED (v4.4.4): P2-12 — driver uses bdev->priv */
+    dev->bdev.priv          = (void *)dev;
 
     dev->bdev.next          = NULL;
 
-    /* Register block device */
-    block_dev_register(&dev->bdev);
+    if (block_dev_register(&dev->bdev) != 0) {
+        log_printf(LOG_LEVEL_WARN, "virtio-blk: block device registration failed\n");
+        virtio_blk_dev_cleanup(dev);
+        return -1;
+    }
 
-    /* Add to local list */
     dev->next = blk_dev_list;
     blk_dev_list = dev;
 
@@ -803,19 +937,10 @@ void virtio_blk_probe(void) {
     while (pci) {
         if (pci->vendor_id == VIRTIO_PCI_VENDOR_ID) {
             uint16_t dev_id = pci->device_id;
-            /* Check for block device IDs */
             if (dev_id == VIRTIO_PCI_DEVICE_BLK_MODERN ||
-                dev_id == VIRTIO_PCI_DEVICE_BLK_LEGACY ||
-                (dev_id >= 0x1001 && dev_id <= 0x1001)) {
-                /* Extended transitional check */
-                if (dev_id >= 0x1000 && dev_id <= 0x103F) {
-                    /* Transitional device - check subsystem for block */
-                    if (dev_id == VIRTIO_PCI_DEVICE_BLK_LEGACY) {
-                        virtio_blk_probe_device(pci);
-                    }
-                } else if (dev_id == VIRTIO_PCI_DEVICE_BLK_MODERN) {
-                    virtio_blk_probe_device(pci);
-                }
+                dev_id == VIRTIO_PCI_DEVICE_BLK_LEGACY) {
+                g_virtio_blk_seen++;
+                if (virtio_blk_probe_device(pci) == 0) g_virtio_blk_ready++;
             }
         }
         pci = pci->next;
@@ -825,4 +950,20 @@ void virtio_blk_probe(void) {
 void virtio_blk_init(void) {
     log_printf(LOG_LEVEL_INFO, "virtio-blk: probing for devices...\n");
     virtio_blk_probe();
+
+    /* FIXED (v4.5.2): R-02 — record and log the real outcome. */
+    if (g_virtio_blk_seen == 0) {
+        g_virtio_blk_status = 0;
+        log_printf(LOG_LEVEL_INFO,
+                   "virtio-blk: no virtio block device present on the PCI bus\n");
+    } else if (g_virtio_blk_ready == 0) {
+        g_virtio_blk_status = -1;
+        log_printf(LOG_LEVEL_WARN,
+                   "virtio-blk: %d device(s) matched, none initialized "
+                   "(driver failure)\n", g_virtio_blk_seen);
+    } else {
+        g_virtio_blk_status = 1;
+    }
+    log_printf(LOG_LEVEL_INFO, "virtio-blk: %d device(s) registered\n",
+               g_virtio_blk_ready);
 }

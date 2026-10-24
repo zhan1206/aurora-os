@@ -1,13 +1,30 @@
 /*
- * http.c - HTTP Client
+ * http.c - HTTP/1.1 GET client
+ *
+ * FIXED (v4.6.0): RPT-§11.5 — the previous implementation had a fake
+ * timeout (it decremented a counter once per loop iteration, unrelated to
+ * real time), never looked at Content-Length or the connection's FIN, and
+ * therefore reported truncated responses as success.  It also parsed the
+ * port with a wrapping uint16_t.  This version:
+ *   - uses a real wall-clock deadline for every phase;
+ *   - sends the request until tcp_send() has accepted all of it;
+ *   - parses the Content-Length header and stops exactly at the end of
+ *     the body, or (no Content-Length) waits for the peer's FIN;
+ *   - returns an error when the body is short of Content-Length or the
+ *     connection times out mid-body.
  */
 
 #include "net.h"
 #include "log.h"
 #include "string.h"
 #include "../mem.h"
+#include "../perf.h"    /* FIXED (v4.6.0): RPT-§11.5 — real time source */
 #include "../sched.h"   /* FIXED (v4.5.2): P2-TCP-CONNSTATE — schedule() */
 #include <stdint.h>
+
+static inline uint64_t http_now_ms(void) {
+    return perf_get_ticks() * 10;
+}
 
 /* ================================================================
  * Parse URL into hostname, port, and path
@@ -21,6 +38,8 @@ static int http_parse_url(const char *url, char *hostname, int hostname_size,
     const char *p = url;
     if (strncmp(p, "http://", 7) == 0) {
         p += 7;
+    } else if (strncmp(p, "https://", 8) == 0) {
+        return -1;   /* no TLS in this stack */
     }
 
     /* Extract hostname */
@@ -36,18 +55,24 @@ static int http_parse_url(const char *url, char *hostname, int hostname_size,
 
     p = host_end;
 
-    /* Extract port */
+    /* Extract port.
+     * FIXED (v4.6.0): RPT-§11.5 — the old code accumulated digits into a
+     * uint16_t, so ":70000" wrapped to 4464 and connected to the wrong
+     * port.  Accumulate in 32 bits and reject out-of-range values. */
     *port = HTTP_DEFAULT_PORT;
     if (*p == ':') {
         p++;
-        uint16_t custom_port = 0;
+        uint32_t custom_port = 0;
+        int digits = 0;
         while (*p >= '0' && *p <= '9') {
-            custom_port = (uint16_t)(custom_port * 10 + (uint16_t)(*p - '0'));
+            custom_port = custom_port * 10 + (uint32_t)(*p - '0');
+            if (custom_port > 65535) return -1;
+            digits++;
             p++;
         }
-        if (custom_port > 0) {
-            *port = custom_port;
-        }
+        if (digits == 0) return -1;
+        if (custom_port == 0) return -1;
+        *port = (uint16_t)custom_port;
     }
 
     /* Extract path */
@@ -58,19 +83,67 @@ static int http_parse_url(const char *url, char *hostname, int hostname_size,
             p++;
             path_len++;
         }
-        if (path_len > 0) {
-            memcpy(path, path_start, (size_t)path_len);
-            path[path_len] = '\0';
-        } else {
-            path[0] = '/';
-            path[1] = '\0';
-        }
-    } else {
+        memcpy(path, path_start, (size_t)path_len);
+        path[path_len] = '\0';
+    } else if (*p == '\0') {
         path[0] = '/';
         path[1] = '\0';
+    } else {
+        return -1;
     }
 
     return 0;
+}
+
+/* Case-insensitive prefix match for header names. */
+static int http_name_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+    }
+    return *b == '\0';
+}
+
+/* Find header "name:" inside the header block (NUL-terminated).
+ * Returns 1 and copies the trimmed value into out when found. */
+static int http_find_header(const char *head, const char *name,
+                            char *out, int out_size) {
+    const char *line = head;
+    int name_len = (int)strlen(name);
+    while (line && *line) {
+        const char *eol = line;
+        while (*eol && *eol != '\r' && *eol != '\n') eol++;
+        if ((eol - line) > name_len && line[name_len] == ':' &&
+            http_name_eq(line, name)) {
+            const char *v = line + name_len + 1;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            int n = 0;
+            while (v < eol && n < out_size - 1) out[n++] = *v++;
+            while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) n--;
+            out[n] = '\0';
+            return 1;
+        }
+        line = eol;
+        while (*line == '\r' || *line == '\n') line++;
+    }
+    return 0;
+}
+
+/* Parse a decimal Content-Length.  Returns -1 when absent/invalid. */
+static long http_parse_content_length(const char *head) {
+    char val[24];
+    if (!http_find_header(head, "Content-Length", val, (int)sizeof(val))) {
+        return -1;
+    }
+    long n = 0;
+    for (const char *p = val; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        if (n > (long)1e9) return -1;       /* implausible / overflow guard */
+        n = n * 10 + (*p - '0');
+    }
+    return n;
 }
 
 /* ================================================================
@@ -102,6 +175,10 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
         return -1;
     }
 
+    /* FIXED (v4.6.0): RPT-§11.5 — single wall-clock deadline for the whole
+     * request (the old `timeout_remaining--` loop was unrelated to time). */
+    uint64_t deadline = http_now_ms() + (uint64_t)timeout_ms;
+
     /* Create TCP socket and connect */
     int sock = tcp_socket_create();
     if (sock < 0) {
@@ -117,29 +194,21 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
         return -1;
     }
 
-    /* FIXED (v4.3.9): RUN-03 — timeout-aware polling across all phases */
-    int timeout_remaining = timeout_ms;
-
     /* Wait for connection to establish (poll for SYN-ACK) */
     {
-        int retry;
-        for (retry = 0; retry < 50 && timeout_remaining > 0; retry++) {
+        int connected = 0;
+        while (http_now_ms() < deadline) {
             /* FIXED (v4.5.2): P2-TCP-CONNSTATE — yield so the SYN-ACK
-             * actually has time to arrive.  A tight net_poll() loop
-             * finished in microseconds before the reply came back, so the
-             * socket was still SYN_SENT when we fell through to send(). */
+             * actually has time to arrive. */
             schedule();
             net_poll();
-            timeout_remaining--;
-            /* FIXED (v4.5.2): P2-TCP-CONNSTATE — wait for the 3-way
-             * handshake to complete.  tcp_getpeername() returns the peer
-             * regardless of state, so polling it broke out immediately
-             * and tcp_send() hit a SYN_SENT socket. */
             if (tcp_is_connected(sock)) {
+                connected = 1;
                 break;
             }
+            if (tcp_socket_state(sock) < 0) break;   /* socket died */
         }
-        if (timeout_remaining <= 0) {
+        if (!connected) {
             log_printf(LOG_LEVEL_ERR, "http: connect timeout\n");
             tcp_close(sock);
             return -1;
@@ -152,6 +221,7 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
                            "GET %s HTTP/1.1\r\n"
                            "Host: %s\r\n"
                            "Connection: close\r\n"
+                           "User-Agent: AuroraOS/4.6\r\n"
                            "\r\n",
                            path, hostname);
 
@@ -161,95 +231,179 @@ int http_get(const char *url, char *response_buf, size_t buf_size, int timeout_m
         return -1;
     }
 
-    /* Send request */
-    if (tcp_send(sock, request, req_len) < 0) {
-        log_printf(LOG_LEVEL_ERR, "http: failed to send request\n");
-        tcp_close(sock);
-        return -1;
+    /* Send request — tcp_send() may accept only part of it or return
+     * EAGAIN while the congestion/receive window is closed. */
+    {
+        int sent = 0;
+        while (sent < req_len && http_now_ms() < deadline) {
+            int n = tcp_send(sock, request + sent, req_len - sent);
+            if (n > 0) {
+                sent += n;
+                continue;
+            }
+            net_poll();
+            schedule();
+        }
+        if (sent < req_len) {
+            log_printf(LOG_LEVEL_ERR, "http: failed to send request\n");
+            tcp_close(sock);
+            return -1;
+        }
     }
 
-    /* Receive response */
+    /* Receive response.
+     * FIXED (v4.2.9): BUG-HTTP-HEADER — accumulate header bytes across
+     * recv() calls.  FIXED (v4.5.0): P0-24 — per-request heap buffer.
+     * FIXED (v4.6.0): RPT-§11.5 — parse Content-Length and detect a
+     * truncated body instead of returning partial data as success. */
     size_t total = 0;
     int header_done = 0;
-    int retry;
+    int header_len = 0;
+    long content_length = -1;
+    int status_ok = 0;
+    int done = 0;
+    int failed = 0;
 
-    /* FIXED (v4.2.9): BUG-HTTP-HEADER — Accumulate data across multiple
-     * recv() calls so that the \r\n\r\n header delimiter is found even
-     * when it spans recv boundaries.  The old code only searched within
-     * a single tmp[] buffer.
-     * FIXED (v4.5.0): P0-24 — per-request heap buffer instead of a shared
-     * static: concurrent callers corrupted each other's header/body data. */
-    char *http_buf = (char *)kmalloc(4096);
-    if (!http_buf) { tcp_close(sock); return -1; }
-    int http_buf_len = 0;
+    char *head = (char *)kmalloc(4096);
+    if (!head) { tcp_close(sock); return -1; }
+    head[0] = '\0';
 
-    for (retry = 0; retry < 200 && timeout_remaining > 0; retry++) {
+    while (!done && !failed && http_now_ms() < deadline) {
         net_poll();
-        timeout_remaining--;
 
         char tmp[512];
         int n = tcp_recv(sock, tmp, (int)sizeof(tmp));
         if (n < 0) break;
+
         if (n == 0) {
-            /* No data yet, keep polling */
+            /* No data now.  If the peer closed and no Content-Length was
+             * announced, the body is EOF-terminated: we are done. */
+            if (header_done && content_length < 0 && tcp_peer_closed(sock)) {
+                done = 1;
+                continue;
+            }
+            if (tcp_peer_closed(sock) && header_done &&
+                content_length >= 0 && (long)total < content_length) {
+                failed = 1;   /* peer closed before the announced length */
+                continue;
+            }
+            if (tcp_socket_state(sock) < 0) break;
+            schedule();
             continue;
         }
 
-        /* Accumulate into http_buf */
-        if (http_buf_len + n < 4096) {
-            memcpy(http_buf + http_buf_len, tmp, (size_t)n);
-            http_buf_len += n;
-        } else {
-            /* Buffer overflow — truncate */
-            http_buf_len = 4096;
-        }
-
         if (!header_done) {
-            /* Find end of headers (\r\n\r\n) in accumulated buffer */
-            int i;
-            int header_end = -1;
-            for (i = 0; i < http_buf_len - 3; i++) {
-                if (http_buf[i] == '\r' && http_buf[i + 1] == '\n' &&
-                    http_buf[i + 2] == '\r' && http_buf[i + 3] == '\n') {
-                    header_end = i + 4;
+            /* Accumulate headers (bounded). */
+            if (header_len + n >= 4096) {
+                log_printf(LOG_LEVEL_ERR, "http: response header too large\n");
+                failed = 1;
+                break;
+            }
+            memcpy(head + header_len, tmp, (size_t)n);
+            header_len += n;
+            head[header_len] = '\0';
+
+            int hdr_end = -1;
+            for (int i = 0; i + 3 < header_len; i++) {
+                if (head[i] == '\r' && head[i + 1] == '\n' &&
+                    head[i + 2] == '\r' && head[i + 3] == '\n') {
+                    hdr_end = i + 4;
                     break;
                 }
             }
+            if (hdr_end < 0) {
+                continue;   /* need more header bytes */
+            }
 
-            if (header_end >= 0) {
-                /* Copy body after headers */
-                header_done = 1;
-                int body_start = header_end;
-                int body_len = http_buf_len - body_start;
-                if (body_len > 0 && total < buf_size) {
-                    size_t copy = (size_t)body_len;
-                    if (total + copy > buf_size) copy = buf_size - total;
-                    memcpy(response_buf + total, http_buf + body_start, copy);
-                    total += copy;
+            /* Status line: "HTTP/1.x NNN ..." */
+            if (header_len < 12 || strncmp(head, "HTTP/", 5) != 0) {
+                log_printf(LOG_LEVEL_ERR, "http: malformed status line\n");
+                failed = 1;
+                break;
+            }
+            {
+                int code = 0;
+                const char *sp = head;
+                while (*sp && *sp != ' ') sp++;
+                if (*sp == ' ') {
+                    sp++;
+                    for (int i = 0; i < 3 && sp[i] >= '0' && sp[i] <= '9'; i++) {
+                        code = code * 10 + (sp[i] - '0');
+                    }
+                }
+                if (code < 200 || code >= 400) {
+                    log_printf(LOG_LEVEL_ERR, "http: server status %d\n", code);
+                    failed = 1;
+                    break;
+                }
+                status_ok = 1;
+            }
+
+            {
+                char te[32];
+                if (http_find_header(head, "Transfer-Encoding", te,
+                                     (int)sizeof(te)) &&
+                    http_name_eq(te, "chunked")) {
+                    log_printf(LOG_LEVEL_ERR,
+                               "http: chunked responses are not supported\n");
+                    failed = 1;
+                    break;
                 }
             }
+            content_length = http_parse_content_length(head);
+            header_done = 1;
+
+            /* Copy the body bytes that were buffered after the header. */
+            int body_len = header_len - hdr_end;
+            if (body_len > 0) {
+                size_t copy = (size_t)body_len;
+                if (copy > buf_size) copy = buf_size;
+                memcpy(response_buf, head + hdr_end, copy);
+                total = copy;
+            }
+            if (content_length >= 0 && (long)total >= content_length) {
+                done = 1;
+            }
         } else {
-            /* Already past headers, copy body directly */
-            if (n > 0 && total < buf_size) {
-                size_t copy = (size_t)n;
-                if (total + copy > buf_size) copy = buf_size - total;
+            size_t copy = (size_t)n;
+            if (copy > buf_size - total) copy = buf_size - total;
+            if (copy > 0) {
                 memcpy(response_buf + total, tmp, copy);
                 total += copy;
             }
+            if (content_length >= 0 && (long)total >= content_length) {
+                done = 1;
+            } else if (total >= buf_size) {
+                /* Caller's buffer is full: stop even if the body is longer. */
+                done = 1;
+            }
         }
-
-        if (header_done && total >= buf_size) break;
     }
 
     tcp_close(sock);
-    kfree(http_buf);   /* FIXED (v4.5.0): P0-24 — per-request buffer */
+    kfree(head);
+
+    if (failed) {
+        return -1;
+    }
+    if (!header_done) {
+        log_printf(LOG_LEVEL_ERR, "http: no response headers\n");
+        return -1;
+    }
+    if (content_length >= 0 && (long)total < content_length) {
+        /* FIXED (v4.6.0): RPT-§11.5 — do not report a truncated body as a
+         * successful transfer. */
+        log_printf(LOG_LEVEL_ERR, "http: truncated body (%u/%ld bytes)\n",
+                   (unsigned)total, content_length);
+        return -1;
+    }
+    if (!status_ok) {
+        return -1;
+    }
 
     if (total > 0) {
-        /*
-         * FIXED (v4.1.8): Null-terminate the response buffer so the
-         * caller can safely use string operations on it.  Without this,
-         * the caller would read past the valid data.  (L-14)
-         */
+        /* FIXED (v4.1.8): Null-terminate the response buffer so the caller
+         * can safely use string operations on it.  (L-14) */
         if (total < buf_size) {
             response_buf[total] = '\0';
         } else {

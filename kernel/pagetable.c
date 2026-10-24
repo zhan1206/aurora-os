@@ -237,9 +237,14 @@ void rodata_protect(void) {
 
         uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
 
-        /* Clear RW bit */
+        /* Clear RW bit.
+         * FIXED (v4.6.0): RPT-§5.2 — broadcast the invalidation.  Other CPUs
+         * may cache the writable translation of the kernel's .rodata through
+         * the shared kernel page table, so a local invlpg() alone left the
+         * protection ineffective on SMP. */
         pt[pt_idx] &= ~PTE_RW;
         invlpg(va);
+        smp_tlb_shootdown(va);
     }
 
     log_printf(LOG_LEVEL_INFO, "pagetable: rodata protection enabled\n");
@@ -274,6 +279,9 @@ void guard_page_unmap(void) {
     uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
     pt[pt_idx] = 0;  /* not present */
     invlpg(va);
+    /* FIXED (v4.6.0): RPT-§5.2 — the guard page lives in the shared kernel
+     * page table; other CPUs must drop their translation too. */
+    smp_tlb_shootdown(va);
 
     log_printf(LOG_LEVEL_INFO, "pagetable: guard page unmapped at %p\n",
                (void *)va);
@@ -294,34 +302,21 @@ static struct page *page_of_phys(uint64_t pa) {
     return get_page_struct(pa);
 }
 
-static void page_ref_inc(uint64_t pa) {
-    struct page *pg = page_of_phys(pa);
-    if (pg) __sync_fetch_and_add(&pg->ref_count, 1);
-}
+/*
+ * FIXED (v4.6.0): RPT-§4.5 — the local reference-counting helpers were
+ * removed: page_ref_count()/page_ref_inc()/page_ref_dec() are now a single
+ * kernel-wide protocol implemented in mem.c (see mem.h).  Having two
+ * different "page_ref_dec" implementations (the local one never returned a
+ * page to the buddy allocator) is exactly what made their accounting drift
+ * apart.  Page-table pages are reference counted like any other page:
+ * alloc_table_page() allocates them with one reference and every teardown
+ * path drops that reference through page_ref_dec().
+ */
 
-/* FIXED (v4.2.8): BUG-PAGE-REF-ATOMIC
- * Use __sync_fetch_and_add for underflow recovery instead of CAS.
- * The CAS-based recovery had a TOCTOU race: between fetch_and_sub
- * and CAS, another CPU could increment ref_count, causing the CAS
- * to fail and leaving the ref_count permanently decremented by 1.
- * fetch_and_add is unconditionally atomic and always correct. */
-static int page_ref_dec(uint64_t pa) {
-    struct page *pg = page_of_phys(pa);
-    if (!pg) return -1;
-    int old = __sync_fetch_and_sub(&pg->ref_count, 1);
-    if (old <= 0) {
-        /* Underflow: ref_count was already 0 before decrement.
-         * Atomically recover by adding 1 back. */
-        __sync_fetch_and_add(&pg->ref_count, 1);
-        return -1; /* was already 0 */
-    }
-    return old - 1;
-}
-
-static uint32_t page_ref_get(uint64_t pa) {
-    struct page *pg = page_of_phys(pa);
-    if (!pg) return 0;
-    return (uint32_t)__sync_fetch_and_add(&pg->ref_count, 0);
+/* Release one reference to a page-table page (returns it to the buddy
+ * allocator when it was the last reference). */
+static inline void release_table_page(uint64_t pa) {
+    if (pa) (void)page_ref_dec(pa);
 }
 
 /*
@@ -329,16 +324,46 @@ static uint32_t page_ref_get(uint64_t pa) {
  * @pd:       pointer to the page directory
  * @pd_idx:   index of the huge page entry in the PD
  * Returns:   physical address of the new PT, or 0 on failure.
+ *
+ * FIXED (v4.6.0): RPT-§5.2 — the old reference accounting was wrong in both
+ * directions and has been replaced by the unified page_ref protocol:
+ *
+ *  - Kernel identity-mapped huge pages (no PTE_USER) map ordinary physical
+ *    memory that is not owned by a user mapping.  The old code did 512
+ *    page_ref_inc()s and one page_ref_dec() of the base on them — pure
+ *    noise on reserved/unmanaged descriptors.  They are now only re-written.
+ *
+ *  - User 2MB pages are one order-9 allocation with a single reference on
+ *    the head page.  Splitting transfers that reference to the head 4 KiB
+ *    mapping and gives each interior sub-page its own mapping reference
+ *    (0 -> 1), then retags the head descriptor as order 0 so that the later
+ *    per-page page_ref_dec() frees 4 KiB pages instead of trying to free
+ *    the whole block 512 times.
+ *
+ *  - A SHARED user huge page (head ref > 1, e.g. the read-only huge segment
+ *    shared by fork) must not be split: the other address space keeps a PS
+ *    entry whose single block reference would then be freed as an order-0
+ *    page, and the 511 sub-pages it still maps would have been returned to
+ *    the buddy allocator already.  Refuse the split; callers either share
+ *    the page as-is or COW it at 2 MiB granularity (pf_handler_c).
  */
 static uint64_t split_huge_page(uint64_t *pd, int pd_idx, uint64_t vaddr) {
     uint64_t huge_entry = pd[pd_idx];
     if (!(huge_entry & PTE_PS)) return 0;  /* not a huge page */
 
     uint64_t huge_base  = huge_entry & PTE_ADDR_MASK;
-    uint64_t huge_flags = huge_entry & 0xFFF;
+    uint64_t huge_flags = huge_entry & ~PTE_ADDR_MASK;   /* includes NX */
+    int is_user = (huge_entry & PTE_USER) != 0;
 
     log_printf(LOG_LEVEL_DEBUG, "pagetable: split_huge_page: pd=%p pd_idx=%d entry=%p\n",
                (void *)pd, pd_idx, (void *)(uintptr_t)huge_entry);
+
+    if (is_user && page_ref_count(huge_base) > 1) {
+        log_printf(LOG_LEVEL_WARN,
+                   "pagetable: split_huge_page: refusing to split shared 2MB page at %p (ref=%u)\n",
+                   (void *)(uintptr_t)huge_base, (unsigned)page_ref_count(huge_base));
+        return 0;
+    }
 
     uint64_t pt_phys = alloc_table_page();
     log_printf(LOG_LEVEL_DEBUG, "pagetable: split_huge_page: pt_phys=%p\n",
@@ -346,27 +371,26 @@ static uint64_t split_huge_page(uint64_t *pd, int pd_idx, uint64_t vaddr) {
     if (!pt_phys) return 0;
 
     uint64_t *new_pt = phys_to_virt(pt_phys);
-    /* FIXED (v4.3.0): NEW-3 SPLIT-REFCOUNT */
+    uint64_t leaf_flags = (huge_flags & ~PTE_PS) | PTE_PRESENT |
+                          PTE_ACCESSED | PTE_DIRTY;
     for (int i = 0; i < 512; i++) {
-        new_pt[i] = (huge_base + ((uint64_t)i * 4096))
-                  | (huge_flags & ~PTE_PS)  /* clear PS bit in PT entries */
-                  | PTE_PRESENT
-                  | PTE_ACCESSED
-                  | PTE_DIRTY;
-        page_ref_inc(huge_base + ((uint64_t)i * 4096));
+        uint64_t pa = huge_base + (uint64_t)i * 4096;
+        new_pt[i] = pa | leaf_flags;
+        if (is_user && i > 0) {
+            /* Interior sub-pages had no reference of their own; each 4 KiB
+             * mapping now owns one.  The head sub-page inherits the block's
+             * existing reference. */
+            (void)page_ref_inc(pa);
+        }
+    }
+
+    if (is_user) {
+        struct page *head = page_of_phys(huge_base);
+        if (head) head->order = 0;   /* freed as 4 KiB pages from now on */
     }
 
     /* Replace PD entry with pointer to new PT */
     pd[pd_idx] = pt_phys | PTE_STRUCT_FLAGS;
-
-    /*
-     * FIXED (v4.4.4): P1-6 — split_huge_page: decrement the 2MB huge page's
-     * ref_count after splitting.  The 2MB page was tracked as a single unit;
-     * after splitting into 512 4KB pages, each sub-page tracks its own
-     * ref_count (incremented above).  The 2MB-level ref_count must be
-     * decremented to avoid a permanent reference leak.
-     */
-    page_ref_dec(huge_base);
 
     /*
      * FIXED (v4.2.4): Use smp_tlb_shootdown() instead of local invlpg().
@@ -387,7 +411,43 @@ static uint64_t split_huge_page(uint64_t *pd, int pd_idx, uint64_t vaddr) {
  * map_page — unchanged from v2 (intermediate tables kernel-only)
  * ================================================================ */
 
+/*
+ * map_page: install a single 4KB mapping.
+ *
+ * FIXED (v4.6.0): RPT-§4.1/§4.5/§5.2 — this function changed in four places:
+ *
+ *  1. REFERENCE PROTOCOL: it no longer takes a reference on the NEW page
+ *     (the caller already owns the allocation reference, see mem.h); it
+ *     only drops the reference belonging to a mapping it replaces.  The
+ *     old unconditional page_ref_inc(paddr) made every mapped page cost
+ *     two references while free_pagetable() dropped only one, so process
+ *     exit never freed any user page.
+ *  2. USER BELOW 1 GiB: the low 1 GiB is the kernel's identity map, shared
+ *     by every address space.  Installing a PTE_USER entry there requires
+ *     splitting the shared kernel identity tables and makes a user virtual
+ *     address alias physical kernel memory (the execve ET_EXEC-@-0x400000
+ *     attack).  User mappings below KERNEL_PHYS_MAX are rejected for every
+ *     address space, including the boot page table (the in-kernel
+ *     self-tests had their scratch pages moved above 1GiB in the same
+ *     change).
+ *  3. 1 GiB huge page in the PDPT cannot be split by this function; fail
+ *     cleanly instead of treating the large-page entry as a PD pointer.
+ *  4. TLB: replacing an existing translation requires a broadcast
+ *     invalidation even when the old page is not freed (another CPU may
+ *     still cache the old VA->PA translation).
+ */
 int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags) {
+    if (!pml4_phys) return -1;
+
+    /* RPT-§4.1 — never wire a user-accessible page into the low 1GiB kernel
+     * identity region (see user_page_present for the policy details). */
+    if ((flags & PTE_USER) && vaddr < KERNEL_PHYS_MAX) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: map_page: refusing user mapping at %p inside the 0-1GiB kernel identity region\n",
+                   (void *)(uintptr_t)vaddr);
+        return -1;
+    }
+
     uint64_t irq_flags = irq_save();
     spin_lock(&pt_lock);
 
@@ -415,15 +475,14 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         if (!pdpt_phys) goto fail;
         pml4[pml4_idx] = pdpt_phys | struct_flags;
     } else {
+        /* PML4 entries never carry PS; they are always table pointers. */
         pdpt_phys = entry & PTE_ADDR_MASK;
-        /* FIXED (v4.5.1): P0-USER-INTERMEDIATE — PML4[0]'s subtree is
-         * shared with the kernel identity map, whose intermediate
-         * entries lack PTE_USER.  A user mapping walking through them
-         * faults with code 0x15 (P=1,U=1,I=1) even though the leaf PTE
-         * is fine.  Upgrade the entry's USER bit in place; the leaves
-         * of the identity map still gate access, so this is safe. */
         if ((flags & PTE_USER) && !(entry & PTE_USER)) {
-            pml4[pml4_idx] = entry | PTE_USER;
+            /* RPT-§4.1 — user mappings never live below 1GiB (rejected
+             * above), so this only upgrades the user-half subtree entry. */
+            if (vaddr >= KERNEL_PHYS_MAX) {
+                pml4[pml4_idx] = entry | PTE_USER;
+            }
         }
     }
 
@@ -435,10 +494,16 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         pd_phys = alloc_table_page();
         if (!pd_phys) goto fail;
         pdpt[pdpt_idx] = pd_phys | struct_flags;
+    } else if (entry & PTE_PS) {
+        /* RPT-§5.2 — a 1 GiB page cannot be split here (it would need 512
+         * PT pages and its own reference accounting); fail rather than
+         * interpreting the physical address as a page directory. */
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: map_page: cannot split 1GiB huge page for %p\n",
+                   (void *)(uintptr_t)vaddr);
+        goto fail;
     } else {
         pd_phys = entry & PTE_ADDR_MASK;
-        /* FIXED (v4.5.1): P0-USER-INTERMEDIATE — same upgrade as the
-         * PML4 level above (shared kernel identity map PDPT). */
         if ((flags & PTE_USER) && !(entry & PTE_USER)) {
             pdpt[pdpt_idx] = entry | PTE_USER;
         }
@@ -462,58 +527,29 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
 
     uint64_t *pt = phys_to_virt(pt_phys);
     uint64_t old_pte = pt[pt_idx];
+    uint64_t new_page = paddr & PTE_ADDR_MASK;
 
     /*
-     * If the PTE is already present, this is an overwrite: the old
-     * physical page is being replaced.  Decrement its ref_count and
-     * free it if no other process references it.  This is critical for
-     * elf_load() which overlays COW-shared pages with new mappings.
-     * Idempotent re-mapping (same VA→same PA) is safe because the
-     * ref_count is decremented then immediately re-incremented below.
-     *
-     * FIXED (v4.2.4): Move free_page() AFTER the new PTE is written.
-     * Previously, the old page was freed before the new PTE was set
-     * (line 413), creating a window where another CPU could access
-     * the freed page via the old PTE (use-after-free).  Now we save
-     * the old page info, write the new PTE first, then free the old
-     * page.  (BUG-MAP-UAF) */
-    uint64_t old_phys_to_free = 0;
-    if (old_pte & PTE_PRESENT) {
-        uint64_t old_phys = old_pte & PTE_ADDR_MASK;
-        struct page *pg = page_of_phys(old_phys);
-        if (pg) {
-            uint32_t old_ref = __sync_fetch_and_sub(&pg->ref_count, 1);
-            if (old_ref == 0) {
-                /* Underflow: restore to 0 */
-                __sync_bool_compare_and_swap(&pg->ref_count, 0xFFFFFFFF, 0);
-            } else if (old_ref == 1) {
-                /* Only this process had the page — free it AFTER PTE update */
-                old_phys_to_free = old_phys;
-            }
-        }
-    }
-
-    pt[pt_idx] = (paddr & ~0xFFFULL) | (flags & 0xFFFULL) | PTE_PRESENT;
+     * Overwrite: the new PTE is installed first and the old page's mapping
+     * reference is dropped afterwards, so a stale translation can never
+     * point at a page that was already released.  The broadcast flush
+     * happens between the two (see RPT-§5.2).
+     */
+    pt[pt_idx] = new_page | (flags & 0xFFFULL) | PTE_PRESENT;
     if (flags & PTE_NX) pt[pt_idx] |= PTE_NX;
 
-    /* Increment ref_count for the new page BEFORE freeing the old page.
-     * This ensures the new page is properly tracked even if the old page
-     * free triggers a slab reclaim that allocates from the same region. */
-    page_ref_inc(paddr & PTE_ADDR_MASK);
-
-    /* FIXED (v4.2.8): BUG-MAP-PAGE-TLB
-     * Flush TLB BEFORE freeing the old page.  Previously, the old
-     * page was freed first, then TLB shootdown happened.  On SMP
-     * systems, another CPU could access the freed page via a stale
-     * TLB entry between the free and the shootdown, causing a
-     * use-after-free.  Now we shoot down first, then free. */
-    if (old_phys_to_free) {
+    if (old_pte & PTE_PRESENT) {
         invlpg(vaddr);
         smp_tlb_shootdown(vaddr);
-        free_page((void *)(uintptr_t)old_phys_to_free);
+        uint64_t old_page = old_pte & PTE_ADDR_MASK;
+        if (old_page && old_page != new_page) {
+            /* One mapping fewer for the old page; frees it when this was
+             * the last mapping (or hands the 2MB block back for huge). */
+            (void)page_ref_dec(old_page);
+        }
+    } else {
+        invlpg(vaddr);
     }
-
-    invlpg(vaddr);
 
     spin_unlock(&pt_lock);
     irq_restore(irq_flags);
@@ -544,142 +580,164 @@ int map_range(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t size,
 }
 
 /*
- * FIXED (v4.1.9): map_huge_page_2mb - Map a 2MB huge page.
+ * map_huge_page_2mb: Map a 2MB-aligned virtual range as one 2MB huge page.
  *
- * Maps a 2MB-aligned virtual address range to a 2MB-aligned physical
- * address using a PDE with PS=1 (Page Size extension).  This avoids
- * allocating a 4KB page table (PT) and reduces TLB pressure by using
- * a single TLB entry for the entire 2MB region.
+ * FIXED (v4.6.0): RPT-§5.2 — the old "if a 4KB page table already exists,
+ * free it and replace the PDE" path destroyed up to 512 live 4KB mappings
+ * with no reference accounting: the data pages stayed allocated but became
+ * unreachable (a leak plus silent data loss) and the PT was released with a
+ * hand-rolled ref-count dance.
  *
- * The caller must ensure that @vaddr and @paddr are 2MB-aligned.
- * If the PDE already has a 4KB page table, it is freed and the PDE
- * is replaced with the huge page entry.
+ * Now every pre-existing leaf mapping in the range is unmapped and its
+ * mapping reference is dropped through page_ref_dec() (a page COW-shared
+ * with another address space survives), the now-unused PT is released via
+ * the same protocol, an existing huge PDE's block reference is dropped
+ * before replacement, and the whole 2MB range is invalidated on all CPUs.
  *
- * Used by elfloader for loading large LOAD segments.  (H-28)
+ * A user mapping below 1 GiB is rejected for the same reason as map_page.
+ *
+ * The caller must ensure @vaddr and @paddr are 2MB aligned.  Used by
+ * elfloader for large LOAD segments.  (H-28)
  */
 int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags) {
-	uint64_t irq_flags = irq_save();
-	spin_lock(&pt_lock);
+    if (!pml4_phys) return -1;
+    if ((vaddr & 0x1FFFFFULL) || (paddr & 0x1FFFFFULL)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: map_huge_page_2mb: unaligned va=%p pa=%p\n",
+                   (void *)(uintptr_t)vaddr, (void *)(uintptr_t)paddr);
+        return -1;
+    }
+    if ((flags & PTE_USER) && vaddr < KERNEL_PHYS_MAX) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: map_huge_page_2mb: refusing user huge page at %p inside the 0-1GiB kernel identity region\n",
+                   (void *)(uintptr_t)vaddr);
+        return -1;
+    }
 
-	uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
-	uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
-	uint64_t pd_idx   = (vaddr >> 21) & 0x1FF;
+    uint64_t irq_flags = irq_save();
+    spin_lock(&pt_lock);
 
-	/* Intermediate table entries must carry PTE_USER for user mappings */
-	uint64_t struct_flags = PTE_STRUCT_FLAGS;
-	if (flags & PTE_USER) struct_flags |= PTE_USER;
+    uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
+    uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
+    uint64_t pd_idx   = (vaddr >> 21) & 0x1FF;
 
-	/* Walk/create PML4 → PDPT → PD */
-	uint64_t *pml4 = phys_to_virt(pml4_phys);
-	uint64_t entry = pml4[pml4_idx];
-	uint64_t pdpt_phys;
+    /* Intermediate table entries must carry PTE_USER for user mappings */
+    uint64_t struct_flags = PTE_STRUCT_FLAGS;
+    if (flags & PTE_USER) struct_flags |= PTE_USER;
 
-	if (!(entry & PTE_PRESENT)) {
-		pdpt_phys = alloc_table_page();
-		if (!pdpt_phys) goto fail;
-		pml4[pml4_idx] = pdpt_phys | struct_flags;
-	} else {
-		pdpt_phys = entry & PTE_ADDR_MASK;
-		/* FIXED (v4.5.1): P0-USER-INTERMEDIATE — same upgrade as map_page */
-		if ((flags & PTE_USER) && !(entry & PTE_USER)) {
-			pml4[pml4_idx] = entry | PTE_USER;
-		}
-	}
+    /* Walk/create PML4 → PDPT → PD */
+    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    uint64_t entry = pml4[pml4_idx];
+    uint64_t pdpt_phys;
 
-	uint64_t *pdpt = phys_to_virt(pdpt_phys);
-	entry = pdpt[pdpt_idx];
-	uint64_t pd_phys;
+    if (!(entry & PTE_PRESENT)) {
+        pdpt_phys = alloc_table_page();
+        if (!pdpt_phys) goto fail;
+        pml4[pml4_idx] = pdpt_phys | struct_flags;
+    } else {
+        pdpt_phys = entry & PTE_ADDR_MASK;
+    }
 
-	if (!(entry & PTE_PRESENT)) {
-		pd_phys = alloc_table_page();
-		if (!pd_phys) goto fail;
-		pdpt[pdpt_idx] = pd_phys | struct_flags;
-	} else {
-		pd_phys = entry & PTE_ADDR_MASK;
-		/* FIXED (v4.5.1): P0-USER-INTERMEDIATE — same upgrade as map_page */
-		if ((flags & PTE_USER) && !(entry & PTE_USER)) {
-			pdpt[pdpt_idx] = entry | PTE_USER;
-		}
-	}
+    uint64_t *pdpt = phys_to_virt(pdpt_phys);
+    entry = pdpt[pdpt_idx];
+    uint64_t pd_phys;
 
-	uint64_t *pd = phys_to_virt(pd_phys);
+    if (!(entry & PTE_PRESENT)) {
+        pd_phys = alloc_table_page();
+        if (!pd_phys) goto fail;
+        pdpt[pdpt_idx] = pd_phys | struct_flags;
+    } else if (entry & PTE_PS) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: map_huge_page_2mb: cannot split 1GiB huge page for %p\n",
+                   (void *)(uintptr_t)vaddr);
+        goto fail;
+    } else {
+        pd_phys = entry & PTE_ADDR_MASK;
+    }
 
-	/*
-	 * If the PDE already has a 4KB page table, free it before
-	 * replacing with the huge page entry.  This can happen if
-	 * a 4KB mapping was previously created in this 2MB range,
-	 * e.g., by the stack setup code.
-	 */
-	entry = pd[pd_idx];
-	if (entry & PTE_PRESENT) {
-		if (entry & PTE_PS) {
-			/* Already a 2MB huge page — overwrite */
-		} else {
-			/*
-			 * 4KB page table: check ref_count before freeing.
-			 * FIXED (v4.2.0): Use page_ref_dec to safely decrement
-			 * the reference count; only free when it reaches 0.
-			 * Direct free_page() would leak the PT if it is still
-			 * referenced by a COW clone.  (BUG-MEM-H5)
-			 *
-			 * FIXED (v4.2.4): Use atomic CAS to resolve the TOCTOU
-			 * race between page_ref_dec() and page_ref_get().
-			 * Previously, between the decrement and the get, another
-			 * CPU could increment ref_count, causing the get to read
-			 * a non-zero value that would prevent the PT from being
-			 * freed.  Or worse, the PT could be freed while another
-			 * CPU still references it.  Now we use a single atomic
-			 * fetch-and-sub and check the result.  (BUG-HUGE-TOCTOU) */
-			uint64_t old_pt_phys = entry & PTE_ADDR_MASK;
-			uint32_t old_ref = __sync_fetch_and_sub(
-				&page_of_phys(old_pt_phys)->ref_count, 1);
-			if (old_ref == 1) {
-				/* We were the last reference — free the page table */
-				free_page((void *)(uintptr_t)old_pt_phys);
-			} else if (old_ref == 0) {
-				/* Underflow: restore */
-				__sync_bool_compare_and_swap(
-					&page_of_phys(old_pt_phys)->ref_count,
-					0xFFFFFFFF, 0);
-			}
-		}
-	}
+    uint64_t *pd = phys_to_virt(pd_phys);
+    uint64_t old_entry = pd[pd_idx];
+    uint64_t old_huge = 0;
+    uint64_t old_pt = 0;
+    if (old_entry & PTE_PRESENT) {
+        if (old_entry & PTE_PS) old_huge = old_entry & PTE_ADDR_MASK;
+        else                     old_pt   = old_entry & PTE_ADDR_MASK;
+    }
 
-	/*
-	 * Set the PDE as a 2MB huge page:
-	 *   Bits 51:21 = physical address of the 2MB region (2MB-aligned)
-	 *   Bit 7 (PS) = 1 to indicate 2MB page
-	 *   Other flags = as specified by caller
-	 */
-	pd[pd_idx] = (paddr & PTE_ADDR_MASK) | (flags & 0xFFF) | PTE_PRESENT | PTE_PS;
-	if (flags & PTE_NX) pd[pd_idx] |= PTE_NX;
+    /* Install the huge PDE first: after this point no new 4KB lookup can
+     * reach the old page table. */
+    pd[pd_idx] = (paddr & PTE_ADDR_MASK) | (flags & 0xFFFULL) |
+                 PTE_PRESENT | PTE_PS;
+    if (flags & PTE_NX) pd[pd_idx] |= PTE_NX;
 
-	/*
-	 * FIXED (v4.2.4): Use smp_tlb_shootdown() instead of local invlpg().
-	 * On SMP systems, other CPUs may cache the old 4KB page table
-	 * mapping.  Without broadcast invalidation, remote CPUs could
-	 * access the freed page table memory.  (BUG-HUGE-TLB) */
-	for (int i = 0; i < 512; i++) {
-		smp_tlb_shootdown(vaddr + (uint64_t)i * 4096);
-	}
+    /* Invalidate the whole 2MB range everywhere BEFORE any old page is
+     * released, so no CPU can use a stale translation to touch a page that
+     * is being handed back to the allocator. */
+    for (int i = 0; i < 512; i++) {
+        uint64_t va = vaddr + (uint64_t)i * 4096;
+        invlpg(va);
+        smp_tlb_shootdown(va);
+    }
 
-	spin_unlock(&pt_lock);
-	irq_restore(irq_flags);
-	return 0;
+    if (old_huge && old_huge != (paddr & PTE_ADDR_MASK)) {
+        (void)page_ref_dec(old_huge);            /* release the block mapping */
+    }
+
+    if (old_pt) {
+        uint64_t *old_pt_v = phys_to_virt(old_pt);
+        for (int i = 0; i < 512; i++) {
+            uint64_t pte = old_pt_v[i];
+            if ((pte & PTE_PRESENT) && !(pte & PTE_PS)) {
+                (void)page_ref_dec(pte & PTE_ADDR_MASK);
+            }
+        }
+        release_table_page(old_pt);
+    }
+
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
+    return 0;
 
 fail:
-	spin_unlock(&pt_lock);
-	irq_restore(irq_flags);
-	return -1;
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
+    return -1;
 }
 
 /*
- * unmap_page: Remove a single page mapping without freeing the physical page.
- * Walks the 4-level page table and clears the PTE. Does NOT free intermediate
- * tables (PDPT/PD/PT) — those are cleaned up by free_pagetable().
- * Returns silently if the page was not mapped.
+ * unmap_page: Remove the mapping that covers @vaddr.
+ *
+ * FIXED (v4.6.0): RPT-§5.2 — 2MB huge pages are no longer silently ignored,
+ * but they are handled differently depending on which map they belong to:
+ *
+ *  - USER huge page (vaddr >= 1GiB, process-private order-9 mapping): the
+ *    whole PDE is dropped; the caller must page_ref_dec() the PDE's block
+ *    address, which frees the order-9 block when the last mapping is gone.
+ *
+ *  - KERNEL IDENTITY huge page (vaddr < 1GiB): the low 1GiB direct map is
+ *    built from 2MB pages by the boot page tables and is SHARED by every
+ *    address space.  Clearing such a PDE would unmap 2MB of the kernel's own
+ *    memory: scheduler_init() unmaps a kernel-stack guard page, and the
+ *    first version of this fix wiped the PD entry containing `current`; the
+ *    very next store faulted with the IDT not yet loaded -> #DF -> triple
+ *    fault.  Kernel identity 2MB pages are therefore SPLIT into a 4KB page
+ *    table (511 pages stay identity-mapped) and only the requested page is
+ *    cleared.  The kernel's shared PML4/PDPT/PD/PT tables are never released
+ *    here.
+ *
+ * Empty process-private page-table pages are released through the unified
+ * page_ref_dec() protocol instead of the old "ref_count <= 1 ? free_page :
+ * dec" dance, which leaked a table whose count happened to be 0 and could
+ * free one that was still referenced.
+ *
+ * NOTE: does not drop the reference of the leaf page it unmaps (contract:
+ * map_page/unmap_page are wiring helpers, callers own the accounting; the
+ * kernel guard path re-maps the identity page before its buddy reference is
+ * dropped by free_pages).
  */
 void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
+    if (!pml4_phys) return;
+
     uint64_t irq_flags = irq_save();
     spin_lock(&pt_lock);
 
@@ -693,12 +751,76 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
 
     uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
     if (!(pdpt[pdpt_idx] & PTE_PRESENT)) goto out;
+    if (pdpt[pdpt_idx] & PTE_PS) {
+        /* A 1 GiB page is not created for user address spaces; unmapping it
+         * would require dropping a reference the buddy order model cannot
+         * represent.  Refuse loudly instead of leaking silently. */
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: unmap_page: 1GiB huge page at %p not supported\n",
+                   (void *)(uintptr_t)vaddr);
+        goto out;
+    }
 
     uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
     if (!(pd[pd_idx] & PTE_PRESENT)) goto out;
 
-    /* Skip 2MB huge pages — unmap_page only handles 4KB pages */
-    if (pd[pd_idx] & PTE_PS) goto out;
+    if (pd[pd_idx] & PTE_PS) {
+        uint64_t huge_va = vaddr & ~0x1FFFFFULL;
+
+        if (vaddr < KERNEL_PHYS_MAX) {
+            /*
+             * FIXED (v4.6.0): RPT-§5.2 follow-up — kernel identity 2MB page
+             * (shared direct map): split, then unmap only the requested page.
+             * Never drop the PDE and never release the shared kernel tables.
+             */
+            if (pd[pd_idx] & PTE_USER) {
+                log_printf(LOG_LEVEL_ERR,
+                           "pagetable: unmap_page: unexpected user 2MB page below 1GiB at %p (refusing)\n",
+                           (void *)(uintptr_t)vaddr);
+                goto out;
+            }
+            if (!split_huge_page(pd, (int)pd_idx, vaddr)) {
+                /* OOM: leave the identity mapping intact (the guard page is
+                 * then simply not enforced) rather than breaking the kernel
+                 * direct map. */
+                log_printf(LOG_LEVEL_WARN,
+                           "pagetable: unmap_page: cannot split kernel identity 2MB page at %p; guard not installed\n",
+                           (void *)(uintptr_t)vaddr);
+                goto out;
+            }
+            uint64_t *kpt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
+            kpt[pt_idx] = 0;              /* unmap this 4KB page only */
+            invlpg(vaddr);
+            smp_tlb_shootdown(vaddr);
+
+            /* Runtime self-check: the rest of the 2MB block must still be
+             * identity-mapped.  An all-zero PT here means the direct map was
+             * destroyed (the failure mode this code exists to prevent). */
+            {
+                int remaining = 0;
+                for (int i = 0; i < 512; i++) {
+                    if (kpt[i] != 0) remaining++;
+                }
+                if (remaining == 0) {
+                    log_printf(LOG_LEVEL_ERR,
+                               "pagetable: unmap_page: kernel identity 2MB block at %p fully unmapped!\n",
+                               (void *)(uintptr_t)huge_va);
+                }
+            }
+            goto out;
+        }
+
+        /* User 2MB huge page: drop the whole PDE.  The caller owns the block
+         * reference (page_ref_dec on the PDE address). */
+        pd[pd_idx] = 0;
+        invlpg(vaddr);
+        for (int i = 0; i < 512; i++) {
+            smp_tlb_shootdown(huge_va + (uint64_t)i * 4096);
+        }
+        /* Fall through to empty-table cleanup of the upper levels (there is
+         * no PT level for this entry). */
+        goto cleanup_pd;
+    }
 
     uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
     if (!(pt[pt_idx] & PTE_PRESENT)) goto out;
@@ -710,74 +832,202 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
      * other CPUs could continue using the old mapping after unmap,
      * leading to use-after-free or access to freed physical pages. */
     pt[pt_idx] = 0;
+    invlpg(vaddr);
     smp_tlb_shootdown(vaddr);
 
-    /* FIXED (v4.2.8): BUG-UNMAP-PAGE-LEAK
-     * After clearing the PTE, check if the page table (PT) is now
-     * completely empty.  If so, free the PT and clear the PD entry.
-     * Repeat for PD→PDPT→PML4 to avoid leaking empty intermediate
-     * page tables. */
+    /*
+     * FIXED (v4.6.0): RPT-§5.2 follow-up — addresses below 1GiB use the shared
+     * kernel identity page tables.  Even if this PT momentarily looks empty,
+     * it belongs to the kernel's direct map (e.g. several kernel-stack guard
+     * pages inside one 2MB region); never release it from here.
+     */
+    if (vaddr < KERNEL_PHYS_MAX) goto out;
+
+    /* FIXED (v4.2.8): BUG-UNMAP-PAGE-LEAK — release empty page-table pages
+     * so repeated map/unmap cycles do not leak intermediate tables. */
     {
         int empty = 1;
         for (int i = 0; i < 512; i++) {
             if (pt[i] != 0) { empty = 0; break; }
         }
-        if (empty) {
-            /* FIXED (v4.4.5): P2-02 — unmap_page: check ref_count before freeing PT/PD/PDPT
-             * Page table pages can be shared via COW. If ref_count > 1, the page is
-             * still in use by another process and must not be freed. */
-            {
-                uint64_t pt_phys = pd[pd_idx] & PTE_ADDR_MASK;
-                struct page *pt_pg = get_page_struct(pt_phys);
-                if (pt_pg && pt_pg->ref_count <= 1) {
-                    free_page((void *)(uintptr_t)pt_phys);
-                } else if (pt_pg) {
-                    page_ref_dec(pt_phys);
-                }
-            }
-            pd[pd_idx] = 0;
+        if (!empty) goto out;
 
-            /* Check if PD is now empty */
-            empty = 1;
-            for (int i = 0; i < 512; i++) {
-                if (pd[i] != 0) { empty = 0; break; }
-            }
-            if (empty) {
-                {
-                    uint64_t pd_phys = pdpt[pdpt_idx] & PTE_ADDR_MASK;
-                    struct page *pd_pg = get_page_struct(pd_phys);
-                    if (pd_pg && pd_pg->ref_count <= 1) {
-                        free_page((void *)(uintptr_t)pd_phys);
-                    } else if (pd_pg) {
-                        page_ref_dec(pd_phys);
-                    }
-                }
-                pdpt[pdpt_idx] = 0;
+        release_table_page(pd[pd_idx] & PTE_ADDR_MASK);
+        pd[pd_idx] = 0;
+    }
 
-                /* Check if PDPT is now empty */
-                empty = 1;
-                for (int i = 0; i < 512; i++) {
-                    if (pdpt[i] != 0) { empty = 0; break; }
-                }
-                if (empty) {
-                    {
-                        uint64_t pdpt_phys = pml4[pml4_idx] & PTE_ADDR_MASK;
-                        struct page *pdpt_pg = get_page_struct(pdpt_phys);
-                        if (pdpt_pg && pdpt_pg->ref_count <= 1) {
-                            free_page((void *)(uintptr_t)pdpt_phys);
-                        } else if (pdpt_pg) {
-                            page_ref_dec(pdpt_phys);
-                        }
-                    }
-                    pml4[pml4_idx] = 0;
-                }
-            }
+cleanup_pd:
+    {
+        int empty = 1;
+        for (int i = 0; i < 512; i++) {
+            if (pd[i] != 0) { empty = 0; break; }
         }
+        if (!empty) goto out;
+
+        release_table_page(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+        pdpt[pdpt_idx] = 0;
+
+        empty = 1;
+        for (int i = 0; i < 512; i++) {
+            if (pdpt[i] != 0) { empty = 0; break; }
+        }
+        if (!empty) goto out;
+
+        /* pml4[pml4_idx] is the process-private PML4 entry; the kernel
+         * identity subtree lives one level below (PDPT[0]) and is never
+         * released here, only the PDPT page itself. */
+        release_table_page(pml4[pml4_idx] & PTE_ADDR_MASK);
+        pml4[pml4_idx] = 0;
     }
 
 out:
     spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+}
+
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§5.3 — lock-protected leaf PTE accessors.
+ *
+ * The swap subsystem used to walk the page table and rewrite leaf PTEs
+ * holding only swap_lock: a concurrent unmap_page/mprotect/COW could release
+ * the PT page underneath the returned pointer, turning the subsequent write
+ * into a write to recycled memory.  These accessors perform the walk and the
+ * update under pt_lock (the same lock that protects every other page-table
+ * mutation), and the replace variant only commits if the PTE still holds the
+ * value the caller inspected (compare-and-swap semantics), so a racing fork
+ * or unmap makes the swap-out fail cleanly instead of corrupting state.
+ * ================================================================ */
+
+/* Return the leaf PTE for @vaddr, or 0 when the address is not mapped by a
+ * 4KB page table (huge pages and unmapped ranges return 0).  A swap entry is
+ * returned as-is (PRESENT=0, swap mark set). */
+uint64_t pagetable_get_pte(uint64_t pml4_phys, uint64_t vaddr) {
+    if (!pml4_phys) return 0;
+    uint64_t result = 0;
+
+    uint64_t irq_flags = irq_save();
+    spin_lock(&pt_lock);
+
+    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
+    if (e & PTE_PRESENT) {
+        uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+        e = pdpt[(vaddr >> 30) & 0x1FF];
+        if ((e & PTE_PRESENT) && !(e & PTE_PS)) {
+            uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+            e = pd[(vaddr >> 21) & 0x1FF];
+            if ((e & PTE_PRESENT) && !(e & PTE_PS)) {
+                uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+                result = pt[(vaddr >> 12) & 0x1FF];
+            }
+        }
+    }
+
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
+    return result;
+}
+
+/* Replace the leaf PTE for @vaddr with @new_pte iff it currently equals
+ * @expected.  Returns 1 and flushes the TLB on success, 0 if the PTE changed
+ * or the address is not covered by a 4KB page table. */
+int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
+                          uint64_t expected, uint64_t new_pte) {
+    if (!pml4_phys) return 0;
+    int replaced = 0;
+
+    uint64_t irq_flags = irq_save();
+    spin_lock(&pt_lock);
+
+    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
+    if (e & PTE_PRESENT) {
+        uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+        e = pdpt[(vaddr >> 30) & 0x1FF];
+        if ((e & PTE_PRESENT) && !(e & PTE_PS)) {
+            uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+            e = pd[(vaddr >> 21) & 0x1FF];
+            if ((e & PTE_PRESENT) && !(e & PTE_PS)) {
+                uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+                uint64_t *slot = &pt[(vaddr >> 12) & 0x1FF];
+                if (*slot == expected) {
+                    *slot = new_pte;
+                    invlpg(vaddr);
+                    replaced = 1;
+                }
+            }
+        }
+    }
+
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
+
+    if (replaced) smp_tlb_shootdown(vaddr);
+    return replaced;
+}
+
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§5.3 — swap-out page scanner support.
+ *
+ * Return the next present user 4KB mapping at or after @start_va (rounded
+ * down to a page) in the current address space, or 0 when there is none.
+ * The walk is done under pt_lock so the caller never dereferences a page
+ * table that another CPU could free; the kernel identity subtree in
+ * PML4[0].PDPT[0] and the low 1GiB region are skipped, as are holes and
+ * 2MB huge pages (huge pages are not swappable).
+ * ================================================================ */
+int pagetable_next_user_page(uint64_t start_va, uint64_t *out_va) {
+    if (!out_va) return 0;
+    uint64_t va = start_va & ~0xFFFULL;
+    int found = 0;
+
+    uint64_t irq_flags = irq_save();
+    spin_lock(&pt_lock);
+
+    uint64_t *pml4 = phys_to_virt(read_cr3());
+    uint64_t i_start = (va >> 39) & 0x1FF;
+    uint64_t j_start = (va >> 30) & 0x1FF;
+    uint64_t k_start = (va >> 21) & 0x1FF;
+    uint64_t l_start = (va >> 12) & 0x1FF;
+
+    for (uint64_t i = i_start; i < 256 && !found; ++i) {
+        uint64_t e = pml4[i];
+        if (!(e & PTE_PRESENT)) continue;
+        /* The kernel identity subtree (PML4[0].PDPT[0]) is not user space. */
+        if (i == 0 && (e & PTE_USER) == 0) continue;
+
+        uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+        for (uint64_t j = (i == i_start) ? j_start : 0; j < 512 && !found; ++j) {
+            if (i == 0 && j == 0) continue;
+            e = pdpt[j];
+            if (!(e & PTE_PRESENT) || (e & PTE_PS)) continue;
+
+            uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+            for (uint64_t k = ((i == i_start && j == j_start) ? k_start : 0);
+                 k < 512 && !found; ++k) {
+                e = pd[k];
+                if (!(e & PTE_PRESENT) || (e & PTE_PS)) continue;
+
+                uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+                for (uint64_t l = ((i == i_start && j == j_start && k == k_start)
+                                       ? l_start : 0);
+                     l < 512; ++l) {
+                    uint64_t pte = pt[l];
+                    if (!(pte & PTE_PRESENT)) continue;
+                    uint64_t cand = (i << 39) | (j << 30) | (k << 21) | (l << 12);
+                    if (cand < va) continue;
+                    if (cand < KERNEL_PHYS_MAX) continue;   /* kernel identity */
+                    *out_va = cand;
+                    found = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
+    return found;
 }
 
 /* ================================================================
@@ -791,13 +1041,98 @@ out:
  *   - For each leaf PTE: increments page ref_count, marks page
  *     read-only in BOTH parent and child page tables.
  *
- * Returns: physical address of new PML4, or kernel_cr3 on failure.
+ * Returns: physical address of new PML4, or 0 on failure (never kernel_cr3).
  * ================================================================ */
 
 /* FIXED (v4.3.7): BUG-09 — Forward declaration for static function
  * free_pagetable_subtree() used by clone_current_pml4() before its
  * definition at the bottom of this file. */
 static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx);
+
+/* Order of a 2MB huge page allocation. */
+#define FORK_HUGE_PAGE_ORDER 9
+
+/*
+ * FIXED (v4.6.0): RPT-§4.5/§5.2/§5.3 — fork helpers.
+ *
+ * clone_leaf_cow() copies one 4KB leaf mapping into the child page table
+ * with COW semantics:
+ *   - present page: take one extra reference and mark it read-only in BOTH
+ *     page tables (the parent's write access is restored by the COW fault
+ *     handler);
+ *   - swapped-out page: the child gets its own copy of the swap slot, so
+ *     paging one process in can never invalidate the other's swap entry
+ *     (the old code simply zeroed non-present PTEs, silently losing the
+ *     child's data);
+ *   - hole: stays a hole (the lazy fault path will allocate on demand).
+ * Called with pt_lock held; returns 0 on success, -1 if the clone must be
+ * aborted (OOM while duplicating a swap slot).
+ */
+static int clone_leaf_cow(uint64_t *src_pt, uint64_t *dst_pt, int l, uint64_t va) {
+    uint64_t src_pte = src_pt[l];
+    if (src_pte & PTE_PRESENT) {
+        uint64_t phys_page  = src_pte & PTE_ADDR_MASK;
+        uint64_t old_flags  = src_pte & ~PTE_ADDR_MASK;
+        (void)page_ref_inc(phys_page);
+        uint64_t cow_flags = (old_flags & ~PTE_RW) | PTE_PRESENT;
+        src_pt[l] = phys_page | cow_flags;
+        dst_pt[l] = phys_page | cow_flags;
+        smp_tlb_shootdown(va);
+        return 0;
+    }
+
+    if (swap_pte_is_swap(src_pte)) {
+        uint64_t child_pte = 0;
+        if (swap_fork_dup(src_pte, &child_pte) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "pagetable: fork: cannot duplicate swap entry at %p\n",
+                       (void *)(uintptr_t)va);
+            return -1;
+        }
+        dst_pt[l] = child_pte;
+        return 0;
+    }
+
+    dst_pt[l] = 0;   /* never-mapped hole */
+    return 0;
+}
+
+/*
+ * clone_pde_2mb_cow() clones one 2MB huge PDE into the child page directory.
+ *  - Read-only huge page (e.g. a large .text segment): share it between
+ *    parent and child.  One extra block reference is taken; the block is
+ *    released once both address spaces are gone.
+ *  - Writable huge page: give the child a private 2MB copy.  COW at 4KB
+ *    granularity would require splitting a shared 2MB block, whose
+ *    reference accounting cannot represent "the other address space still
+ *    maps it as one huge page"; an eager copy keeps both the data and the
+ *    accounting exact (this only affects large writable segments, which the
+ *    ELF loader creates only for >=2MB 2MB-aligned data).
+ * Called with pt_lock held; returns 0 on success, -1 on OOM.
+ */
+static int clone_pde_2mb_cow(uint64_t src_pde, uint64_t *dst_pd_slot) {
+    uint64_t base  = src_pde & PTE_ADDR_MASK;
+    uint64_t flags = src_pde & ~PTE_ADDR_MASK;   /* includes PS and NX */
+
+    if (!(flags & PTE_RW)) {
+        (void)page_ref_inc(base);
+        *dst_pd_slot = src_pde;
+        return 0;
+    }
+
+    void *copy = alloc_pages(FORK_HUGE_PAGE_ORDER);
+    if (!copy) return -1;
+    /* The source page is user-accessible, so reading it from ring 0 needs
+     * an SMAP window. */
+    stac();
+    memcpy(copy, (void *)(uintptr_t)base, 0x200000);
+    clac();
+
+    uint64_t copy_phys = (uint64_t)(uintptr_t)copy & PTE_ADDR_MASK;
+    *dst_pd_slot = copy_phys | (flags & 0xFFFULL) | PTE_PRESENT | PTE_PS;
+    if (flags & PTE_NX) *dst_pd_slot |= PTE_NX;
+    return 0;
+}
 
 uint64_t clone_current_pml4(void) {
     uint64_t irq_flags = irq_save();
@@ -845,6 +1180,14 @@ uint64_t clone_current_pml4(void) {
      */
     dst_pml4[0] = src_pml4[0];  /* Start with shared identity mapping */
 
+    /* Every address space must carry the kernel identity subtree; if it is
+     * missing this page table is not usable and the clone must fail instead
+     * of dereferencing physical address 0 below. */
+    if (!(src_pml4[0] & PTE_PRESENT)) {
+        dst_pml4[0] = 0;
+        goto fail;
+    }
+
     /* Deep-copy user-space PDPT entries under PML4[0] (PDPT[1..511]).
      * PDPT[0] is the kernel identity mapping (0-1GB) and stays shared. */
     uint64_t src_pdpt0_phys = src_pml4[0] & PTE_ADDR_MASK;
@@ -873,28 +1216,21 @@ uint64_t clone_current_pml4(void) {
         }
 
         /* FIXED (v4.2.4): Check for 1GB huge pages in PDPT.
-         * 1GB pages use the PS bit in PDPT entries (bit 7).
-         * These are uncommon in user space but must be handled
-         * to avoid misinterpreting the physical address as a
-         * page directory pointer.  (BUG-1GB-HUGE) */
+         * 1GB pages use the PS bit in PDPT entries (bit 7).  This kernel
+         * never creates them for user space (the buddy allocator tops out
+         * at 4MB blocks), so this branch is purely defensive.
+         *
+         * FIXED (v4.6.0): RPT-§4.5 — the old branch took a page reference
+         * on a 1GB block and marked it read-only on the assumption that a
+         * 1GB page is a buddy allocation, which it cannot be here (order
+         * 18 > MAX_ORDER): the reference could never be released with a
+         * matching block order.  Share the entry unchanged and log it; the
+         * teardown path does not try to free 1GB pages either. */
         if (src_pdpte & PTE_PS) {
-            /* FIXED (v4.2.8): BUG-HUGEPAGE-COW
-             * 1GB huge page: mark read-only and increment ref_count
-             * for COW semantics.  Previously, the entry was copied
-             * as-is, leaving the page writable and without ref_count
-             * tracking, which would cause data corruption on fork. */
-            uint64_t phys_1gb = src_pdpte & PTE_ADDR_MASK;
-            uint64_t flags_1gb = src_pdpte & ~PTE_ADDR_MASK;
-            page_ref_inc(phys_1gb);
-            uint64_t cow_flags = (flags_1gb & ~PTE_RW) | PTE_PRESENT;
-            if (flags_1gb & PTE_USER) cow_flags |= PTE_USER;
-            if (flags_1gb & PTE_NX)   cow_flags |= PTE_NX;
-            /* Mark read-only in BOTH parent and child */
-            src_pdpt0[j] = phys_1gb | cow_flags;
-            new_pdpt0[j] = phys_1gb | cow_flags;
-            /* TLB shootdown for the 1GB region */
-            uint64_t va_1gb = (uint64_t)j << 30;
-            smp_tlb_shootdown(va_1gb);
+            log_printf(LOG_LEVEL_WARN,
+                       "pagetable: clone: unexpected 1GB huge page in PDPT[%d] (shared as-is)\n",
+                       j);
+            new_pdpt0[j] = src_pdpte;
             continue;
         }
 
@@ -921,8 +1257,15 @@ uint64_t clone_current_pml4(void) {
             }
 
             if (src_pde & PTE_PS) {
-                /* 2MB huge page: skip (these are kernel identity mappings) */
-                dst_pd[k] = 0;
+                /* FIXED (v4.6.0): RPT-§5.2 — a user 2MB huge page must not
+                 * be dropped from the child: a read-only segment is shared
+                 * (extra block reference), a writable one is copied so the
+                 * child sees the parent's data (see clone_pde_2mb_cow). */
+                if (clone_pde_2mb_cow(src_pde, &dst_pd[k]) != 0) {
+                    free_pagetable_subtree(new_pdpt0_phys, 1);
+                    dst_pml4[0] = 0;
+                    goto fail;
+                }
                 continue;
             }
 
@@ -941,27 +1284,15 @@ uint64_t clone_current_pml4(void) {
             uint64_t *dst_pt = phys_to_virt(new_pt_phys);
 
             for (int l = 0; l < 512; ++l) {
-                uint64_t src_pte = src_pt[l];
-                if (!(src_pte & PTE_PRESENT)) {
-                    dst_pt[l] = 0;
-                    continue;
-                }
-
-                uint64_t phys_page = src_pte & PTE_ADDR_MASK;
-                uint64_t old_flags = src_pte & ~PTE_ADDR_MASK;
-
-                page_ref_inc(phys_page);
-
-                uint64_t cow_flags = (old_flags & ~PTE_RW) | PTE_PRESENT;
-                if (old_flags & PTE_USER) cow_flags |= PTE_USER;
-                if (old_flags & PTE_NX)   cow_flags |= PTE_NX;
-
-                src_pt[l] = phys_page | cow_flags;
-                dst_pt[l] = phys_page | cow_flags;
-
                 uint64_t va = ((uint64_t)j << 30) | ((uint64_t)k << 21) |
                               ((uint64_t)l << 12);
-                smp_tlb_shootdown(va);
+                /* FIXED (v4.6.0): RPT-§4.5/§5.3 — COW-share the leaf page
+                 * (or duplicate its swap slot) via the unified helper. */
+                if (clone_leaf_cow(src_pt, dst_pt, l, va) != 0) {
+                    free_pagetable_subtree(new_pdpt0_phys, 1);
+                    dst_pml4[0] = 0;
+                    goto fail;
+                }
             }
         }
     }
@@ -993,6 +1324,17 @@ uint64_t clone_current_pml4(void) {
                 continue;
             }
 
+            /* FIXED (v4.6.0): RPT-§4.5 — 1GB huge page (defensive; never
+             * created for user space): share unchanged, see the PML4[0]
+             * branch above for why the old ref-count COW was unsound. */
+            if (src_pdpte & PTE_PS) {
+                log_printf(LOG_LEVEL_WARN,
+                           "pagetable: clone: unexpected 1GB huge page in PML4[%d].PDPT[%d] (shared as-is)\n",
+                           i, j);
+                dst_pdpt[j] = src_pdpte;
+                continue;
+            }
+
             uint64_t new_pd_phys = alloc_table_page();
             if (!new_pd_phys) goto fail;
             dst_pdpt[j] = new_pd_phys | PTE_STRUCT_FLAGS;
@@ -1008,17 +1350,14 @@ uint64_t clone_current_pml4(void) {
                     continue;
                 }
 
-                /*
-                 * 2MB huge pages in user space are not created by the
-                 * current design (map_page always creates 4KB PT entries).
-                 * If one is encountered, log a warning and skip — splitting
-                 * would require ref_count setup for all 512 sub-pages.
-                 */
+                /* FIXED (v4.6.0): RPT-§5.2 — user 2MB huge pages are
+                 * created by the ELF loader for large aligned segments.
+                 * The old code logged a warning and DROPPED them, so the
+                 * child's segment became a hole that the lazy fault path
+                 * filled with zero pages (silent data corruption on fork).
+                 * Now they are shared (read-only) or copied (writable). */
                 if (src_pde & PTE_PS) {
-                    log_printf(LOG_LEVEL_WARN,
-                               "pagetable: clone: unexpected 2MB huge page in user PD[%d][%d]\n",
-                               i, k);
-                    dst_pd[k] = 0;
+                    if (clone_pde_2mb_cow(src_pde, &dst_pd[k]) != 0) goto fail;
                     continue;
                 }
 
@@ -1031,50 +1370,11 @@ uint64_t clone_current_pml4(void) {
                 uint64_t *dst_pt = phys_to_virt(new_pt_phys);
 
                 for (int l = 0; l < 512; ++l) {
-                    uint64_t src_pte = src_pt[l];
-                    if (!(src_pte & PTE_PRESENT)) {
-                        dst_pt[l] = 0;
-                        continue;
-                    }
-
-                    uint64_t phys_page = src_pte & PTE_ADDR_MASK;
-                    /*
-                     * Capture all flags from the source PTE, including
-                     * PTE_NX (bit 63) which is outside the low 12 bits.
-                     * Using ~PTE_ADDR_MASK instead of 0xFFF ensures NX
-                     * and any other high flags are preserved (NL2 fix).
-                     */
-                    uint64_t old_flags  = src_pte & ~PTE_ADDR_MASK;
-
-                    /* Increment ref_count for this shared physical page */
-                    page_ref_inc(phys_page);
-
-                    /*
-                     * COW: mark page read-only in BOTH parent and child.
-                     * Clear RW bit, set COW flag (we use a software bit:
-                     * bit 9 is available on x86_64 PTE).
-                     * When a write fault occurs, pf_handler_c will
-                     * detect ref_count > 1 and perform the copy.
-                     */
-                    uint64_t cow_flags = (old_flags & ~PTE_RW) | PTE_PRESENT;
-                    if (old_flags & PTE_USER) cow_flags |= PTE_USER;
-                    if (old_flags & PTE_NX)   cow_flags |= PTE_NX;
-
-                    /* Update parent's PTE to read-only */
-                    src_pt[l] = phys_page | cow_flags;
-
-                    /* Child's PTE also read-only, same physical page */
-                    dst_pt[l] = phys_page | cow_flags;
-
-                    /* Invalidate TLB for this VA in parent.
-                     *
-                     * FIXED (v4.1.3): Use smp_tlb_shootdown() instead of
-                     * local invlpg() for correct SMP COW semantics.  Other
-                     * CPUs may have the old RW mapping cached and could
-                     * write to the page before the COW fault handler runs. */
+                    /* FIXED (v4.6.0): RPT-§4.5/§5.3 — COW-share the leaf
+                     * page or duplicate its swap entry (see helper). */
                     uint64_t va = ((uint64_t)i << 39) | ((uint64_t)j << 30) |
                                   ((uint64_t)k << 21) | ((uint64_t)l << 12);
-                    smp_tlb_shootdown(va);
+                    if (clone_leaf_cow(src_pt, dst_pt, l, va) != 0) goto fail;
                 }
             }
         }
@@ -1101,40 +1401,103 @@ fail:
 }
 
 /* ================================================================
- * clone_kernel_pml4: clone from kernel_cr3 (no user pages)
+ * clone_kernel_pml4: create a fresh address space for exec()
  *
- * Used by exec() to create a fresh address space with only kernel
- * mappings. The caller then loads ELF segments into the new space.
- * Returns: physical address of new PML4, or kernel_cr3 on failure.
+ * Used by exec() to create a new, empty user address space that shares
+ * only the kernel mappings.  The caller then loads ELF segments into it.
+ *
+ * FIXED (v4.6.0): RPT-§4.3 — this function used to do
+ *     dst_pml4[0] = src_pml4[0];
+ * which shared the ENTIRE PML4[0] subtree (the kernel's PDPT) between the
+ * new user process and the kernel:
+ *   - every exec'd process copied-on-wrote into the kernel's own PDPT
+ *     entries: two processes' user heaps (0x70000000 lives under
+ *     PDPT[1]) overwrote each other's page tables;
+ *   - free_pagetable() on exit walked that shared PDPT and handed the
+ *     kernel's own page-table page back to the buddy allocator, destroying
+ *     the 0-1GiB identity mapping for the whole system.
+ * The fork path was fixed in v4.2.3 but exec was forgotten.  Now every
+ * address space gets its own PDPT0 whose entry [0] is the kernel identity
+ * subtree (shared, never written to or freed) and whose entries [1..511]
+ * start empty.
+ *
+ * FIXED (v4.6.0): RPT-§5.2 — also return 0 on OOM instead of kernel_cr3.
+ * The caller (elf loader) only checks for 0; returning the kernel CR3 let
+ * an OOM'd exec run the new user program on the KERNEL page table.
  * ================================================================ */
 uint64_t clone_kernel_pml4(void) {
     void *newp = alloc_page();
-    if (!newp) return kernel_cr3;
+    if (!newp) {
+        log_printf(LOG_LEVEL_WARN, "pagetable: clone_kernel_pml4: alloc_page failed\n");
+        return 0;
+    }
 
     uint64_t *src_pml4 = phys_to_virt(kernel_cr3);
     uint64_t *dst_pml4 = (uint64_t *)newp;
 
-    /* Copy kernel-half PML4 entries (256-511) directly */
+    /* Copy kernel-half PML4 entries (256-511) directly (shared kernel
+     * mappings; the kernel half is never modified per-process). */
     for (int i = 256; i < 512; ++i)
         dst_pml4[i] = src_pml4[i];
 
-    /* Copy PML4[0] for identity mapping */
-    dst_pml4[0] = src_pml4[0];
+    if (!(src_pml4[0] & PTE_PRESENT)) {
+        /* No identity mapping at all (very early boot / exotic loader). */
+        dst_pml4[0] = 0;
+        return (uint64_t)(uintptr_t)newp;
+    }
 
-    /* User-half PML4[1..255] stays empty (zeroed by alloc_page) */
+    /* PML4[0]: process-private PDPT, only entry [0] (kernel identity
+     * mapping, 0-1GiB) shared.  Entries [1..511] cover user virtual
+     * addresses 1-512GiB and must start empty. */
+    uint64_t new_pdpt0_phys = alloc_table_page();
+    if (!new_pdpt0_phys) {
+        log_printf(LOG_LEVEL_WARN,
+                   "pagetable: clone_kernel_pml4: PDPT allocation failed\n");
+        release_table_page((uint64_t)(uintptr_t)newp);
+        return 0;
+    }
+
+    uint64_t *src_pdpt0 = phys_to_virt(src_pml4[0] & PTE_ADDR_MASK);
+    uint64_t *dst_pdpt0 = phys_to_virt(new_pdpt0_phys);
+    dst_pdpt0[0] = src_pdpt0[0];
+    /* dst_pdpt0[1..511] are already zero (alloc_table_page zeroes). */
+
+    dst_pml4[0] = new_pdpt0_phys | PTE_STRUCT_FLAGS;
 
     return (uint64_t)(uintptr_t)newp;
 }
 
 /*
  * user_page_present: Check if a user virtual address is mapped and
- * accessible in the current page table. Walks the 4-level page table
- * to verify the user PTE is present.
- * Returns 1 if mapped, 0 if not mapped or not in user space.
+ * accessible in the current page table.
+ *
+ * FIXED (v4.6.0): RPT-§4.1 — the old implementation only checked
+ * PTE_PRESENT and accepted any address below the canonical user limit.
+ * Because the kernel identity-maps physical 0-1GiB in the shared low
+ * address space WITHOUT the user bit, a user process could pass kernel
+ * heap/PTE addresses as syscall buffers: the kernel then copied kernel
+ * memory to/from user-controlled file data (full kernel read/write).
+ *
+ * Now:
+ *  - addresses below 1GiB are rejected outright.  That range is the kernel
+ *    identity region; user address spaces never contain user mappings
+ *    there (every task that can execute user code owns a private PML4
+ *    built by fork/exec, and the loaders refuse to map user pages below
+ *    1GiB);
+ *  - the leaf PTE (or the 2MB PDE for a huge page) must carry PTE_USER,
+ *    otherwise it is kernel-only memory and must not be touched through a
+ *    user pointer;
+ *  - swapped-out pages (PRESENT=0, swap mark) are reported absent: the
+ *    caller must not touch them without paging them in.
+ *
+ * Returns 1 if the address is a valid user mapping, 0 otherwise.
  */
 int user_page_present(uint64_t vaddr) {
-    /* Only user-space addresses */
+    /* Canonical user-space limit */
     if (vaddr > 0x00007FFFFFFFFFFFULL) return 0;
+
+    /* RPT-§4.1 — the low 1GiB is the kernel identity map. */
+    if (vaddr < KERNEL_PHYS_MAX) return 0;
 
     uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
     uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
@@ -1144,18 +1507,28 @@ int user_page_present(uint64_t vaddr) {
     uint64_t cr3 = read_cr3();
     uint64_t *pml4 = phys_to_virt(cr3);
     if (!(pml4[pml4_idx] & PTE_PRESENT)) return 0;
+    if (!(pml4[pml4_idx] & PTE_USER)) return 0;
 
     uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
     if (!(pdpt[pdpt_idx] & PTE_PRESENT)) return 0;
+    if (!(pdpt[pdpt_idx] & PTE_USER)) return 0;
 
     uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
     if (!(pd[pd_idx] & PTE_PRESENT)) return 0;
+    if (!(pd[pd_idx] & PTE_USER)) return 0;
 
-    /* 2MB huge page: the whole 2MB region is mapped */
-    if (pd[pd_idx] & PTE_PS) return 1;
+    /* 2MB huge page: the PDE itself is the leaf and must be user-accessible.
+     * A writable huge page is never installed for user space below 1GiB,
+     * and above it user huge segments are mapped with PTE_USER. */
+    if (pd[pd_idx] & PTE_PS) {
+        return (pd[pd_idx] & PTE_USER) ? 1 : 0;
+    }
 
     uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-    return (pt[pt_idx] & PTE_PRESENT) ? 1 : 0;
+    uint64_t pte = pt[pt_idx];
+    if (!(pte & PTE_PRESENT)) return 0;
+    if (!(pte & PTE_USER)) return 0;
+    return 1;
 }
 
 /*
@@ -1164,15 +1537,25 @@ int user_page_present(uint64_t vaddr) {
  * pages.  Without this check, any not-present page fault in user space
  * would trigger allocation, defeating stack guard page protection.
  * (BUG 3.1)
+ *
+ * FIXED (v4.6.0): RPT-§5.2 — traverse under the task's vma_lock.  The
+ * registration/removal/exit paths take this lock and free VMA nodes, so an
+ * unlocked walk could read a half-linked list or a node that was just
+ * kfree()d.  Called from the page-fault handler, which runs with interrupts
+ * already disabled; a re-entrant acquire by the same task is handled by the
+ * MCS lock's recursion bookkeeping.
  */
 int vma_find(struct task_struct *task, uint64_t addr) {
+    if (!task) return 0;
+    int found = 0;
+    spin_lock((spinlock_t *)&task->vma_lock);
     struct vm_area *vma = task->vm_areas;
     while (vma) {
-        if (addr >= vma->vm_start && addr < vma->vm_end)
-            return 1;
+        if (addr >= vma->vm_start && addr < vma->vm_end) { found = 1; break; }
         vma = vma->next;
     }
-    return 0;
+    spin_unlock((spinlock_t *)&task->vma_lock);
+    return found;
 }
 
 /*
@@ -1181,15 +1564,23 @@ int vma_find(struct task_struct *task, uint64_t addr) {
  * the page-fault handler to enforce VM_WRITE on write faults (the lazy
  * allocator previously mapped every faulting page RW regardless of the
  * VMA's permissions, bypassing mprotect read-only protection).
+ *
+ * FIXED (v4.6.0): RPT-§5.2 — locked walk (see vma_find).
  */
 uint64_t vma_flags_at(struct task_struct *task, uint64_t addr) {
+    if (!task) return 0;
+    uint64_t flags = 0;
+    spin_lock((spinlock_t *)&task->vma_lock);
     struct vm_area *vma = task->vm_areas;
     while (vma) {
-        if (addr >= vma->vm_start && addr < vma->vm_end)
-            return vma->vm_flags;
+        if (addr >= vma->vm_start && addr < vma->vm_end) {
+            flags = vma->vm_flags;
+            break;
+        }
         vma = vma->next;
     }
-    return 0;
+    spin_unlock((spinlock_t *)&task->vma_lock);
+    return flags;
 }
 
 /*
@@ -1366,6 +1757,147 @@ int vma_clone(struct task_struct *parent, struct task_struct *child) {
  *   bit 3 = RSVD (reserved bit violation)
  *   bit 4 = I/D (0 = data, 1 = instruction fetch)
  */
+/*
+ * FIXED (v4.6.0): RPT-§4.6/§5.2 — COW resolution helpers.
+ *
+ * The old code checked the reference count under pt_lock, released the lock,
+ * then did the PTE compare-and-swap after the copy.  Two CPUs (or a fork
+ * cloning the page table in the window) could therefore make a page writable
+ * while it was still shared, and the CAS wrote into a PT that an unmap could
+ * already have released.  These helpers keep the reference check, the PTE
+ * update and the reference drop inside one pt_lock critical section; the
+ * only work done outside is the page allocation and copy, after which the
+ * PTE is revalidated against the value sampled on entry.
+ *
+ * cow_try_resolve_4k() return values:
+ *   0 - fault no longer applies (already resolved / swapped / unmapped): retry
+ *   1 - resolved: the page is writable in this address space
+ *   2 - page is shared and new_page is NULL: caller must allocate and recall
+ */
+static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
+                              uint64_t expected_pte, void *new_page) {
+    uint64_t irq_flags = irq_save();
+    spin_lock(&pt_lock);
+
+    uint64_t *pml4 = phys_to_virt(cr3);
+    uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
+    if (!(e & PTE_PRESENT)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+    e = pdpt[(vaddr >> 30) & 0x1FF];
+    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+    e = pd[(vaddr >> 21) & 0x1FF];
+    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+    uint64_t *slot = &pt[(vaddr >> 12) & 0x1FF];
+    uint64_t pte = *slot;
+
+    if (!(pte & PTE_PRESENT)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    if (new_page && expected_pte && pte != expected_pte) {
+        spin_unlock(&pt_lock); irq_restore(irq_flags); return 0;
+    }
+
+    uint64_t phys_page = pte & PTE_ADDR_MASK;
+    if (page_ref_count(phys_page) <= 1) {
+        /* Sole mapping: just restore write permission.  Done under pt_lock so
+         * a concurrent fork (which also takes pt_lock before taking its
+         * reference) cannot turn this into "writable while shared". */
+        *slot = pte | PTE_RW;
+        spin_unlock(&pt_lock);
+        irq_restore(irq_flags);
+        smp_tlb_shootdown(vaddr);
+        return 1;
+    }
+
+    if (!new_page) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 2; }
+
+    /* Shared: install the private copy under the lock. */
+    stac();
+    memcpy(new_page, (void *)(uintptr_t)(vaddr & ~0xFFFULL), PAGE_SIZE);
+    clac();
+
+    uint64_t new_flags = (pte & (PTE_USER | PTE_NX)) | PTE_PRESENT | PTE_RW;
+    uint64_t new_pte = ((uint64_t)(uintptr_t)new_page & PTE_ADDR_MASK) | new_flags;
+    *slot = new_pte;
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
+
+    /* Drop this mapping's reference to the shared page.  If another process
+     * still maps it, the page survives there. */
+    (void)page_ref_dec(phys_page);
+    smp_tlb_shootdown(vaddr);
+    return 1;
+}
+
+/*
+ * Resolve a write fault on a user 2MB huge page.  Same two-phase protocol as
+ * the 4KB variant, but a shared page is COW'd by giving this address space a
+ * private 2MB copy (splitting a shared block is unsound with the block-level
+ * reference accounting; see split_huge_page()).
+ * Return values: 0 retry, 1 resolved, 2 needs a 2MB copy.
+ */
+static int cow_try_resolve_2mb(uint64_t cr3, uint64_t vaddr, void *new_block) {
+    uint64_t irq_flags = irq_save();
+    spin_lock(&pt_lock);
+
+    uint64_t *pml4 = phys_to_virt(cr3);
+    uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
+    if (!(e & PTE_PRESENT)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+    e = pdpt[(vaddr >> 30) & 0x1FF];
+    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+    uint64_t pde = pd[(vaddr >> 21) & 0x1FF];
+    if (!(pde & PTE_PRESENT) || !(pde & PTE_PS)) {
+        spin_unlock(&pt_lock); irq_restore(irq_flags); return 0;
+    }
+
+    uint64_t huge_base = pde & PTE_ADDR_MASK;
+    if (page_ref_count(huge_base) <= 1) {
+        pd[(vaddr >> 21) & 0x1FF] = pde | PTE_RW;
+        spin_unlock(&pt_lock);
+        irq_restore(irq_flags);
+        for (int i = 0; i < 512; i++) smp_tlb_shootdown((vaddr & ~0x1FFFFFULL) + (uint64_t)i * 4096);
+        return 1;
+    }
+
+    if (!new_block) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 2; }
+
+    stac();
+    memcpy(new_block, (void *)(uintptr_t)huge_base, 0x200000);
+    clac();
+
+    uint64_t flags = pde & ~PTE_ADDR_MASK;
+    uint64_t new_pde = ((uint64_t)(uintptr_t)new_block & PTE_ADDR_MASK) |
+                       (flags & 0xFFFULL) | PTE_PRESENT | PTE_PS;
+    if (flags & PTE_NX) new_pde |= PTE_NX;
+    pd[(vaddr >> 21) & 0x1FF] = new_pde;
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
+
+    (void)page_ref_dec(huge_base);
+    for (int i = 0; i < 512; i++) smp_tlb_shootdown((vaddr & ~0x1FFFFFULL) + (uint64_t)i * 4096);
+    return 1;
+}
+
+/* Is @va mapped in the current kernel page table?  Used only to decide
+ * whether reading the faulting RSP for diagnostics would fault again. */
+static int kernel_va_mapped(uint64_t va) {
+    uint64_t *pml4 = phys_to_virt(read_cr3());
+    uint64_t e = pml4[(va >> 39) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+    e = pdpt[(va >> 30) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    if (e & PTE_PS) return 1;
+    uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+    e = pd[(va >> 21) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    if (e & PTE_PS) return 1;
+    uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+    return (pt[(va >> 12) & 0x1FF] & PTE_PRESENT) ? 1 : 0;
+}
+
 void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
     uint64_t cr2;
     asm volatile ("mov %%cr2, %0" : "=r"(cr2));
@@ -1378,6 +1910,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
     int present = (error_code & 1) != 0;
     int write   = (error_code & 2) != 0;
     int user    = (error_code & 4) != 0;
+    int instr   = (error_code & 0x10) != 0;   /* instruction fetch */
 
     if (!present) {
         /*
@@ -1386,28 +1919,21 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
          * BEFORE the !user panic because a kernel-mode STAC access to a
          * swapped user page faults with U/S=0 (CPL-based, not PTE-based)
          * yet still needs to be paged in.
+         *
+         * FIXED (v4.6.0): RPT-§5.3 — the leaf walk is done through the
+         * locked pagetable_get_pte() accessor (the old inline walk raced
+         * with unmap/mprotect and could read a freed PT).
          */
         {
-            uint64_t pml4_idx = (cr2 >> 39) & 0x1FF;
-            uint64_t pdpt_idx = (cr2 >> 30) & 0x1FF;
-            uint64_t pd_idx   = (cr2 >> 21) & 0x1FF;
-            uint64_t pt_idx   = (cr2 >> 12) & 0x1FF;
-            uint64_t entry = 0;
-            uint64_t *pml4 = phys_to_virt(read_cr3());
-            if (pml4[pml4_idx] & PTE_PRESENT) {
-                uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
-                if (pdpt[pdpt_idx] & PTE_PRESENT) {
-                    uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
-                    if ((pd[pd_idx] & PTE_PRESENT) && !(pd[pd_idx] & PTE_PS)) {
-                        uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-                        entry = pt[pt_idx];
-                    }
-                }
-            }
+            uint64_t entry = pagetable_get_pte(read_cr3(), cr2);
             if (swap_pte_is_swap(entry)) {
                 if (swap_in(cr2) == 0)
                     return;
                 /* swap-in failed (e.g. OOM): fall through to panic/SIGSEGV. */
+            } else if (entry & PTE_PRESENT) {
+                /* Raced with another CPU that installed the mapping: just
+                 * let the faulting instruction retry. */
+                return;
             }
         }
 
@@ -1419,10 +1945,21 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             /* Kernel-space not-present fault is a bug */
             log_printf(LOG_LEVEL_ERR, "Page fault: kernel not-present at CR2=%p (code=0x%x) RIP=%p RSP=%p\n",
                        (void *)cr2, (unsigned int)error_code, (void *)fault_rip, (void *)fault_rsp);
-            /* For faults inside a called function (e.g. memcpy), the
-             * caller's return address sits at the faulting RSP. */
-            log_printf(LOG_LEVEL_ERR, "Page fault: caller RA=%p\n",
-                       (void *)*(uint64_t *)(uintptr_t)fault_rsp);
+            /*
+             * FIXED (v4.6.0): RPT-§5.2 — the caller return address lives at
+             * the faulting RSP, but that value is only meaningful (and only
+             * safe to dereference) when the faulting RSP is a plausible,
+             * mapped kernel stack address.  The old unconditional load could
+             * fault a second time inside the fault handler.
+             */
+            if (fault_rsp >= PAGE_SIZE && fault_rsp < KERNEL_PHYS_MAX &&
+                (fault_rsp & 7) == 0 && kernel_va_mapped(fault_rsp)) {
+                log_printf(LOG_LEVEL_ERR, "Page fault: caller RA=%p\n",
+                           (void *)*(uint64_t *)(uintptr_t)fault_rsp);
+            } else {
+                log_printf(LOG_LEVEL_ERR, "Page fault: caller RA unavailable (RSP=%p not mapped)\n",
+                           (void *)fault_rsp);
+            }
             panic("Kernel page fault: not-present at CR2=%p\n", (void *)cr2);
             return;
         }
@@ -1442,6 +1979,18 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
         }
 
         /*
+         * FIXED (v4.6.0): RPT-§4.1 — never lazily materialise a user page
+         * inside the low 1GiB kernel identity region.
+         */
+        if (cr2 < KERNEL_PHYS_MAX) {
+            log_printf(LOG_LEVEL_ERR,
+                       "Lazy alloc: refusing user page at %p inside the 0-1GiB kernel identity region\n",
+                       (void *)cr2);
+            if (current) do_sys_kill(current->pid, SIGSEGV);
+            return;
+        }
+
+        /*
          * FIXED (v4.1.4): Check that the fault address falls within a
          * registered VMA.  Without this check, lazy allocation would
          * map any not-present page, bypassing guard pages for stack
@@ -1450,6 +1999,12 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
          * FIXED (v4.5.0): P1-VMA-WRITE — additionally enforce the VMA's
          * write permission: a write fault on a VM_READ-only VMA gets
          * SIGSEGV instead of silently mapping the page RW.
+         *
+         * FIXED (v4.6.0): RPT-§5.2 — enforce the EXEC permission for
+         * instruction fetches and honour read-only VMAs for data faults:
+         * the old code mapped every lazily allocated page RW and executable
+         * (no PTE_NX), i.e. user heaps/stacks were RWX and read-only VMAs
+         * became writable as soon as a page was touched.
          */
         uint64_t vma_flags = 0;
         if (current) vma_flags = vma_flags_at(current, cr2);
@@ -1461,6 +2016,18 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
         }
         if (write && !(vma_flags & VM_WRITE)) {
             log_printf(LOG_LEVEL_ERR, "Lazy alloc: write to read-only VMA at %p, sending SIGSEGV\n",
+                       (void *)cr2);
+            do_sys_kill(current->pid, SIGSEGV);
+            return;
+        }
+        if (!write && !(vma_flags & VM_READ)) {
+            log_printf(LOG_LEVEL_ERR, "Lazy alloc: read from non-readable VMA at %p, sending SIGSEGV\n",
+                       (void *)cr2);
+            do_sys_kill(current->pid, SIGSEGV);
+            return;
+        }
+        if (instr && !(vma_flags & VM_EXEC)) {
+            log_printf(LOG_LEVEL_ERR, "Lazy alloc: instruction fetch from non-executable VMA at %p, sending SIGSEGV\n",
                        (void *)cr2);
             do_sys_kill(current->pid, SIGSEGV);
             return;
@@ -1486,10 +2053,13 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             return;
         }
 
-        /* Map the page at the faulting address (user RW + NX for data pages) */
+        /* Map the page at the faulting address with the VMA's permissions:
+         * RW only for writable VMAs, executable only for VM_EXEC VMAs (all
+         * other pages get PTE_NX, restoring W^X for user data). */
         uint64_t page_addr = cr2 & ~0xFFFULL;
-        uint64_t flags = PTE_PRESENT | PTE_RW | PTE_USER;
-        /* NX is set for data pages by default via EFER.NXE + absence of PTE_NX flag */
+        uint64_t flags = PTE_PRESENT | PTE_USER;
+        if (vma_flags & VM_WRITE) flags |= PTE_RW;
+        if (!(vma_flags & VM_EXEC)) flags |= PTE_NX;
         int ret = map_user_page(current->cr3, page_addr, (uint64_t)(uintptr_t)new_page, flags);
         if (ret < 0) {
             log_printf(LOG_LEVEL_ERR, "Lazy alloc: map_user_page failed at CR2=%p\n",
@@ -1499,134 +2069,100 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             return;
         }
 
-        log_printf(LOG_LEVEL_DEBUG, "Lazy alloc: mapped %p -> %p (user RW)\n",
-                   (void *)page_addr, new_page);
+        log_printf(LOG_LEVEL_DEBUG, "Lazy alloc: mapped %p -> %p (vma_flags=0x%llx)\n",
+                   (void *)page_addr, new_page, (unsigned long long)vma_flags);
         return;
     }
 
     if (present && write && user) {
-        /* Protection fault: write to a present, user page.
-         * This is our COW trigger — check if the page is shared. */
+        /*
+         * Protection fault: write to a present, user page.  This is the COW
+         * trigger (or an mprotect-protected page).
+         *
+         * FIXED (v4.6.0): RPT-§4.6 — the COW fast path used to make any
+         * present+write+user page writable when its reference count was 1,
+         * WITHOUT consulting the VMA.  A page made read-only by
+         * mprotect(PROT_READ) (or a read-only ELF segment) therefore became
+         * writable again on the first write fault, completely bypassing
+         * write protection.  The VMA is the authority on whether a write is
+         * allowed; only then may COW restore write permission.
+         */
+        if (!current) goto unhandled;
 
-        /* Walk the current page table to find the PTE */
-        uint64_t pml4_idx = (cr2 >> 39) & 0x1FF;
-        uint64_t pdpt_idx = (cr2 >> 30) & 0x1FF;
-        uint64_t pd_idx   = (cr2 >> 21) & 0x1FF;
-        uint64_t pt_idx   = (cr2 >> 12) & 0x1FF;
-
-        /* FIXED (v4.3.0): NEW-4 COW-LOCK */
-        spin_lock(&pt_lock);
-
-        uint64_t cr3 = read_cr3();
-        uint64_t *pml4 = phys_to_virt(cr3);
-        if (!(pml4[pml4_idx] & PTE_PRESENT)) { spin_unlock(&pt_lock); goto unhandled; }
-
-        uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
-        if (!(pdpt[pdpt_idx] & PTE_PRESENT)) { spin_unlock(&pt_lock); goto unhandled; }
-
-        uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
-        if (!(pd[pd_idx] & PTE_PRESENT)) { spin_unlock(&pt_lock); goto unhandled; }
-
-        /* 2MB huge page in user space: split it, then handle the 4KB fault */
-        if (pd[pd_idx] & PTE_PS) {
-            if (!split_huge_page(pd, (int)pd_idx, cr2)) { spin_unlock(&pt_lock); goto unhandled; }
-        }
-
-        uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-        uint64_t pte = pt[pt_idx];
-
-        if (!(pte & PTE_PRESENT)) { spin_unlock(&pt_lock); goto unhandled; }
-
-        uint64_t phys_page = pte & PTE_ADDR_MASK;
-        uint32_t ref = page_ref_get(phys_page);
-
-        /* FIXED (v4.4.4): P1-5 — COW race: hold pt_lock during ref_count
-         * check and PTE CAS.  The lock must cover both the ref_count read
-         * and the PTE modification so that another CPU cannot clone the
-         * page table (increment ref_count) between the two operations.
-         * Without the lock, a CAS winner could incorrectly make the page
-         * writable while it is still shared. */
-        if (ref <= 1) {
-            /*
-             * Only one reference — just make it writable.
-             * FIXED (v4.1.5): Use CAS to atomically set the RW bit.
-             * Without CAS, two CPUs could both see ref<=1 and both try
-             * to make the page writable, racing with a third CPU that
-             * is cloning the page table.  (BUG 5.2)
-             */
-            uint64_t new_pte = pte | PTE_RW;
-            if (__sync_bool_compare_and_swap(&pt[pt_idx], pte, new_pte)) {
-                spin_unlock(&pt_lock);
-                /* FIXED (v4.2.4): Use smp_tlb_shootdown() instead of
-                 * local invlpg().  On SMP systems, another CPU may have
-                 * a stale read-only TLB entry for this page.  Without
-                 * broadcast invalidation, the remote CPU would continue
-                 * to get #PF on write attempts.  (BUG-COW-TLB) */
-                smp_tlb_shootdown(cr2);
-                log_printf(LOG_LEVEL_DEBUG, "COW: single-ref page at %p, made writable\n",
-                           (void *)cr2);
-                return;
-            }
-            /* CAS failed: another CPU changed the PTE, fall through to COW */
-        }
-
-        spin_unlock(&pt_lock);
-
-        /* Multiple references — perform COW copy */
-        log_printf(LOG_LEVEL_DEBUG, "COW: fault at %p, ref_count=%d, copying\n",
-                   (void *)cr2, (int)ref);
-
-        void *new_page = alloc_page();
-        if (!new_page) {
-            log_printf(LOG_LEVEL_ERR, "COW: out of memory at %p, sending SIGSEGV\n",
-                       (void *)cr2);
-            /* Send SIGSEGV to the faulting process instead of panicking */
+        uint64_t vma_flags = vma_flags_at(current, cr2);
+        if (!vma_flags || !(vma_flags & VM_WRITE)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "COW: write to read-only VMA at CR2=%p (vma_flags=0x%llx), sending SIGSEGV\n",
+                       (void *)cr2, (unsigned long long)vma_flags);
             do_sys_kill(current->pid, SIGSEGV);
             return;
         }
 
-        /* Copy content from old page to new page.
-         *
-         * FIXED (v4.1.4): Wrap memcpy from user page with stac()/clac()
-         * to prevent SMAP violation.  When SMAP is enabled, the kernel
-         * cannot directly read user memory.  Without stac(), this memcpy
-         * would trigger a triple fault → kernel crash.  (BUG-005 / 2.2)
-         */
-        stac();
-        memcpy(new_page, (void *)(uintptr_t)(cr2 & ~0xFFFULL), PAGE_SIZE);
-        clac();
-
         /*
-         * FIXED (v4.1.5): Use atomic CAS to replace the PTE, preventing
-         * a race condition where two CPUs handling COW on the same page
-         * simultaneously would both decrement ref_count and free the old
-         * page.  Only the CPU that wins the CAS updates the PTE and frees
-         * the old page; the loser frees its unused new page.  (BUG 5.2)
+         * FIXED (v4.6.0): RPT-§4.5/§5.2 — COW resolution happens inside the
+         * pt_lock-protected helper: reference check, PTE update and the
+         * reference drop of the old page are atomic with respect to fork,
+         * unmap and other CPUs' COW.  Page allocation and the copy happen
+         * outside the lock; the PTE is revalidated before committing.
          */
-        {
-            uint64_t new_flags = (pte & (PTE_USER | PTE_NX)) | PTE_PRESENT | PTE_RW;
-            uint64_t new_pte = ((uint64_t)(uintptr_t)new_page & PTE_ADDR_MASK) | new_flags;
+        uint64_t cr3 = read_cr3();
+        uint64_t pte0 = pagetable_get_pte(cr3, cr2);
 
-            if (__sync_bool_compare_and_swap(&pt[pt_idx], pte, new_pte)) {
-                /* We won the CAS — decrement old ref_count and free if zero */
-                struct page *pg = page_of_phys(phys_page);
-                if (pg) {
-                    uint32_t new_ref = __sync_sub_and_fetch(&pg->ref_count, 1);
-                    if (new_ref == 0) {
-                        free_page((void *)(uintptr_t)phys_page);
-                    }
-                }
-                /* FIXED (v4.2.5) BUG 2: Use smp_tlb_shootdown() instead of
-                 * local invlpg(). On SMP systems, other CPUs may still
-                 * have the old COW page cached in their TLB. */
-                smp_tlb_shootdown(cr2);
+        if (swap_pte_is_swap(pte0)) {
+            /* Raced with swap-out: let the instruction retry and take the
+             * swap-in path above. */
+            return;
+        }
+
+        if (pte0 & PTE_PRESENT) {
+            int rc = cow_try_resolve_4k(cr3, cr2, 0, NULL);
+            if (rc == 1) {
+                log_printf(LOG_LEVEL_DEBUG, "COW: single-ref page at %p, made writable\n",
+                           (void *)cr2);
+                return;
+            }
+            if (rc == 0) return;    /* already resolved by another CPU */
+
+            /* rc == 2: shared page, needs a private copy. */
+            void *new_page = alloc_page();
+            if (!new_page) {
+                log_printf(LOG_LEVEL_ERR, "COW: out of memory at %p, sending SIGSEGV\n",
+                           (void *)cr2);
+                do_sys_kill(current->pid, SIGSEGV);
+                return;
+            }
+            if (cow_try_resolve_4k(cr3, cr2, pte0, new_page) == 1) {
                 perf_inc(PERF_COW_COUNT);
                 log_printf(LOG_LEVEL_DEBUG, "COW: resolved at %p, new phys=%p\n",
                            (void *)cr2, new_page);
             } else {
-                /* Another CPU already resolved this COW fault.
-                 * Free our unused page and return. */
+                /* Another CPU resolved the fault: release the unused copy. */
                 free_page(new_page);
+            }
+            return;
+        }
+
+        /* Not a 4KB leaf: the fault may be on a 2MB huge page. */
+        int rc2 = cow_try_resolve_2mb(cr3, cr2, NULL);
+        if (rc2 == 1) {
+            perf_inc(PERF_COW_COUNT);
+            return;
+        }
+        if (rc2 == 0) return;
+        {
+            void *new_block = alloc_pages(FORK_HUGE_PAGE_ORDER);
+            if (!new_block) {
+                log_printf(LOG_LEVEL_ERR,
+                           "COW: out of memory for 2MB page at %p, sending SIGSEGV\n",
+                           (void *)cr2);
+                do_sys_kill(current->pid, SIGSEGV);
+                return;
+            }
+            if (cow_try_resolve_2mb(cr3, cr2, new_block) == 1) {
+                perf_inc(PERF_COW_COUNT);
+                log_printf(LOG_LEVEL_DEBUG, "COW: 2MB page resolved at %p\n", (void *)cr2);
+            } else {
+                free_pages(new_block, FORK_HUGE_PAGE_ORDER);
             }
         }
         return;
@@ -1647,9 +2183,17 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
          * through them checking only PRESENT, then verify USER on
          * the final leaf PTE. */
         /* FIXED (v4.3.0): NEW-12 SMAP-LOCK — hold pt_lock during
-         * page table walk to prevent race with concurrent unmap. */
+         * page table walk to prevent race with concurrent unmap.
+         *
+         * FIXED (v4.6.0): RPT-§5.2 — take pt_lock with interrupts disabled
+         * (same discipline as map_page/unmap_page).  The old bare
+         * spin_lock() left interrupts enabled: a page fault taken from an
+         * IRQ context (or an IRQ arriving while this handler held the lock)
+         * could re-enter this path on the same CPU and self-deadlock. */
+        uint64_t pf_irq = irq_save();
         spin_lock(&pt_lock);
 
+        int is_user_page = 0;
         uint64_t pml4_idx = (cr2 >> 39) & 0x1FF;
         uint64_t pdpt_idx = (cr2 >> 30) & 0x1FF;
         uint64_t pd_idx   = (cr2 >> 21) & 0x1FF;
@@ -1664,21 +2208,19 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 if (pd[pd_idx] & PTE_PRESENT) {
                     if (pd[pd_idx] & PTE_PS) {
                         /* 2MB huge page: check USER on the PDE itself */
-                        if (pd[pd_idx] & PTE_USER) {
-                            spin_unlock(&pt_lock);
-                            goto smap_violation;
-                        }
+                        is_user_page = (pd[pd_idx] & PTE_USER) != 0;
                     } else {
                         uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-                        if ((pt[pt_idx] & PTE_PRESENT) && (pt[pt_idx] & PTE_USER)) {
-                            spin_unlock(&pt_lock);
-                            goto smap_violation;
-                        }
+                        is_user_page = ((pt[pt_idx] & PTE_PRESENT) &&
+                                        (pt[pt_idx] & PTE_USER)) != 0;
                     }
                 }
             }
         }
         spin_unlock(&pt_lock);
+        irq_restore(pf_irq);
+
+        if (is_user_page) goto smap_violation;
         /* Fall through to unhandled if not a SMAP violation */
         goto unhandled;
 
@@ -1730,17 +2272,23 @@ unhandled:
 }
 
 /* ================================================================
- * free_pagetable_subtree: Free a partial page table hierarchy
+ * free_pagetable_subtree: release one PDPT subtree and the PDPT page
  *
- * FIXED (v4.2.4): This function was referenced by clone_current_pml4()
- * at lines 682/706 but was never defined, causing a compilation
- * failure.  It frees a PDPT subtree starting from the given index,
- * used to clean up partially-built page tables on allocation failure
- * during the COW deep-copy process.  (BUG-PG-SUBTREE)
+ * Used to tear down a process-private PDPT (process exit) and to roll back
+ * a partially built clone on OOM.  start_idx = 1 skips PDPT[0], which for
+ * PML4[0] is the shared kernel identity subtree and must never be released.
  *
- * Parameters:
- *   pdpt_phys  - Physical address of the PDPT to free
- *   start_idx  - First PDPT index to free (typically 1, skipping kernel)
+ * FIXED (v4.6.0): RPT-§4.5/§5.2 — all release decisions now go through the
+ * unified page reference protocol:
+ *   - 4KB leaves: page_ref_dec(), which frees the page only when the last
+ *     mapping is gone (the old hand-rolled underflow dance could free twice
+ *     or leak);
+ *   - 2MB huge PDEs (read-only COW-shared segment inherited from the
+ *     parent): page_ref_dec() drops this address space's block reference;
+ *   - PT/PD/PDPT pages: page_ref_dec() as well, since alloc_table_page()
+ *     gives them exactly one reference.
+ * 1GB huge pages are never created for user space; they are skipped (the
+ * defensive sharing in clone_current_pml4 does not take a reference either).
  * ================================================================ */
 static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx) {
     if (!pdpt_phys) return;
@@ -1751,10 +2299,10 @@ static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx) {
         uint64_t pdpte = pdpt[j];
         if (!(pdpte & PTE_PRESENT)) continue;
 
-        /* FIXED (v4.2.5) BUG 4: 1GB huge pages in PDPT entries have the
-         * PS bit set and should not be treated as page directories.
-         * Skip them to avoid misinterpreting the physical address. */
-        if (pdpte & PTE_PS) continue;
+        if (pdpte & PTE_PS) {
+            /* 1GB huge page: not a buddy allocation here; never freed. */
+            continue;
+        }
 
         uint64_t pd_phys = pdpte & PTE_ADDR_MASK;
         uint64_t *pd = phys_to_virt(pd_phys);
@@ -1764,7 +2312,8 @@ static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx) {
             if (!(pde & PTE_PRESENT)) continue;
 
             if (pde & PTE_PS) {
-                /* 2MB huge page: skip (kernel mappings) */
+                /* 2MB huge page: one block reference per address space. */
+                (void)page_ref_dec(pde & PTE_ADDR_MASK);
                 continue;
             }
 
@@ -1774,144 +2323,71 @@ static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx) {
             for (int l = 0; l < 512; ++l) {
                 uint64_t pte = pt[l];
                 if (!(pte & PTE_PRESENT)) continue;
-
-                uint64_t page_phys = pte & PTE_ADDR_MASK;
-                struct page *pg = page_of_phys(page_phys);
-                if (pg) {
-                    uint32_t old_ref = __sync_sub_and_fetch(&pg->ref_count, 1);
-                    if (old_ref == 0xFFFFFFFF) {
-                        __sync_bool_compare_and_swap(&pg->ref_count, 0xFFFFFFFF, 0);
-                    } else if (old_ref == 0) {
-                        free_page((void *)(uintptr_t)page_phys);
-                    }
-                }
+                (void)page_ref_dec(pte & PTE_ADDR_MASK);
             }
-            free_page((void *)(uintptr_t)pt_phys);
+            release_table_page(pt_phys);
         }
-        free_page((void *)(uintptr_t)pd_phys);
+        release_table_page(pd_phys);
     }
-    free_page((void *)(uintptr_t)pdpt_phys);
+    release_table_page(pdpt_phys);
 }
 
 /* ================================================================
- * free_pagetable: COW-aware recursive free
+ * free_pagetable: tear down a process address space
  *
- * For each leaf PTE: decrements ref_count. Only frees the physical
- * page when ref_count reaches 0.
+ * For each leaf mapping: drop its reference; the page is returned to the
+ * buddy allocator only when the last reference is gone.
+ *
+ * FIXED (v4.6.0): RPT-§4.3/§4.5 — two structural fixes:
+ *  1. PML4[0] may still point at the KERNEL's shared PDPT on address
+ *     spaces created by the old clone_kernel_pml4 / vfork sharing.  Walking
+ *     it released the kernel identity subtree and handed the kernel's own
+ *     PDPT page back to the buddy allocator, destroying the 0-1GiB mapping
+ *     for the whole machine.  The kernel half and any PML4[0] entry that is
+ *     literally the kernel's PML4[0] entry are now left untouched.
+ *  2. Every release goes through page_ref_dec(), including the
+ *     page-table pages themselves; the old code mixed raw free_page() with
+ *     a private decrement implementation.
+ * The walk holds pt_lock (recursive acquisition is supported by the MCS
+ * lock, which matters for the clone rollback path that already holds it).
  * ================================================================ */
 
 void free_pagetable(uint64_t pml4_phys) {
     if (!pml4_phys) return;
 
-    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    if (pml4_phys == get_kernel_cr3()) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: free_pagetable: refusing to free the kernel page table\n");
+        return;
+    }
 
-    /*
-     * FIXED (v4.2.4): Also free PML4[0]'s deep-copied subtree.
-     * After the COW fix (clone_current_pml4 deep-copy), PML4[0] no
-     * longer points to the kernel's shared PDPT.  Instead, it points
-     * to a process-private PDPT where PDPT[0] is the kernel identity
-     * mapping (shared) and PDPT[1..511] are user-space COW entries.
-     * We must free the user-space subtrees (PDPT[1..511]) using
-     * free_pagetable_subtree(), then free the PDPT page itself.
-     * Skipping PML4[0] would leak all user-space page tables on
-     * process exit, eventually exhausting memory.  (BUG-PML4-LEAK)
-     *
-     * We still skip the kernel-half (PML4[256..511]) which is shared
-     * across all processes.
-     */
-    for (int i = 0; i < 256; ++i) {  /* user-half only */
+    uint64_t irq_flags = irq_save();
+    spin_lock(&pt_lock);
+
+    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    uint64_t *kpml4 = phys_to_virt(get_kernel_cr3());
+    uint64_t shared_kernel_pdpt0 = kpml4[0];
+
+    for (int i = 0; i < 256; ++i) {  /* user half only */
         uint64_t pml4e = pml4[i];
         if (!(pml4e & PTE_PRESENT)) continue;
 
-        if (i == 0) {
-            /*
-             * PML4[0]: New deep-copied PDPT.  PDPT[0] is the kernel
-             * identity mapping (shared) — must NOT be freed.  Free
-             * only PDPT[1..511] using free_pagetable_subtree().
-             * FIXED (v4.3.7): BUG-11e — free_pagetable_subtree() already
-             * frees the PDPT page itself (line 1563).  Calling free_page()
-             * again here would be a double-free, corrupting the buddy
-             * allocator's free list.
-             */
-            uint64_t pdpt0_phys = pml4e & PTE_ADDR_MASK;
-            free_pagetable_subtree(pdpt0_phys, 1);
-            /* PDPT page already freed by free_pagetable_subtree */
+        if (i == 0 && pml4e == shared_kernel_pdpt0) {
+            /* Shared kernel PML4[0] entry: not ours, must not be freed. */
+            log_printf(LOG_LEVEL_WARN,
+                       "pagetable: free_pagetable: pml4[0] still shares the kernel identity subtree, skipping it\n");
+            pml4[0] = 0;
             continue;
         }
 
-        uint64_t pdpt_phys = pml4e & PTE_ADDR_MASK;
-        uint64_t *pdpt = phys_to_virt(pdpt_phys);
-
-        for (int j = 0; j < 512; ++j) {
-            uint64_t pdpte = pdpt[j];
-            if (!(pdpte & PTE_PRESENT)) continue;
-
-            /* FIXED (v4.2.8): BUG-HUGEPAGE-FREE
-             * 1GB huge pages have PTE_PS set in the PDPT entry.
-             * Without this check, the entry would be misinterpreted
-             * as a page directory pointer, causing traversal of
-             * arbitrary memory and potential corruption. */
-            if (pdpte & PTE_PS) {
-                uint64_t phys_1gb = pdpte & PTE_ADDR_MASK;
-                struct page *pg = page_of_phys(phys_1gb);
-                if (pg) {
-                    uint32_t old_ref = __sync_sub_and_fetch(&pg->ref_count, 1);
-                    if (old_ref == 0xFFFFFFFF) {
-                        __sync_bool_compare_and_swap(&pg->ref_count, 0xFFFFFFFF, 0);
-                    } else if (old_ref == 0) {
-                        free_page((void *)(uintptr_t)phys_1gb);
-                    }
-                }
-                continue;
-            }
-
-            uint64_t pd_phys = pdpte & PTE_ADDR_MASK;
-            uint64_t *pd = phys_to_virt(pd_phys);
-
-            for (int k = 0; k < 512; ++k) {
-                uint64_t pde = pd[k];
-                if (!(pde & PTE_PRESENT)) continue;
-
-                /* Skip 2MB huge pages in user space (should not exist) */
-                if (pde & PTE_PS) {
-                    log_printf(LOG_LEVEL_WARN,
-                               "pagetable: free: unexpected 2MB huge page in user PD[%d][%d]\n",
-                               i, k);
-                    continue;
-                }
-
-                uint64_t pt_phys = pde & PTE_ADDR_MASK;
-                uint64_t *pt = phys_to_virt(pt_phys);
-
-                for (int l = 0; l < 512; ++l) {
-                    uint64_t pte = pt[l];
-                    if (!(pte & PTE_PRESENT)) continue;
-
-                    uint64_t page_phys = pte & PTE_ADDR_MASK;
-                    struct page *pg = page_of_phys(page_phys);
-                    if (pg) {
-                        /* FIXED (v4.2.4): Handle underflow from
-                         * __sync_sub_and_fetch.  If ref_count is
-                         * already 0, the decrement wraps to
-                         * 0xFFFFFFFF.  We detect this and restore
-                         * to 0 using CAS to prevent freeing a page
-                         * that is still in use.  (BUG-REF-UNDERFLOW) */
-                        uint32_t old_ref = __sync_sub_and_fetch(&pg->ref_count, 1);
-                        if (old_ref == 0xFFFFFFFF) {
-                            /* Underflow: restore to 0 */
-                            __sync_bool_compare_and_swap(&pg->ref_count, 0xFFFFFFFF, 0);
-                        } else if (old_ref == 0) {
-                            free_page((void *)(uintptr_t)page_phys);
-                        }
-                    }
-                    /* else: page still referenced by another process */
-                }
-                free_page((void *)(uintptr_t)pt_phys);
-            }
-            free_page((void *)(uintptr_t)pd_phys);
-        }
-        free_page((void *)(uintptr_t)pdpt_phys);
+        /* PML4[0] holds the kernel identity subtree in PDPT[0]: start at 1.
+         * All other PML4 entries are fully process-private. */
+        free_pagetable_subtree(pml4e & PTE_ADDR_MASK, (i == 0) ? 1 : 0);
+        pml4[i] = 0;
     }
 
-    free_page((void *)(uintptr_t)pml4_phys);
+    release_table_page(pml4_phys);
+
+    spin_unlock(&pt_lock);
+    irq_restore(irq_flags);
 }

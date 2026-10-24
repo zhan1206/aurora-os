@@ -1,5 +1,8 @@
 # AuroraOS 模块功能说明文档
 
+> **文档基线 v4.6.0**：模块签名章节已按"默认开发公钥 + 离线模块签名工具 +
+> 手工注入公钥"的现状改写（不再引用不存在的 `make gen-key`/`make sign-module`）。
+
 ## 1. 内存管理模块 (mem.c / pagetable.c)
 
 ### 1.1 物理内存管理 (mem.c)
@@ -392,14 +395,17 @@ struct irq_counter {
 点加/倍点、标量乘、SHA-256、ECDSA 签名/验签均在本文件内，
 `tools/module_sign.py` 提供离线签名工具）。
 
-**当前状态**（v4.5.1，已不是演示/占位）:
+**当前状态**（v4.6.0 核对）:
 - `MODULE_SIGN_CHECK` 在 CFLAGS_BASE 中始终定义，验证已接入
   `module_load()` 流程；
-- 公钥来自编译期注入：`make gen-key` 生成 `keys/modkey.priv.hex` +
-  `keys/modkey.pub.hex`，并导出 `build/pubkey.h`
-  （`MODULE_PUBKEY_QX0..QY3` 宏，构建时自动 `-include`）；
-- 未配置真实密钥时使用**失败关闭**的开发公钥：模块一律拒绝加载，
-  绝不静默放行（boot 日志会告警 "using PLACEHOLDER dev key"）；
+- 公钥来自编译期注入：真实的密钥/签名流程使用离线工具
+  `python3 tools/module_sign.py gen-key keys/modkey.priv.hex keys/modkey.pub.hex`，
+  再 `emit-header` 生成 `build/pubkey.h`（`MODULE_PUBKEY_QX0..QY3` 宏）。
+  **注意**：根 Makefile 目前不会自动 `-include build/pubkey.h`，需手工把宏加入
+  CFLAGS（或由后续构建系统改动接入）；旧文档的 `make gen-key`/`make sign-module`
+  目标并不存在，v4.6.0 已删除该说法；
+- 未配置真实密钥时使用**失败关闭**的开发公钥（`0xDEADBEEF...`）：模块一律拒绝加载，
+  绝不静默放行（boot 日志会告警 "using unprovisioned development key"）；
 - 模块加载解析 `.modinfo.version/.author/.desc/.license` 与
   `.aurora_deps`（`MODULE_DEPENDS` 宏），执行版本检查与依赖解析。
 

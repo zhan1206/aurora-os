@@ -29,6 +29,38 @@ static struct acpi_sdt_header  *g_rsdt = NULL;  /* raw SDT header (RSDT or XSDT)
 static struct acpi_madt        *g_madt = NULL;
 static struct acpi_fadt        *g_fadt = NULL;
 static int g_use_xsdt = 0;    /* 1 = using XSDT (64-bit), 0 = RSDT (32-bit) */
+/* Which FADT fields are actually present in the table (its length varies
+ * between ACPI revisions). */
+static int g_fadt_has_pm1_cnt = 0;
+static int g_fadt_has_pm1b   = 0;
+static int g_fadt_has_reset   = 0;
+
+/* ================================================================
+ * Table bounds validation
+ *
+ * FIXED (v4.6.0): RPT-§11.3 — firmware tables are untrusted input.  Every
+ * table length is now checked for a sane minimum/maximum and for the whole
+ * [address, address+length) range being inside the identity-mapped region
+ * before any byte of it is touched; before this, a corrupt length made
+ * acpi_checksum()/the entry walk read arbitrary physical memory.
+ * ================================================================ */
+#define ACPI_MAX_TABLE_LEN  (1024U * 1024U)   /* sanity cap: 1 MiB */
+
+static int acpi_table_range_ok(uint64_t addr, uint32_t len) {
+    if (len < sizeof(struct acpi_sdt_header) || len > ACPI_MAX_TABLE_LEN) return 0;
+    if (addr == 0 || addr >= KERNEL_PHYS_MAX) return 0;
+    if (addr + (uint64_t)len < addr) return 0;              /* overflow */
+    if (addr + (uint64_t)len > KERNEL_PHYS_MAX) return 0;   /* not mapped */
+    return 1;
+}
+
+/* Read an SDT header only after proving its first bytes are mapped. */
+static struct acpi_sdt_header *acpi_table_header(uint64_t addr) {
+    if (addr == 0 || addr + sizeof(struct acpi_sdt_header) > KERNEL_PHYS_MAX) {
+        return NULL;
+    }
+    return (struct acpi_sdt_header *)(uintptr_t)addr;
+}
 
 /* ================================================================
  * acpi_checksum: Validate ACPI checksum (sum of all bytes == 0)
@@ -75,7 +107,18 @@ static struct rsdp_descriptor *acpi_scan_rsdp(void) {
             sig[6] == 'R' && sig[7] == ' ') {
             struct rsdp_descriptor *rsdp = (struct rsdp_descriptor *)(uintptr_t)addr;
             /* Validate RSDP checksum */
-            uint32_t csum_len = (rsdp->revision >= 2) ? rsdp->length : 20;
+            /*
+             * FIXED (v4.6.0): RPT-§11.3 — validate the RSDP length before
+             * checksumming that many bytes.  For ACPI 1.0 the checksum
+             * covers the fixed 20-byte structure; for 2.0+ the length
+             * field must be at least 36 and at most one page.
+             */
+            uint32_t csum_len = 20;
+            if (rsdp->revision >= 2) {
+                csum_len = rsdp->length;
+                if (csum_len < 36 || csum_len > 4096) continue;
+            }
+            if ((uint64_t)addr + csum_len > KERNEL_PHYS_MAX) continue;
             if (acpi_checksum(rsdp, csum_len)) {
                 log_printf(LOG_LEVEL_INFO, "acpi: RSDP found in EBDA at 0x%x\n", addr);
                 return rsdp;
@@ -93,7 +136,18 @@ static struct rsdp_descriptor *acpi_scan_rsdp(void) {
             sig[3] == ' ' && sig[4] == 'P' && sig[5] == 'T' &&
             sig[6] == 'R' && sig[7] == ' ') {
             struct rsdp_descriptor *rsdp = (struct rsdp_descriptor *)(uintptr_t)addr;
-            uint32_t csum_len = (rsdp->revision >= 2) ? rsdp->length : 20;
+            /*
+             * FIXED (v4.6.0): RPT-§11.3 — validate the RSDP length before
+             * checksumming that many bytes.  For ACPI 1.0 the checksum
+             * covers the fixed 20-byte structure; for 2.0+ the length
+             * field must be at least 36 and at most one page.
+             */
+            uint32_t csum_len = 20;
+            if (rsdp->revision >= 2) {
+                csum_len = rsdp->length;
+                if (csum_len < 36 || csum_len > 4096) continue;
+            }
+            if ((uint64_t)addr + csum_len > KERNEL_PHYS_MAX) continue;
             if (acpi_checksum(rsdp, csum_len)) {
                 log_printf(LOG_LEVEL_INFO, "acpi: RSDP found in BIOS at 0x%x\n", addr);
                 return rsdp;
@@ -115,17 +169,32 @@ static struct rsdp_descriptor *acpi_scan_rsdp(void) {
  * (0x100000) indicates a corrupted or malicious table and would cause
  * acpi_checksum() to scan invalid memory. */
 struct acpi_sdt_header *acpi_find_table(const char *sig) {
-    if (!g_rsdt) return NULL;
+    if (!g_rsdt || !sig) return NULL;
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — validate the RSDT/XSDT itself before
+     * computing a entry count from its length; a corrupt length made the
+     * walk read arbitrary physical memory.  The count is also clamped.
+     */
+    uint64_t table_addr = (uint64_t)(uintptr_t)g_rsdt;
+    uint32_t table_len  = g_rsdt->length;
+    if (!acpi_table_range_ok(table_addr, table_len)) {
+        log_printf(LOG_LEVEL_ERR, "acpi: RSDT/XSDT length %u is invalid\n",
+                   (unsigned)table_len);
+        return NULL;
+    }
 
     int num_entries;
     if (g_use_xsdt) {
         struct acpi_xsdt *xsdt = (struct acpi_xsdt *)g_rsdt;
-        num_entries = ((int)xsdt->h.length - (int)sizeof(struct acpi_sdt_header)) / 8;
+        num_entries = ((int)table_len - (int)sizeof(struct acpi_sdt_header)) / 8;
+        if (num_entries < 0) num_entries = 0;
+        if (num_entries > 256) num_entries = 256;
         for (int i = 0; i < num_entries; i++) {
             uint64_t entry = xsdt->entries[i];
-            if (entry >= KERNEL_PHYS_MAX) continue;
-            struct acpi_sdt_header *hdr = (struct acpi_sdt_header *)(uintptr_t)entry;
-            if (hdr->length < sizeof(struct acpi_sdt_header) || hdr->length > 0x100000) continue;
+            struct acpi_sdt_header *hdr = acpi_table_header(entry);
+            if (!hdr) continue;
+            if (!acpi_table_range_ok(entry, hdr->length)) continue;
             if (hdr->signature[0] == sig[0] && hdr->signature[1] == sig[1] &&
                 hdr->signature[2] == sig[2] && hdr->signature[3] == sig[3]) {
                 if (acpi_checksum(hdr, hdr->length)) {
@@ -135,12 +204,14 @@ struct acpi_sdt_header *acpi_find_table(const char *sig) {
         }
     } else {
         struct acpi_rsdt *rsdt = (struct acpi_rsdt *)g_rsdt;
-        num_entries = ((int)rsdt->h.length - (int)sizeof(struct acpi_sdt_header)) / 4;
+        num_entries = ((int)table_len - (int)sizeof(struct acpi_sdt_header)) / 4;
+        if (num_entries < 0) num_entries = 0;
+        if (num_entries > 256) num_entries = 256;
         for (int i = 0; i < num_entries; i++) {
             uint32_t entry = rsdt->entries[i];
-            if (entry >= KERNEL_PHYS_MAX) continue;
-            struct acpi_sdt_header *hdr = (struct acpi_sdt_header *)(uintptr_t)entry;
-            if (hdr->length < sizeof(struct acpi_sdt_header) || hdr->length > 0x100000) continue;
+            struct acpi_sdt_header *hdr = acpi_table_header(entry);
+            if (!hdr) continue;
+            if (!acpi_table_range_ok(entry, hdr->length)) continue;
             if (hdr->signature[0] == sig[0] && hdr->signature[1] == sig[1] &&
                 hdr->signature[2] == sig[2] && hdr->signature[3] == sig[3]) {
                 if (acpi_checksum(hdr, hdr->length)) {
@@ -189,22 +260,44 @@ void acpi_init(void) {
         return;
     }
 
-    log_printf(LOG_LEVEL_INFO, "acpi: RSDP at %p, OEM=%.6s, revision=%d\n",
-               (void *)g_rsdp, g_rsdp->oem_id, g_rsdp->revision);
+    /*
+     * FIXED (v4.5.2): R-02 — log_vprintf() has NO "%.Ns" precision support:
+     * "%.6s" was printed literally and, because that specifier consumes no
+     * argument, the following %d read the OEM pointer instead of the
+     * revision byte.  Observed runtime output was
+     *   "acpi: RSDP at 0xf5290, OEM=%.6s, revision=1004185"
+     * — a garbled line that also asserted a false hardware fact.  Copy the
+     * fixed-width OEM ID into a NUL-terminated buffer instead.
+     */
+    char oem_id[7];
+    for (int i = 0; i < 6; i++) oem_id[i] = g_rsdp->oem_id[i];
+    oem_id[6] = '\0';
+    log_printf(LOG_LEVEL_INFO, "acpi: RSDP at %p, OEM=%s, revision=%d\n",
+               (void *)g_rsdp, oem_id, (int)g_rsdp->revision);
 
     /* Step 2: Parse RSDT / XSDT */
     if (g_rsdp->revision >= 2 && g_rsdp->xsdt_address) {
-        /* Validate extended checksum for ACPI 2.0+ */
-        if (!acpi_checksum(g_rsdp, g_rsdp->length)) {
+        /* Validate extended checksum for ACPI 2.0+ (bounded length). */
+        if (g_rsdp->length < 36 || g_rsdp->length > 4096) {
+            log_printf(LOG_LEVEL_WARN, "acpi: RSDP length %u is invalid\n",
+                       (unsigned)g_rsdp->length);
+        } else if (!acpi_checksum(g_rsdp, g_rsdp->length)) {
             log_printf(LOG_LEVEL_WARN, "acpi: RSDP extended checksum failed\n");
         }
 
-        struct acpi_xsdt *xsdt = (struct acpi_xsdt *)(uintptr_t)g_rsdp->xsdt_address;
-        if (xsdt->h.length >= sizeof(struct acpi_sdt_header) &&
-            acpi_checksum(xsdt, xsdt->h.length)) {
+        /*
+         * FIXED (v4.6.0): RPT-§11.3 — validate the XSDT address range and
+         * length before dereferencing/checksumming it.
+         */
+        uint64_t xsdt_addr = g_rsdp->xsdt_address;
+        struct acpi_sdt_header *xsdt_hdr = acpi_table_header(xsdt_addr);
+        if (xsdt_hdr && acpi_table_range_ok(xsdt_addr, xsdt_hdr->length) &&
+            acpi_checksum(xsdt_hdr, xsdt_hdr->length)) {
+            struct acpi_xsdt *xsdt = (struct acpi_xsdt *)(uintptr_t)xsdt_addr;
             g_rsdt = (struct acpi_sdt_header *)xsdt;
             g_use_xsdt = 1;
-            int num = ((int)xsdt->h.length - (int)sizeof(struct acpi_sdt_header)) / 8;
+            int num = ((int)xsdt_hdr->length - (int)sizeof(struct acpi_sdt_header)) / 8;
+            if (num < 0) num = 0;
             log_printf(LOG_LEVEL_INFO, "acpi: XSDT at %p, %d entries\n",
                        (void *)xsdt, num);
         } else {
@@ -213,12 +306,15 @@ void acpi_init(void) {
     }
 
     if (!g_rsdt && g_rsdp->rsdt_address) {
-        struct acpi_rsdt *rsdt = (struct acpi_rsdt *)(uintptr_t)g_rsdp->rsdt_address;
-        if (rsdt->h.length >= sizeof(struct acpi_sdt_header) &&
-            acpi_checksum(rsdt, rsdt->h.length)) {
+        uint64_t rsdt_addr = g_rsdp->rsdt_address;
+        struct acpi_sdt_header *rsdt_hdr = acpi_table_header(rsdt_addr);
+        if (rsdt_hdr && acpi_table_range_ok(rsdt_addr, rsdt_hdr->length) &&
+            acpi_checksum(rsdt_hdr, rsdt_hdr->length)) {
+            struct acpi_rsdt *rsdt = (struct acpi_rsdt *)(uintptr_t)rsdt_addr;
             g_rsdt = (struct acpi_sdt_header *)rsdt;
             g_use_xsdt = 0;
-            int num = ((int)rsdt->h.length - (int)sizeof(struct acpi_sdt_header)) / 4;
+            int num = ((int)rsdt_hdr->length - (int)sizeof(struct acpi_sdt_header)) / 4;
+            if (num < 0) num = 0;
             log_printf(LOG_LEVEL_INFO, "acpi: RSDT at %p, %d entries\n",
                        (void *)rsdt, num);
         } else {
@@ -237,9 +333,17 @@ void acpi_init(void) {
     /* Step 3: Locate MADT (APIC) */
     struct acpi_sdt_header *madt_hdr = acpi_find_table("APIC");
     if (madt_hdr) {
-        g_madt = (struct acpi_madt *)madt_hdr;
-        log_printf(LOG_LEVEL_INFO, "acpi: MADT at %p, LAPIC base=0x%x, flags=0x%x\n",
-                   (void *)g_madt, g_madt->lapic_address, g_madt->flags);
+        /* FIXED (v4.6.0): RPT-§11.3 — only trust the MADT fields when the
+         * declared length actually covers them. */
+        if (madt_hdr->length >= sizeof(struct acpi_madt)) {
+            g_madt = (struct acpi_madt *)madt_hdr;
+            log_printf(LOG_LEVEL_INFO, "acpi: MADT at %p, LAPIC base=0x%x, flags=0x%x\n",
+                       (void *)g_madt, g_madt->lapic_address, g_madt->flags);
+        } else {
+            g_madt = NULL;
+            log_printf(LOG_LEVEL_WARN, "acpi: MADT too short (%u bytes)\n",
+                       (unsigned)madt_hdr->length);
+        }
     } else {
         log_printf(LOG_LEVEL_WARN, "acpi: MADT not found\n");
     }
@@ -247,11 +351,30 @@ void acpi_init(void) {
     /* Step 4: Locate FADT (FACP) */
     struct acpi_sdt_header *fadt_hdr = acpi_find_table("FACP");
     if (fadt_hdr) {
+        /*
+         * FIXED (v4.6.0): RPT-§11.3 — the FADT length depends on the ACPI
+         * revision, so the offset of every field used below must be inside
+         * the table before dereferencing it.  pm1a_cnt_blk lives at offset
+         * 64 (needs >= 68 bytes), reset_reg/reset_value at 112/124 (need
+         * >= 125 bytes).  ACPI 1.0 tables are 116 bytes and have no reset
+         * register at all.
+         */
+        uint32_t fadt_len = fadt_hdr->length;
         g_fadt = (struct acpi_fadt *)fadt_hdr;
-        log_printf(LOG_LEVEL_INFO, "acpi: FADT at %p, PM1a_CNT=0x%x, "
-                   "PM1b_CNT=0x%x, SCI_INT=%d\n",
-                   (void *)g_fadt, g_fadt->pm1a_cnt_blk,
-                   g_fadt->pm1b_cnt_blk, g_fadt->sci_int);
+        g_fadt_has_pm1_cnt = (fadt_len >= 68) ? 1 : 0;
+        g_fadt_has_pm1b   = (fadt_len >= 72) ? 1 : 0;
+        g_fadt_has_reset   = (fadt_len >= 125) ? 1 : 0;
+        if (g_fadt_has_pm1_cnt) {
+            log_printf(LOG_LEVEL_INFO, "acpi: FADT at %p, PM1a_CNT=0x%x, "
+                       "PM1b_CNT=0x%x, SCI_INT=%d\n",
+                       (void *)g_fadt, g_fadt->pm1a_cnt_blk,
+                       (fadt_len >= 72) ? g_fadt->pm1b_cnt_blk : 0,
+                       (fadt_len >= 48) ? g_fadt->sci_int : 0);
+        } else {
+            log_printf(LOG_LEVEL_WARN,
+                       "acpi: FADT too short (%u bytes); power management unavailable\n",
+                       (unsigned)fadt_len);
+        }
     } else {
         log_printf(LOG_LEVEL_WARN, "acpi: FADT not found\n");
     }
@@ -263,12 +386,25 @@ void acpi_init(void) {
         uint8_t *entry = (uint8_t *)g_madt->entries;
         uint8_t *madt_end = (uint8_t *)g_madt + g_madt->h.length;
 
-        while (entry < madt_end) {
+        /*
+         * FIXED (v4.6.0): RPT-§11.3 — every MADT entry is bounds-checked
+         * against the end of the table before its type-specific payload is
+         * dereferenced.  A malformed entry length previously let the walk
+         * (and the typed casts) read past the table.
+         */
+        while (entry + sizeof(struct madt_entry_hdr) <= madt_end) {
             struct madt_entry_hdr *hdr = (struct madt_entry_hdr *)entry;
-            if (hdr->length == 0) break;  /* safety: prevent infinite loop */
+            if (hdr->length < sizeof(struct madt_entry_hdr)) break;
+            if (entry + hdr->length > madt_end) {
+                log_printf(LOG_LEVEL_WARN,
+                           "acpi: MADT entry (type %d, len %d) overruns table\n",
+                           (int)hdr->type, (int)hdr->length);
+                break;
+            }
 
             switch (hdr->type) {
             case ACPI_MADT_TYPE_LAPIC: {
+                if (hdr->length < sizeof(struct madt_lapic_entry)) break;
                 struct madt_lapic_entry *lapic = (struct madt_lapic_entry *)entry;
                 log_printf(LOG_LEVEL_DEBUG, "acpi: LAPIC proc_id=%d apic_id=%d "
                            "flags=0x%x\n", lapic->acpi_processor_id,
@@ -277,6 +413,7 @@ void acpi_init(void) {
                 break;
             }
             case ACPI_MADT_TYPE_IOAPIC: {
+                if (hdr->length < sizeof(struct madt_ioapic_entry)) break;
                 struct madt_ioapic_entry *ioapic = (struct madt_ioapic_entry *)entry;
                 log_printf(LOG_LEVEL_DEBUG, "acpi: IOAPIC id=%d addr=0x%x "
                            "GSI_base=%d\n", ioapic->ioapic_id,
@@ -286,6 +423,7 @@ void acpi_init(void) {
                 break;
             }
             case ACPI_MADT_TYPE_ISO: {
+                if (hdr->length < sizeof(struct madt_iso_entry)) break;
                 struct madt_iso_entry *iso = (struct madt_iso_entry *)entry;
                 log_printf(LOG_LEVEL_DEBUG, "acpi: ISO bus=%d src=%d "
                            "GSI=%d flags=0x%x\n", iso->bus, iso->source,
@@ -492,17 +630,24 @@ int acpi_parse_s5(uint8_t *aml, size_t len, int *slp_typa_out, int *slp_typb_out
  * ================================================================ */
 int acpi_shutdown(void) {
     if (!g_fadt) {
-        log_printf(LOG_LEVEL_ERR, "acpi: shutdown failed — no FADT\n");
+        log_printf(LOG_LEVEL_ERR, "acpi: shutdown failed - no FADT\n");
+        return -1;
+    }
+    /* FIXED (v4.6.0): RPT-§11.3 — PM1a_CNT is only valid when the FADT is
+     * long enough to contain it. */
+    if (!g_fadt_has_pm1_cnt) {
+        log_printf(LOG_LEVEL_ERR,
+                   "acpi: shutdown failed - FADT does not provide PM1a_CNT\n");
         return -1;
     }
 
     uint16_t pm1a_cnt = (uint16_t)g_fadt->pm1a_cnt_blk;
     if (pm1a_cnt == 0) {
-        log_printf(LOG_LEVEL_ERR, "acpi: shutdown failed — PM1a_CNT is 0\n");
+        log_printf(LOG_LEVEL_ERR, "acpi: shutdown failed - PM1a_CNT is 0\n");
         return -1;
     }
 
-    uint16_t pm1b_cnt = (uint16_t)g_fadt->pm1b_cnt_blk;
+    uint16_t pm1b_cnt = g_fadt_has_pm1b ? (uint16_t)g_fadt->pm1b_cnt_blk : 0;
 
     log_printf(LOG_LEVEL_INFO, "acpi: shutting down via PM1a_CNT (port 0x%x)\n",
                pm1a_cnt);
@@ -579,8 +724,11 @@ static void acpi_write_gas(const uint8_t *gas, uint8_t value) {
 void acpi_reboot(void) {
     log_printf(LOG_LEVEL_INFO, "acpi: rebooting...\n");
 
-    /* Method 1: ACPI reset via RESET_REG */
-    if (g_fadt) {
+    /* Method 1: ACPI reset via RESET_REG.
+     * FIXED (v4.6.0): RPT-§11.3 — RESET_REG/reset_value only exist in
+     * FADTs of ACPI 2.0+ length; reading them from a short table reads
+     * past its end. */
+    if (g_fadt && g_fadt_has_reset) {
         uint8_t reset_val = g_fadt->reset_value;
         struct acpi_gas *reset_gas = (struct acpi_gas *)g_fadt->reset_reg;
 

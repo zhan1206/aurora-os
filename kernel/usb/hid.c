@@ -13,6 +13,7 @@
 #include "../include/log.h"
 #include "../include/string.h"
 #include "../include/arch.h"
+#include "../include/hid_event.h"   /* FIXED (v4.6.0): RPT-§11.3 — event producer */
 #include "../console.h"
 #include "../mem.h"
 #include <stdint.h>
@@ -168,6 +169,9 @@ void hid_keyboard_report(struct hid_device *hid, const uint8_t *report,
 
         if (!was_pressed) {
             /* Key newly pressed */
+            /* FIXED (v4.6.0): RPT-§11.3 — publish the usage code to the HID
+             * event queue (the console injection below only handles text). */
+            hid_key_down(key);
             if (key >= 0x04 && key <= 0x38) {
                 /* Printable character range */
                 char ch;
@@ -198,7 +202,17 @@ void hid_keyboard_report(struct hid_device *hid, const uint8_t *report,
         }
     }
 
-    /* Save current key state */
+    /* Save current key state.  Emit a key-up event for every key that was
+     * held in the previous report and is gone now. */
+    for (int i = 0; i < 6; i++) {
+        uint8_t old = hid->prev_keys[i];
+        if (old == 0) continue;
+        int still = 0;
+        for (int j = 0; j < 6; j++) {
+            if (keys[j] == old) { still = 1; break; }
+        }
+        if (!still) hid_key_up(old);
+    }
     for (int i = 0; i < 6; i++) {
         hid->prev_keys[i] = keys[i];
     }
@@ -211,19 +225,30 @@ void hid_keyboard_report(struct hid_device *hid, const uint8_t *report,
 void hid_mouse_report(struct hid_device *hid, const uint8_t *report,
                       int length) {
     if (!hid || !report || length < HID_MOUSE_REPORT_SIZE) return;
-    (void)hid;
-    (void)report;
-    (void)length;
 
-    /* Mouse report handling:
-     *   report[0] = buttons
-     *   report[1] = X movement (signed)
-     *   report[2] = Y movement (signed)
-     *
-     * Mouse events are not routed to the console while the console is
-     * keyboard-only (documented limitation — the HID event queue path
-     * for /dev/usb/mouse0 is wired in hid_poll; graphical mouse support
-     * is future work). */
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — the mouse path was a no-op, so the HID
+     * event queue had no producer and /dev/usb/mouse0 never returned data.
+     * Decode the boot-protocol report and publish it on the event queue.
+     */
+    uint8_t buttons = report[0];
+    int dx = (int)(int8_t)report[1];
+    int dy = (int)(int8_t)report[2];
+
+    if (dx != 0 || dy != 0) {
+        hid_mouse_move(dx, dy);
+    }
+
+    static const uint8_t button_bits[3] = {
+        HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_RIGHT, HID_MOUSE_BTN_MIDDLE
+    };
+    uint8_t changed = (uint8_t)(buttons ^ hid->prev_modifiers);
+    for (int b = 0; b < 3; b++) {
+        if (changed & button_bits[b]) {
+            hid_mouse_button(b, (buttons & button_bits[b]) ? 1 : 0);
+        }
+    }
+    hid->prev_modifiers = buttons;
 }
 
 /* ================================================================
@@ -348,55 +373,51 @@ void hid_probe(struct usb_device *dev) {
 
 /* ================================================================
  * Poll HID Devices for Reports
+ *
+ * FIXED (v4.6.0): RPT-§12.1 — an xHCI interrupt IN endpoint never pushes
+ * data by itself: the host must keep a NORMAL TRB queued and ring the
+ * doorbell.  The old loop only peeked at the event ring, so no report was
+ * ever received.  The poll now keeps one interrupt-IN transfer in flight
+ * per device and processes each completion it reaps.
  * ================================================================ */
 void hid_poll(void) {
     struct hid_device *hid = hid_device_list;
     while (hid) {
-        if (hid->initialized && hid->usb_dev && hid->usb_dev->hc
-            && hid->ep_id > 0 && hid->report_buf) {
-            /* Poll the interrupt endpoint via event ring */
-            struct xhci_controller *hc = hid->usb_dev->hc;
+        if (!hid->initialized || !hid->usb_dev || !hid->usb_dev->hc ||
+            hid->ep_id == 0 || !hid->report_buf) {
+            hid = hid->next;
+            continue;
+        }
 
-            /* Check for pending transfer events */
-            /* We iterate through unprocessed events in the event ring */
-            uint32_t start = hc->event_ring_dequeue;
-            uint32_t idx = start;
-            uint8_t ccs = hc->event_ring_ccs;
-            int done = 0;
+        struct xhci_controller *hc = hid->usb_dev->hc;
+        uint8_t slot_id = hid->usb_dev->slot_id;
 
-            while (!done) {
-                struct xhci_trb *e = &hc->event_ring[idx];
-                if ((e->control & XHCI_TRB_C) != ccs) {
-                    break;
+        /* Make sure a transfer is queued, then reap whatever completed.
+         * Several reports can be pending; bound the work per poll. */
+        (void)xhci_interrupt_in_submit(hc, slot_id, hid->ep_id,
+                                       hid->report_buf, hid->max_packet_size);
+
+        for (int budget = 0; budget < 8; budget++) {
+            uint32_t transferred = 0;
+            int r = xhci_interrupt_in_poll(hc, slot_id, hid->ep_id, &transferred);
+            if (r <= 0) break;
+
+            if (transferred > 0 && transferred <= (uint32_t)hid->max_packet_size) {
+                if (hid->protocol == USB_PROTOCOL_HID_KEYBOARD) {
+                    hid_keyboard_report(hid, hid->report_buf, (int)transferred);
+                } else if (hid->protocol == USB_PROTOCOL_HID_MOUSE) {
+                    hid_mouse_report(hid, hid->report_buf, (int)transferred);
                 }
-                uint32_t evt_type = (e->control & XHCI_TRB_TYPE_MASK) >> XHCI_TRB_TYPE_SHIFT;
-                if (evt_type == XHCI_EVT_TRANSFER) {
-                    uint32_t cc = (e->status & XHCI_TRB_CC_MASK) >> XHCI_TRB_CC_SHIFT;
-                    uint32_t trb_len = e->status & 0x1FFFF;
-                    if (cc == XHCI_CC_SUCCESS || cc == XHCI_CC_SHORT_PACKET) {
-                        /* Process the report */
-                        int report_len = hid->max_packet_size - (int)trb_len;
-                        if (report_len > 0 && report_len <= (int)hid->max_packet_size) {
-                            if (hid->protocol == USB_PROTOCOL_HID_KEYBOARD) {
-                                hid_keyboard_report(hid, hid->report_buf, report_len);
-                            } else if (hid->protocol == USB_PROTOCOL_HID_MOUSE) {
-                                hid_mouse_report(hid, hid->report_buf, report_len);
-                            }
-                        }
-                    }
-                }
-                idx = (idx + 1) % XHCI_EVENT_RING_SIZE;
-                if (idx == 0) ccs ^= 1;
-                if (idx == start) break;
             }
 
-            /* FIXED (v4.2.7): BUG-HID-POLL-ADVANCE - Advance the
-             * event ring dequeue pointer and update the cycle bit
-             * after processing events.  Without this, the same events
-             * are processed repeatedly on every poll. */
-            hc->event_ring_dequeue = idx;
-            hc->event_ring_ccs = ccs;
+            /* Re-arm this endpoint for the next report. */
+            if (xhci_interrupt_in_submit(hc, slot_id, hid->ep_id,
+                                         hid->report_buf,
+                                         hid->max_packet_size) != 0) {
+                break;
+            }
         }
+
         hid = hid->next;
     }
 }

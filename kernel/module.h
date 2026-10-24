@@ -57,6 +57,10 @@ struct kernel_module {
     char          name[64];
     void         *base;        /* base address of module memory */
     size_t         size;       /* total allocated size */
+    /* FIXED (v4.6.0): RPT-§4.10 — the original kmalloc() pointer.  `base`
+     * may be aligned past it when a section requires sh_addralign > the
+     * allocator's alignment, so kfree() must use this pointer. */
+    void         *alloc_base;
     int            state;      /* MODULE_* */
     int            refcount;   /* reference count (prevents premature unload) */
 

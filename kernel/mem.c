@@ -14,12 +14,19 @@
  *     - Each slab cache manages pages divided into fixed-size objects.
  *     - Free list is intrusive (first 8 bytes of free object = next ptr).
  *     - For sizes > 4096, falls back to alloc_pages directly.
- *   Concurrency: Simple spinlock (CLI/STI based, single-core safe).
+ *   Concurrency: MCS queued spinlocks (mcs_lock.h) taken with interrupts
+ *   disabled, so they are safe on SMP and from IRQ context.
  *
  *   Locking rules:
  *     - buddy_lock protects: free_area[], page->flags, page->order.
  *     - slab_lock protects: all slab_cache structures and free lists.
  *     - Lock order: always buddy_lock before slab_lock.
+ *
+ * FIXED (v4.6.0): RPT-§5.1 — this file is x86-64 specific (it uses
+ * RDTSC-free but CLI/STI/PAUSE through mcs_lock.h and identity-mapped
+ * physical addressing).  The previous header implied an architecture-
+ * neutral allocator; it never was one, and pretending otherwise hid the
+ * fact that the lock primitives and the identity map assume x86-64.
  */
 
 #include "mem.h"
@@ -251,25 +258,21 @@ static void buddy_mark_reserved(uint64_t start_pfn, uint64_t end_pfn) {
     }
 }
 
-/* Mark a page range as available and add to free lists */
-static void buddy_mark_available(uint64_t start_pfn, uint64_t end_pfn) {
-    if (start_pfn >= BUDDY_MAX_PAGES) return;
-    if (end_pfn > BUDDY_MAX_PAGES) end_pfn = BUDDY_MAX_PAGES;
-
-    /* Add pages at order 0; buddy_merge in free_pages will coalesce them */
-    for (uint64_t pfn = start_pfn; pfn < end_pfn; ++pfn) {
-        if (page_array[pfn].flags & PAGE_FLAG_RESERVED) continue;
-        struct page *p = &page_array[pfn];
-        p->flags      = PAGE_FLAG_FREE;
-        p->order      = 0;
-        p->ref_count  = 0;
-        p->phys_addr  = pfn_to_phys(pfn);
-        p->buddy      = NULL;
-        p->next       = NULL;
-        p->slab_cache = NULL;
-        list_add(&free_area[0], p);
-        stat_total_pages++;
-    }
+/* Turn one managed page into an order-0 free-list entry. */
+static void buddy_mark_page_free(uint64_t pfn) {
+    struct page *p = &page_array[pfn];
+    p->flags      = PAGE_FLAG_FREE;
+    p->order      = 0;
+    p->ref_count  = 0;
+    p->phys_addr  = pfn_to_phys(pfn);
+    p->buddy      = NULL;
+    p->next       = NULL;
+    p->slab_cache = NULL;
+    p->slab_free_count = 0;
+    p->slab_alloc_bitmap[0] = 0;
+    p->slab_alloc_bitmap[1] = 0;
+    list_add(&free_area[0], p);
+    stat_total_pages++;
 }
 
 /* Coalesce all free pages into larger blocks.
@@ -387,10 +390,16 @@ static struct page *buddy_merge(struct page *p) {
 
     /* FIXED (v4.3.7): BUG-11d — Clear the non-merged page's metadata
      * to prevent stale PAGE_FLAG_FREE from causing false double-free
-     * detection or confusing debug output. */
+     * detection or confusing debug output.
+     *
+     * FIXED (v4.6.0): RPT-§5.1 — instead of clearing the tail to 0 (which
+     * makes a double free of the tail undetectable), poison it with
+     * PAGE_FLAG_MERGED.  free_pages() rejects both FREE and MERGED pages;
+     * the marker is cleared for the whole block when it is allocated
+     * again (see alloc_pages()). */
     {
         struct page *other = (pfn < buddy_pfn) ? buddy : p;
-        other->flags = 0;
+        other->flags = PAGE_FLAG_MERGED;
         other->order = 0;
         other->next = NULL;
     }
@@ -405,12 +414,66 @@ static struct page *buddy_merge(struct page *p) {
  * Public API: Physical Memory
  * ================================================================ */
 
+/*
+ * FIXED (v4.6.0): RPT-§5.1 — boot-time list of firmware-reported
+ * AVAILABLE physical ranges.  phys_mem_init() collects these while
+ * parsing the Multiboot1/Multiboot2 map and then marks exactly those
+ * ranges available, so reserved holes stay reserved.  Kept small and
+ * static: the list is only used once, during single-threaded boot.
+ */
+#define MEM_MAX_AVAIL_RANGES 64
+static struct {
+    uint64_t start;
+    uint64_t end;
+} mem_avail_ranges[MEM_MAX_AVAIL_RANGES];
+static int mem_avail_range_count = 0;
+
+static void mem_clear_avail_ranges(void) {
+    mem_avail_range_count = 0;
+}
+
+static void mem_add_avail_range(uint64_t start, uint64_t end) {
+    if (end <= start) return;
+    if (mem_avail_range_count >= MEM_MAX_AVAIL_RANGES) return;
+    mem_avail_ranges[mem_avail_range_count].start = start;
+    mem_avail_ranges[mem_avail_range_count].end   = end;
+    mem_avail_range_count++;
+}
+
 void phys_mem_init(void *mb_info) {
     /* Initialize page array */
     memset(page_array, 0, sizeof(page_array));
     for (uint32_t o = 0; o <= MAX_ORDER; ++o) free_area[o] = NULL;
 
     uint64_t total_ram = 0;
+
+    /* Highest available physical address (the RAM ceiling), plus the sum
+     * of available regions.  The ceiling is what phys_mem_end and the
+     * buddy allocator must use; taking the largest single region instead
+     * reported 8 MiB on a UEFI/OVMF boot whose usable RAM sits above
+     * 256 MiB, leaving the buddy with zero free pages and panicking in
+     * scheduler_init (audit finding R-08).
+     *
+     * DETECT_CAP is a sanity bound on the address arithmetic, NOT the
+     * allocator's managed limit: the buddy clamps itself to
+     * BUDDY_MAX_PAGES, so reporting a higher ceiling is safe and simply
+     * lets it mark all pages it can actually manage. */
+    uint64_t avail_top = 0;
+    uint64_t avail_sum = 0;
+    const uint64_t DETECT_CAP = 4ULL * 1024 * 1024 * 1024;  /* 4 GiB */
+
+    /*
+     * FIXED (v4.6.0): RPT-§5.1 — record the AVAILABLE ranges from the
+     * firmware memory map and mark exactly those ranges free afterwards.
+     * The old Multiboot paths only remembered the highest available
+     * address and then blanket-marked [kernel_end, ceiling) as usable,
+     * turning E820 reserved holes (ACPI NVS, firmware-reserved, MMIO
+     * apertures) into allocatable pages.  Writing to such a page corrupts
+     * firmware tables; the buddy allocator must never hand them out.
+     * The UEFI path already parsed the map properly; this brings the
+     * Multiboot1/Multiboot2 paths in line.
+     */
+    mem_clear_avail_ranges();
 
     if (mb_info) {
         /*
@@ -441,22 +504,30 @@ void phys_mem_init(void *mb_info) {
                 if (tag->type == MULTIBOOT2_TAG_BASIC) {
                     uint32_t *basic = (uint32_t*)((uint8_t*)tag + 8);
                     uint32_t mem_upper = basic[1];
-                    total_ram = (uint64_t)(mem_upper + 1024) * 1024;
-                    if (total_ram > 256ULL * 1024 * 1024) total_ram = 256ULL * 1024 * 1024;
+                    /* mem_upper counts KiB above 1 MiB. */
+                    uint64_t top = (uint64_t)mem_upper * 1024 + 1024 * 1024;
+                    if (top > avail_top) avail_top = top;
                 }
 
                 if (tag->type == MULTIBOOT2_TAG_MMAP) {
                     uint32_t entry_size  = *(uint32_t*)((uint8_t*)tag + 8);
                     uint8_t *entries = (uint8_t*)tag + 16;
-                    uint32_t tag_end = (uint32_t)((uintptr_t)tag + tag->size);
+                    /* FIXED (v4.6.0): RPT-§5.1 — keep the tag end in a
+                     * pointer-sized value.  Truncating to uint32_t made the
+                     * bound wrong once the tag lives above 4 GiB (and was a
+                     * latent wrap on 32-bit arithmetic). */
+                    uintptr_t tag_end = (uintptr_t)tag + tag->size;
 
-                    while ((uintptr_t)entries + entry_size <= (uintptr_t)tag_end) {
+                    while (entry_size >= sizeof(struct mb2_mmap_entry) &&
+                           (uintptr_t)entries + entry_size <= tag_end) {
                         struct mb2_mmap_entry *e = (struct mb2_mmap_entry*)entries;
-                        if (e->type == MB2_MMAP_AVAILABLE) {
+                        if (e->type == MB2_MMAP_AVAILABLE && e->length > 0) {
                             uint64_t end_addr = e->base_addr + e->length;
-                            if (end_addr > total_ram && e->base_addr < 256ULL * 1024 * 1024)
-                                total_ram = (end_addr > 256ULL * 1024 * 1024)
-                                            ? 256ULL * 1024 * 1024 : end_addr;
+                            if (end_addr > e->base_addr && end_addr <= DETECT_CAP) {
+                                if (end_addr > avail_top) avail_top = end_addr;
+                                mem_add_avail_range(e->base_addr, end_addr);
+                                avail_sum += e->length;
+                            }
                         }
                         entries += entry_size;
                     }
@@ -478,17 +549,14 @@ void phys_mem_init(void *mb_info) {
                 uint32_t mem_lower = *(uint32_t *)(info + MB1_MEM_LOWER_OFFSET);
                 uint32_t mem_upper = *(uint32_t *)(info + MB1_MEM_UPPER_OFFSET);
                 /* Cast to uint64_t before addition to prevent overflow */
-                total_ram = ((uint64_t)mem_lower + (uint64_t)mem_upper) * 1024;
-                /* mem_upper is KB above 1MB, so total = (lower + upper) KB */
-                if (total_ram > 256ULL * 1024 * 1024)
-                    total_ram = 256ULL * 1024 * 1024;
+                uint64_t top = ((uint64_t)mem_lower + (uint64_t)mem_upper) * 1024;
+                if (top > avail_top) avail_top = top;
             }
 
             /* E820 memory map (more precise than mem_upper) */
             if (flags & MB1_FLAG_MMAP) {
                 uint32_t mmap_length = *(uint32_t *)(info + MB1_MMAP_LENGTH_OFFSET);
                 uint32_t mmap_addr   = *(uint32_t *)(info + MB1_MMAP_ADDR_OFFSET);
-                uint64_t e820_total  = 0;
 
                 uint8_t *entries = (uint8_t *)(uintptr_t)mmap_addr;
                 uint8_t *end     = entries + mmap_length;
@@ -497,11 +565,13 @@ void phys_mem_init(void *mb_info) {
                     struct mb1_mmap_entry *e = (struct mb1_mmap_entry *)entries;
                     if (e->size < 20) break;  /* minimum entry size */
 
-                    if (e->type == MB1_MMAP_AVAILABLE) {
+                    if (e->type == MB1_MMAP_AVAILABLE && e->length > 0) {
                         uint64_t end_addr = e->base_addr + e->length;
-                        if (end_addr > e820_total && e->base_addr < 256ULL * 1024 * 1024)
-                            e820_total = (end_addr > 256ULL * 1024 * 1024)
-                                         ? 256ULL * 1024 * 1024 : end_addr;
+                        if (end_addr > e->base_addr && end_addr <= DETECT_CAP) {
+                            if (end_addr > avail_top) avail_top = end_addr;
+                            mem_add_avail_range(e->base_addr, end_addr);
+                            avail_sum += e->length;
+                        }
                     }
 
                     /* Multiboot1 spec: entry->size is the size of the data
@@ -511,14 +581,27 @@ void phys_mem_init(void *mb_info) {
                     if (e->size > UINT32_MAX - sizeof(uint32_t)) break;
                     entries += e->size + sizeof(uint32_t);
                 }
-
-                if (e820_total > 0) total_ram = e820_total;
             }
         }
+
+        if (avail_top > 0) total_ram = avail_top;
     }
 
     /* Fallback: assume 64 MiB */
     if (total_ram == 0) total_ram = 64ULL * 1024 * 1024;
+
+    /*
+     * FIXED (v4.6.0): RPT-§5.1 — a malformed/firmware memory map whose
+     * ceiling is at or below phys_mem_base (1 MiB) made
+     * `total_ram - phys_mem_base` underflow to a huge unsigned value, so
+     * the buddy validated PFNs for pages that do not exist.  Require a
+     * sane ceiling and clamp the managed window to the descriptor array.
+     */
+    if (total_ram <= phys_mem_base + PAGE_SIZE)
+        total_ram = 64ULL * 1024 * 1024;
+    uint64_t managed_top = phys_mem_base +
+                           (uint64_t)BUDDY_MAX_PAGES * PAGE_SIZE;
+    if (total_ram > managed_top) total_ram = managed_top;
 
     phys_mem_end = total_ram;
     /* FIXED (v4.5.1): P0-MEM-BASE — phys_mem_base is 1 MiB (BIOS/real-mode
@@ -528,9 +611,10 @@ void phys_mem_init(void *mb_info) {
      * 0x100b6000 > 256 MiB RAM on a 256M guest). */
     total_phys_pages = (total_ram - phys_mem_base) / PAGE_SIZE;
 
-    log_printf(LOG_LEVEL_INFO, "phys_mem: total RAM = %d MiB, %d pages\n",
+    log_printf(LOG_LEVEL_INFO, "phys_mem: total RAM = %d MiB, %d pages (firmware reports %d MiB usable)\n",
                (int)(total_ram / (1024*1024)),
-               (int)total_phys_pages);
+               (int)total_phys_pages,
+               (int)(avail_sum / (1024*1024)));
 
     /* Reserve kernel + heap regions BEFORE marking pages available.
      * FIXED (v4.5.0): P0-MEM-RESERVE — previously only 2MB was reserved,
@@ -552,10 +636,35 @@ void phys_mem_init(void *mb_info) {
     if (heap_end_pfn > total_phys_pages) heap_end_pfn = total_phys_pages;
     buddy_mark_reserved(heap_start_pfn, heap_end_pfn);
 
-    /* Mark remaining pages as available.
-     * buddy_mark_available skips RESERVED pages, so kernel+heap
-     * pages won't be added to free lists. */
-    buddy_mark_available(kernel_reserved_pages, total_phys_pages);
+    /*
+     * FIXED (v4.6.0): RPT-§5.1 — only pages inside a firmware-reported
+     * AVAILABLE range become free; every other managed page (ACPI NVS,
+     * firmware-reserved, MMIO holes) is marked RESERVED so the buddy can
+     * never hand it out and free_pages() can never accept it.
+     * When the firmware supplied no memory map at all we fall back to the
+     * legacy behaviour of using the whole [kernel_end, RAM ceiling) window.
+     */
+    for (uint64_t pfn = kernel_reserved_pages; pfn < total_phys_pages; ++pfn) {
+        if (page_array[pfn].flags & PAGE_FLAG_RESERVED) continue;  /* kernel/heap */
+
+        int available;
+        if (mem_avail_range_count == 0) {
+            available = 1;  /* no map: legacy blanket range */
+        } else {
+            uint64_t pa = pfn_to_phys(pfn);
+            available = 0;
+            for (int r = 0; r < mem_avail_range_count; ++r) {
+                if (pa >= mem_avail_ranges[r].start &&
+                    pa + PAGE_SIZE <= mem_avail_ranges[r].end) {
+                    available = 1;
+                    break;
+                }
+            }
+        }
+
+        if (available) buddy_mark_page_free(pfn);
+        else           page_array[pfn].flags |= PAGE_FLAG_RESERVED;
+    }
 
     buddy_coalesce_all();
 
@@ -580,19 +689,31 @@ void phys_mem_init_uefi(void *bi_raw) {
     uint64_t total_ram = 0;
     uint64_t highest_available = 0;
 
-    /* First pass: find the highest available memory address */
+    /*
+     * FIXED (v4.6.0): RPT-§5.1 — only CONVENTIONAL (usable RAM) entries
+     * define the managed ceiling.  The old first pass took the maximum over
+     * every entry, so an MMIO/firmware entry above RAM clamped the total to
+     * 256 MiB and could leave the buddy with zero free pages (works with
+     * the OVMF layout where all usable RAM sits above 256 MiB) -> boot-time
+     * panic in the scheduler.  Also clamp to the descriptor array instead
+     * of a hard-coded 256 MiB.
+     */
     for (uint32_t i = 0; i < bi->mmap_num_entries; i++) {
+        if (bi->mmap[i].type != UEFI_MMAP_CONVENTIONAL) continue;
+        if (bi->mmap[i].num_pages == 0) continue;
         uint64_t end_addr = bi->mmap[i].phys_start +
-                            bi->mmap[i].num_pages * PAGE_SIZE;
-        if (end_addr > highest_available) {
-            highest_available = end_addr;
-        }
+                            (uint64_t)bi->mmap[i].num_pages * PAGE_SIZE;
+        if (end_addr > highest_available) highest_available = end_addr;
     }
 
-    /* Cap at 256 MiB (matching the existing buddy allocator limit) */
-    if (highest_available > 256ULL * 1024 * 1024) {
-        highest_available = 256ULL * 1024 * 1024;
-    }
+    uint64_t managed_top = phys_mem_base +
+                           (uint64_t)BUDDY_MAX_PAGES * PAGE_SIZE;
+    if (highest_available > managed_top) highest_available = managed_top;
+
+    /* No usable RAM reported above the 1 MiB base: fall back to 64 MiB
+     * instead of underflowing the page count (see RPT-§5.1). */
+    if (highest_available <= phys_mem_base + PAGE_SIZE)
+        highest_available = 64ULL * 1024 * 1024;
 
     total_ram = highest_available;
     phys_mem_end = total_ram;
@@ -652,25 +773,28 @@ void phys_mem_init_uefi(void *bi_raw) {
      * UEFI memory map. We do NOT do a blanket mark_available first,
      * because that would incorrectly add non-Conventional pages
      * (ACPI, MMIO, reserved) to the free lists, causing double-counting
-     * and potential buddy list corruption. */
-    for (uint32_t i = 0; i < bi->mmap_num_entries; i++) {
-        uint64_t start = bi->mmap[i].phys_start;
-        uint64_t end   = start + bi->mmap[i].num_pages * PAGE_SIZE;
+     * and potential buddy list corruption.
+     *
+     * FIXED (v4.6.0): RPT-§5.1 — walk the managed PFN space instead of
+     * relying on the map to tile it completely: any page not covered by a
+     * CONVENTIONAL entry is marked RESERVED, so an incomplete/overlapping
+     * firmware map can never leave unclassified pages allocatable (or
+     * double-add the same conventional page). */
+    for (uint64_t pfn = kernel_reserved_pages; pfn < total_phys_pages; ++pfn) {
+        if (page_array[pfn].flags & PAGE_FLAG_RESERVED) continue;  /* kernel/heap/non-conventional */
 
-        if (start >= total_ram) continue;
-        if (end > total_ram) end = total_ram;
-
-        uint64_t start_pfn = phys_to_pfn(start);
-        uint64_t end_pfn   = phys_to_pfn(end);
-
-        if (start_pfn >= BUDDY_MAX_PAGES) continue;
-        if (end_pfn > BUDDY_MAX_PAGES) end_pfn = BUDDY_MAX_PAGES;
-
-        uint32_t type = bi->mmap[i].type;
-
-        if (type == UEFI_MMAP_CONVENTIONAL) {
-            buddy_mark_available(start_pfn, end_pfn);
+        uint64_t pa = pfn_to_phys(pfn);
+        int available = 0;
+        for (uint32_t i = 0; i < bi->mmap_num_entries; i++) {
+            if (bi->mmap[i].type != UEFI_MMAP_CONVENTIONAL) continue;
+            uint64_t start = bi->mmap[i].phys_start;
+            uint64_t end   = start +
+                             (uint64_t)bi->mmap[i].num_pages * PAGE_SIZE;
+            if (pa >= start && pa + PAGE_SIZE <= end) { available = 1; break; }
         }
+
+        if (available) buddy_mark_page_free(pfn);
+        else           page_array[pfn].flags |= PAGE_FLAG_RESERVED;
     }
 
     buddy_coalesce_all();
@@ -733,6 +857,23 @@ void *alloc_pages(uint32_t order) {
     }
     list_del(&free_area[order], p);
 
+    /*
+     * FIXED (v4.6.0): RPT-§5.1 — reset the block's descriptors on every
+     * allocation: clear the stale free/merged markers from coalescing and
+     * clear any residual reference count.  Only the head page of an
+     * allocation carries a reference (interior pages become independently
+     * reference-counted only if a huge page is split into 4 KiB pages).
+     */
+    {
+        uint64_t pfn = page_to_pfn(p);
+        for (uint64_t i = 0; i < (1ULL << order); ++i) {
+            page_array[pfn + i].flags = 0;
+            page_array[pfn + i].order = 0;
+            page_array[pfn + i].ref_count = 0;
+            page_array[pfn + i].slab_free_count = 0;
+            page_array[pfn + i].slab_cache = NULL;
+        }
+    }
     p->flags &= ~PAGE_FLAG_FREE;
     p->order = order;
     p->ref_count = 1;
@@ -778,11 +919,16 @@ void *alloc_pages(uint32_t order) {
      * (small pages). Huge pages are zeroed on-demand by the page fault
      * handler. Callers that need zeroed huge pages should call
      * alloc_pages_zero() instead.
+     *
+     * FIXED (v4.6.0): RPT-§5.1 — the "order == MAX_ORDER is returned
+     * dirty" contract break is removed: alloc_pages() has always been a
+     * zeroing allocator for every order, and kmalloc()'s large-size path
+     * relies on it.  Returning uninitialised memory for 2 MiB < size <=
+     * 4 MiB requests leaked stale kernel data and handed callers pages
+     * whose "zeroed" invariant was silently false.  Always zero; the
+     * extra 4 MiB memset only happens for a rare allocation size.
      */
-    if (order < MAX_ORDER) {
-        memset(va, 0, (size_t)(PAGE_SIZE << order));
-    }
-    /* For order == MAX_ORDER (10), return uninitialized memory. */
+    memset(va, 0, (size_t)(PAGE_SIZE << order));
 
     log_printf(LOG_LEVEL_DEBUG, "alloc_pages: order=%d pa=%p\n", (int)order, (void*)(uintptr_t)pa);
     return (void*)(uintptr_t)pa;
@@ -826,8 +972,15 @@ void free_pages(void *ptr, uint32_t order) {
      * BUGFIX: Detect and reject double-free.  If the page is already
      * marked FREE, adding it to the free list again would corrupt the
      * linked list (duplicate entries, cycles, or lost pages).
+     *
+     * FIXED (v4.6.0): RPT-§5.1 — also reject a page that is the tail of a
+     * merged buddy block: such a page has PAGE_FLAG_FREE cleared (only the
+     * block head owns the flag) but it is NOT allocated, so without the
+     * MERGED marker a second free of the tail would be accepted and the
+     * page inserted into an order-0 list while it is already part of a
+     * larger free block.
      */
-    if (p->flags & PAGE_FLAG_FREE) {
+    if (p->flags & (PAGE_FLAG_FREE | PAGE_FLAG_MERGED)) {
         buddy_unlock();
         log_printf(LOG_LEVEL_WARN, "free_pages: double-free detected at pa=%p, order=%u\n",
                    (void *)(uintptr_t)pa, (unsigned int)order);
@@ -840,14 +993,17 @@ void free_pages(void *ptr, uint32_t order) {
      * passed the wrong order, which can corrupt the buddy system:
      * too small leaves buddy pages still in use, too large covers
      * adjacent memory.  (BUG-MEM-H1)
+     *
+     * FIXED (v4.6.0): RPT-§5.1 — reject ANY mismatch.  The old test
+     * `order > p->order && p->order != 0` waved through the dangerous
+     * direction: freeing a multi-page allocation as order 0 (or freeing
+     * an order-0 allocation with a bogus order when p->order was 0) put
+     * 2^order-1 still-used pages on a free list (metadata corruption) or
+     * silently leaked the tail of the block.  Callers must always pass
+     * the order they allocated with; alloc_pages() records it in the page
+     * descriptor precisely so they can (kfree() does).
      */
-    /* FIXED (v4.2.8): BUG-FREE-PAGES-ORDER
-     * Validate that the caller is not freeing a page with a larger
-     * order than it was allocated with.  You can free a larger-order
-     * page as order-0 (buddy merging will handle it), but not vice
-     * versa: freeing a single page as order=32 would corrupt the
-     * buddy system by adding a bogus 4GB block to the free list. */
-    if (order > p->order && p->order != 0) {
+    if (order != p->order) {
         buddy_unlock();
         log_printf(LOG_LEVEL_ERR, "free_pages: order mismatch at pa=%p: "
                    "expected %u, got %u\n",
@@ -856,6 +1012,7 @@ void free_pages(void *ptr, uint32_t order) {
     }
 
     p->flags |= PAGE_FLAG_FREE;
+    p->flags &= ~PAGE_FLAG_MERGED;
     p->order = order;
     p->ref_count = 0;
 
@@ -904,6 +1061,84 @@ struct page *get_page_struct(uint64_t phys_addr) {
 }
 
 /* ================================================================
+ * Physical page reference counting
+ *
+ * FIXED (v4.6.0): RPT-§4.5 — unified page reference protocol.
+ *
+ * Every page returned by alloc_page()/alloc_pages() owns exactly one
+ * reference.  Additional mappings (fork COW share, SysV SHM attach) take
+ * one more reference; every mapping teardown (munmap, free_pagetable per
+ * leaf PTE, shmdt, process exit) drops one.  The page is returned to the
+ * buddy allocator only when the last reference goes away, and the whole
+ * allocation is released at once (a 2 MiB huge-page allocation is freed
+ * as one order-9 block, never as 512 unrelated order-0 pages).
+ *
+ * map_page()/unmap_page() deliberately do NOT touch the count: they are
+ * wiring helpers, the caller owns the accounting.  This is the only way
+ * one protocol can describe both "the page table owns the page" and
+ * "another address space shares the page" without double counting.
+ * ================================================================ */
+
+uint32_t page_ref_count(uint64_t phys) {
+    struct page *pg = get_page_struct(phys);
+    if (!pg) return 0;
+    return __atomic_load_n(&pg->ref_count, __ATOMIC_ACQUIRE);
+}
+
+int page_ref_inc(uint64_t phys) {
+    struct page *pg = get_page_struct(phys);
+    if (!pg) return -1;                 /* not managed by the buddy allocator */
+    if (pg->flags & PAGE_FLAG_RESERVED) return -1;
+    uint32_t old = __atomic_fetch_add(&pg->ref_count, 1, __ATOMIC_ACQ_REL);
+    /* A reference on a page the allocator believes is free is a caller bug
+     * (stale PTE).  It is repaired by the matching dec (double-free is then
+     * rejected by free_pages), but log it once at debug level. */
+    if (pg->flags & PAGE_FLAG_FREE) {
+        log_printf(LOG_LEVEL_DEBUG, "mem: page_ref_inc on free page %p (stale pte?)\n",
+                   (void *)(uintptr_t)phys);
+    }
+    return (int)(old + 1);
+}
+
+int page_ref_dec(uint64_t phys) {
+    struct page *pg = get_page_struct(phys);
+    if (!pg) return -1;
+
+    uint32_t old = __atomic_load_n(&pg->ref_count, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (old == 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "mem: page_ref_dec underflow at %p (stale mapping freed twice?)\n",
+                       (void *)(uintptr_t)phys);
+            return 0;
+        }
+        uint32_t desired = old - 1;
+        if (__atomic_compare_exchange_n(&pg->ref_count, &old, desired, (int)0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            old = desired;   /* CAS succeeded: 'old' now holds the new count */
+            break;
+        }
+        /* CAS failed: 'old' was reloaded with the current value; retry. */
+    }
+
+    if (old != 0) return (int)old;      /* still referenced elsewhere */
+
+    /*
+     * Last reference gone.  Reserved and slab pages are never handed back
+     * to the buddy allocator here: reserved pages are not managed regions
+     * (MMIO/ACPI/kernel image) and slab pages are owned by their cache.
+     */
+    if (pg->flags & (PAGE_FLAG_RESERVED | PAGE_FLAG_SLAB | PAGE_FLAG_FREE)) {
+        return 0;
+    }
+
+    uint32_t order = pg->order;
+    if (order > MAX_ORDER) order = 0;
+    free_pages((void *)(uintptr_t)phys, order);
+    return 0;
+}
+
+/* ================================================================
  * Slab allocator
  * ================================================================ */
 
@@ -925,38 +1160,94 @@ static inline size_t slab_index_to_size(int idx) {
     return (size_t)(32 << idx);  /* 32, 64, 128, 256, 512, 1024, 2048, 4096 */
 }
 
-/* Allocate a new slab page for a cache and carve it into objects */
+/* FIXED (v4.6.0): RPT-§5.1 — shared helpers for the slab object layout and
+ * its per-page allocation bitmap.  The bitmap is the authoritative
+ * allocation state: free-list membership alone cannot tell a double free
+ * from a legitimate free, and the old in-object magic value was erased by
+ * kmalloc's zero-fill. */
+static inline size_t slab_object_size(const struct slab_cache *cache) {
+    size_t obj_size = cache->obj_size;
+    if (obj_size < sizeof(void *)) obj_size = sizeof(void *);
+    obj_size = (obj_size + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
+    return obj_size;
+}
+
+static inline int slab_obj_index(const struct page *pg, uint64_t pa,
+                                 size_t obj_size) {
+    if (!pg || obj_size == 0 || pa < pg->phys_addr) return -1;
+    uint64_t off = pa - pg->phys_addr;
+    if ((off & (obj_size - 1)) != 0) return -1;
+    uint64_t idx = off / obj_size;
+    if (idx >= 128) return -1;
+    return (int)idx;
+}
+
+static inline int slab_bit_test(const struct page *pg, int idx) {
+    if (idx < 0 || idx >= 128) return 0;
+    return (int)((pg->slab_alloc_bitmap[idx >> 6] >> (idx & 63)) & 1ULL);
+}
+
+static inline void slab_bit_set(struct page *pg, int idx) {
+    if (idx < 0 || idx >= 128) return;
+    pg->slab_alloc_bitmap[idx >> 6] |= (1ULL << (idx & 63));
+}
+
+static inline void slab_bit_clear(struct page *pg, int idx) {
+    if (idx < 0 || idx >= 128) return;
+    pg->slab_alloc_bitmap[idx >> 6] &= ~(1ULL << (idx & 63));
+}
+
+/*
+ * Allocate a new slab page for a cache and carve it into objects.
+ *
+ * FIXED (v4.6.0): RPT-§5.1 — the free objects are first threaded into a
+ * PRIVATE list; the shared cache->free_list is only modified while holding
+ * slab_lock.  Previously slab_grow() ran with the lock dropped (it has to:
+ * alloc_page() takes buddy_lock, and the documented order is buddy before
+ * slab) and pushed every object straight into cache->free_list, so its
+ * non-atomic read-modify-write raced with another CPU popping under the
+ * lock and could hand the same object to two callers.
+ */
 static int slab_grow(struct slab_cache *cache) {
     void *page = alloc_page();
     if (!page) return -1;
 
-    uint8_t *base = (uint8_t*)page;
-    size_t obj_size = cache->obj_size;
-
-    /* Align obj_size to at least sizeof(void*) and to its multiple
-     * for intrusive free list pointer alignment. FIXED: obj_size=33
-     * would cause misaligned writes to the free_list pointer. */
-    if (obj_size < sizeof(void*)) obj_size = sizeof(void*);
-    obj_size = (obj_size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
-
-    /* Carve page into objects, link them into free list */
-    for (size_t i = 0; i + obj_size <= PAGE_SIZE; i += obj_size) {
-        void *obj = base + i;
-        *(void**)obj = cache->free_list;
-        cache->free_list = obj;
+    uint8_t *base = (uint8_t *)page;
+    size_t obj_size = slab_object_size(cache);
+    struct page *pg = get_page_struct((uint64_t)(uintptr_t)page);
+    if (!pg) {
+        /* The slab needs the page descriptor to track objects; without one
+         * the object could never be freed correctly. */
+        free_page(page);
+        return -1;
     }
 
-    /* Register this page in the page descriptor */
-    struct page *pg = get_page_struct((uint64_t)(uintptr_t)page);
-    if (pg) {
+    /* Build the whole chain locally: no shared state is touched here. */
+    void *local = NULL;
+    uint32_t count = 0;
+    for (size_t i = 0; i + obj_size <= PAGE_SIZE; i += obj_size) {
+        void *obj = base + i;
+        *(void **)obj = local;
+        local = obj;
+        count++;
+    }
+
+    /* Publish the chain and the page metadata atomically under the lock. */
+    {
+        slab_lock();
+
         pg->flags |= PAGE_FLAG_SLAB;
         pg->slab_cache = cache;
-        /* FIXED (v4.1.4): Track free objects per slab page for
-         * reclaim.  Initially all objects are on the free list.
-         * When slab_free_count reaches 0, the page is fully
-         * allocated.  When it reaches objs_per_page again, the
-         * page can be returned to the buddy allocator.  (BUG 3.2) */
-        pg->slab_free_count = cache->objs_per_page;
+        pg->slab_free_count = count;
+        pg->slab_alloc_bitmap[0] = 0;
+        pg->slab_alloc_bitmap[1] = 0;
+
+        void *tail = local;
+        while (tail && *(void **)tail) tail = *(void **)tail;
+        if (tail) *(void **)tail = cache->free_list;
+        if (local) cache->free_list = local;
+
+        slab_unlock();
     }
 
     return 0;
@@ -969,6 +1260,7 @@ void slab_init(void) {
         slab_caches[i].partial = NULL;
         slab_caches[i].full = NULL;
         slab_caches[i].free_list = NULL;
+        slab_caches[i].growing = 0;
     }
     log_printf(LOG_LEVEL_INFO, "slab: initialized %d caches (32..4096 bytes)\n", SLAB_NUM_CACHES);
 }
@@ -984,84 +1276,86 @@ void *kmalloc(size_t size) {
         int idx = slab_size_to_index(size);
         struct slab_cache *cache = &slab_caches[idx];
 
-        slab_lock();
-
         /*
-         * If no free objects, release lock, grow cache, then retry.
-         * This avoids lock ordering violation: slab_grow calls alloc_page
-         * which acquires buddy_lock, and buddy_lock must be acquired
-         * BEFORE slab_lock per the lock ordering rules.
+         * FIXED (v4.6.0): RPT-§5.1 — bounded grow/retry loop.
          *
-         * FIXED (v4.2.0): Replaced fragile retry logic with proper
-         * spin-wait.  The 'growing' flag prevents TOCTOU double-grow
-         * races.  When another thread is already growing, the current
-         * thread spin-waits until the grow completes, then rechecks
-         * free_list.  This eliminates spurious allocation failures
-         * under high concurrency.  (BUG-MEM-H3)
+         * The old code had three defects in the "cache empty, someone else
+         * is growing" path: it read the non-atomic `growing` flag without
+         * any ordering (could miss the clear forever on a weak memory
+         * model), it had no preemption/priority protection, and when the
+         * wait ended it treated "the other grower has not finished yet" as
+         * permanent failure (kmalloc returned NULL even though memory was
+         * available a moment later).
+         *
+         * Now: the flag is accessed with acquire/release atomics; a waiter
+         * spins a bounded time and then RETRIES the whole "pop or grow"
+         * decision, becoming the grower itself if needed.  Every grow has
+         * a single owner, so no double-grow and no unlocked free_list write.
          */
-        if (!cache->free_list) {
-            if (cache->growing) {
-                /* Another thread is already growing this cache.
-                 * Spin-wait for the grow to complete, then retry. */
-                slab_unlock();
-                while (cache->growing) {
-                    asm volatile ("pause" ::: "memory");
-                }
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            int grew_here = 0;
+            void *obj = NULL;
+
+            {
                 slab_lock();
-                if (!cache->free_list) {
-                    /* Grow failed or another grow is needed */
+
+                if (cache->free_list) {
+                    obj = cache->free_list;
+                    cache->free_list = *(void **)obj;
+
+                    struct page *pg = get_page_struct((uint64_t)(uintptr_t)obj);
+                    if (pg && (pg->flags & PAGE_FLAG_SLAB)) {
+                        if (pg->slab_free_count > 0) pg->slab_free_count--;
+                        int oi = slab_obj_index(pg, (uint64_t)(uintptr_t)obj,
+                                                slab_object_size(cache));
+                        /* Mark the object allocated in the bitmap. */
+                        slab_bit_set(pg, oi);
+                    }
+                } else if (!__atomic_load_n(&cache->growing, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&cache->growing, 1, __ATOMIC_RELEASE);
+                    grew_here = 1;
+                }
+
+                slab_unlock();
+            }
+
+            if (obj) {
+                /* Zero the entire slab object for security (prevent info
+                 * leak).  Using cache->obj_size instead of the requested
+                 * size ensures residual data from previous allocations is
+                 * cleared even when the object is larger than the request
+                 * (NL3 fix).  FIXED (v4.3.0): NEW-16 SLAB-INFO-LEAK. */
+                memset(obj, 0, cache->obj_size);
+                return obj;
+            }
+
+            if (grew_here) {
+                int rc = slab_grow(cache);
+                {
+                    slab_lock();
+                    __atomic_store_n(&cache->growing, 0, __ATOMIC_RELEASE);
                     slab_unlock();
-                    return NULL;
                 }
-                goto slab_pop;
+                if (rc != 0) {
+                    log_printf(LOG_LEVEL_WARN,
+                               "kmalloc: slab grow failed (size=%d)\n", (int)size);
+                    /* Another grower may have succeeded; retry before
+                     * giving up. */
+                    continue;
+                }
+                continue;  /* pop from the freshly grown cache */
             }
-            cache->growing = 1;
-            slab_unlock();
-            if (slab_grow(cache) != 0) {
-                /* FIXED (v4.4.5): P2-01 — slab_grow: set growing=0 under lock
-                 * The `growing` flag was cleared outside the lock, allowing another
-                 * CPU to read stale state and start a second grow concurrently. */
-                slab_lock();
-                cache->growing = 0;
-                slab_unlock();
-                log_printf(LOG_LEVEL_WARN, "kmalloc: slab grow failed (size=%d)\n", (int)size);
-                return NULL;
-            }
-            /* Re-acquire and retry — free_list should be non-NULL now */
-            slab_lock();
-            cache->growing = 0;
-            if (!cache->free_list) {
-                slab_unlock();
-                return NULL;
+
+            /* Another CPU is growing this cache: wait for it (bounded) and
+             * retry the decision instead of failing outright. */
+            for (int spin = 0; spin < 1000000; ++spin) {
+                if (!__atomic_load_n(&cache->growing, __ATOMIC_ACQUIRE)) break;
+                asm volatile ("pause" ::: "memory");
             }
         }
 
-slab_pop:
-        /* Pop from free list */
-        void *obj = cache->free_list;
-        cache->free_list = *(void**)obj;
-
-        /* FIXED (v4.1.4): Decrement the free count for the slab page
-         * this object belongs to.  When all objects are returned to the
-         * free list, the page can be reclaimed.  (BUG 3.2) */
-        {
-            uint64_t pa = (uint64_t)(uintptr_t)obj;
-            struct page *pg = get_page_struct(pa);
-            if (pg && (pg->flags & PAGE_FLAG_SLAB)) {
-                if (pg->slab_free_count > 0) pg->slab_free_count--;
-            }
-        }
-
-        /* Zero the entire slab object for security (prevent info leak).
-         * Using cache->obj_size instead of the requested size ensures
-         * that residual data from previous allocations is cleared even
-         * when the object is larger than the request (NL3 fix).
-         * FIXED (v4.3.0): NEW-16 SLAB-INFO-LEAK — use obj_size, not
-         * aligned_size, to prevent information leak via padding. */
-        memset(obj, 0, cache->obj_size);
-
-        slab_unlock();
-        return obj;
+        log_printf(LOG_LEVEL_WARN, "kmalloc: slab allocation failed (size=%d)\n", (int)size);
+        return NULL;
     }
 
     /* Large allocation: use page allocator directly */
@@ -1096,71 +1390,87 @@ void kfree(void *ptr) {
             return;
         }
 
-        slab_lock();
+        size_t obj_size = slab_object_size(cache);
+        int oi = slab_obj_index(pg, pa, obj_size);
 
-        /* FIXED (v4.3.7): BUG-11a — Separate magic from next pointer.
-         * Previously magic was written at offset 0, overwriting the
-         * free_list next pointer.  Now magic is at offset sizeof(void*)
-         * so the free list chain is preserved. */
-        #define SLAB_FREE_MAGIC 0xDEADBEEFDEADBEEFULL
-        if (*(uint64_t*)((uint8_t*)ptr + sizeof(void*)) == SLAB_FREE_MAGIC) {
-            log_printf(LOG_LEVEL_ERR, "slab: double free detected at %p\n", ptr);
-            slab_unlock();
-            return;
-        }
+        {
+            slab_lock();
 
-        /* Zero memory before returning to free list (prevent info leak) */
-        memset(ptr, 0, cache->obj_size);
+            /*
+             * FIXED (v4.6.0): RPT-§5.1 — double-free detection uses the
+             * per-slab-page allocation bitmap, which is authoritative and
+             * cannot be forged or erased by object contents.  The old
+             * in-object magic value was cleared by kmalloc()'s zero-fill
+             * (so a genuine double free after reallocation went unnoticed)
+             * and could be planted by user data to make a valid free abort.
+             */
+            if (oi < 0) {
+                slab_unlock();
+                log_printf(LOG_LEVEL_ERR,
+                           "slab: kfree of non-slab-aligned pointer %p\n", ptr);
+                return;
+            }
+            if (!slab_bit_test(pg, oi)) {
+                slab_unlock();
+                log_printf(LOG_LEVEL_ERR,
+                           "slab: double free detected at %p (object %d)\n", ptr, oi);
+                return;
+            }
+            slab_bit_clear(pg, oi);
 
-        /* Mark as freed (magic for double-free detection) at offset after next pointer */
-        *(uint64_t*)((uint8_t*)ptr + sizeof(void*)) = SLAB_FREE_MAGIC;
+            /* Zero memory before returning to free list (prevent info leak) */
+            memset(ptr, 0, cache->obj_size);
 
-        *(void**)ptr = cache->free_list;
-        cache->free_list = ptr;
+            *(void**)ptr = cache->free_list;
+            cache->free_list = ptr;
 
-        /*
-         * FIXED (v4.1.4): Track free objects per slab page and reclaim
-         * pages when all objects are free.  Without this, slab pages
-         * are never returned to the buddy allocator, causing unbounded
-         * memory growth.  (BUG 3.2)
-         */
-        pg->slab_free_count++;
-        if (pg->slab_free_count >= cache->objs_per_page) {
-            /* All objects in this page are free — reclaim the page.
-             * Scan the free list and remove all objects belonging to
-             * this page, then free the page back to the buddy allocator. */
-            uint64_t page_start = pg->phys_addr;
-            uint64_t page_end   = page_start + PAGE_SIZE;
+            /*
+             * FIXED (v4.1.4): Track free objects per slab page and reclaim
+             * pages when all objects are free.  Without this, slab pages
+             * are never returned to the buddy allocator, causing unbounded
+             * memory growth.  (BUG 3.2)
+             */
+            if (pg->slab_free_count < 0xFFFFFFu) pg->slab_free_count++;
+            if (pg->slab_free_count >= cache->objs_per_page &&
+                pg->slab_alloc_bitmap[0] == 0 && pg->slab_alloc_bitmap[1] == 0) {
+                /* All objects in this page are free — reclaim the page.
+                 * Scan the free list and remove all objects belonging to
+                 * this page, then free the page back to the buddy allocator. */
+                uint64_t page_start = pg->phys_addr;
+                uint64_t page_end   = page_start + PAGE_SIZE;
 
-            void **prev_ptr = &cache->free_list;
-            void *cur = cache->free_list;
-            while (cur) {
-                uint64_t cur_pa = (uint64_t)(uintptr_t)cur;
-                if (cur_pa >= page_start && cur_pa < page_end) {
-                    /* This object belongs to the reclaimed page — unlink */
-                    *prev_ptr = *(void**)cur;
-                    cur = *prev_ptr;
-                } else {
-                    prev_ptr = (void**)cur;
-                    cur = *(void**)cur;
+                void **prev_ptr = &cache->free_list;
+                void *cur = cache->free_list;
+                while (cur) {
+                    uint64_t cur_pa = (uint64_t)(uintptr_t)cur;
+                    if (cur_pa >= page_start && cur_pa < page_end) {
+                        /* This object belongs to the reclaimed page — unlink */
+                        *prev_ptr = *(void**)cur;
+                        cur = *prev_ptr;
+                    } else {
+                        prev_ptr = (void**)cur;
+                        cur = *(void**)cur;
+                    }
                 }
+
+                /* Clear page flags and return to buddy allocator.
+                 * FIXED (v4.2.4): Use pg->phys_addr instead of ptr.
+                 * ptr is a slab object address (not page-aligned), so
+                 * free_page(ptr) would calculate the wrong PFN, corrupting
+                 * the buddy allocator metadata.  pg->phys_addr is the
+                 * page-aligned physical address of the slab page.  (BUG-MEM-SLAB) */
+                pg->flags &= ~PAGE_FLAG_SLAB;
+                pg->slab_cache = NULL;
+                pg->slab_free_count = 0;
+                pg->slab_alloc_bitmap[0] = 0;
+                pg->slab_alloc_bitmap[1] = 0;
+                slab_unlock();
+                free_page((void *)(uintptr_t)pg->phys_addr);
+                return;
             }
 
-            /* Clear page flags and return to buddy allocator.
-             * FIXED (v4.2.4): Use pg->phys_addr instead of ptr.
-             * ptr is a slab object address (not page-aligned), so
-             * free_page(ptr) would calculate the wrong PFN, corrupting
-             * the buddy allocator metadata.  pg->phys_addr is the
-             * page-aligned physical address of the slab page.  (BUG-MEM-SLAB) */
-            pg->flags &= ~PAGE_FLAG_SLAB;
-            pg->slab_cache = NULL;
-            pg->slab_free_count = 0;
             slab_unlock();
-            free_page((void *)(uintptr_t)pg->phys_addr);
-            return;
         }
-
-        slab_unlock();
         return;
     }
 
@@ -1175,9 +1485,18 @@ void kfree(void *ptr) {
  * ================================================================ */
 
 void mem_get_stats(uint64_t *total, uint64_t *free, uint64_t *used) {
-    *total = stat_total_pages * PAGE_SIZE;
-    *used  = stat_used_pages  * PAGE_SIZE;
-    *free  = *total - *used;
+    /*
+     * FIXED (v4.6.0): RPT-§5.1 — clamp instead of underflowing.  The two
+     * counters are maintained by different code paths (boot reservation vs.
+     * runtime alloc/free); if they ever drift, `total - used` wrapped to
+     * ~2^64 and every caller reported a nonsensical free-memory figure.
+     */
+    uint64_t total_bytes = stat_total_pages * PAGE_SIZE;
+    uint64_t used_bytes  = stat_used_pages  * PAGE_SIZE;
+    if (used_bytes > total_bytes) used_bytes = total_bytes;
+    if (total) *total = total_bytes;
+    if (used)  *used  = used_bytes;
+    if (free)  *free  = total_bytes - used_bytes;
 }
 
 void slab_get_stats(size_t *total_alloc, size_t *total_free) {

@@ -1,28 +1,50 @@
-/* FIXED (v4.3.8): USER-002 — User-mode cat program
- * Reads and prints file contents to stdout. */
-#include "../userspace/libc.c"
+/*
+ * user/cat.c - user-mode cat program.
+ *
+ * FIXED (v4.6.0): RPT-S14.3 - included ../userspace/libc.c directly (every
+ * symbol was duplicated in this translation unit) and used raw syscall
+ * numbers; it now includes the public libc header and uses the typed
+ * wrappers.  The old argv handling was also broken because libc's _start
+ * never passed a real argv (fixed in libc.c with a naked entry).
+ */
+#include "../userspace/libc.h"
 
-int main(int argc, char *argv[]) {
-    if (argc < 2) {
-        puts("cat: missing file operand");
-        puts("Usage: cat <file>");
-        return 1;
-    }
-
-    /* Open the file */
-    long fd = sys_call(2, (long)argv[1], 0, 0);  /* SYS_OPEN */
+static int cat_file(const char *path) {
+    int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        puts("cat: cannot open file");
+        printf("cat: cannot open '%s' (errno %d)\n", path, errno);
         return 1;
     }
-
-    /* Read and print in chunks */
     char buf[512];
-    long n;
-    while ((n = sys_call(0, fd, (long)buf, (long)sizeof(buf))) > 0) {
-        write(1, buf, (unsigned long)n);
+    ssize_t n;
+    int rc = 0;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(1, buf + off, (unsigned long)(n - off));
+            if (w <= 0) { rc = 1; break; }
+            off += w;
+        }
+        if (rc) break;
+    }
+    if (n < 0) rc = 1;
+    close(fd);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        /* POSIX: no operand reads standard input. */
+        char buf[512];
+        ssize_t n;
+        while ((n = read(0, buf, sizeof(buf))) > 0)
+            write(1, buf, (unsigned long)n);
+        return 0;
     }
 
-    sys_call(3, fd, 0, 0);  /* SYS_CLOSE */
-    return 0;
+    int rc = 0;
+    for (int i = 1; i < argc; i++) {
+        if (cat_file(argv[i]) != 0) rc = 1;
+    }
+    return rc;
 }

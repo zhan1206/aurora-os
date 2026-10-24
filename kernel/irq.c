@@ -118,17 +118,20 @@ static void ipi_resched_handler(void *frame) {
 
 /*
  * ipi_tlb_handler: Handler for TLB shootdown IPI (vector 0xFD).
- * Invalidates the TLB entry for the address stored in the global
- * shootdown_vaddr variable.
+ *
+ * FIXED (v4.6.0): RPT-§4.4 — the old handler read a file-static
+ * `shootdown_vaddr` that NOBODY ever wrote (no writer existed anywhere in
+ * the tree), so every remote invalidation was a silent no-op: page-table
+ * changes (COW write-protect, unmap, permission change) left stale
+ * translations on other CPUs.  The address now travels in a per-CPU
+ * mailbox owned by smp.c; the handler performs only invlpg / CR3-reload
+ * plus the ACK publication (never a lock — the sender may be spinning
+ * while holding locks).
  */
-static volatile uint64_t shootdown_vaddr = 0;
-
 __attribute__((interrupt))
 static void ipi_tlb_handler(void *frame) {
     (void)frame;
-    if (shootdown_vaddr) {
-        asm volatile ("invlpg (%0)" :: "r"(shootdown_vaddr) : "memory");
-    }
+    smp_tlb_handle_ipi();
     lapic_eoi();
 }
 
@@ -150,7 +153,11 @@ void irq_init(void) {
     idt_set_gate(0,  (uint64_t)(uintptr_t)exc_handler_0,  0x08, 0, 0x8E);
     /* KGDB (v4.2.6) - #DB (vector 1) handled by kgdb for single-step */
     idt_set_gate(1,  (uint64_t)(uintptr_t)kgdb_exc_handler_1, 0x08, 0, 0x8E);
-    idt_set_gate(2,  (uint64_t)(uintptr_t)exc_handler_2,  0x08, 0, 0x8E);
+    /* FIXED (v4.6.0): RPT-§8.3 — NMI must run on its own IST stack
+     * (ist2_stack_top is programmed by tss_init for the BSP and by
+     * smp_init_percpu for every AP).  Without IST an NMI taken on a
+     * corrupt stack cannot even dump. */
+    idt_set_gate(2,  (uint64_t)(uintptr_t)exc_handler_2,  0x08, 2, 0x8E);
     /* KGDB (v4.2.6) - #BP (vector 3) handled by kgdb for breakpoints */
     idt_set_gate(3,  (uint64_t)(uintptr_t)kgdb_exc_handler_3, 0x08, 3, 0xEE); /* #BP DPL=3 */
     idt_set_gate(4,  (uint64_t)(uintptr_t)exc_handler_4,  0x08, 0, 0x8E);
@@ -168,7 +175,8 @@ void irq_init(void) {
     /* Vector 15: Reserved (leave zeroed) */
     idt_set_gate(16, (uint64_t)(uintptr_t)exc_handler_16,  0x08, 0, 0x8E);
     idt_set_gate(17, (uint64_t)(uintptr_t)exc_handler_17,  0x08, 0, 0x8E);
-    idt_set_gate(18, (uint64_t)(uintptr_t)exc_handler_18,  0x08, 0, 0x8E);
+    /* FIXED (v4.6.0): RPT-§8.3 — #MC runs on IST3 (ist3_stack_top). */
+    idt_set_gate(18, (uint64_t)(uintptr_t)exc_handler_18,  0x08, 3, 0x8E);
     idt_set_gate(19, (uint64_t)(uintptr_t)exc_handler_19,  0x08, 0, 0x8E);
     idt_set_gate(20, (uint64_t)(uintptr_t)exc_handler_20,  0x08, 0, 0x8E);
     idt_set_gate(21, (uint64_t)(uintptr_t)exc_handler_21,  0x08, 0, 0x8E);

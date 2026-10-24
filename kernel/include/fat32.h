@@ -142,6 +142,12 @@ struct fat32_sb_info {
     uint32_t data_start;           /* Starting sector of data area */
     uint32_t cluster_size;         /* bytes_per_sector * sectors_per_cluster */
     uint32_t total_clusters;
+    /* FIXED (v4.6.0): RPT-§4.12 — number of 32-bit entries actually backed by
+     * the allocated FAT cache (sectors_per_fat*bytes_per_sector/4).  Cluster
+     * numbers are validated against this capacity, not only against the
+     * BPB-derived total_clusters, so a forged sectors_per_fat can never make
+     * fat_cache[cluster] index past the allocation. */
+    uint32_t fat_entries;
     uint32_t *fat_cache;           /* Cached FAT table (NULL if not cached) */
 };
 

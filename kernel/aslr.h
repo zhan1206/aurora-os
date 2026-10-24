@@ -1,16 +1,22 @@
 /*
  * aslr.h - Address Space Layout Randomization definitions
  *
- * Provides randomized base addresses for mmap, stack, and other
- * user-space memory regions to mitigate memory corruption exploits.
+ * Provides randomized base addresses for user-space mmap regions and the
+ * user stack, plus a shared random-byte source (used by sys_getrandom).
  *
- * Randomization uses a ChaCha20-based CSPRNG seeded at boot time
- * from multiple entropy sources (TSC + RDRAND if available).
- * The PRNG is also exposed via chacha20_random_bytes() for use
- * by other kernel subsystems (e.g., sys_getrandom).
+ * The generator is a ChaCha20 PRNG seeded at boot from best-effort platform
+ * entropy: RTC/CMOS wall clock, TSC delta across a dependent mixing loop,
+ * PIT counter, CPUID, and RDRAND when the CPU has it.  On a CPU without
+ * RDRAND (e.g. QEMU TCG) this is good enough to make user-space layouts
+ * differ across boots, but it is NOT a hardware-grade entropy source and
+ * the header no longer claims otherwise.
  *
- * FIXED (v4.1.9): Added KASLR (Kernel ASLR) support for randomizing
- * kernel heap base and module load addresses.  (H-30: KASLR)
+ * KASLR NOTE (FIXED (v4.6.0): RPT-§5.4): kernel text/data randomization is
+ * NOT implemented and is not claimed.  This kernel is linked at a fixed
+ * physical address, identity-mapped, and not position independent, so there
+ * is nothing to slide.  kaslr_init() reports that plainly; kaslr_get_slide()
+ * returns 0 and kaslr_apply()/kaslr_apply_slide() are identity functions.
+ * The kaslr_randomize_*() helpers are unused design hooks, not a feature.
  */
 #ifndef ASLR_H
 #define ASLR_H
@@ -32,53 +38,26 @@
 #define ASLR_MAX_SHIFT    0x40000000ULL
 
 /* ================================================================
- * KASLR constants
+ * KASLR constants (design hooks only; see the KASLR note above)
  * ================================================================ */
 
-/*
- * KASLR slide granularity: 2MB (matching x86_64 huge page size).
- * The kernel slide offset is a random multiple of 2MB within the
- * range [0, KASLR_MAX_SLIDE].
- */
+/* KASLR slide granularity: 2MB (matching x86_64 huge page size). */
 #define KASLR_SLIDE_GRANULARITY  0x200000ULL   /* 2MB */
 #define KASLR_MAX_SLIDE          0x40000000ULL  /* 1GB */
 
-/* KASLR (v4.2.6) — Full Kernel Address Space Layout Randomization */
-
-/*
- * KASLR kernel text offset: 2MB-aligned within [KASLR_TEXT_OFFSET_MIN,
- * KASLR_TEXT_OFFSET_MAX).  This provides ~21 bits of entropy for the
- * kernel's virtual address base.  The offset is generated at boot from
- * multi-source entropy (TSC + RDRAND + CPUID) and applied to kernel
- * page table entries.
- */
 #define KASLR_TEXT_OFFSET_MIN    0x200000ULL        /* 2MB */
-#define KASLR_TEXT_OFFSET_MAX    0x2000000000ULL    /* 128GB, ~16 bits */
+#define KASLR_TEXT_OFFSET_MAX    0x2000000000ULL    /* 128GB */
 
-/*
- * KASLR kernel stack random padding: up to 8 pages of random gap
- * between the kernel stack guard page and the actual stack base.
- * This makes stack-based exploits harder by randomizing the stack
- * address for each kernel task.
- */
+/* Kernel stack random padding: up to 8 pages of random gap (unused hook). */
 #define KASLR_STACK_PAD_PAGES    8
 
-/*
- * KASLR kernel heap random range: up to 512MB of randomization
- * for the kernel heap (slab allocator) base address.
- */
+/* Kernel heap random range (unused hook). */
 #define KASLR_HEAP_MAX_RANGE     0x20000000ULL  /* 512MB */
 
-/*
- * KASLR module random range: up to 2GB of randomization for
- * kernel module load addresses.
- */
+/* Kernel module random range (unused hook). */
 #define KASLR_MODULE_MAX_RANGE   0x80000000ULL  /* 2GB */
 
-/*
- * KASLR direct mapping randomization: randomize the physical memory
- * direct mapping (identity mapping) base by up to 1GB, 2MB-aligned.
- */
+/* Direct mapping randomization range (unused hook). */
 #define KASLR_DIRECT_MAP_MAX     0x40000000ULL  /* 1GB */
 
 /* ================================================================
@@ -86,122 +65,75 @@
  * ================================================================ */
 
 /*
- * aslr_init: Seed the PRNG using RDTSC or PIT ticks.
- * Must be called early in boot, after memory init.
+ * aslr_init: Seed the PRNG from boot entropy (RTC/TSC/PIT/CPUID[/RDRAND]).
+ * Must be called early in boot, after the console is usable.
  */
 void aslr_init(void);
 
 /*
- * kaslr_init: Initialize Kernel ASLR.
- * Generates a random kernel slide offset and applies it to kernel
- * data structures.  Must be called after aslr_init() and memory init.
- *
- * FIXED (v4.1.9): Kernel Address Space Layout Randomization.
- * Randomizes the kernel heap base and module load addresses to
- * mitigate kernel heap spray and ROP attacks.  (H-30)
+ * kaslr_init: Reports that kernel ASLR is not applied (see the KASLR note)
+ * and re-seeds the PRNG with fresh entropy.  Must be called after aslr_init().
  */
 void kaslr_init(void);
 
 /*
- * kaslr_get_slide: Return the current kernel slide offset.
- * Returns 0 if KASLR is not initialized.
+ * kaslr_get_slide: returns 0 — no kernel slide is ever applied.
  */
 uint64_t kaslr_get_slide(void);
 
 /*
- * kaslr_apply_slide: Apply the kernel slide to a base address.
- * Returns base + slide if KASLR is active, base otherwise.
+ * kaslr_apply_slide: identity function (no kernel slide exists).
  */
 uint64_t kaslr_apply_slide(uint64_t base);
 
 /*
- * aslr_randomize_base: Add a random offset to a base address.
+ * aslr_randomize_base: Add a random page-aligned offset to a base address.
  * @base:       Base address to randomize.
- * @max_shift:  Maximum random offset (must be page-aligned).
- * Returns:     Randomized address (page-aligned).
+ * @max_shift:  Maximum random offset (page granularity).
  */
 uint64_t aslr_randomize_base(uint64_t base, uint64_t max_shift);
 
 /*
- * aslr_randomize_stack: Apply ASLR to the user stack base.
- * Should be called during user task creation.
- * Returns the randomized stack top address.
+ * aslr_randomize_stack: Randomize the user stack top (canonical, >=1GiB).
  */
 uint64_t aslr_randomize_stack(void);
 
 /*
  * aslr_randomize_mmap: Return a randomized mmap base address.
- * Should be called by sys_mmap for anonymous mappings.
- * Returns a page-aligned address within the mmap region.
  */
 uint64_t aslr_randomize_mmap(void);
 
 /*
- * chacha20_random_bytes: Fill @len bytes at @out with cryptographically
- * secure random data from the ChaCha20 CSPRNG.  Thread-safe (internal
- * spinlock protects the global PRNG state).
- *
- * Returns 0 on success, -1 on error (invalid parameters).
+ * chacha20_random_bytes: Fill @len bytes at @out with PRNG output.
+ * Interrupt-safe and SMP-safe (internal lock taken with IRQs disabled).
+ * Returns 0 on success, -1 on invalid parameters.
  */
 int chacha20_random_bytes(uint8_t *out, size_t len);
 
 /*
- * aslr_prng_name: Return a human-readable string identifying the
- * PRNG algorithm in use (e.g., "ChaCha20 CSPRNG").
+ * aslr_prng_name: human-readable PRNG name ("ChaCha20 PRNG").
  */
 const char *aslr_prng_name(void);
 
 /* ================================================================
- * KASLR (v4.2.6) — Full Kernel Address Space Layout Randomization
+ * KASLR symbols kept for API compatibility (all no-ops today)
  * ================================================================ */
 
-/*
- * kaslr_offset: Global kernel text offset, generated at boot.
- * 2MB-aligned random value applied to kernel virtual addresses.
- * Set by kaslr_init() and never modified afterwards.
- */
+/* Kernel text offset.  Always 0: see the KASLR note at the top of aslr.h. */
 extern uint64_t kaslr_offset;
 
-/*
- * kaslr_apply: Apply the kernel text offset to a virtual address.
- * Used when computing kernel virtual addresses from physical
- * addresses in the direct-mapped range.
- */
+/* Apply the kernel text offset (identity while kaslr_offset == 0). */
 static inline uint64_t kaslr_apply(uint64_t addr) {
     return addr + kaslr_offset;
 }
 
-/*
- * kaslr_randomize_stack: Add random padding to the kernel stack
- * base for the current task.  Returns a random offset (0 to
- * KASLR_STACK_PAD_PAGES * PAGE_SIZE) to be subtracted from the
- * kernel stack base.
- */
+/* Design hooks: produce random offsets but are not wired into any subsystem. */
 uint64_t kaslr_randomize_stack(void);
-
-/*
- * kaslr_randomize_heap: Return a randomized offset for the kernel
- * heap (slab allocator) base.  Uses the ChaCha20 CSPRNG with
- * the KASLR_HEAP_MAX_RANGE.
- */
 uint64_t kaslr_randomize_heap(void);
-
-/*
- * kaslr_randomize_module: Return a randomized base address for
- * loading a kernel module.  @base is the minimum load address,
- * @max_range is the maximum randomization range.
- * Uses the ChaCha20 CSPRNG for cryptographically secure offsets.
- */
 uint64_t kaslr_randomize_module(uint64_t base, uint64_t max_range);
 
-/*
- * FIXED (v4.2.9): DOC-ASLR-RELOCATE — This function is a no-op for
- * the current identity-mapped kernel.  The kernel is mapped 1:1
- * (physical == virtual in 0-1GB), so kaslr_offset is applied via the
- * kaslr_apply() inline when computing virtual addresses.  The function
- * exists as a hook for future virtual-kernel support where it would
- * walk PML4[256..511] and add the offset to each kernel PTE.
- */
+/* Retention hook for a future position-independent kernel (currently logs
+ * that relocation is not implemented). */
 void kaslr_relocate_kernel(void);
 
 #endif /* ASLR_H */

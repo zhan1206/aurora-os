@@ -88,6 +88,8 @@ void perf_reset(void);
 uint64_t perf_get_ticks(void);
 uint64_t perf_ticks_to_ns(uint64_t ticks);
 uint64_t perf_tsc_to_ns(uint64_t tsc);
+/* FIXED (v4.6.0): RPT-§15.4 — calibrated TSC frequency (0 before init). */
+uint64_t perf_get_tsc_freq(void);
 
 /* IRQ counter API */
 void perf_irq_inc(int vector, const char *name);

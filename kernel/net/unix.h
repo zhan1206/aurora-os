@@ -53,10 +53,21 @@ struct sockaddr_un {
 struct unix_sock;
 struct task_struct;
 
-/* Blocked-task queue node (stack-allocated, same pattern as pipe.c) */
+/* Blocked-task queue node.
+ *
+ * FIXED (v4.6.0): RPT-§11.6 — the node used to live on the blocking task's
+ * KERNEL STACK, so a task killed while blocked left a pointer into a dead
+ * stack frame in the socket's blocked list: the next socket event read and
+ * woke through it (use-after-free of a kernel stack).  Nodes are now
+ * heap-allocated and owned by the WAITER: a waker only unlinks the node
+ * and sets ->woken, the waiter always frees it after coming back.  A node
+ * belonging to a killed task therefore leaks (bounded, documented) instead
+ * of corrupting memory; unix_task_exit() reclaims them when the scheduler
+ * supports the exit hook. */
 struct unix_blocked_node {
     struct task_struct       *task;
     struct unix_blocked_node *next;
+    int                       woken;   /* set by the waker after unlinking */
 };
 
 /* Datagram message node (for SOCK_DGRAM message queue) */
@@ -67,6 +78,12 @@ struct unix_dgram {
     int                   addr_valid;
     struct unix_dgram    *next;
 };
+
+/* FIXED (v4.6.0): RPT-§11.6 — bound the SOCK_DGRAM queue so a local
+ * sender looping at a reader-less port cannot drain kmalloc. */
+#define UNIX_DGRAM_MAX_QUEUE   64
+#define UNIX_DGRAM_MAX_BYTES   (256 * 1024)
+#define UNIX_DGRAM_MAX_MSG     (64 * 1024)
 
 /* ================================================================
  * Unix domain socket control block
@@ -99,6 +116,7 @@ struct unix_sock {
     struct unix_dgram *dgram_head;
     struct unix_dgram *dgram_tail;
     int                dgram_count;
+    int                dgram_bytes;   /* FIXED (v4.6.0): RPT-§11.6 — byte cap */
 
     /* ---- Blocked task lists (SOCK_STREAM) ---- */
     struct unix_blocked_node *blocked_readers;
@@ -139,5 +157,13 @@ int  unix_socket_fork(struct unix_sock *sock);  /* FIXED (v4.3.3): UNIX-001 */
 int  unix_poll(struct unix_sock *sk, int events);
 int  unix_getsockname(struct unix_sock *sk, struct sockaddr_un *addr,
                       int *addrlen);
+
+/* FIXED (v4.6.0): RPT-§11.6 — scheduler task-exit hook: unlink and free
+ * any blocked-queue nodes owned by an exiting task before its
+ * task_struct/stack is released.  Needed so a task killed while blocked in
+ * accept()/send()/recv() cannot leave a queued node pointing at a dead
+ * task (heap nodes removed the stack-frame UAF; this removes the remaining
+ * stale-task wakeup).  sched-ipc should call this from its task-exit path. */
+void unix_task_exit(struct task_struct *t);
 
 #endif /* UNIX_H */

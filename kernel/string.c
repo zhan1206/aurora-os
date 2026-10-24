@@ -27,6 +27,27 @@ void *memcpy(void *dst, const void *src, size_t n) {
     return dst;
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§15.2 — the kernel had no memmove(), so every
+ * overlapping copy (line editor insert/delete shifts, argument-list
+ * compaction) went through memcpy(), whose overlap behaviour the C
+ * standard leaves undefined.  memmove copies in the direction that
+ * cannot clobber not-yet-read source bytes.
+ */
+void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if (d == s || n == 0) return dst;
+    if (d < s || d >= s + n) {
+        /* Non-overlapping or destination starts before source: forward. */
+        return memcpy(dst, src, n);
+    }
+    /* Destination overlaps the tail of the source: copy backwards. */
+    for (size_t i = n; i > 0; --i)
+        d[i - 1] = s[i - 1];
+    return dst;
+}
+
 void *memset(void *s, int c, size_t n) {
     uint8_t *p = (uint8_t *)s;
     size_t remaining = n;
@@ -140,108 +161,183 @@ char *strncpy(char *dst, const char *src, size_t n) {
     return dst;
 }
 
-/* Simple snprintf — supports %s, %d, %u, %x, %p, %c */
+/*
+ * snprintf - bounded formatted output.
+ *
+ * FIXED (v4.6.0): RPT-§15.2 — the old implementation fetched %u/%x
+ * arguments as uint64_t although callers pass unsigned int, and it had
+ * no length modifiers at all, so %lu/%llu/%lx printed garbage.  It now
+ * follows the C promotion rules: %d/%i/%u/%x/%X/%o/%c/%s/%p with an
+ * optional l / ll / z modifier and optional '-' (left align) and '0'
+ * (zero pad) flags plus a decimal field width.  The return value is the
+ * untruncated length, like the C standard requires.
+ */
 #include <stdarg.h>
 
-static int sn_write_char(char *buf, size_t size, size_t *pos, char c) {
-    if (*pos + 1 < size) {
-        buf[*pos] = c;
-    }
-    (*pos)++;
-    return 1;
+struct sn_state {
+    char  *buf;
+    size_t size;
+    size_t pos;
+};
+
+static void sn_char(struct sn_state *st, char c) {
+    if (st->buf && st->size > 0 && st->pos + 1 < st->size)
+        st->buf[st->pos] = c;
+    st->pos++;
 }
 
-static int sn_write_str(char *buf, size_t size, size_t *pos, const char *s) {
-    if (!s) s = "(null)";
-    int written = 0;
-    while (*s) {
-        sn_write_char(buf, size, pos, *s++);
-        written++;
-    }
-    return written;
+static void sn_pad(struct sn_state *st, int count, char c) {
+    for (int i = 0; i < count; i++) sn_char(st, c);
 }
 
-static int sn_write_uint(char *buf, size_t size, size_t *pos, uint64_t val, int base) {
-    char tmp[21];
-    int tn = 0;
-    if (val == 0) tmp[tn++] = '0';
-    while (val > 0 && tn < 20) {
-        int digit = (int)(val % (uint64_t)base);
-        tmp[tn++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
-        val /= (uint64_t)base;
-    }
-    int written = 0;
-    for (int i = tn - 1; i >= 0; i--) {
-        sn_write_char(buf, size, pos, tmp[i]);
-        written++;
-    }
-    return written;
+/* Emit "prefix + body" padded to width (left/zero flags applied). */
+static void sn_emit(struct sn_state *st, const char *prefix, const char *body,
+                    int body_len, int width, int zero, int left) {
+    int plen = 0;
+    if (prefix) while (prefix[plen]) plen++;
+    int pad = width - (plen + body_len);
+    if (pad < 0) pad = 0;
+    if (!left && !zero) sn_pad(st, pad, ' ');
+    if (prefix) for (int i = 0; i < plen; i++) sn_char(st, prefix[i]);
+    if (!left && zero) sn_pad(st, pad, '0');
+    for (int i = 0; i < body_len; i++) sn_char(st, body[i]);
+    if (left) sn_pad(st, pad, ' ');
+}
+
+/* Unsigned digits, most significant first. Returns digit count. */
+static int sn_uint_digits(char *tmp, uint64_t val, unsigned base, int upper) {
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char rev[24];
+    int n = 0;
+    do {
+        rev[n++] = digits[val % base];
+        val /= base;
+    } while (val && n < 22);
+    int out = 0;
+    while (n > 0) tmp[out++] = rev[--n];
+    return out;
 }
 
 int snprintf(char *buf, size_t size, const char *fmt, ...) {
     if (!buf || size == 0) return 0;
-    if (!fmt) {
-        buf[0] = '\0';
-        return 0;
-    }
+    buf[0] = '\0';
+    if (!fmt) return 0;
 
+    struct sn_state st = { buf, size, 0 };
     va_list ap;
     va_start(ap, fmt);
-    size_t pos = 0;
     const char *p = fmt;
 
-    while (*p && pos < size) {
+    while (*p) {
         if (*p != '%') {
-            sn_write_char(buf, size, &pos, *p++);
+            sn_char(&st, *p++);
             continue;
         }
-        p++; /* skip '%' */
-
-        if (*p == 's') {
-            const char *s = va_arg(ap, const char *);
-            sn_write_str(buf, size, &pos, s);
+        p++;
+        if (*p == '%') {
+            sn_char(&st, '%');
             p++;
-        } else if (*p == 'd') {
-            int val = va_arg(ap, int);
-            if (val < 0) {
-                sn_write_char(buf, size, &pos, '-');
-                sn_write_uint(buf, size, &pos, (uint64_t)(-(val + 1)) + 1, 10);
-            } else {
-                sn_write_uint(buf, size, &pos, (uint64_t)val, 10);
-            }
-            p++;
-        } else if (*p == 'u') {
-            uint64_t val = va_arg(ap, uint64_t);
-            sn_write_uint(buf, size, &pos, val, 10);
-            p++;
-        } else if (*p == 'x') {
-            uint64_t val = va_arg(ap, uint64_t);
-            sn_write_uint(buf, size, &pos, val, 16);
-            p++;
-        } else if (*p == 'p') {
-            uint64_t val = (uint64_t)(uintptr_t)va_arg(ap, void *);
-            if (val == 0) {
-                sn_write_str(buf, size, &pos, "(nil)");
-            } else {
-                sn_write_str(buf, size, &pos, "0x");
-                sn_write_uint(buf, size, &pos, val, 16);
-            }
-            p++;
-        } else if (*p == 'c') {
-            char c = (char)va_arg(ap, int);
-            sn_write_char(buf, size, &pos, c);
-            p++;
-        } else if (*p == '%') {
-            sn_write_char(buf, size, &pos, '%');
-            p++;
-        } else {
-            /* Unknown format specifier — print as-is */
-            sn_write_char(buf, size, &pos, '%');
-            if (*p) sn_write_char(buf, size, &pos, *p++);
+            continue;
         }
+
+        int left = 0, zero = 0, width = 0;
+        while (*p == '-' || *p == '0') {
+            if (*p == '-') left = 1;
+            else zero = 1;
+            p++;
+        }
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+
+        int len_mod = 0;   /* 0 = int, 1 = long, 2 = long long, 3 = size_t */
+        while (*p == 'l') {
+            len_mod++;
+            p++;
+        }
+        if (len_mod > 2) len_mod = 2;
+        if (*p == 'z') { len_mod = 3; p++; }
+        else if (*p == 'h') { p++; if (*p == 'h') p++; }
+
+        char conv = *p;
+        if (conv == '\0') break;          /* trailing '%' */
+        p++;
+
+        if (conv == 's') {
+            const char *s = va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            int slen = 0;
+            while (s[slen]) slen++;
+            int pad = width - slen;
+            if (pad < 0) pad = 0;
+            if (!left) sn_pad(&st, pad, ' ');
+            for (int i = 0; i < slen; i++) sn_char(&st, s[i]);
+            if (left) sn_pad(&st, pad, ' ');
+            continue;
+        }
+        if (conv == 'c') {
+            char c = (char)va_arg(ap, int);
+            sn_emit(&st, "", &c, 1, width, 0, left);
+            continue;
+        }
+
+        char body[32];
+        int blen = 0;
+        const char *prefix = "";
+
+        if (conv == 'd' || conv == 'i') {
+            int64_t v;
+            if (len_mod == 2)      v = va_arg(ap, long long);
+            else if (len_mod == 1) v = va_arg(ap, long);
+            else if (len_mod == 3) v = va_arg(ap, size_t);
+            else                   v = va_arg(ap, int);
+            uint64_t uv;
+            if (v < 0) {
+                prefix = "-";
+                uv = (uint64_t)(-(v + 1)) + 1ULL;   /* safe for INT64_MIN */
+            } else {
+                uv = (uint64_t)v;
+            }
+            blen = sn_uint_digits(body, uv, 10, 0);
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' ||
+                   conv == 'o' || conv == 'p') {
+            uint64_t v;
+            unsigned base = 10;
+            int upper = 0;
+            if (conv == 'p') {
+                v = (uint64_t)(uintptr_t)va_arg(ap, void *);
+                base = 16;
+                if (v != 0) prefix = "0x";
+            } else {
+                if (len_mod == 2)      v = va_arg(ap, unsigned long long);
+                else if (len_mod == 1) v = va_arg(ap, unsigned long);
+                else if (len_mod == 3) v = va_arg(ap, size_t);
+                else                   v = va_arg(ap, unsigned int);
+                if (conv == 'x') { base = 16; }
+                else if (conv == 'X') { base = 16; upper = 1; }
+                else if (conv == 'o') { base = 8; }
+            }
+            if (conv == 'p' && v == 0) {
+                /* glibc-compatible null pointer spelling */
+                for (int i = 0; i < 5; i++) body[i] = "(nil)"[i];
+                blen = 5;
+                prefix = "";
+            } else {
+                blen = sn_uint_digits(body, v, base, upper);
+            }
+        } else {
+            /* Unknown conversion: emit it literally instead of eating args. */
+            char lit[2] = { '%', conv };
+            sn_emit(&st, "", lit, 2, 0, 0, 0);
+            continue;
+        }
+
+        sn_emit(&st, prefix, body, blen, width, zero, left);
     }
 
-    buf[pos < size ? pos : size - 1] = '\0';
     va_end(ap);
-    return (int)pos;
+    size_t end = st.pos < size ? st.pos : size - 1;
+    buf[end] = '\0';
+    return (int)st.pos;
 }

@@ -48,131 +48,105 @@ static inline uint64_t read_tsc(void) {
 }
 
 /* ================================================================
- * TSC frequency calibration via PIT
+ * TSC frequency calibration
  *
- * Uses the PIT channel 0 in one-shot mode to measure a known
- * time interval. The PIT base frequency is 1193180 Hz.
- *
- * Procedure:
- *   1. Set PIT to one-shot mode with a divisor that gives ~10ms
- *   2. Read TSC
- *   3. Poll PIT output pin (bit 5 of port 0x61) until it goes high
- *   4. Read TSC
- *   5. tsc_freq = (tsc_diff * 1193180) / divisor
+ * FIXED (v4.6.0): RPT-§15.4 — the old calibration reprogrammed PIT
+ * channel 0 (the SYSTEM TICK) into one-shot mode 0 and never restored
+ * it.  On a machine without a usable LAPIC timer that killed the tick
+ * completely (no preemption, no sleep wakeups); with an APIC it still
+ * injected bogus ticks.  Calibration now:
+ *   1. prefers the HPET when present (never touches the PIT at all), and
+ *   2. otherwise uses PIT **channel 2** (the PC-speaker gate), which no
+ *      kernel subsystem depends on; channel 0 is left untouched.
+ * The system tick programmed by pit_init() therefore keeps running.
  * ================================================================ */
-/* FIXED (v4.3.3): TSC-001 — Improved TSC calibration with HPET fallback.
- * Previously used PIT polling only with 2GHz fallback.
- * Now tries HPET first (more accurate), falls back to PIT, then 2GHz. */
-static void tsc_calibrate(void) {
-    uint64_t tsc_freq = 0;
+#include "include/pit.h"
 
-    /* FIXED (v4.3.3): TSC-001 — Try HPET calibration first */
-    if (hpet_base_addr) {
-        uint16_t divisor = 11930;  /* ~10ms */
-        outb(0x43, 0x30);  /* channel 0, lobyte/hibyte, mode 0 */
-        outb(0x40, (uint8_t)(divisor & 0xFF));
-        outb(0x40, (uint8_t)((divisor >> 8) & 0xFF));
+static uint64_t tsc_calibrate_hpet(void) {
+    if (!hpet_base_addr) return 0;
+
+    uint64_t tsc_start = read_tsc();
+    uint64_t hpet_start = hpet_get_counter();
+    uint64_t elapsed_ns = 0;
+
+    /* Spin until at least 10 ms of HPET time elapsed (bounded). */
+    for (uint32_t spin = 0; spin < 50000000u; spin++) {
+        elapsed_ns = hpet_ticks_to_ns(hpet_get_counter() - hpet_start);
+        if (elapsed_ns >= 10000000ULL) break;
+        asm volatile ("pause" ::: "memory");
+    }
+    uint64_t tsc_end = read_tsc();
+    if (elapsed_ns < 1000000ULL || tsc_end <= tsc_start) return 0;
+
+    uint64_t freq = ((tsc_end - tsc_start) * 1000000000ULL) / elapsed_ns;
+    if (freq > 0) {
+        log_printf(LOG_LEVEL_INFO, "perf: TSC HPET calibration: %lu MHz\n",
+                   (unsigned long)(freq / 1000000));
+    }
+    return freq;
+}
+
+static uint64_t tsc_calibrate_pit2(void) {
+    /* Channel 2 one-shot: gate it on via port 0x61 bit 0, poll the
+     * channel-2 output (port 0x61 bit 5), restore the speaker gate. */
+    const uint16_t divisor = 11930;   /* ~10 ms at 1.193182 MHz */
+    uint64_t best = 0;
+    int valid_samples = 0;
+
+    for (int sample = 0; sample < 3; sample++) {
+        uint8_t p61 = inb(0x61);
+        outb(0x61, (uint8_t)((p61 & ~0x02) | 0x01));  /* speaker off, gate on */
+        outb(0x43, 0xB0);                             /* ch2, lobyte/hibyte, mode 0 */
+        outb(0x42, (uint8_t)(divisor & 0xFF));
+        outb(0x42, (uint8_t)((divisor >> 8) & 0xFF));
 
         uint64_t tsc_start = read_tsc();
-        uint64_t hpet_start = hpet_get_counter();
-
-        /* Poll until PIT output goes high */
         uint32_t timeout = 0;
         while (!(inb(0x61) & 0x20)) {
             timeout++;
-            if (timeout > 10000000) break;
+            if (timeout > 10000000u) break;
         }
-
         uint64_t tsc_end = read_tsc();
-        uint64_t hpet_end = hpet_get_counter();
 
-        if (timeout <= 10000000) {
-            uint64_t tsc_diff = tsc_end - tsc_start;
-            uint64_t hpet_diff = hpet_end - hpet_start;
-            uint64_t elapsed_ns = hpet_ticks_to_ns(hpet_diff);
-            if (elapsed_ns > 0 && tsc_diff > 0) {
-                tsc_freq = (tsc_diff * 1000000000ULL) / elapsed_ns;
-                log_printf(LOG_LEVEL_INFO,
-                           "perf: TSC HPET calibration: %lu MHz\n",
-                           tsc_freq / 1000000);
-            }
-        }
-    }
-
-    /* FIXED (v4.3.3): TSC-001 — Fallback: PIT calibration */
-    if (tsc_freq == 0) {
-        uint16_t divisor = 11930;  /* ~10ms */
-        uint64_t best_tsc_freq = 0;
-        /* FIXED (v4.3.7): BUG-10g — Count successful samples instead of
-         * always dividing by 3.  If a sample times out or produces zero
-         * diff, it is skipped but the divisor must reflect only the
-         * valid samples to avoid a skewed average. */
-        int valid_samples = 0;
-
-        /* Calibrate over 3 samples and take the average */
-        for (int sample = 0; sample < 3; sample++) {
-            /* Set PIT channel 0 to mode 0 (interrupt on terminal count) */
-            outb(0x43, 0x30);  /* channel 0, lobyte/hibyte, mode 0 */
-
-            /* Load divisor */
-            outb(0x40, (uint8_t)(divisor & 0xFF));
-            outb(0x40, (uint8_t)((divisor >> 8) & 0xFF));
-
-            /* Read TSC at start */
-            uint64_t tsc_start = read_tsc();
-
-            /* Poll until PIT output goes high (count reached 0) */
-            uint32_t timeout = 0;
-            while (!(inb(0x61) & 0x20)) {
-                timeout++;
-                if (timeout > 10000000) {
-                    log_printf(LOG_LEVEL_WARN, "perf: TSC calibration PIT timeout, skipping sample\n");
-                    goto next_sample;  /* skip this sample, don't use bad data */
-                }
-            }
-
-            /* Read TSC at end */
-            uint64_t tsc_end = read_tsc();
-            uint64_t tsc_diff = tsc_end - tsc_start;
-
-            /* Skip if TSC didn't advance (shouldn't happen normally) */
-            if (tsc_diff == 0) {
-                log_printf(LOG_LEVEL_WARN, "perf: TSC calibration zero diff, skipping\n");
-                goto next_sample;
-            }
-
-            /* Calculate TSC frequency: tsc_diff ticks in (divisor / 1193180) seconds.
-             * tsc_freq = tsc_diff * 1193180 / divisor */
-            uint64_t sample_freq = (tsc_diff * 1193180ULL) / divisor;
-            best_tsc_freq += sample_freq;
-            valid_samples++;
-        next_sample:
+        if (timeout > 10000000u) {
+            log_printf(LOG_LEVEL_WARN,
+                       "perf: TSC calibration PIT2 timeout, skipping sample\n");
             continue;
         }
-
-        /* FIXED (v4.3.7): BUG-10g — Divide by actual number of valid samples */
-        if (valid_samples > 0) {
-            tsc_freq = best_tsc_freq / (uint64_t)valid_samples;
-        }
-        if (tsc_freq > 0) {
-            log_printf(LOG_LEVEL_INFO,
-                       "perf: TSC PIT calibration: %lu MHz (%d samples)\n",
-                       tsc_freq / 1000000, valid_samples);
-        }
+        uint64_t tsc_diff = tsc_end - tsc_start;
+        if (tsc_diff == 0) continue;
+        best += (tsc_diff * 1193180ULL) / divisor;
+        valid_samples++;
     }
 
-    /* FIXED (v4.3.5): BUG-NEW-08 — Sanity check: TSC must be at least 100 MHz.
-     * If the PIT calibration returned an unreasonably low value (e.g., 1 MHz
-     * in QEMU without proper timing), fall back to the default 2GHz.
-     * Any real x86_64 CPU from the last 20 years runs at > 100 MHz. */
-    if (tsc_freq > 0 && tsc_freq < 100000000ULL) {  /* 100 MHz minimum */
-        log_printf(LOG_LEVEL_WARN, "perf: TSC calibration returned %lu MHz — unreasonably low\n",
-                   tsc_freq / 1000000);
-        log_printf(LOG_LEVEL_WARN, "perf: falling back to default 2GHz\n");
-        tsc_freq = 0;  /* trigger fallback */
+    /* Leave the speaker/channel-2 gate idle again. */
+    outb(0x61, (uint8_t)(inb(0x61) & ~0x03));
+
+    if (valid_samples == 0) return 0;
+    uint64_t freq = best / (uint64_t)valid_samples;
+    if (freq > 0) {
+        log_printf(LOG_LEVEL_INFO,
+                   "perf: TSC PIT(ch2) calibration: %lu MHz (%d samples)\n",
+                   (unsigned long)(freq / 1000000), valid_samples);
+    }
+    return freq;
+}
+
+static void tsc_calibrate(void) {
+    uint64_t tsc_freq = tsc_calibrate_hpet();
+    if (tsc_freq == 0) tsc_freq = tsc_calibrate_pit2();
+
+    /* Sanity check: TSC must be at least 100 MHz.  Any real x86_64 CPU
+     * from the last 20 years runs faster; a lower value means the
+     * calibration interval was measured wrongly. */
+    if (tsc_freq > 0 && tsc_freq < 100000000ULL) {
+        log_printf(LOG_LEVEL_WARN,
+                   "perf: TSC calibration returned %lu MHz — unreasonably low\n",
+                   (unsigned long)(tsc_freq / 1000000));
+        tsc_freq = 0;
     }
 
-    /* FIXED (v4.3.3): TSC-001 — Final fallback: 2GHz */
+    /* Final fallback: 2 GHz. */
     if (tsc_freq == 0) {
         tsc_freq = 2000000000ULL;
         log_printf(LOG_LEVEL_WARN, "perf: TSC calibration failed, using fallback 2GHz\n");
@@ -181,6 +155,12 @@ static void tsc_calibrate(void) {
     tsc_freq_hz = tsc_freq;
     log_printf(LOG_LEVEL_INFO, "perf: TSC calibrated at %d MHz\n",
                (int)(tsc_freq_hz / 1000000));
+}
+
+/* FIXED (v4.6.0): RPT-§15.4 — expose the calibrated frequency (used by
+ * diagnostics/tests instead of poking the file-static). */
+uint64_t perf_get_tsc_freq(void) {
+    return tsc_freq_hz;
 }
 
 /* ================================================================
@@ -227,7 +207,16 @@ void perf_inc(int event) {
     if (event < 0 || event >= PERF_MAX) return;
     int cpu = current_cpu_id();
     if (cpu < 0 || cpu >= PERF_MAX_CPUS) cpu = 0;
-    perf.cpu_counts[cpu].c[event]++;
+    /* FIXED (v4.6.0): RPT-§15.4 — a plain `slot++` is a load/add/store
+     * sequence; an interrupt taken between the load and the store on the
+     * same CPU loses one of the two counts.  A single memory-add
+     * instruction is atomic with respect to interrupts on this CPU and
+     * needs no LOCK prefix (the slot is per-CPU), so the count is exact
+     * without reintroducing SMP cache-line contention. */
+    __asm__ __volatile__("addq $1, %0"
+                         : "+m"(perf.cpu_counts[cpu].c[event])
+                         :
+                         : "memory");
 }
 
 /* ================================================================
@@ -448,10 +437,14 @@ uint64_t perf_get_ticks(void) {
  * ================================================================ */
 uint64_t perf_ticks_to_ns(uint64_t ticks) {
     /*
-     * The uptime_ticks is incremented by the PIT/APIC timer at 100 Hz.
-     * So each tick = 10 ms = 10,000,000 ns.
+     * FIXED (v4.6.0): RPT-§15.4 — the tick rate used to be hardcoded to
+     * 100 Hz.  pit_init() programs the rate, and pit_get_freq() reports
+     * it, so uptime conversion follows the real timer (a 250 Hz or 1000 Hz
+     * PIT would previously report time 2.5x/10x too slow).
      */
-    return ticks * 10000000ULL;
+    uint32_t hz = pit_get_freq();
+    if (hz == 0) hz = 100;
+    return (ticks * 1000000000ULL) / (uint64_t)hz;
 }
 
 /* ================================================================

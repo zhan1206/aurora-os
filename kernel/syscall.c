@@ -45,74 +45,71 @@
 /*
  * fd_validate: Basic fd access validation with capability awareness.
  *
- * FIXED (v4.1.3): Added capability-aware fd access checking.
- * In addition to bounds checking, this validates that the fd entry
- * is a valid file pointer (not a cap_entry wrapper or stale slot).
- * For cap_entry-based fds, the capability flags are checked via
- * fd_check_cap().
+ * FIXED (v4.6.0): RPT-§9.1 — rewritten on top of the typed fd encoding.
+ * The old version dereferenced fd_table[fd] as a cap_entry* to read
+ * ->magic, so a dup()'d console fd (tag 0x1) or a TCP socket id (small
+ * integer) caused an immediate kernel #PF.  The type tag is checked
+ * first now; only FD_ENTRY_CAP is ever dereferenced as a cap_entry.
+ * Returns 0 when the descriptor may be used for file I/O with
+ * @required_cap, or a negative errno.
  */
 static int fd_validate(int fd, uint32_t required_cap) {
+    if (!current) return -EBADF;
     if (fd < 0 || fd >= MAX_FDS) return -EBADF;
-    if (current->fd_table[fd] == (uintptr_t)-1) return -EBADF;
 
-    /*
-     * FIXED (v4.5.1): P1-SOCKOPT — UDP socket entries are registry
-     * slots encoded with a magic value, NOT file pointers.  Reading/
-     * writing them through the generic file path is invalid; the old
-     * code would have treated the magic as a capability pointer
-     * (bit 0 of 0x...5053 is set) and dereferenced garbage.
-     */
-    if (UDP_SOCKET_IS_UDP(current->fd_table[fd])) return -EBADF;
-
-    /*
-     * FIXED (v4.5.1): P1-CAP-INTEGRATION — capability check by MAGIC,
-     * not by the old bit-0 tag (cap entries were always stored untagged,
-     * so the old `entry_raw & 1` branch was dead code and caps were
-     * never enforced).  Only enforce when a required capability is
-     * requested; reads/writes/lseek/ioctl pass theirs below.
-     */
-    if (required_cap) {
-        struct cap_entry *entry = (struct cap_entry *)current->fd_table[fd];
-        if (entry->magic == CAP_ENTRY_MAGIC) {
-            if ((entry->caps & required_cap) != required_cap)
-                return -EACCES;
-        }
+    uintptr_t entry = current->fd_table[fd];
+    if (entry == FD_ENTRY_FREE) {
+        /* fds 0/1/2 are the implicit console fds until a real descriptor
+         * is installed on them by dup2() (shell redirection). */
+        if (fd <= 2) return 0;
+        return -EBADF;
     }
-    /* Raw file pointers (no capability wrapper) have no restrictions */
-    return 0;
+
+    switch (FD_ENTRY_GET_TYPE(entry)) {
+    case FD_ENTRY_FILE:
+        return 0;
+    case FD_ENTRY_CAP: {
+        struct cap_entry *ce = fd_cap_entry(current, fd);
+        if (!ce) return -EBADF;
+        if (required_cap && (ce->caps & required_cap) != required_cap)
+            return -EACCES;
+        return 0;
+    }
+    case FD_ENTRY_CONSOLE:
+        return 0;
+    default:
+        /* Sockets / epoll instances are not struct-file descriptors; the
+         * generic file paths must not touch them. */
+        return -EBADF;
+    }
 }
 
-/* AF_UNIX (v4.2.6): Check if an fd is a Unix domain socket and return it */
-/* FIXED (v4.3.9): BOOT-03 — Validate UNIX_SOCK_MAGIC before casting to
- * struct unix_sock*.  Without this check, an arbitrary fd entry value
- * could be cast to unix_sock*, causing type confusion and potential
- * use-after-free or arbitrary memory access. */
+/* AF_UNIX (v4.2.6): resolve an fd to its Unix domain socket.
+ * FIXED (v4.6.0): RPT-§9.1 — delegates to the typed accessor in file.c,
+ * so only genuinely UNTAGGED unix_sock entries are dereferenced. */
 static inline struct unix_sock *fd_to_unix_sock(int fd) {
-    if (fd < 0 || fd >= MAX_FDS) return NULL;
-    uintptr_t entry = current->fd_table[fd];
-    /* Valid kernel pointers are > 0x1000 and bit 0 = 0 (not a cap entry) */
-    if (entry == (uintptr_t)-1 || entry == 0 || entry == 0x1 || (entry & 1))
-        return NULL;
-    struct unix_sock *usk = (struct unix_sock *)entry;
-    /* Validate magic value to prevent type confusion */
-    if (usk->magic != UNIX_SOCK_MAGIC)
-        return NULL;
-    return usk;
+    if (!current) return NULL;
+    return fd_unix_sock(current, fd);
 }
 
 /* FIXED (v4.5.0): BUILD-SELFTEST — struct kstat moved to syscall.h */
+
+/* FIXED (v4.6.0): RPT-§4.5 — forward declaration for the mmap()/brk()
+ * rollback paths, which must drop page references (page_ref_dec) after
+ * unmapping instead of freeing pages unconditionally. */
+static uint64_t mmap_peek_pte(uint64_t cr3, uint64_t vaddr);
 
 /* FIXED (v4.5.1): P0-AT — forward declaration (definition precedes the
  * *at family below; sys_chdir uses it earlier in the file). */
 static int path_normalize(const char *base, const char *rel,
                           char *out, size_t outsz);
 
-/* FIXED (v4.5.1): P0-DUP-CONSOLE — fds 0/1/2 are virtual console fds
- * handled by NUMBER in sys_read/sys_write (no fd_table entry).  dup()
- * of a console fd therefore creates a new fd marked with this tag
- * (bit 0 set — never a valid pointer), which sys_read/sys_write route
- * back to the console and fd_close/fd_close_all clear. */
-#define CONSOLE_FD_TAG ((uintptr_t)0x1)
+/* FIXED (v4.6.0): RPT-§10.1 — the VFS resolver reports precise failures
+ * (ENAMETOOLONG when the 64-component limit is hit).  Call sites used to
+ * overwrite that with ENOENT; keep the specific error when one is set. */
+static void set_lookup_errno(void) {
+    if (current && current->t_errno != ENAMETOOLONG) current->t_errno = ENOENT;
+}
 
 /* FIXED (v4.5.1): P1-CONSOLE-WAKE — wake callback used by sys_read(fd=0)
  * when a console line becomes ready. */
@@ -120,25 +117,41 @@ static void console_wake_task(void *task) {
     task_wakeup((struct task_struct *)task);
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§9.1 — one read path for every descriptor kind.
+ *
+ * fd 0 is the console unless a real file/socket descriptor has been
+ * installed there (dup2 redirection); in that case the table entry wins.
+ * CONSOLE-tagged descriptors (dup(0/1/2)) read the console line buffer
+ * only when they alias stdin (source 0).  Unix sockets and UDP/TCP
+ * descriptors are routed to their transport instead of being cast to a
+ * struct file* (the old code handed a unix_sock* to vfs_read).
+ */
 long sys_read(int fd, void *buf, size_t count) {
-    /* FIXED (v4.5.0): P1-VALIDATE — NULL buffer with nonzero count must be
-     * EFAULT (POSIX), not a silent success.  Previously `!buf` returned 0. */
     if (count == 0) return 0;
     if (!buf) { current->t_errno = EFAULT; return -1; }
-    /* FIXED (v4.5.1): P0-STDIO-FDS — fd 0 (stdin) is the console line
-     * buffer and must work even for tasks whose fd_table[0] slot was
-     * never filled (user tasks created via create_task() start with an
-     * empty fd table, so the old fd_validate() call above rejected
-     * every read from a user program with EBADF).  Handle the console
-     * fd BEFORE the table lookup. */
-    /* FIXED (v4.5.1): P0-DUP-CONSOLE — a dup()'d console fd reads the
-     * console line buffer like fd 0. */
-    if (fd == 0 ||
-        (fd >= 0 && fd < MAX_FDS && current->fd_table[fd] == CONSOLE_FD_TAG)) {
+    if (!current) { return -1; }
+    if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+
+    uintptr_t entry = current->fd_table[fd];
+    int type;
+    if (entry == FD_ENTRY_FREE) {
+        if (fd > 2) { current->t_errno = EBADF; return -1; }
+        type = FD_ENTRY_CONSOLE;
+    } else {
+        type = FD_ENTRY_GET_TYPE(entry);
+    }
+
+    switch (type) {
+    case FD_ENTRY_CONSOLE: {
+        int src = fd_console_source(current, fd);
+        if (src != 0) {          /* only stdin (direct or via dup(0)) is readable */
+            current->t_errno = EBADF;
+            return -1;
+        }
         if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
         extern int console_getline(char *buf, size_t buflen);
         extern void console_register_reader(void *task, void (*wake)(void *task));
-        extern void yield(void);
 
         char kbuf[256];
         size_t to_read = (count > sizeof(kbuf) - 1) ? (sizeof(kbuf) - 1) : count;
@@ -148,13 +161,19 @@ long sys_read(int fd, void *buf, size_t count) {
          * it instead of leaving it blocked forever. */
         console_register_reader(current, console_wake_task);
 
-/* Block until a line is available */
         int len;
         while ((len = console_getline(kbuf, to_read)) == 0) {
-            current->state = TASK_BLOCKED;
+            /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol: the task
+             * is removed from the run queue and marked TASK_BLOCKED in
+             * one critical section, so the wakeup cannot race it. */
+            task_block_current();
             schedule();
             /* Check for pending signals */
-            if (current->sig && signal_would_deliver(current)) { current->t_errno = EINTR; return -1; }
+            if (current->sig && signal_would_deliver(current)) {
+                console_register_reader(NULL, NULL);
+                current->t_errno = EINTR;
+                return -1;
+            }
         }
         /* Unregister: the line was consumed */
         console_register_reader(NULL, NULL);
@@ -165,53 +184,118 @@ long sys_read(int fd, void *buf, size_t count) {
         return len;
     }
 
-    int cap_ret = fd_validate(fd, CAP_READ);
-    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
-    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+    case FD_ENTRY_FILE:
+    case FD_ENTRY_CAP: {
+        int cap_ret = fd_validate(fd, CAP_READ);
+        if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
 
-    /* Other fds: use fd_table */
-    struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp) { current->t_errno = EBADF; return -1; }
-    /*
-     * FIXED (v4.5.0): P0-25 — SMAP: the generic read path hands a raw
-     * user pointer to file backends.  Wrap the call with stac()/clac()
-     * (no-ops when SMAP is unavailable).  pipe.c already handled its own
-     * path; this closes ramfs/ext2/fat32/tmpfs/sysfs/procfs/devtmpfs
-     * uniformly.  The old TECH-DEBT note is removed.
-     */
-    stac();
-    long r = (long)vfs_read(filp, buf, count);
-    clac();
-    return r;
+        struct file *filp = (struct file *)fd_get(current, fd);
+        if (!filp) { current->t_errno = EBADF; return -1; }
+        /* FIXED (v4.5.0): P0-25 — SMAP: wrap the raw user pointer handed
+         * to the file backends with stac()/clac(). */
+        stac();
+        long r = (long)vfs_read(filp, buf, count);
+        clac();
+        return r;
+    }
+
+    case FD_ENTRY_UNIX: {
+        struct unix_sock *usk = fd_to_unix_sock(fd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
+        if (count > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+        void *kbuf = kmalloc(count);
+        if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+        int ret = unix_recv(usk, kbuf, (int)count);
+        if (ret < 0) { kfree(kbuf); current->t_errno = (ret == -EAGAIN) ? EAGAIN : EIO; return -1; }
+        if (ret > 0 && safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
+        }
+        kfree(kbuf);
+        return ret;
+    }
+
+    case FD_ENTRY_UDP: {
+        uint16_t port = fd_udp_port(current, fd);
+        if (port == 0) port = (uint16_t)(fd + 1024);
+        if (count > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+        net_poll();
+        void *kbuf = kmalloc(count);
+        if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+        uint8_t src_ip[4] = {0};
+        uint16_t src_port = 0;
+        int ret = udp_recvfrom(port, kbuf, (int)count, src_ip, &src_port);
+        if (ret <= 0) { kfree(kbuf); return 0; }
+        if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
+        }
+        kfree(kbuf);
+        return ret;
+    }
+
+    case FD_ENTRY_TCP: {
+        int id = fd_tcp_id(current, fd);
+        if (id < 0) { current->t_errno = EBADF; return -1; }
+        if (count > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+        net_poll();
+        void *kbuf = kmalloc(count);
+        if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+        int ret = tcp_recv(id, kbuf, (int)count);
+        if (ret < 0) { kfree(kbuf); current->t_errno = ECONNRESET; return -1; }
+        if (ret > 0 && safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
+        }
+        kfree(kbuf);
+        return ret;
+    }
+
+    default:
+        current->t_errno = EBADF;
+        return -1;
+    }
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§9.1 — one write path for every descriptor kind.
+ * A real descriptor installed on fd 1/2 by dup2 (shell redirection) takes
+ * precedence over the implicit console; CONSOLE-tagged descriptors write
+ * to the console only when they alias stdout/stderr.  Unix/UDP/TCP
+ * descriptors are routed to their transport.
+ */
 long sys_write(int fd, const void *buf, size_t count) {
-    /* FIXED (v4.5.0): P1-VALIDATE — NULL buffer with nonzero count must be
-     * EFAULT (POSIX), not a silent success.  Previously `!buf` returned 0. */
     if (count == 0) return 0;
     if (!buf) { current->t_errno = EFAULT; return -1; }
+    if (!current) { return -1; }
+    if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
-    /* FIXED (v4.5.1): P0-STDIO-FDS — fd 1/2 (stdout/stderr) are console
-     * outputs and must work even without an fd_table entry (see the
-     * matching fix in sys_read).  Validate and emit BEFORE the table
-     * lookup so user programs can print from their first instruction.
-     * FIXED (v4.5.1): P0-DUP-CONSOLE — a dup()'d console fd carries the
-     * console tag and routes here too. */
-    if (fd == 1 || fd == 2 ||
-        (fd >= 0 && fd < MAX_FDS && current->fd_table[fd] == CONSOLE_FD_TAG)) {
+    uintptr_t entry = current->fd_table[fd];
+    int type;
+    if (entry == FD_ENTRY_FREE) {
+        if (fd > 2) { current->t_errno = EBADF; return -1; }
+        type = FD_ENTRY_CONSOLE;
+    } else {
+        type = FD_ENTRY_GET_TYPE(entry);
+    }
+
+    switch (type) {
+    case FD_ENTRY_CONSOLE: {
+        int src = fd_console_source(current, fd);
+        if (src < 1 || src > 2) {   /* stdout/stderr semantics for writes */
+            current->t_errno = EBADF;
+            return -1;
+        }
         if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
         extern void printk(const char *str);
-        /*
-         * Batch output: copy up to 256 chars at a time to a kernel
-         * buffer and call printk once, instead of per-character.
-         * Uses memcpy for efficient bulk copy.
-         */
         size_t remaining = count;
         const char *s = (const char *)buf;
         while (remaining > 0) {
             size_t chunk = (remaining > 256) ? 256 : remaining;
             char tmp[257];
             if (safe_copy_from_user(tmp, s, chunk) != 0) {
+                current->t_errno = EFAULT;
                 return -1;
             }
             tmp[chunk] = '\0';
@@ -222,23 +306,70 @@ long sys_write(int fd, const void *buf, size_t count) {
         return (long)count;
     }
 
-    int cap_ret = fd_validate(fd, CAP_WRITE);
-    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
-    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+    case FD_ENTRY_FILE:
+    case FD_ENTRY_CAP: {
+        int cap_ret = fd_validate(fd, CAP_WRITE);
+        if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
 
-    /* Other fds: use fd_table */
-    struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp) { current->t_errno = EBADF; return -1; }
-    /* FIXED (v4.5.1): P2-APPEND — O_APPEND: every write goes to the
-     * current end of the file (atomic with respect to this write). */
-    if ((filp->flags & O_APPEND) && filp->inode) {
-        filp->offset = (off_t)filp->inode->size;
+        struct file *filp = (struct file *)fd_get(current, fd);
+        if (!filp) { current->t_errno = EBADF; return -1; }
+        /* FIXED (v4.5.1): P2-APPEND — O_APPEND: every write goes to the
+         * current end of the file (atomic with respect to this write). */
+        if ((filp->flags & O_APPEND) && filp->inode) {
+            filp->offset = (off_t)filp->inode->size;
+        }
+        /* FIXED (v4.5.0): P0-25 — SMAP wrap (same rationale as sys_read) */
+        stac();
+        long wr = (long)vfs_write(filp, buf, count);
+        clac();
+        return wr;
     }
-    /* FIXED (v4.5.0): P0-25 — SMAP wrap (same rationale as sys_read) */
-    stac();
-    long wr = (long)vfs_write(filp, buf, count);
-    clac();
-    return wr;
+
+    case FD_ENTRY_UNIX: {
+        struct unix_sock *usk = fd_to_unix_sock(fd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
+        if (count > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+        void *kbuf = kmalloc(count);
+        if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+        if (safe_copy_from_user(kbuf, buf, count) != 0) {
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
+        }
+        int ret = unix_send(usk, kbuf, (int)count);
+        kfree(kbuf);
+        if (ret < 0) { current->t_errno = EIO; return -1; }
+        return ret;
+    }
+
+    case FD_ENTRY_UDP: {
+        /* write() on a connected UDP socket is sendto() without an
+         * address; this stack has no unconnected-socket peer tracking, so
+         * the documented fallback is an error rather than a silent drop. */
+        current->t_errno = EDESTADDRREQ;
+        return -1;
+    }
+
+    case FD_ENTRY_TCP: {
+        int id = fd_tcp_id(current, fd);
+        if (id < 0) { current->t_errno = EBADF; return -1; }
+        if (count > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
+        if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+        void *kbuf = kmalloc(count);
+        if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+        if (safe_copy_from_user(kbuf, buf, count) != 0) {
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
+        }
+        int ret = tcp_send(id, kbuf, (int)count);
+        kfree(kbuf);
+        if (ret < 0) { current->t_errno = ECONNRESET; return -1; }
+        return ret;
+    }
+
+    default:
+        current->t_errno = EBADF;
+        return -1;
+    }
 }
 
 long sys_open(const char *path, int flags) {
@@ -299,9 +430,20 @@ long sys_open(const char *path, int flags) {
 
             /* Now the file should exist — try opening again */
             filp = vfs_open(kpath, flags);
-            if (!filp) { current->t_errno = ENOENT; return -1; }
+            if (!filp) {
+                /* FIXED (v4.6.0): RPT-§10.1 — keep a specific resolver
+                 * error (ENAMETOOLONG) instead of flattening it to ENOENT. */
+                if (current->t_errno != ENAMETOOLONG)
+                    current->t_errno = ENOENT;
+                return -1;
+            }
         } else {
-            current->t_errno = ENOENT; return -1;
+            /* FIXED (v4.6.0): RPT-§10.1 — vfs_lookup() reports
+             * ENAMETOOLONG for over-deep paths; do not overwrite it with
+             * ENOENT here. */
+            if (current->t_errno != ENAMETOOLONG)
+                current->t_errno = ENOENT;
+            return -1;
         }
     }
 
@@ -340,47 +482,31 @@ long sys_open(const char *path, int flags) {
     }
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§9.1 — close() is now a single typed dispatch in
+ * file.c.  The old code special-cased AF_UNIX and UDP here, then let
+ * file.c guess the remaining types by dereferencing them (the missing
+ * UDP guard in fd_close is gone too: UDP slots are released exactly once,
+ * by the last descriptor referring to them, and the console tag is
+ * simply cleared).
+ */
 long sys_close(int fd) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-
-    /* AF_UNIX (v4.2.6): Clean up Unix domain socket */
-    struct unix_sock *usk = fd_to_unix_sock(fd);
-    if (usk) {
-        unix_close(usk);
-        current->fd_table[fd] = (uintptr_t)-1;
-        return 0;
-    }
-
-    /* FIXED (v4.5.1): P1-SOCKOPT — release the UDP registry slot */
-    {
-        uintptr_t fd_val = current->fd_table[fd];
-        if (UDP_SOCKET_IS_UDP(fd_val)) {
-            udp_socket_close(UDP_SOCKET_GET_SLOT(fd_val));
-        }
-    }
-
     int ret = fd_close(current, fd);
     if (ret < 0) current->t_errno = EBADF;
     return ret;
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§9.1 — dup()/dup2() now share file.c's typed
+ * implementation.  dup() of the implicit console fds 0/1/2 installs a
+ * CONSOLE-tagged descriptor (fd_dup handles it), and dup2() can target
+ * 0/1/2 for redirection (the shell does exactly that).
+ */
 static long sys_dup(int oldfd) {
     if (oldfd < 0 || oldfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-
-    /* Console dup: allocate a tagged slot from 3 up (POSIX dup semantics). */
-    if (oldfd <= 2) {
-        for (int i = 3; i < MAX_FDS; ++i) {
-            if (current->fd_table[i] == (uintptr_t)-1) {
-                current->fd_table[i] = CONSOLE_FD_TAG;
-                return i;
-            }
-        }
-        current->t_errno = EMFILE;
-        return -1;
-    }
-
     int ret = fd_dup(current, oldfd);
-    if (ret < 0) current->t_errno = EBADF;
+    if (ret < 0) current->t_errno = (oldfd <= 2) ? EMFILE : EBADF;
     return ret;
 }
 
@@ -397,6 +523,11 @@ static long sys_getdents(int fd, void *dirp, size_t count) {
     if (!dirp || count == 0) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(dirp, count)) { current->t_errno = EFAULT; return -1; }
 
+    /* FIXED (v4.6.0): RPT-§9.1 — only file-backed directories can be
+     * read via getdents; sockets/console/epoll entries are rejected by
+     * the typed lookup instead of being cast to struct file*. */
+    int cap_ret = fd_validate(fd, CAP_READ);
+    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
     if (!filp->inode || !filp->inode->ops || !filp->inode->ops->read) {
@@ -519,8 +650,11 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     struct file *backing = NULL;
     if (!is_anon) {
         if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-        if (current->fd_table[fd] == (uintptr_t)-1) { current->t_errno = EBADF; return -1; }
-        backing = fd_get(current, fd);
+        /* FIXED (v4.6.0): RPT-§9.1 — file-backed mappings require a real
+         * file descriptor; fd_get() returns NULL for console/socket/epoll
+         * entries, so a socket can never be handed to vfs_read() as a
+         * struct file*. */
+        backing = (struct file *)fd_get(current, fd);
         if (!backing) { current->t_errno = EBADF; return -1; }
         if (offset < 0 || (offset & (PAGE_SIZE - 1))) { current->t_errno = EINVAL; return -1; }
         /* MAP_SHARED requires the fd to be writable (write-back) */
@@ -571,7 +705,11 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
         uint64_t target_va = (uint64_t)(uintptr_t)addr;
         for (size_t i = 0; i < num_pages; i++) {
             uint64_t va = target_va + i * PAGE_SIZE;
+            /* FIXED (v4.6.0): RPT-§4.5 — replacing an existing mapping
+             * must drop the page-reference it held, not just the PTE. */
+            uint64_t old = mmap_peek_pte(current->cr3, va);
             unmap_page(current->cr3, va);
+            if (old & PTE_PRESENT) page_ref_dec(old & PTE_ADDR_MASK);
         }
     }
 
@@ -653,11 +791,14 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     for (size_t i = 0; i < num_pages; i++) {
         void *phys = alloc_page();
         if (!phys) {
-            /* Cleanup previously mapped pages on allocation failure */
+            /* Cleanup previously mapped pages on allocation failure.
+             * FIXED (v4.6.0): RPT-§4.5 — drop the reference with
+             * page_ref_dec() (alloc_page ref=1) instead of free_page(),
+             * so the shared-page accounting stays balanced. */
             for (size_t j = 0; j < alloced_count; j++) {
                 uint64_t va = map_va + j * PAGE_SIZE;
                 unmap_page(current->cr3, va);
-                free_page(phys_pages[j]);
+                page_ref_dec((uint64_t)(uintptr_t)phys_pages[j]);
             }
             kfree(phys_pages);
             if (backing) vfs_close(backing);
@@ -678,13 +819,15 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
 
         if (map_page(current->cr3, map_va + i * PAGE_SIZE,
                      (uint64_t)(uintptr_t)phys, pte_flags) != 0) {
-            free_page(phys);
+            /* FIXED (v4.6.0): RPT-§4.5 — this page was never mapped: its
+             * allocation reference is dropped with page_ref_dec(). */
+            page_ref_dec((uint64_t)(uintptr_t)phys);
             alloced_count--;  /* this page wasn't successfully tracked */
             /* Cleanup previously mapped pages on map failure */
             for (size_t j = 0; j < alloced_count; j++) {
                 uint64_t va = map_va + j * PAGE_SIZE;
                 unmap_page(current->cr3, va);
-                free_page(phys_pages[j]);
+                page_ref_dec((uint64_t)(uintptr_t)phys_pages[j]);
             }
             kfree(phys_pages);
             if (backing) vfs_close(backing);
@@ -705,9 +848,15 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
         if (prot & 4) vma_flags |= VM_EXEC;
         if (vma_register(current, map_va, map_va + num_pages * PAGE_SIZE,
                          vma_flags) != 0) {
-            /* VMA registration failed: undo the mapping */
+            /* VMA registration failed: undo the mapping
+             * FIXED (v4.6.0): RPT-§4.5 — also release the page
+             * references (the old path unmapped the PTEs but leaked the
+             * physical pages). */
             for (size_t j = 0; j < num_pages; j++) {
-                unmap_page(current->cr3, map_va + j * PAGE_SIZE);
+                uint64_t va = map_va + j * PAGE_SIZE;
+                uint64_t pte = mmap_peek_pte(current->cr3, va);
+                unmap_page(current->cr3, va);
+                if (pte & PTE_PRESENT) page_ref_dec(pte & PTE_ADDR_MASK);
             }
             if (backing) vfs_close(backing);
             current->t_errno = ENOMEM;
@@ -811,12 +960,20 @@ static long sys_munmap(void *addr, size_t length) {
         }
     }
 
-    /* Unmap and free the physical pages */
+    /* Unmap and release the physical pages.
+     * FIXED (v4.6.0): RPT-§4.5 — page-reference accounting: the page was
+     * allocated with ref=1 and is dropped through page_ref_dec(), not
+     * freed unconditionally.  free_page() here killed pages still mapped
+     * in a forked child (UAF / data corruption).  page_ref_dec() returns
+     * the page to the buddy allocator only when the last mapping is
+     * gone.  A 2 MiB huge page is decremented once: unmap_page() clears
+     * the PS PDE, and mem-core's dec releases the whole order-9 block, so
+     * no per-4K double release happens (mem-core protocol). */
     for (uint64_t p = va; p < va_end; p += PAGE_SIZE) {
         uint64_t pte = mmap_peek_pte(current->cr3, p);
         unmap_page(current->cr3, p);
-        if ((pte & PTE_PRESENT) && !(pte & PTE_PS)) {
-            free_page((void *)(uintptr_t)(pte & PTE_ADDR_MASK));
+        if (pte & PTE_PRESENT) {
+            page_ref_dec(pte & PTE_ADDR_MASK);
         }
     }
 
@@ -912,6 +1069,28 @@ static long sys_mprotect(void *addr, size_t length, int prot) {
         asm volatile ("invlpg (%0)" :: "r"(va_page) : "memory");
         va_page += PAGE_SIZE;
     }
+
+    /*
+     * FIXED (v4.6.0): RPT-§4.6 — keep the VMA permission flags in sync
+     * with the page tables.  The COW fast path in the page-fault handler
+     * consults the VMA's VM_WRITE bit before re-enabling write access, so
+     * an mprotect(PROT_READ) that only edited PTEs would still be
+     * bypassed by one write fault (the reported COW bug).  Non-permission
+     * VMA bits (VM_GROWSDOWN/VM_SHM) are preserved.
+     */
+    {
+        uint64_t vma_perm = VM_READ;
+        if (prot & 2) vma_perm |= VM_WRITE;
+        if (prot & 4) vma_perm |= VM_EXEC;
+
+        spin_lock((spinlock_t *)&current->vma_lock);
+        for (struct vm_area *v = current->vm_areas; v; v = v->next) {
+            if (v->vm_start >= va + length || v->vm_end <= va_page) continue;
+            v->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
+                          | vma_perm;
+        }
+        spin_unlock((spinlock_t *)&current->vma_lock);
+    }
     return 0;
 }
 
@@ -919,62 +1098,162 @@ static long sys_mprotect(void *addr, size_t length, int prot) {
  * Process syscalls
  * ================================================================ */
 
+/* ================================================================
+ * execve userspace argument marshalling (audit V-02)
+ *
+ * The ELF loader (kernel/elfloader.c, elf_setup_user_stack()) copies the
+ * argv[]/envp[] strings into the new user stack with plain strlen() and
+ * memcpy().  Those pointers come from userspace, so when CR4.SMAP is
+ * active the kernel's access to them raises a #PF ("SMAP violation ...
+ * sending SIGSEGV").  There is no STAC window around the loader's copies
+ * and that file is outside this fix's scope, so sys_execve() marshals the
+ * vectors here: every byte read from the user address space goes through
+ * copy_from_user()/safe_copy_from_user() (which validate the mapping and
+ * bracket the access with STAC/CLAC), and the loader only ever sees
+ * kernel-owned C strings.
+ *
+ * This also hardens the copy itself: the old code kept raw user pointers
+ * in kargv_buf[]/kenvp_buf[] and validated only the first byte of each
+ * string, so a string that crossed into an unmapped page faulted in the
+ * middle of the loader.
+ * ================================================================ */
+#define EXEC_MAX_ARGC        256
+#define EXEC_MAX_ARG_STRLEN  4096                 /* bytes, including NUL */
+#define EXEC_MAX_ARG_BYTES   (256 * 1024)         /* total for argv+envp */
+
+static void exec_free_arg_strings(char **vec, int count) {
+    if (!vec) return;
+    for (int i = 0; i < count; i++) {
+        if (vec[i]) {
+            kfree(vec[i]);
+            vec[i] = NULL;
+        }
+    }
+}
+
+/*
+ * exec_user_strnlen: bounded strlen() of a userspace string, reading the
+ * bytes through copy_from_user() only.  Returns 0 on success, -EFAULT if
+ * a page in the range is not a mapped user page, -E2BIG if no NUL is
+ * found within @max bytes.
+ */
+static int exec_user_strnlen(const char __user *us, size_t max,
+                             size_t *out_len) {
+    size_t off = 0;
+    char probe[64];
+
+    while (off < max) {
+        size_t page_off = ((uintptr_t)us + off) & (PAGE_SIZE - 1);
+        size_t chunk = PAGE_SIZE - page_off;
+
+        if (chunk > sizeof(probe)) chunk = sizeof(probe);
+        if (chunk > max - off) chunk = max - off;
+        if (copy_from_user(probe, (const char *)us + off, chunk) != 0)
+            return -EFAULT;
+        for (size_t i = 0; i < chunk; i++) {
+            if (probe[i] == '\0') {
+                *out_len = off + i;
+                return 0;
+            }
+        }
+        off += chunk;
+    }
+    return -E2BIG;
+}
+
+/*
+ * exec_kstrdup_from_user: copy one NUL-terminated userspace argument
+ * string into freshly kmalloc()ed kernel memory.  Returns the kernel
+ * string, or NULL with *err_out set to a positive errno value.
+ */
+static char *exec_kstrdup_from_user(const char __user *us, int *err_out) {
+    size_t len = 0;
+    int rc = exec_user_strnlen(us, EXEC_MAX_ARG_STRLEN, &len);
+
+    if (rc != 0) {
+        *err_out = -rc;
+        return NULL;
+    }
+
+    char *kstr = (char *)kmalloc(len + 1);
+    if (!kstr) {
+        *err_out = ENOMEM;
+        return NULL;
+    }
+    if (len > 0 && copy_from_user(kstr, us, len) != 0) {
+        kfree(kstr);
+        *err_out = EFAULT;
+        return NULL;
+    }
+    kstr[len] = '\0';
+    return kstr;
+}
+
 static long sys_execve(const char *path, char *const argv[], char *const envp[]) {
-    if (!path || !current) { current->t_errno = EFAULT; return -1; }
-    if (!user_addr_range_ok(path, 1)) { current->t_errno = EFAULT; return -1; }
+    if (!current) return -1;              /* no task context: cannot exec */
+    current->t_errno = EFAULT;
+    if (!path) return -1;
+    if (!user_addr_range_ok(path, 1)) return -1;
+
     char kpath[256];
     int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0 || len >= (int)sizeof(kpath)) { current->t_errno = EFAULT; return -1; }
+    if (len < 0 || len >= (int)sizeof(kpath)) return -1;
     kpath[len] = '\0';
 
-    /* Copy argv to kernel space if provided */
-    /* FIXED (v4.2.4): Use dynamic allocation instead of hardcoded 32 entries.
-     * The previous limit of 32 argv pointers was arbitrary and could cause
-     * buffer overflow or truncation.  Now we scan to find the actual argc
-     * and allocate accordingly.  (BUG-ARGV-LIMIT) */
-    #define MAX_ARGC 256
-    int argc = 0;
-    char *kargv_buf[MAX_ARGC];
-    int envc = 0;
-    char *kenvp_buf[MAX_ARGC];
-    /* FIXED (v4.4.4): P0-3 — Moved kargv_buf/kenvp_buf to function scope
-     * so they can be passed to exec_elf_replace(). */
+    /* Kernel copies of argv[]/envp[]: the user pointers are resolved and
+     * copied here, so nothing downstream dereferences user memory. */
+    char *kargv_buf[EXEC_MAX_ARGC];
+    char *kenvp_buf[EXEC_MAX_ARGC];
+    for (int i = 0; i < EXEC_MAX_ARGC; i++) {
+        kargv_buf[i] = NULL;
+        kenvp_buf[i] = NULL;
+    }
+
+    int argc = 0, envc = 0;
+    int err = EFAULT;
+    size_t arg_bytes = 0;
+
     if (argv) {
-        /* Count argv entries (up to a reasonable limit) */
-        for (int i = 0; i < MAX_ARGC; i++) {
-            char *ptr;
-            if (!user_addr_range_ok(&argv[i], sizeof(char *))) {
-                break;
+        for (int i = 0; i < EXEC_MAX_ARGC; i++) {
+            char *uptr = NULL;
+            if (!user_addr_range_ok(&argv[i], sizeof(char *))) goto fail;
+            if (safe_copy_from_user(&uptr, &argv[i], sizeof(char *)) != 0) goto fail;
+            if (!uptr) break;                     /* NULL terminator */
+            if (!user_addr_range_ok(uptr, 1)) goto fail;
+            char *kstr = exec_kstrdup_from_user(uptr, &err);
+            if (!kstr) goto fail;
+            arg_bytes += strlen(kstr) + 1;
+            if (arg_bytes > EXEC_MAX_ARG_BYTES) {
+                kfree(kstr);
+                err = E2BIG;
+                goto fail;
             }
-            if (safe_copy_from_user(&ptr, &argv[i], sizeof(char *)) != 0) {
-                break;
-            }
-            if (!ptr) break;
-            /* Validate the pointer is user-space accessible */
-            if (!user_addr_range_ok(ptr, 1)) break;
-            kargv_buf[i] = ptr;
+            kargv_buf[i] = kstr;
             argc = i + 1;
         }
-        /* Use argv[0] for task name */
+        /* Use argv[0] for task name (kernel copy: no user access here) */
         if (argc > 0 && kargv_buf[0]) {
-            char karg0[32];
-            int alen = strncpy_from_user(karg0, kargv_buf[0], sizeof(karg0) - 1);
-            if (alen > 0 && alen < (int)sizeof(karg0)) {
-                karg0[alen] = '\0';
-                strncpy(current->name, karg0, sizeof(current->name) - 1);
-                current->name[sizeof(current->name) - 1] = '\0';
-            }
+            strncpy(current->name, kargv_buf[0], sizeof(current->name) - 1);
+            current->name[sizeof(current->name) - 1] = '\0';
         }
     }
     /* FIXED (v4.2.8): BUG-EXECVE-ENVP — Process envp similarly to argv */
     if (envp) {
-        for (int i = 0; i < MAX_ARGC; i++) {
-            char *ptr;
-            if (!user_addr_range_ok(&envp[i], sizeof(char *))) break;
-            if (safe_copy_from_user(&ptr, &envp[i], sizeof(char *)) != 0) break;
-            if (!ptr) break;
-            if (!user_addr_range_ok(ptr, 1)) break;
-            kenvp_buf[i] = ptr;
+        for (int i = 0; i < EXEC_MAX_ARGC; i++) {
+            char *uptr = NULL;
+            if (!user_addr_range_ok(&envp[i], sizeof(char *))) goto fail;
+            if (safe_copy_from_user(&uptr, &envp[i], sizeof(char *)) != 0) goto fail;
+            if (!uptr) break;                     /* NULL terminator */
+            if (!user_addr_range_ok(uptr, 1)) goto fail;
+            char *kstr = exec_kstrdup_from_user(uptr, &err);
+            if (!kstr) goto fail;
+            arg_bytes += strlen(kstr) + 1;
+            if (arg_bytes > EXEC_MAX_ARG_BYTES) {
+                kfree(kstr);
+                err = E2BIG;
+                goto fail;
+            }
+            kenvp_buf[i] = kstr;
             envc = i + 1;
         }
     }
@@ -995,25 +1274,55 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
     uint64_t new_rsp = 0, new_pml4 = 0;
     /* FIXED (v4.4.4): P0-3 — Pass kargv_buf and kenvp_buf to exec_elf_replace.
      * Previously envp was parsed but never forwarded, so child programs
-     * received no environment variables. */
+     * received no environment variables.
+     * FIXED (v4.5.3) V-02 — kargv_buf/kenvp_buf now hold KERNEL copies of
+     * the strings, not user pointers. */
     void *entry = exec_elf_replace(kpath, &new_rsp, &new_pml4,
                                    argc > 0 ? kargv_buf : NULL,
                                    envc > 0 ? kenvp_buf : NULL);
     if (!entry) {
-        current->t_errno = ENOENT;
-        return -1;
+        err = ENOENT;
+        goto fail;
     }
 
+    /* FIXED (v4.6.0): RPT-§4.5 / Lead A4 — exec_elf_replace() built a
+     * fresh PML4 and installed it as current->cr3; from that instant the
+     * task OWNS the page-table tree, and sched.c task_free() only frees
+     * trees whose cr3_owned flag is set.  Tasks started by create_task()
+     * begin with cr3_owned == 0 (they borrow the kernel CR3), so without
+     * this their exec'd address space would leak forever.  A fork/vfork
+     * child already has cr3_owned == 1 (both clone their page tables), so
+     * setting it again is a no-op there. */
+    current->cr3_owned = 1;
+
     /*
-     * Modify the trapframe so that sysretq returns to the new
-     * program's entry point.  RCX holds the user RIP for sysretq,
-     * and %gs:208 holds the user RSP (FIXED v4.5.0 P0-2: was %gs:200,
-     * which is the kernel_stack field in struct cpu_data).
+     * Redirect the syscall return to the new image.
+     *
+     * The syscall return path (arch/x86_64/syscall.S) works like this:
+     *   - sysretq takes the user RIP from RCX, which is popped from
+     *     trapframe->rcx (the value saved by the SYSCALL instruction);
+     *   - the user RSP is re-captured from trapframe->rsp into the
+     *     per-CPU scratch slot GS:208 on the way out
+     *     (`movq (%rsp), %rax; movq %rax, %gs:208`), and that re-capture
+     *     OVERWRITES anything written directly to GS:208.
+     *
+     * FIXED (v4.5.3): V-02 residual — execve used to write only GS:208 and
+     * trapframe->rcx.  The return path then loaded the OLD user RSP from
+     * trapframe->rsp, so the first instruction of the new image ran with
+     * the previous process's stack pointer (not mapped in the new address
+     * space) and took a SIGSEGV at an address like 0x7ffffee1e990.  All
+     * three fields must describe the new image:
+     *   tf->rcx = entry   (sysretq RIP)
+     *   tf->rip = entry   (signal-delivery context)
+     *   tf->rsp = new_rsp (authoritative user RSP on the return path)
      */
     struct trapframe *tf = CURRENT_TF();
     if (tf) {
-        tf->rcx = (uint64_t)(uintptr_t)entry;
-        /* Store new user RSP to per-CPU save area (offset 208 in GS) */
+        tf->rcx = (uint64_t)(uintptr_t)entry;   /* sysretq RIP */
+        tf->rip = (uint64_t)(uintptr_t)entry;   /* sigframe / fallback RIP */
+        tf->rsp = new_rsp;                      /* sysretq user RSP */
+        /* Keep the per-CPU slot coherent too; syscall.S re-captures it
+         * from tf->rsp, so it must not retain the old process's stack. */
         asm volatile ("mov %0, %%gs:208" :: "r"(new_rsp) : "memory");
     }
 
@@ -1021,18 +1330,38 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
      * FIXED (v4.2.8): BUG-VFORK-WAKE
      * Wake up the vfork-blocked parent.  The child has replaced its
      * address space (execve), so the parent can safely resume.
-     * Only vfork children should trigger this; normal fork children
-     * do not block the parent.
+     * FIXED (v4.6.0): RPT-§6.1 — wake through task_wakeup(): the parent
+     * was removed from the run queue by task_block_current(), so merely
+     * setting TASK_READY left it unqueueable (it would hang forever).
      */
     if (current->vfork_child && current->parent &&
-        current->parent->state == TASK_BLOCKED &&
         current->parent->vfork_done == 0) {
         current->parent->vfork_done = 1;
-        current->parent->state = TASK_READY;
+        task_wakeup(current->parent);
     }
+
+    /* FIXED (v4.6.0): RPT-§4.2 — execve preserves the credential sets
+     * (real/effective/saved ids) and the capability sets: this kernel
+     * has no file capabilities/setuid bits, so the new image runs with
+     * exactly the authority the old one had.  The old code never touched
+     * them either, but relied on every task being created with full
+     * capabilities; now that create_task() starts empty (only init gets
+     * the full set via sched.c), this is the real inheritance rule. */
+    if (current->euid != 0) cap_drop_privileged(current);
+
+    /* The new stack image (and thus all argument strings) has been built
+     * by exec_elf_replace(); the kernel copies are no longer needed. */
+    exec_free_arg_strings(kargv_buf, argc);
+    exec_free_arg_strings(kenvp_buf, envc);
 
     /* exec never returns to the caller on success */
     return 0;
+
+fail:
+    exec_free_arg_strings(kargv_buf, argc);
+    exec_free_arg_strings(kenvp_buf, envc);
+    current->t_errno = (err > 0) ? err : EFAULT;
+    return -1;
 }
 
 static long sys_getpid(void) {
@@ -1105,31 +1434,35 @@ long sys_fork(int flags) {
     /*
      * FIXED (v4.2.7): BUG-VFORK-CLONE
      * vfork(): parent is blocked until child calls execve or _exit.
-     * The child shares the parent's address space directly (no COW copy).
-     * This is required for POSIX vfork semantics.
+     *
+     * FIXED (v4.6.0): RPT-§4.5/A4 — the child no longer shares the
+     * parent's PML4 pointer.  sched.c's task_free() and
+     * exec_elf_replace() free current->cr3, so a vfork child exit/exec
+     * freed the PARENT's page tables (UAF for the whole parent address
+     * space).  The child gets its own COW clone of the page tables; the
+     * observable vfork contract that matters here (parent blocked until
+     * child exec/exit) is unchanged.  Sharing would need an explicit
+     * "cr3 is borrowed" flag honoured by task_free, which this file
+     * cannot add to sched.h.
      */
     int is_vfork = (flags & CLONE_VFORK) != 0;
 
-    uint64_t child_cr3;
-    if (is_vfork) {
-        /* vfork: child shares parent's page tables directly */
-        child_cr3 = current->cr3;
-    } else {
-        child_cr3 = clone_current_pml4();
-        if (!child_cr3) { current->t_errno = ENOMEM; return -1; }
-    }
+    uint64_t child_cr3 = clone_current_pml4();
+    if (!child_cr3) { current->t_errno = ENOMEM; return -1; }
 
     /* Create child task that starts from the fork return point */
     struct task_struct *child = create_task(NULL);
     if (!child) {
-        if (!is_vfork) {
-            extern void free_pagetable(uint64_t pml4_phys);
-            free_pagetable(child_cr3);
-        }
+        extern void free_pagetable(uint64_t pml4_phys);
+        free_pagetable(child_cr3);
         current->t_errno = ENOMEM; return -1;
     }
 
     child->cr3 = child_cr3;
+    /* FIXED (v4.6.0): RPT-§4.7 — the cloned page table belongs to the
+     * child; task_free() only releases an owned CR3 (vfork children that
+     * would share the parent's tables must leave this 0). */
+    child->cr3_owned = 1;
     child->is_fork_child = 1;   /* child will return 0 */
     /* FIXED (v4.5.1): P0-PGID — fork children inherit the parent's
      * process group and session (POSIX), unlike fresh create_task
@@ -1199,57 +1532,18 @@ long sys_fork(int flags) {
         child_sp[21] = parent_tf->r15;
     }
 
-    /* Child inherits parent's fd table, with file refcounts incremented.
-     * FIXED (v4.2.0): Check bit 0 tag before calling vfs_file_dup.
-     * fd_table stores both raw file* pointers (tag=0) and capability
-     * entry pointers (tag=1).  Calling vfs_file_dup on a capability
-     * entry would cause a kernel crash.  Capability entries are not
-     * inherited by the child (they are used for IPC fd passing and
-     * should not be duplicated across fork).  (BUG-PROC-H5)
-     * AF_UNIX (v4.2.6): Unix socket entries are stored as raw pointers
-     * (tag=0) and must be handled separately from regular file pointers. */
-    for (int i = 0; i < MAX_FDS; i++) {
-        uintptr_t entry = current->fd_table[i];
-        if (entry == (uintptr_t)-1) continue;
-
-        /* FIXED (v4.5.1): P0-FORK-CAP — capability entries are detected
-         * by CAP_ENTRY_MAGIC, not the removed bit-0 tag (which the cap
-         * integration obsoleted).  The old `entry & 1` check here treated
-         * kmalloc'd cap wrappers (bit 0 = 0) as raw file pointers,
-         * vfs_file_dup() wrote into the wrapper and the child later ran
-         * garbage file ops — a #GP the moment the child used an fd. */
-        {
-            struct cap_entry *cap = (struct cap_entry *)entry;
-            if (cap->magic == CAP_ENTRY_MAGIC) {
-                struct cap_entry *dup =
-                    (struct cap_entry *)kmalloc(sizeof(*dup));
-                if (dup) {
-                    dup->magic = CAP_ENTRY_MAGIC;
-                    dup->file  = cap->file;
-                    dup->caps  = cap->caps;
-                    vfs_file_dup((struct file *)cap->file);
-                    child->fd_table[i] = (uintptr_t)dup;
-                } else {
-                    child->fd_table[i] = (uintptr_t)-1;
-                }
-                child->fd_flags[i] = current->fd_flags[i];
-                continue;
-            }
-        }
-
-        /* AF_UNIX (v4.2.6): Check for Unix domain socket */
-        struct unix_sock *usk = fd_to_unix_sock(i);
-        if (usk) {
-            child->fd_table[i] = entry;
-            unix_socket_fork(usk);  /* FIXED (v4.3.3): UNIX-001 — atomic refcount */
-        } else {
-            /* Regular file pointer: inherit with incremented refcount */
-            child->fd_table[i] = entry;
-            vfs_file_dup((struct file *)entry);
-        }
-        /* FIXED (v4.5.0): P0-23 — inherit per-fd flags (CLOEXEC) */
-        child->fd_flags[i] = current->fd_flags[i];
-    }
+    /* Child inherits the parent's fd table with every underlying resource
+     * reference bumped exactly once.
+     * FIXED (v4.6.0): RPT-§9.1 — this used to be an open-coded loop that
+     * recognised capability entries by dereferencing ->magic and treated
+     * "anything else" as a raw file pointer, so inherited console tags,
+     * UDP registry encodings and (after the socket fix) TCP ids were
+     * fed to vfs_file_dup().  file.c's fd_fork_inherit() now handles all
+     * typed kinds: FILE and CAP take a vfs_file_dup(), console tags are
+     * copied, AF_UNIX takes unix_socket_fork(), UDP/TCP/epoll take their
+     * registry reference, and anything unrecognised is left closed in
+     * the child (fail closed). */
+    fd_fork_inherit(current, child);
 
     /* Child inherits parent's signal handlers */
     if (current->sig) {
@@ -1274,7 +1568,10 @@ long sys_fork(int flags) {
     if (is_vfork) {
         current->vfork_done = 0;
         child->vfork_done = 0;
-        current->state = TASK_BLOCKED;
+        /* FIXED (v4.6.0): RPT-§6.1 — atomic block: queue removal and the
+         * TASK_BLOCKED transition happen under rq->lock.  The child's
+         * exit/exec path wakes us with task_wakeup(). */
+        task_block_current();
         schedule();
         /* Parent resumes here after child has execve'd or exited.
          * The child's vfork_done has been set to 1 by execve/exit. */
@@ -1370,7 +1667,7 @@ static long sys_chdir(const char *path) {
         return -1;
     }
     struct inode *inode = vfs_lookup(resolved);
-    if (!inode) { current->t_errno = ENOENT; return -1; }
+    if (!inode) { set_lookup_errno(); return -1; }
     if (!inode->is_dir) { current->t_errno = ENOTDIR; return -1; }
 
     strcpy(current->cwd, resolved);
@@ -1379,26 +1676,18 @@ static long sys_chdir(const char *path) {
 
 /* ================================================================
  * SYS_STAT — Extended file stat with timestamps
+ *
+ * FIXED (v4.6.0): RPT-§10.1 — split into a shared inode→kstat_ext filler
+ * plus stat()/lstat() wrappers, so lstat() can be a real no-follow stat
+ * now that vfs_lookup() follows symlinks.
  * ================================================================ */
-static long sys_stat(const char *path, struct kstat_ext *statbuf) {
-    if (!path || !statbuf) { current->t_errno = EFAULT; return -1; }
-    if (!user_addr_range_ok(statbuf, sizeof(struct kstat_ext))) {
-        current->t_errno = EFAULT; return -1;
-    }
-
-    char kpath[256];
-    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0) { current->t_errno = EFAULT; return -1; }
-    kpath[len] = '\0';
-
-    struct inode *inode = vfs_lookup(kpath);
-    if (!inode) { current->t_errno = ENOENT; return -1; }
-
+static long kstat_ext_fill(struct inode *inode, struct kstat_ext *statbuf) {
     struct kstat_ext ks;
     memset(&ks, 0, sizeof(ks));
     ks.st_dev = 0;
     ks.st_ino = (uint64_t)(uintptr_t)inode;
     ks.st_mode = inode->is_dir ? 0040755 : 0100755;
+    if (inode->symlink_target) ks.st_mode = 0120755;   /* S_IFLNK */
     /* P1-NLINK: real link count (was hardcoded 1) */
     ks.st_nlink = inode->nlink;
     ks.st_uid = inode->uid;
@@ -1413,15 +1702,47 @@ static long sys_stat(const char *path, struct kstat_ext *statbuf) {
     return 0;
 }
 
+static long sys_stat(const char *path, struct kstat_ext *statbuf) {
+    if (!path || !statbuf) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(statbuf, sizeof(struct kstat_ext))) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+
+    struct inode *inode = vfs_lookup(kpath);
+    if (!inode) {
+        if (current->t_errno != ENAMETOOLONG) current->t_errno = ENOENT;
+        return -1;
+    }
+    return kstat_ext_fill(inode, statbuf);
+}
+
 /* FIXED (v4.4.2): BUILD-11 — UDP_SOCKET_MAGIC moved before first use in sys_socket.
- * FIXED (v4.5.1): P1-SOCKOPT — the UDP fd-slot encoding macros now live in
- * include/net.h so file.c's fd_close_all can also decode them. */
+ * FIXED (v4.6.0): RPT-§9.1 — the old UDP_SOCKET_* bit-packing encoding in
+ * include/net.h is no longer used by the fd layer: UDP descriptors are
+ * FD_ENTRY_UDP entries whose payload carries (slot | port << 8) and whose
+ * lifetime is tracked by file.c's socket reference registry. */
 
 /* ================================================================
  * SYS_SOCKET — Create a network socket
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — every socket type now becomes a real
+ * fd-table entry.  TCP used to return the net-stack's socket id as if it
+ * were a file descriptor (ids are independent of, and can exceed, the fd
+ * number space; the descriptor never entered fd_table, so close()/dup()/
+ * fork()/fstat() silently operated on a non-existent fd and sys_bind had
+ * to classify entries by elimination).  UDP socket creation was broken
+ * outright: it called fd_alloc(current, NULL), and fd_alloc rejects NULL,
+ * so every AF_INET/SOCK_DGRAM socket failed with EMFILE.  Payloads:
+ * FD_ENTRY_TCP carries the TCP id, FD_ENTRY_UDP the UDP registry slot.
  * ================================================================ */
 long sys_socket(int domain, int type, int protocol) {
     (void)protocol;
+    if (!current) return -1;
     if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         current->t_errno = EPROTONOSUPPORT; return -1;
     }
@@ -1430,28 +1751,29 @@ long sys_socket(int domain, int type, int protocol) {
     if (domain == AF_UNIX) {
         struct unix_sock *sk = unix_socket_create(type);
         if (!sk) { current->t_errno = ENOMEM; return -1; }
-        int fd = fd_alloc(current, (void *)sk);
+        int fd = fd_unix_install(current, sk);
         if (fd < 0) { unix_close(sk); current->t_errno = EMFILE; return -1; }
         return fd;
     }
 
     if (domain != AF_INET) { current->t_errno = EAFNOSUPPORT; return -1; }
 
-    int sock = -1;
     if (type == SOCK_STREAM) {
-        sock = tcp_socket_create();
-    } else {
-        /* UDP: allocate a registry slot so packet delivery and socket
-         * options have a stable home (FIXED v4.5.1 P1-SOCKOPT). */
-        int slot = udp_socket_create();
-        if (slot < 0) { current->t_errno = EMFILE; return -1; }
-        sock = fd_alloc(current, NULL);
-        if (sock < 0) { udp_socket_close(slot); current->t_errno = EMFILE; return -1; }
-        current->fd_table[sock] = UDP_SOCKET_MAKE(0) |
-                                  ((uintptr_t)slot << UDP_SOCKET_SLOT_SHIFT);
+        int id = tcp_socket_create();
+        if (id < 0) { current->t_errno = ENFILE; return -1; }
+        int fd = fd_socket_install(current, FD_ENTRY_TCP, id);
+        if (fd < 0) { tcp_close(id); current->t_errno = EMFILE; return -1; }
+        return fd;
     }
-    if (sock < 0) { current->t_errno = EMFILE; return -1; }
-    return sock;
+
+    /* UDP: allocate a registry slot so packet delivery and socket options
+     * have a stable home (FIXED v4.5.1 P1-SOCKOPT), then wrap it in a
+     * typed descriptor. */
+    int slot = udp_socket_create();
+    if (slot < 0) { current->t_errno = EMFILE; return -1; }
+    int fd = fd_socket_install(current, FD_ENTRY_UDP, slot);
+    if (fd < 0) { udp_socket_close(slot); current->t_errno = EMFILE; return -1; }
+    return fd;
 }
 
 /* Helper: ntohs for syscall use */
@@ -1461,14 +1783,24 @@ static inline uint16_t sys_ntohs(uint16_t n) {
 
 /* ================================================================
  * SYS_BIND — Bind a socket to an address
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — the socket type now comes from the typed
+ * fd entry instead of a "not 0x1, not UDP ⇒ TCP" elimination guess, and
+ * TCP syscalls pass the decoded TCP socket id (the old code passed the
+ * fd number to tcp_bind(), which is a different number space).
  * ================================================================ */
 long sys_bind(int sockfd, const void *addr, int addrlen) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!addr) { current->t_errno = EINVAL; return -1; }
 
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
     /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         if (addrlen < (int)sizeof(struct sockaddr_un)) {
             current->t_errno = EINVAL; return -1;
         }
@@ -1484,53 +1816,61 @@ long sys_bind(int sockfd, const void *addr, int addrlen) {
         return 0;
     }
 
+    if (stype != FD_ENTRY_UDP && stype != FD_ENTRY_TCP) {
+        current->t_errno = ENOTSOCK; return -1;
+    }
+
     if (addrlen < (int)sizeof(struct sockaddr_in)) {
         current->t_errno = EINVAL; return -1;
     }
     if (!user_addr_range_ok(addr, sizeof(struct sockaddr_in))) {
         current->t_errno = EFAULT; return -1;
     }
-
     struct sockaddr_in sa;
     if (safe_copy_from_user(&sa, addr, sizeof(sa)) != 0) {
         current->t_errno = EFAULT; return -1;
     }
+    uint16_t port = sys_ntohs(sa.sin_port);
 
-    /* For TCP sockets, bind to port */
-    uintptr_t fd_val = current->fd_table[sockfd];
-    if (fd_val == (uintptr_t)-1) { current->t_errno = EBADF; return -1; }
-
-    /* Check if it's a TCP socket (has a valid fd from tcp_socket_create) */
-    if (fd_val != 0x1 && fd_val != 0 && !UDP_SOCKET_IS_UDP(fd_val)) {
-        int tcp_sock = tcp_bind(sockfd, sys_ntohs(sa.sin_port));
-        if (tcp_sock < 0) { current->t_errno = EADDRINUSE; return -1; }
+    if (stype == FD_ENTRY_TCP) {
+        int id = fd_tcp_id(current, sockfd);
+        if (id < 0) { current->t_errno = EBADF; return -1; }
+        if (tcp_bind(id, port) < 0) { current->t_errno = EADDRINUSE; return -1; }
+        return 0;
     }
 
-    /* FIXED (v4.2.8): BUG-UDP-SENTINEL / BUG-RECVFROM-PORT —
-     * Store the bound port in the fd_table for UDP sockets so
-     * sys_recvfrom can use the actual bound port instead of
-     * deriving it from the fd number.  Also register the port in the
-     * udp_sockets[] registry so packet delivery can match it
-     * (FIXED v4.5.1 P1-SOCKOPT). */
-    if (UDP_SOCKET_IS_UDP(fd_val)) {
-        uint16_t port = sys_ntohs(sa.sin_port);
-        current->fd_table[sockfd] = (fd_val & ~(uintptr_t)UDP_SOCKET_PORT_MASK) |
-                                    UDP_SOCKET_MAKE(port);
-        udp_socket_bind(UDP_SOCKET_GET_SLOT(fd_val), port);
+    /* UDP (FIXED v4.2.8): store the bound port in the descriptor payload
+     * so recvfrom()/read() know which port to dequeue, and register it in
+     * the net-stack registry so packet delivery can match it. */
+    int slot = fd_udp_slot(current, sockfd);
+    if (slot < 0) { current->t_errno = EBADF; return -1; }
+    if (fd_udp_set_port(current, sockfd, port) != 0) {
+        current->t_errno = EBADF; return -1;
     }
+    udp_socket_bind(slot, port);
     return 0;
 }
 
 /* ================================================================
  * SYS_CONNECT — Connect a socket to a remote address
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — typed dispatch; TCP uses the decoded
+ * socket id, UDP connect() (peer default) is not provided by this stack
+ * and now fails explicitly instead of being sent to tcp_connect with a
+ * bogus id.
  * ================================================================ */
 static long sys_connect(int sockfd, const void *addr, int addrlen) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!addr) { current->t_errno = EINVAL; return -1; }
 
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
     /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         if (addrlen < (int)sizeof(struct sockaddr_un)) {
             current->t_errno = EINVAL; return -1;
         }
@@ -1546,19 +1886,28 @@ static long sys_connect(int sockfd, const void *addr, int addrlen) {
         return 0;
     }
 
+    if (stype == FD_ENTRY_UDP) {
+        /* UDP connect() sets a default peer, which this stack does not
+         * model; use sendto()/recvfrom() instead. */
+        current->t_errno = EPROTONOSUPPORT;
+        return -1;
+    }
+    if (stype != FD_ENTRY_TCP) { current->t_errno = ENOTSOCK; return -1; }
+
     if (addrlen < (int)sizeof(struct sockaddr_in)) {
         current->t_errno = EINVAL; return -1;
     }
     if (!user_addr_range_ok(addr, sizeof(struct sockaddr_in))) {
         current->t_errno = EFAULT; return -1;
     }
-
     struct sockaddr_in sa;
     if (safe_copy_from_user(&sa, addr, sizeof(sa)) != 0) {
         current->t_errno = EFAULT; return -1;
     }
 
-    int ret = tcp_connect(sockfd, sa.sin_addr, sys_ntohs(sa.sin_port));
+    int id = fd_tcp_id(current, sockfd);
+    if (id < 0) { current->t_errno = EBADF; return -1; }
+    int ret = tcp_connect(id, sa.sin_addr, sys_ntohs(sa.sin_port));
     if (ret < 0) { current->t_errno = ECONNREFUSED; return -1; }
     return 0;
 }
@@ -1567,36 +1916,47 @@ static long sys_connect(int sockfd, const void *addr, int addrlen) {
  * SYS_LISTEN — Listen for incoming connections
  * ================================================================ */
 long sys_listen(int sockfd, int backlog) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
-    /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         int ret = unix_listen(usk, backlog);
         if (ret < 0) { current->t_errno = -ret; return -1; }
         return 0;
     }
+    if (stype != FD_ENTRY_TCP) { current->t_errno = ENOTSOCK; return -1; }
 
-    int ret = tcp_listen(sockfd, backlog);
+    int id = fd_tcp_id(current, sockfd);
+    if (id < 0) { current->t_errno = EBADF; return -1; }
+    int ret = tcp_listen(id, backlog);
     if (ret < 0) { current->t_errno = EADDRINUSE; return -1; }
     return 0;
 }
 
 /* ================================================================
  * SYS_ACCEPT — Accept a connection
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — the accepted TCP connection now receives a
+ * real descriptor (FD_ENTRY_TCP) instead of leaking the raw net-stack id
+ * out of the fd number space.
  * ================================================================ */
 long sys_accept(int sockfd, void *addr, int *addrlen) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
-    /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         struct unix_sock *new_sk = unix_accept(usk);
         if (!new_sk) {
             if (current->t_errno == 0) current->t_errno = EAGAIN;
             return -1;
         }
-        int new_fd = fd_alloc(current, (void *)new_sk);
+        int new_fd = fd_unix_install(current, new_sk);
         if (new_fd < 0) { unix_close(new_sk); current->t_errno = EMFILE; return -1; }
 
         /* Fill in the address if provided */
@@ -1614,17 +1974,28 @@ long sys_accept(int sockfd, void *addr, int *addrlen) {
         }
         return new_fd;
     }
+    if (stype != FD_ENTRY_TCP) { current->t_errno = ENOTSOCK; return -1; }
+
+    int listen_id = fd_tcp_id(current, sockfd);
+    if (listen_id < 0) { current->t_errno = EBADF; return -1; }
 
     uint8_t remote_ip[4] = {0};
     uint16_t remote_port = 0;
+    int new_id = tcp_accept(listen_id, remote_ip, &remote_port);
+    if (new_id < 0) { current->t_errno = EAGAIN; return -1; }
 
-    int new_sock = tcp_accept(sockfd, remote_ip, &remote_port);
-    if (new_sock < 0) { current->t_errno = EAGAIN; return -1; }
+    int new_fd = fd_socket_install(current, FD_ENTRY_TCP, new_id);
+    if (new_fd < 0) {
+        tcp_close(new_id);
+        current->t_errno = EMFILE;
+        return -1;
+    }
 
     /* Fill in the address if provided */
     if (addr && addrlen) {
         if (!user_addr_range_ok(addr, sizeof(struct sockaddr_in)) ||
             !user_addr_range_ok(addrlen, sizeof(int))) {
+            fd_close(current, new_fd);
             current->t_errno = EFAULT; return -1;
         }
         struct sockaddr_in sa;
@@ -1635,47 +2006,53 @@ long sys_accept(int sockfd, void *addr, int *addrlen) {
         safe_copy_to_user(addr, &sa, sizeof(sa));
         safe_copy_to_user(addrlen, &(int){sizeof(sa)}, sizeof(int));
     }
-    return new_sock;
+    return new_fd;
 }
 
 /* ================================================================
  * SYS_SEND — Send data on a connected socket
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — typed dispatch (AF_UNIX / TCP); a
+ * non-socket descriptor now fails with ENOTSOCK instead of reaching the
+ * net stack with a bogus id.
  * ================================================================ */
 static long sys_send(int sockfd, const void *buf, size_t len, int flags) {
-    /* Only MSG_NOSIGNAL/MSG_DONTWAIT are meaningful to pass through;
-     * this stack has no SIGPIPE generation and non-blocking transports
-     * only, so the flags alter no observable behaviour. */
     (void)flags;
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!buf || len == 0) return 0;
-    /* FIXED (v4.2.9): BUG-SEND-LEN-TRUNC — Prevent size_t to int truncation */
     if (len > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
     if (!user_addr_range_ok(buf, len)) { current->t_errno = EFAULT; return -1; }
 
-    /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         void *kbuf = kmalloc(len);
         if (!kbuf) { current->t_errno = ENOMEM; return -1; }
         if (safe_copy_from_user(kbuf, buf, len) != 0) {
-            kfree(kbuf);
-            current->t_errno = EFAULT; return -1;
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
         }
         int ret = unix_send(usk, kbuf, (int)len);
         kfree(kbuf);
-        if (ret < 0) { current->t_errno = -ret; return -1; }
+        if (ret < 0) { current->t_errno = EIO; return -1; }
         return ret;
     }
+    if (stype != FD_ENTRY_TCP) {
+        current->t_errno = (stype == FD_ENTRY_UDP) ? EDESTADDRREQ : ENOTSOCK;
+        return -1;
+    }
 
-    /* Copy data from user space */
+    int id = fd_tcp_id(current, sockfd);
+    if (id < 0) { current->t_errno = EBADF; return -1; }
     void *kbuf = kmalloc(len);
     if (!kbuf) { current->t_errno = ENOMEM; return -1; }
     if (safe_copy_from_user(kbuf, buf, len) != 0) {
-        kfree(kbuf);
-        current->t_errno = EFAULT; return -1;
+        kfree(kbuf); current->t_errno = EFAULT; return -1;
     }
-
-    int ret = tcp_send(sockfd, kbuf, (int)len);
+    int ret = tcp_send(id, kbuf, (int)len);
     kfree(kbuf);
     if (ret < 0) { current->t_errno = ECONNRESET; return -1; }
     return ret;
@@ -1685,45 +2062,57 @@ static long sys_send(int sockfd, const void *buf, size_t len, int flags) {
  * SYS_RECV — Receive data from a connected socket
  * ================================================================ */
 static long sys_recv(int sockfd, void *buf, size_t len, int flags) {
-    /* No MSG_WAITALL/MSG_PEEK support in this stack yet; the arg is
-     * accepted and ignored (see sys_send). */
     (void)flags;
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!buf || len == 0) return 0;
-    /* FIXED (v4.2.9): BUG-SEND-LEN-TRUNC — Prevent size_t to int truncation */
     if (len > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
     if (!user_addr_range_ok(buf, len)) { current->t_errno = EFAULT; return -1; }
 
-    /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         void *kbuf = kmalloc(len);
         if (!kbuf) { current->t_errno = ENOMEM; return -1; }
         int ret = unix_recv(usk, kbuf, (int)len);
-        if (ret < 0) { kfree(kbuf); current->t_errno = -ret; return -1; }
-        if (ret > 0) {
-            if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
-                kfree(kbuf);
-                current->t_errno = EFAULT; return -1;
-            }
+        if (ret < 0) { kfree(kbuf); current->t_errno = EAGAIN; return -1; }
+        if (ret > 0 && safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
         }
         kfree(kbuf);
         return ret;
     }
+    if (stype == FD_ENTRY_UDP) {
+        /* read()/recv() on a bound UDP socket: dequeue from its port. */
+        uint16_t port = fd_udp_port(current, sockfd);
+        if (port == 0) port = (uint16_t)(sockfd + 1024);
+        net_poll();
+        void *kbuf = kmalloc(len);
+        if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+        uint8_t src_ip[4] = {0};
+        uint16_t src_port = 0;
+        int ret = udp_recvfrom(port, kbuf, (int)len, src_ip, &src_port);
+        if (ret <= 0) { kfree(kbuf); return 0; }
+        if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
+        }
+        kfree(kbuf);
+        return ret;
+    }
+    if (stype != FD_ENTRY_TCP) { current->t_errno = ENOTSOCK; return -1; }
 
-    /* Poll for packets */
     net_poll();
-
     void *kbuf = kmalloc(len);
     if (!kbuf) { current->t_errno = ENOMEM; return -1; }
-
-    int ret = tcp_recv(sockfd, kbuf, (int)len);
+    int id = fd_tcp_id(current, sockfd);
+    if (id < 0) { kfree(kbuf); current->t_errno = EBADF; return -1; }
+    int ret = tcp_recv(id, kbuf, (int)len);
     if (ret < 0) { kfree(kbuf); current->t_errno = ECONNRESET; return -1; }
-    if (ret > 0) {
-        if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
-            kfree(kbuf);
-            current->t_errno = EFAULT; return -1;
-        }
+    if (ret > 0 && safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
+        kfree(kbuf); current->t_errno = EFAULT; return -1;
     }
     kfree(kbuf);
     return ret;
@@ -1731,20 +2120,27 @@ static long sys_recv(int sockfd, void *buf, size_t len, int flags) {
 
 /* ================================================================
  * SYS_SENDTO / SYS_RECVFROM — UDP / Unix datagram operations
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — socket type from the typed fd entry; the
+ * bound UDP port comes from the descriptor payload (fd_udp_port) and TCP
+ * descriptors pass their decoded socket id.
  * ================================================================ */
 static long sys_sendto(int sockfd, const void *buf, size_t len, int flags,
                        const void *dest_addr, int addrlen) {
     (void)flags;
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!buf || len == 0) return 0;
     if (!dest_addr) { current->t_errno = EINVAL; return -1; }
-    /* FIXED (v4.2.9): BUG-SEND-LEN-TRUNC — Prevent size_t to int/uint16_t truncation */
     if (len > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
     if (!user_addr_range_ok(buf, len)) { current->t_errno = EFAULT; return -1; }
 
-    /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         if (addrlen < (int)sizeof(struct sockaddr_un)) {
             current->t_errno = EINVAL; return -1;
         }
@@ -1758,8 +2154,7 @@ static long sys_sendto(int sockfd, const void *buf, size_t len, int flags,
         void *kbuf = kmalloc(len);
         if (!kbuf) { current->t_errno = ENOMEM; return -1; }
         if (safe_copy_from_user(kbuf, buf, len) != 0) {
-            kfree(kbuf);
-            current->t_errno = EFAULT; return -1;
+            kfree(kbuf); current->t_errno = EFAULT; return -1;
         }
         int ret = unix_sendto(usk, kbuf, (int)len, &sa);
         kfree(kbuf);
@@ -1767,13 +2162,18 @@ static long sys_sendto(int sockfd, const void *buf, size_t len, int flags,
         return ret;
     }
 
+    if (stype == FD_ENTRY_TCP) {
+        /* sendto() on a connected stream: destination is ignored. */
+        return sys_send(sockfd, buf, len, flags);
+    }
+    if (stype != FD_ENTRY_UDP) { current->t_errno = ENOTSOCK; return -1; }
+
     if (addrlen < (int)sizeof(struct sockaddr_in)) {
         current->t_errno = EINVAL; return -1;
     }
     if (!user_addr_range_ok(dest_addr, sizeof(struct sockaddr_in))) {
         current->t_errno = EFAULT; return -1;
     }
-
     struct sockaddr_in sa;
     if (safe_copy_from_user(&sa, dest_addr, sizeof(sa)) != 0) {
         current->t_errno = EFAULT; return -1;
@@ -1782,21 +2182,16 @@ static long sys_sendto(int sockfd, const void *buf, size_t len, int flags,
     void *kbuf = kmalloc(len);
     if (!kbuf) { current->t_errno = ENOMEM; return -1; }
     if (safe_copy_from_user(kbuf, buf, len) != 0) {
-        kfree(kbuf);
-        current->t_errno = EFAULT; return -1;
+        kfree(kbuf); current->t_errno = EFAULT; return -1;
     }
 
-    /* FIXED (v4.2.8): BUG-SENDTO-LEN — Validate UDP payload fits in a datagram */
     if (len > 65507) { kfree(kbuf); current->t_errno = EMSGSIZE; return -1; }
 
-    /* FIXED (v4.2.8): BUG-RECVFROM-PORT — Use the bound port from
-     * the fd_table, not hardcoded 0, so the server can identify us. */
-    uintptr_t fd_val = current->fd_table[sockfd];
-    uint16_t src_port = 0;
-    if (UDP_SOCKET_IS_UDP(fd_val)) {
-        src_port = UDP_SOCKET_GET_PORT(fd_val);
-    }
-    int ret = udp_send(src_port, sa.sin_addr, sys_ntohs(sa.sin_port), kbuf, (uint16_t)len);
+    /* Use the bound port from the descriptor payload, not a hardcoded 0,
+     * so the peer can identify this socket. */
+    uint16_t src_port = fd_udp_port(current, sockfd);
+    int ret = udp_send(src_port, sa.sin_addr, sys_ntohs(sa.sin_port),
+                       kbuf, (uint16_t)len);
     kfree(kbuf);
     if (ret < 0) { current->t_errno = ENETUNREACH; return -1; }
     return (long)len;
@@ -1805,15 +2200,18 @@ static long sys_sendto(int sockfd, const void *buf, size_t len, int flags,
 static long sys_recvfrom(int sockfd, void *buf, size_t len, int flags,
                          void *src_addr, int *addrlen) {
     (void)flags;
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!buf || len == 0) return 0;
-    /* FIXED (v4.2.9): BUG-SEND-LEN-TRUNC — Prevent size_t to int truncation */
     if (len > INT32_MAX) { current->t_errno = EMSGSIZE; return -1; }
     if (!user_addr_range_ok(buf, len)) { current->t_errno = EFAULT; return -1; }
 
-    /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         void *kbuf = kmalloc(len);
         if (!kbuf) { current->t_errno = ENOMEM; return -1; }
         struct sockaddr_un sa;
@@ -1836,23 +2234,36 @@ static long sys_recvfrom(int sockfd, void *buf, size_t len, int flags,
         return (long)ret;
     }
 
+    if (stype == FD_ENTRY_TCP) {
+        long ret = sys_recv(sockfd, buf, len, flags);
+        if (ret > 0 && src_addr && addrlen) {
+            if (user_addr_range_ok(src_addr, sizeof(struct sockaddr_in)) &&
+                user_addr_range_ok(addrlen, sizeof(int))) {
+                struct sockaddr_in peer;
+                memset(&peer, 0, sizeof(peer));
+                peer.sin_family = AF_INET;
+                uint8_t pip[4] = {0};
+                uint16_t pport = 0;
+                int tid = fd_tcp_id(current, sockfd);
+                if (tid >= 0 && tcp_getpeername(tid, pip, &pport) == 0) {
+                    memcpy(peer.sin_addr, pip, 4);
+                    peer.sin_port = sys_ntohs(pport);
+                }
+                safe_copy_to_user(src_addr, &peer, sizeof(peer));
+                safe_copy_to_user(addrlen, &(int){sizeof(peer)}, sizeof(int));
+            }
+        }
+        return ret;
+    }
+    if (stype != FD_ENTRY_UDP) { current->t_errno = ENOTSOCK; return -1; }
+
     /* Poll for UDP packets */
     net_poll();
 
-    /* FIXED (v4.2.8): BUG-RECVFROM-PORT — Use the socket's bound port
-     * from the fd_table, not the fd number.  Previously, the code used
-     * (sockfd + 1024) as the port, which meant every recvfrom() on a
-     * different fd used a different port, making it impossible to match
-     * the port from bind(). */
-    uintptr_t fd_val = current->fd_table[sockfd];
-    uint16_t udp_port;
-    if (UDP_SOCKET_IS_UDP(fd_val)) {
-        udp_port = UDP_SOCKET_GET_PORT(fd_val);
-        if (udp_port == 0) {
-            /* Not bound yet — fall back to fd-based port */
-            udp_port = (uint16_t)(sockfd + 1024);
-        }
-    } else {
+    uint16_t udp_port = fd_udp_port(current, sockfd);
+    if (udp_port == 0) {
+        /* Not bound yet — fall back to the fd-derived port (behaviour of
+         * the pre-registry implementation). */
         udp_port = (uint16_t)(sockfd + 1024);
     }
 
@@ -1945,11 +2356,13 @@ static long sys_nanosleep(const struct timespec *req, struct timespec *rem) {
      * set to EINTR and reports the remaining sleep time in rem.
      * (BUG 4.6)
      */
-    /* Set sleep_until and block */
+    /* Set sleep_until and block
+     * FIXED (v4.6.0): RPT-§6.1 — atomic block protocol; the PIT wake path
+     * re-queues the task with task_wakeup() when the deadline passes. */
     current->sleep_until = start_ticks + target_ticks;
     sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
-current->state = TASK_BLOCKED;
-        schedule();
+    task_block_current();
+    schedule();
 
     /* Check if we were woken by a signal */
     int interrupted = 0;
@@ -2255,9 +2668,32 @@ static long sys_chmod(const char *path, int mode) {
 
 /* ================================================================
  * SYS_IOCTL — Device control
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — the descriptor type is checked before any
+ * struct file* dereference, and the argument is staged through kernel
+ * memory instead of handing the raw user pointer to vfs_ioctl (which
+ * combined with the §4.1 pointer-validation bug into a kernel read/write
+ * proxy).  The size comes from _IOC_SIZE; requests without a size field
+ * get a NULL argument (fail closed) because there is no way to validate
+ * the user range for them.
  * ================================================================ */
 static long sys_ioctl(int fd, int request, void *arg) {
+    if (!current) return -1;
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+
+    int stype = fd_entry_type_of(current, fd);
+    if (stype < 0) {
+        /* Console descriptors accept ioctl() as a no-op (no terminal
+         * attributes are modelled); everything else is not a device. */
+        if (fd <= 2 && current->fd_table[fd] == FD_ENTRY_FREE) return 0;
+        current->t_errno = EBADF;
+        return -1;
+    }
+    if (stype == FD_ENTRY_CONSOLE) return 0;
+    if (stype != FD_ENTRY_FILE && stype != FD_ENTRY_CAP) {
+        current->t_errno = ENOTTY;
+        return -1;
+    }
 
     /* FIXED (v4.5.1): P1-CAP-INTEGRATION — CAP_IOCTL enforcement */
     {
@@ -2268,24 +2704,33 @@ static long sys_ioctl(int fd, int request, void *arg) {
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
 
-    /*
-     * FIXED (v4.1.4): Validate the ioctl argument pointer is in user
-     * address space.  Previously the raw user pointer was passed
-     * directly to vfs_ioctl without any validation, bypassing address
-     * checks and potentially allowing kernel access to arbitrary memory
-     * without SMAP protection.  (BUG 3.4)
-     *
-     * FIXED (v4.2.9): BUG-IOCTL-SIZE — Replace hardcoded 256-byte
-     * check with _IOC_SIZE(request) for proper size validation.
-     * Requests with arg_size > 256 are rejected with EINVAL.
-     */
+    /* FIXED (v4.2.9): BUG-IOCTL-SIZE — use _IOC_SIZE(request); cap the
+     * staging buffer at 256 bytes (largest structure any current driver
+     * accepts). */
     size_t arg_size = _IOC_SIZE(request);
     if (arg_size > 256) { current->t_errno = EINVAL; return -1; }
-    if (arg && !user_addr_range_ok(arg, arg_size > 0 ? arg_size : 256)) {
-        current->t_errno = EFAULT; return -1;
+
+    uint8_t kbuf[256];
+    void *karg = NULL;
+    if (arg && arg_size > 0) {
+        if (!user_addr_range_ok(arg, arg_size)) {
+            current->t_errno = EFAULT; return -1;
+        }
+        if (safe_copy_from_user(kbuf, arg, arg_size) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        karg = kbuf;
     }
-    int ret = vfs_ioctl(filp, request, arg);
+
+    int ret = vfs_ioctl(filp, request, karg);
     if (ret < 0) { current->t_errno = ENOTTY; return -1; }
+
+    /* Copy the result back for _IOC_READ-style requests. */
+    if (arg && karg && ((request >> 30) & 3) == 2) {
+        if (safe_copy_to_user(arg, kbuf, arg_size) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
     return ret;
 }
 
@@ -2356,9 +2801,12 @@ static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
         if (ready > 0 || timeout_ms == 0) break;
 
         if (timeout_neg || waited < timeout_ms) {
-            /* Yield and retry after a short delay */
-            current->state = TASK_BLOCKED;
+            /* Yield and retry after a short delay
+             * FIXED (v4.6.0): RPT-§6.1 — task_block_current() removes the
+             * task from the run queue atomically with TASK_BLOCKED; the
+             * PIT deadline scanner wakes it through task_wakeup(). */
             current->sleep_until = perf.uptime_ticks + 1; /* ~10ms */
+            task_block_current();
             schedule();
             waited += 10;
             if (!timeout_neg && waited >= timeout_ms) break;
@@ -2378,9 +2826,17 @@ static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
  * Level-triggered, in-memory interest list (no kernel event callback
  * machinery).  epoll_wait re-scans the interest list with the same
  * readiness probe used by sys_poll, so readiness semantics match
- * poll/select exactly.  epfd is an index into a fixed instance pool
- * (NOT a real file descriptor) to keep the fd close/dup path untouched
- * — zero risk of fd confusion or double-free.
+ * poll/select exactly.
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — an epoll instance is now an ordinary
+ * descriptor (FD_ENTRY_EPOLL in file.c's typed fd table) instead of a
+ * bare index into this global pool.  The old design was a global,
+ * ownerless resource: no close() could ever release an instance, any
+ * process could DEL/MOD another process's epoll by guessing its number,
+ * and a process could exhaust all 64 system-wide slots by looping
+ * epoll_create().  With a real fd, close(2)/exit/exec(CLOEXEC) release
+ * the slot through file.c's reference registry, fork/dup share it, and
+ * a process can only name an instance it actually holds.
  * ================================================================ */
 
 #define MAX_EPOLLS   64
@@ -2394,6 +2850,8 @@ struct epitem {
 
 struct eventpoll {
     int used;
+    int owner_pid;              /* creator pid (informational; access is
+                                 * gated by fd-table ownership) */
     struct epitem items[MAX_EPITEMS];
 };
 
@@ -2402,9 +2860,9 @@ static struct eventpoll g_epolls[MAX_EPOLLS];
 /* Readiness probe with the same semantics as sys_poll's inner loop.
  * Returns the ready POLLIN/POLLOUT bits for fd, or 0 if not ready. */
 static short fd_poll_probe(int fd, short events) {
-    if (fd < 0) return 0;
+    if (fd < 0 || fd >= MAX_FDS) return 0;
 
-    if (fd == 0) { /* stdin */
+    if (fd == 0 && current->fd_table[0] == FD_ENTRY_FREE) { /* stdin */
         extern int console_has_input(void);
         if (console_has_input()) return POLLIN;
         return 0;
@@ -2424,13 +2882,37 @@ static short fd_poll_probe(int fd, short events) {
     return rev;
 }
 
+/* FIXED (v4.6.0): RPT-§9.1 — release an epoll pool slot.  Called by
+ * file.c when the LAST descriptor referring to the instance is closed
+ * (the reference registry keeps dup()/fork() sharing correct). */
+void epoll_instance_release(int index) {
+    if (index < 0 || index >= MAX_EPOLLS) return;
+    memset(&g_epolls[index], 0, sizeof(g_epolls[index]));
+}
+
+/* Resolve an epoll fd to its pool instance; NULL when the fd is not an
+ * epoll descriptor or the instance was already released. */
+static struct eventpoll *epoll_from_fd(int epfd) {
+    int idx = fd_epoll_index(current, epfd);
+    if (idx < 0 || idx >= MAX_EPOLLS) return NULL;
+    if (!g_epolls[idx].used) return NULL;
+    return &g_epolls[idx];
+}
+
 static long sys_epoll_create1(int size, int flags) {
     (void)size; (void)flags;
     for (int i = 0; i < MAX_EPOLLS; i++) {
         if (!g_epolls[i].used) {
             memset(&g_epolls[i], 0, sizeof(g_epolls[i]));
             g_epolls[i].used = 1;
-            return (long)i;
+            g_epolls[i].owner_pid = current->pid;
+            int fd = fd_epoll_install(current, i);
+            if (fd < 0) {
+                memset(&g_epolls[i], 0, sizeof(g_epolls[i]));
+                current->t_errno = EMFILE;
+                return -1;
+            }
+            return fd;
         }
     }
     current->t_errno = ENFILE;
@@ -2438,15 +2920,16 @@ static long sys_epoll_create1(int size, int flags) {
 }
 
 static long sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
-    if (epfd < 0 || epfd >= MAX_EPOLLS || !g_epolls[epfd].used) {
+    struct eventpoll *ep = epoll_from_fd(epfd);
+    if (!ep) {
         current->t_errno = EBADF; return -1;
     }
     if (fd < 0 || fd >= MAX_FDS) {
         current->t_errno = EBADF; return -1;
     }
 
-    struct eventpoll *ep = &g_epolls[epfd];
     struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
     if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
         if (!event || !user_addr_range_ok(event, sizeof(*event))) {
             current->t_errno = EFAULT; return -1;
@@ -2488,17 +2971,18 @@ static long sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
 
 static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
                            int timeout) {
-    if (epfd < 0 || epfd >= MAX_EPOLLS || !g_epolls[epfd].used) {
+    struct eventpoll *ep = epoll_from_fd(epfd);
+    if (!ep) {
         current->t_errno = EBADF; return -1;
     }
     if (!events || maxevents <= 0) {
         current->t_errno = EINVAL; return -1;
     }
+    if (maxevents > MAX_EPITEMS) maxevents = MAX_EPITEMS;
     if (!user_addr_range_ok(events, (size_t)maxevents * sizeof(struct epoll_event))) {
         current->t_errno = EFAULT; return -1;
     }
 
-    struct eventpoll *ep = &g_epolls[epfd];
     struct epoll_event revs[MAX_EPITEMS];
     int timeout_ms = timeout;
     int timeout_neg = (timeout < 0);
@@ -2521,8 +3005,9 @@ static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
         if (nready > 0 || timeout_ms == 0) break;
 
         if (timeout_neg || waited < timeout_ms) {
-            current->state = TASK_BLOCKED;
+            /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
             current->sleep_until = perf.uptime_ticks + 1;
+            task_block_current();
             schedule();
             waited += 10;
             if (!timeout_neg && waited >= timeout_ms) break;
@@ -2540,22 +3025,35 @@ static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 
 /* ================================================================
  * SYS_SHUTDOWN — Shut down part of a socket connection
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — typed dispatch; AF_UNIX closes through the
+ * descriptor layer (fd_close) so dup()/fork() reference counts stay
+ * correct, and TCP passes its decoded socket id.
  * ================================================================ */
 static long sys_shutdown(int sockfd, int how) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
-    /* AF_UNIX (v4.2.6) — half-close (SHUT_RD/SHUT_WR) is not modelled
-     * for unix sockets, so `how` is accepted but the socket is fully
-     * closed, matching the documented behaviour of this stack. */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
-        (void)how;
-        unix_close(usk);
-        current->fd_table[sockfd] = (uintptr_t)-1;
-        return 0;
-    }
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
 
-    int ret = tcp_shutdown(sockfd, how);
+    if (stype == FD_ENTRY_UNIX) {
+        /* Half-close (SHUT_RD/SHUT_WR) is not modelled for unix sockets,
+         * so `how` is accepted but the socket is fully closed, matching
+         * the documented behaviour of this stack. */
+        (void)how;
+        return fd_close(current, sockfd);
+    }
+    if (stype == FD_ENTRY_UDP) {
+        /* shutdown() on a connectionless datagram socket is ENOTCONN. */
+        current->t_errno = ENOTCONN;
+        return -1;
+    }
+    if (stype != FD_ENTRY_TCP) { current->t_errno = ENOTSOCK; return -1; }
+
+    int id = fd_tcp_id(current, sockfd);
+    if (id < 0) { current->t_errno = EBADF; return -1; }
+    int ret = tcp_shutdown(id, how);
     if (ret < 0) { current->t_errno = ENOTCONN; return -1; }
     return 0;
 }
@@ -2564,12 +3062,17 @@ static long sys_shutdown(int sockfd, int how) {
  * SYS_GETSOCKNAME — Get socket address
  * ================================================================ */
 static long sys_getsockname(int sockfd, void *addr, int *addrlen) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!addr || !addrlen) { current->t_errno = EINVAL; return -1; }
 
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
     /* AF_UNIX (v4.2.6) */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         if (!user_addr_range_ok(addr, sizeof(struct sockaddr_un)) ||
             !user_addr_range_ok(addrlen, sizeof(int))) {
             current->t_errno = EFAULT; return -1;
@@ -2583,20 +3086,32 @@ static long sys_getsockname(int sockfd, void *addr, int *addrlen) {
         return 0;
     }
 
+    if (stype != FD_ENTRY_TCP && stype != FD_ENTRY_UDP) {
+        current->t_errno = ENOTSOCK; return -1;
+    }
     if (!user_addr_range_ok(addr, sizeof(struct sockaddr_in)) ||
         !user_addr_range_ok(addrlen, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
     }
 
-    uint8_t local_ip[4] = {0};
-    uint16_t local_port = 0;
-
-    int ret = tcp_getsockname(sockfd, local_ip, &local_port);
-    if (ret < 0) { current->t_errno = ENOTSOCK; return -1; }
-
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
+
+    if (stype == FD_ENTRY_UDP) {
+        sa.sin_port = sys_ntohs(fd_udp_port(current, sockfd));
+        safe_copy_to_user(addr, &sa, sizeof(sa));
+        safe_copy_to_user(addrlen, &(int){sizeof(sa)}, sizeof(int));
+        return 0;
+    }
+
+    uint8_t local_ip[4] = {0};
+    uint16_t local_port = 0;
+    int id = fd_tcp_id(current, sockfd);
+    if (id < 0) { current->t_errno = EBADF; return -1; }
+    int ret = tcp_getsockname(id, local_ip, &local_port);
+    if (ret < 0) { current->t_errno = ENOTSOCK; return -1; }
+
     sa.sin_port = sys_ntohs(local_port);
     memcpy(sa.sin_addr, local_ip, 4);
 
@@ -2627,7 +3142,7 @@ static long sys_access(const char *path, int mode) {
     kpath[len] = '\0';
 
     struct inode *inode = vfs_lookup(kpath);
-    if (!inode) { current->t_errno = ENOENT; return -1; }
+    if (!inode) { set_lookup_errno(); return -1; }
 
     /* F_OK (mode == 0): just check existence — already done above */
     if (mode == F_OK) return 0;
@@ -2702,16 +3217,51 @@ static long sys_fchown(int fd, int uid, int gid) {
 
 /* ================================================================
  * SYS_FTRUNCATE — Truncate file to specified length
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — a read-only descriptor used to be able to
+ * truncate any file (no open-mode check, no ownership check): arbitrary
+ * data destruction for any process holding O_RDONLY.  POSIX requires a
+ * writable descriptor plus write permission on the inode (root or the
+ * file owner passes).  Truncation to zero goes through the filesystem's
+ * truncate() op so data pages are actually released; other lengths adjust
+ * the inode size (the in-memory filesystems' existing model).
  * ================================================================ */
 static long sys_ftruncate(int fd, off_t length) {
+    if (!current) return -1;
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (length < 0) { current->t_errno = EINVAL; return -1; }
 
+    int cap_ret = fd_validate(fd, CAP_WRITE);
+    if (cap_ret < 0) {
+        current->t_errno = (cap_ret == -EACCES) ? EINVAL : -cap_ret;
+        return -1;
+    }
     struct file *filp = (struct file *)fd_get(current, fd);
     if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
 
-    /* Simplified: just update the inode size */
-    if (filp->inode) {
+    /* The descriptor must actually be open for writing. */
+    if (!(filp->flags & (O_WRONLY | O_RDWR))) {
+        current->t_errno = EINVAL;
+        return -1;
+    }
+    if (filp->inode->is_dir) { current->t_errno = EISDIR; return -1; }
+
+    /* Only root, the file owner, or CAP_CHOWN may change file contents
+     * this way (this kernel has no CAP_FOWNER bit; CAP_CHOWN is the
+     * ownership authority). */
+    if (current->euid != 0 &&
+        (uint32_t)filp->inode->uid != current->euid &&
+        !cap_has_capability(CAP_CHOWN)) {
+        current->t_errno = EACCES;
+        return -1;
+    }
+
+    if (length == 0 && filp->inode->ops && filp->inode->ops->truncate) {
+        if (filp->inode->ops->truncate(filp->inode) < 0) {
+            current->t_errno = EIO;
+            return -1;
+        }
+    } else {
         filp->inode->size = (size_t)length;
     }
 
@@ -2752,9 +3302,16 @@ static long sys_readlink(const char *path, char *buf, size_t bufsize) {
     if (len < 0) { current->t_errno = EFAULT; return -1; }
     kpath[len] = '\0';
 
-    /* FIXED (v4.2.9): BUG-SYMLINK — Read symlink target from inode */
-    struct inode *inode = vfs_lookup(kpath);
-    if (!inode) { current->t_errno = ENOENT; return -1; }
+    /* FIXED (v4.2.9): BUG-SYMLINK — Read symlink target from inode.
+     * FIXED (v4.6.0): RPT-§10.1 — resolve WITHOUT following the final
+     * symlink: vfs_lookup() now follows links, so readlink() on a symlink
+     * used to return the target-of-target contents (or the resolved file
+     * path) instead of the link's own target string. */
+    struct inode *inode = vfs_lookup_nofollow(kpath);
+    if (!inode) {
+        if (current->t_errno != ENAMETOOLONG) current->t_errno = ENOENT;
+        return -1;
+    }
     if (inode->symlink_target) {
         size_t target_len = strlen(inode->symlink_target);
         size_t copy_len = (target_len < bufsize) ? target_len : (bufsize - 1);
@@ -2767,20 +3324,12 @@ static long sys_readlink(const char *path, char *buf, size_t bufsize) {
         }
         return (long)copy_len;
     }
-    /* Fallback: return the path itself if no symlink target */
-    size_t copy_len = (size_t)len;
-    if (copy_len >= bufsize) copy_len = bufsize - 1;
-    if (safe_copy_to_user(buf, kpath, copy_len) != 0) {
-        current->t_errno = EFAULT; return -1;
-    }
-    /* Null-terminate */
-    {
-        char zero = '\0';
-        if (copy_len < bufsize) {
-            safe_copy_to_user(buf + copy_len, &zero, 1);
-        }
-    }
-    return (long)copy_len;
+    /* FIXED (v4.6.0): RPT-§10.1 — readlink() on a non-symlink must fail
+     * with EINVAL (POSIX).  The old "return the input path" fallback was a
+     * workaround from before symlink targets were tracked; echoing the
+     * path made readlink() silently lie about regular files. */
+    current->t_errno = EINVAL;
+    return -1;
 }
 
 /* ================================================================
@@ -2855,37 +3404,48 @@ long sys_getegid(void) {
 
 /* ================================================================
  * SYS_SETUID — Set user ID (POSIX semantics, single-user root)
+ *
+ * FIXED (v4.6.0): RPT-§4.2 — the permission check (cap_can_setuid, which
+ * consults euid and CAP_SETUID) now really constrains the transition,
+ * and when the effective uid becomes non-zero the privileged capability
+ * bits are dropped (cap_drop_privileged), so a process cannot setuid()
+ * back to root afterwards.  Combined with create_task() starting from an
+ * empty capability set (sched.c) and init being the only full-set task,
+ * the "every task is born root-capable" escalation path is closed.
  * ================================================================ */
 long sys_setuid(int uid) {
     if (uid < 0) { current->t_errno = EINVAL; return -1; }
-    /* FIXED (v4.3.2): CAP-001 — Require CAP_SETUID to change UID */
     if (!cap_can_setuid(current, uid)) {
         current->t_errno = EPERM;
         return -1;
     }
-    /* Real write-back: alone this field was never updated by any
-     * syscall, which made every cap_can_kill/chown/setuid check see
-     * the task as euid 0.  POSIX setuid sets real, effective and
-     * saved ID; a root task may set them all. */
     current->uid  = (uint32_t)uid;
     current->euid = (uint32_t)uid;
     current->suid = (uint32_t)uid;
+    cap_drop_privileged(current);
     return 0;
 }
 
 /* ================================================================
- * SYS_SETGID — Set group ID (POSIX semantics, single-user root)
+ * SYS_SETGID — Set group ID (POSIX semantics)
+ *
+ * FIXED (v4.6.0): RPT-§4.2 — uses the gid capability (CAP_SETGID) instead
+ * of the setuid helper, and drops CAP_SETGID when the effective gid
+ * becomes non-zero.
  * ================================================================ */
 long sys_setgid(int gid) {
     if (gid < 0) { current->t_errno = EINVAL; return -1; }
-    /* FIXED (v4.3.2): CAP-001 — Require CAP_SETGID to change GID */
-    if (!cap_can_setuid(current, gid)) {
+    if (!cap_can_setgid(current, gid)) {
         current->t_errno = EPERM;
         return -1;
     }
     current->gid  = (uint32_t)gid;
     current->egid = (uint32_t)gid;
     current->sgid = (uint32_t)gid;
+    if (current->egid != 0) {
+        current->cap_effective &= ~(1ULL << CAP_SETGID);
+        current->cap_permitted &= ~(1ULL << CAP_SETGID);
+    }
     return 0;
 }
 
@@ -3017,12 +3577,17 @@ static long sys_brk(void *addr) {
         vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
-    /* FIXED (v4.2.8): BUG-BRK-UNMAP — Unmap pages when shrinking brk */
+    /* FIXED (v4.2.8): BUG-BRK-UNMAP — Unmap pages when shrinking brk.
+     * FIXED (v4.6.0): RPT-§4.5 — and drop each page reference through
+     * page_ref_dec(); ignoring the count here leaked pages (or freed
+     * pages still mapped in a fork child). */
     if (new_brk < current->brk) {
         uint64_t unmap_start = (new_brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
         uint64_t unmap_end = (current->brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
         for (uint64_t va = unmap_start; va < unmap_end; va += PAGE_SIZE) {
+            uint64_t pte = mmap_peek_pte(current->cr3, va);
             unmap_page(current->cr3, va);
+            if (pte & PTE_PRESENT) page_ref_dec(pte & PTE_ADDR_MASK);
         }
         vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
@@ -3069,9 +3634,14 @@ static long sys_sbrk(intptr_t increment) {
         for (size_t i = 0; i < num_pages; i++) {
             void *phys = alloc_page();
             if (!phys) {
-                /* Bug #45: cleanup all pages allocated so far */
+                /* Bug #45: cleanup all pages allocated so far.
+                 * FIXED (v4.6.0): RPT-§4.5 — unmap them and drop the
+                 * allocation reference via page_ref_dec(); freeing the
+                 * physical page without unmapping left stale PTEs, and
+                 * free_page() ignored the reference count. */
                 for (size_t j = 0; j < alloced_count; j++) {
-                    free_page(alloced_pages[j]);
+                    unmap_page(current->cr3, old_brk + j * PAGE_SIZE);
+                    page_ref_dec((uint64_t)(uintptr_t)alloced_pages[j]);
                 }
                 kfree(alloced_pages);
                 current->t_errno = ENOMEM; return -1;
@@ -3079,10 +3649,11 @@ static long sys_sbrk(intptr_t increment) {
             memset(phys, 0, PAGE_SIZE);
             if (map_page(current->cr3, old_brk + i * PAGE_SIZE,
                          (uint64_t)(uintptr_t)phys, PTE_USER | PTE_RW) != 0) {
-                free_page(phys);
+                page_ref_dec((uint64_t)(uintptr_t)phys);
                 /* Bug #45: cleanup all pages allocated so far */
                 for (size_t j = 0; j < alloced_count; j++) {
-                    free_page(alloced_pages[j]);
+                    unmap_page(current->cr3, old_brk + j * PAGE_SIZE);
+                    page_ref_dec((uint64_t)(uintptr_t)alloced_pages[j]);
                 }
                 kfree(alloced_pages);
                 current->t_errno = ENOMEM; return -1;
@@ -3214,9 +3785,11 @@ static long sys_madvise(void *addr, size_t length, int advice) {
                 uint64_t hi = end < vma->vm_end ? end : vma->vm_end;
                 for (uint64_t p = lo; p < hi; p += PAGE_SIZE) {
                     uint64_t pte = mmap_peek_pte(current->cr3, p);
-                    if ((pte & PTE_PRESENT) && !(pte & PTE_PS)) {
+                    if (pte & PTE_PRESENT) {
                         unmap_page(current->cr3, p);
-                        free_page((void *)(uintptr_t)(pte & PTE_ADDR_MASK));
+                        /* FIXED (v4.6.0): RPT-§4.5 — drop the reference
+                         * instead of freeing a possibly shared page. */
+                        page_ref_dec(pte & PTE_ADDR_MASK);
                     }
                 }
             }
@@ -3287,9 +3860,34 @@ static long sys_pipe2(int *fds, int flags) {
  * SYS_FCNTL — File control operations
  * ================================================================ */
 static long sys_fcntl(int fd, int cmd, long arg) {
+    if (!current) return -1;
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp) { current->t_errno = EBADF; return -1; }
+
+    /* FIXED (v4.6.0): RPT-§9.1 — the implicit/dup()'d console fds have no
+     * struct file, but F_DUPFD/F_GETFD/F_SETFD/F_GETFL are still valid on
+     * them (a dup()'d stdout is a normal descriptor for flags purposes).
+     * Previously fcntl(1, F_GETFD) returned EBADF. */
+    if (!filp) {
+        int src = fd_console_source(current, fd);
+        if (src < 0) { current->t_errno = EBADF; return -1; }
+        switch (cmd) {
+            case 0: /* F_DUPFD */
+                return (long)fd_dup(current, fd);
+            case 1: /* F_GETFD */
+                return (long)fd_get_flags(current, fd);
+            case 2: /* F_SETFD */
+                fd_set_flags(current, fd, (uint32_t)arg);
+                return 0;
+            case 3: /* F_GETFL */
+                return (src == 0) ? O_RDONLY : O_WRONLY;
+            case 4: /* F_SETFL */
+                return 0;
+            default:
+                current->t_errno = EINVAL;
+                return -1;
+        }
+    }
 
     switch (cmd) {
         case 0: /* F_DUPFD — duplicate fd */
@@ -3336,7 +3934,7 @@ static long sys_chown(const char *path, int uid, int gid) {
     }
 
     struct inode *inode = vfs_lookup(kpath);
-    if (!inode) { current->t_errno = ENOENT; return -1; }
+    if (!inode) { set_lookup_errno(); return -1; }
 
     /* FIXED (v4.5.1): P0-CHOWN — actually update ownership.  -1 keeps
      * the current value (POSIX semantics); the permission checks above
@@ -3760,9 +4358,10 @@ long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
         if (ready > 0 || timeout_ms == 0) break;
 
         if (timeout_neg || waited < timeout_ms) {
-            /* Yield and retry after a short delay */
-            current->state = TASK_BLOCKED;
+            /* Yield and retry after a short delay
+             * FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
             current->sleep_until = perf.uptime_ticks + 1; /* ~10ms */
+            task_block_current();
             schedule();
             /* Check for pending signals */
             if (current->sig && signal_would_deliver(current)) {
@@ -3808,13 +4407,16 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2]) {
         spin_unlock(&sk2->lock);
         spin_unlock(&sk1->lock);
 
-        int fd1 = fd_alloc(current, (void *)sk1);
-        int fd2 = fd_alloc(current, (void *)sk2);
+        /* FIXED (v4.6.0): RPT-§9.1 — install through the typed helper
+         * (AF_UNIX entries stay untagged raw pointers for net/unix.c)
+         * and unwind through fd_close() so reference counts are exact. */
+        int fd1 = fd_unix_install(current, sk1);
+        int fd2 = fd_unix_install(current, sk2);
         if (fd1 < 0 || fd2 < 0) {
-            if (fd1 >= 0) { current->fd_table[fd1] = (uintptr_t)-1; }
-            if (fd2 >= 0) { current->fd_table[fd2] = (uintptr_t)-1; }
-            unix_close(sk1);
-            unix_close(sk2);
+            if (fd1 >= 0) fd_close(current, fd1);
+            if (fd2 >= 0) fd_close(current, fd2);
+            if (fd1 < 0) unix_close(sk1);
+            if (fd2 < 0) unix_close(sk2);
             current->t_errno = EMFILE; return -1;
         }
 
@@ -3837,7 +4439,11 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2]) {
     (void)domain; (void)type; (void)protocol;
 
     int fds[2];
-    int ret = sys_pipe(fds);
+    /* FIXED (v4.6.0): RPT-§4.1 — `fds` lives on the kernel stack, so it
+     * must go through the kernel-internal pipe entry: sys_pipe() now
+     * validates its argument as a user pointer and would fail EFAULT on
+     * a kernel address. */
+    int ret = pipe_create_internal(fds);
     if (ret < 0) return -1;
 
     if (safe_copy_to_user(sv, fds, sizeof(fds)) != 0) {
@@ -3854,7 +4460,11 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2]) {
  *
  * SOL_SOCKET options are stored per socket (TCP / UDP registry entry)
  * and returned by getsockopt; unknown optnames fail with ENOPROTOOPT
- * instead of being silently accepted (the v4.2.3 permissive behavior).
+ * instead of being silently accepted.
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — the socket kind now comes from the typed fd
+ * entry (previously "an even non-null slot that is not UDP is a TCP id",
+ * while a TCP id never actually lived in fd_table at all).
  * ================================================================ */
 #define SOL_SOCKET      1
 #define SO_REUSEADDR    2
@@ -3868,6 +4478,7 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2]) {
 
 long sys_setsockopt(int sockfd, int level, int optname,
                            const void *optval, uint32_t optlen) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
     /* Copy the option value from user space */
@@ -3881,9 +4492,11 @@ long sys_setsockopt(int sockfd, int level, int optname,
         }
     }
 
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
     /* AF_UNIX sockets store options on the control block */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    if (stype == FD_ENTRY_UNIX) {
         if (level == SOL_SOCKET && (optname == SO_REUSEADDR ||
                                     optname == SO_KEEPALIVE ||
                                     optname == SO_SNDBUF ||
@@ -3896,27 +4509,24 @@ long sys_setsockopt(int sockfd, int level, int optname,
         current->t_errno = ENOPROTOOPT; return -1;
     }
 
-    uintptr_t fd_val = current->fd_table[sockfd];
-
-    /* UDP socket (registry slot encoded in the fd entry) */
-    if (UDP_SOCKET_IS_UDP(fd_val)) {
+    if (stype == FD_ENTRY_UDP) {
         if (level != SOL_SOCKET) { current->t_errno = ENOPROTOOPT; return -1; }
-        int r = udp_setopt(UDP_SOCKET_GET_SLOT(fd_val), optname, val);
+        int slot = fd_udp_slot(current, sockfd);
+        if (slot < 0) { current->t_errno = EBADF; return -1; }
+        int r = udp_setopt(slot, optname, val);
         if (r == -1) { current->t_errno = EBADF; return -1; }
         if (r == -2) { current->t_errno = ENOPROTOOPT; return -1; }
         return 0;
     }
 
-    /* A non-empty, non-UDP entry is a file descriptor → not a socket */
-    if (fd_val != (uintptr_t)-1) { current->t_errno = ENOTSOCK; return -1; }
-
-    /* TCP: the fd number IS the socket id (tcp_socket_create) */
-    {
+    if (stype == FD_ENTRY_TCP) {
+        int id = fd_tcp_id(current, sockfd);
+        if (id < 0) { current->t_errno = EBADF; return -1; }
         int r;
         if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
-            r = tcp_setopt(sockfd, optname, val);
+            r = tcp_setopt(id, optname, val);
         } else if (level == SOL_SOCKET) {
-            r = tcp_setopt(sockfd, optname, val);
+            r = tcp_setopt(id, optname, val);
         } else {
             current->t_errno = ENOPROTOOPT; return -1;
         }
@@ -3924,10 +4534,14 @@ long sys_setsockopt(int sockfd, int level, int optname,
         if (r == -2) { current->t_errno = ENOPROTOOPT; return -1; }
         return 0;
     }
+
+    current->t_errno = ENOTSOCK;
+    return -1;
 }
 
 long sys_getsockopt(int sockfd, int level, int optname,
                            void *optval, uint32_t *optlen) {
+    if (!current) return -1;
     if (sockfd < 0 || sockfd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
     if (!optval || !optlen) { current->t_errno = EFAULT; return -1; }
     if (!user_addr_range_ok(optval, sizeof(int)) ||
@@ -3941,12 +4555,15 @@ long sys_getsockopt(int sockfd, int level, int optname,
     }
     if (len < sizeof(int)) { current->t_errno = EINVAL; return -1; }
 
+    int stype = fd_entry_type_of(current, sockfd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
     int val = 0;
     int r = -2; /* ENOPROTOOPT */
 
-    /* AF_UNIX: SO_TYPE and SO_ERROR are the only meaningful ones */
-    struct unix_sock *usk = fd_to_unix_sock(sockfd);
-    if (usk) {
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
         if (level == SOL_SOCKET && optname == SO_TYPE) {
             val = usk->type;
             r = 0;
@@ -3956,31 +4573,29 @@ long sys_getsockopt(int sockfd, int level, int optname,
         } else {
             current->t_errno = ENOPROTOOPT; return -1;
         }
-    } else {
-        uintptr_t fd_val = current->fd_table[sockfd];
-
-        if (UDP_SOCKET_IS_UDP(fd_val)) {
-            if (level != SOL_SOCKET) { current->t_errno = ENOPROTOOPT; return -1; }
-            if (optname == SO_TYPE) {
-                val = SOCK_DGRAM;
-                r = 0;
-            } else {
-                r = udp_getopt(UDP_SOCKET_GET_SLOT(fd_val), optname, &val);
-            }
-        } else if (fd_val != (uintptr_t)-1) {
-            /* A real file descriptor is not a socket */
-            current->t_errno = ENOTSOCK; return -1;
+    } else if (stype == FD_ENTRY_UDP) {
+        if (level != SOL_SOCKET) { current->t_errno = ENOPROTOOPT; return -1; }
+        if (optname == SO_TYPE) {
+            val = SOCK_DGRAM;
+            r = 0;
         } else {
-            /* TCP socket id */
-            if (level == SOL_SOCKET && optname == SO_TYPE) {
-                val = SOCK_STREAM;
-                r = 0;
-            } else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
-                r = tcp_getopt(sockfd, optname, &val);
-            } else if (level == SOL_SOCKET) {
-                r = tcp_getopt(sockfd, optname, &val);
-            }
+            int slot = fd_udp_slot(current, sockfd);
+            if (slot < 0) { current->t_errno = EBADF; return -1; }
+            r = udp_getopt(slot, optname, &val);
         }
+    } else if (stype == FD_ENTRY_TCP) {
+        int id = fd_tcp_id(current, sockfd);
+        if (id < 0) { current->t_errno = EBADF; return -1; }
+        if (level == SOL_SOCKET && optname == SO_TYPE) {
+            val = SOCK_STREAM;
+            r = 0;
+        } else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+            r = tcp_getopt(id, optname, &val);
+        } else if (level == SOL_SOCKET) {
+            r = tcp_getopt(id, optname, &val);
+        }
+    } else {
+        current->t_errno = ENOTSOCK; return -1;
     }
 
     if (r == -1) { current->t_errno = ENOTSOCK; return -1; }
@@ -4076,11 +4691,19 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
     kfree(out);
     kfree(raw_buf);
 
-    /* FIXED (v4.2.4): Update the file offset after reading directory
-     * entries.  Without this, repeated getdents64 calls would return
-     * the same entries, causing an infinite loop in ls and similar
-     * tools.  (BUG-GETDENTS-OFFSET) */
-    filp->offset = saved_off + (off_t)raw_len;
+    /*
+     * FIXED (v4.6.0): RPT-§9.1 — advance the directory offset by the
+     * bytes actually CONSUMED (raw_pos), not by the size of the raw read
+     * (raw_len).  The old code skipped every entry that did not fit in
+     * the caller's buffer permanently (each call lost up to a whole
+     * 2 KiB chunk).  If not even one entry fits, report EINVAL instead
+     * of returning 0 and looping forever.
+     */
+    if (out_pos == 0 && raw_pos == 0) {
+        current->t_errno = EINVAL;
+        return -1;
+    }
+    filp->offset = saved_off + (off_t)raw_pos;
 
     return (long)out_pos;
 }
@@ -4122,7 +4745,18 @@ static long sys_fchdir(int fd) {
     if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
     if (!filp->inode->is_dir) { current->t_errno = ENOTDIR; return -1; }
 
-    /* FIXED (v4.2.8): BUG-FCHDIR — Build path from inode name instead of "/" */
+    /*
+     * FIXED (v4.6.0): RPT-§9.1 — reconstruct the FULL absolute path of
+     * the directory from its dentry chain.  The old code copied only the
+     * last path component (inode->name) into cwd, so fchdir("/a/b") made
+     * the cwd "b" (relative, pointing at the wrong place).
+     */
+    if (filp->inode->dentry) {
+        if (vfs_dentry_path(filp->inode->dentry, current->cwd,
+                            sizeof(current->cwd)) == 0) {
+            return 0;
+        }
+    }
     if (filp->inode->name && filp->inode->name[0]) {
         strncpy(current->cwd, filp->inode->name, sizeof(current->cwd) - 1);
         current->cwd[sizeof(current->cwd) - 1] = '\0';
@@ -4187,16 +4821,22 @@ long sys_getresgid(int *rgid, int *egid, int *sgid) {
 /* ================================================================
  * POSIX (v4.2.6): SYS_SETREUID — Set real and effective UID
  * An argument of -1 leaves that ID unchanged (POSIX).
+ *
+ * FIXED (v4.6.0): RPT-§4.2 — every requested id is checked against
+ * cap_can_setuid() BEFORE any credential is modified, and dropping to a
+ * non-zero effective uid clears the privileged capabilities.
  * ================================================================ */
 long sys_setreuid(int ruid, int euid) {
     if (ruid < -1 || euid < -1) { current->t_errno = EINVAL; return -1; }
-    int target = (euid >= 0) ? euid : ruid;
-    if (target >= 0 && !cap_can_setuid(current, target)) {
-        current->t_errno = EPERM;
-        return -1;
+    if (ruid >= 0 && !cap_can_setuid(current, ruid)) {
+        current->t_errno = EPERM; return -1;
+    }
+    if (euid >= 0 && !cap_can_setuid(current, euid)) {
+        current->t_errno = EPERM; return -1;
     }
     if (ruid >= 0) current->uid  = (uint32_t)ruid;
     if (euid >= 0) current->euid = (uint32_t)euid;
+    cap_drop_privileged(current);
     return 0;
 }
 
@@ -4206,33 +4846,48 @@ long sys_setreuid(int ruid, int euid) {
  * ================================================================ */
 long sys_setregid(int rgid, int egid) {
     if (rgid < -1 || egid < -1) { current->t_errno = EINVAL; return -1; }
-    int target = (egid >= 0) ? egid : rgid;
-    if (target >= 0 && !cap_can_setuid(current, target)) {
-        current->t_errno = EPERM;
-        return -1;
+    if (rgid >= 0 && !cap_can_setgid(current, rgid)) {
+        current->t_errno = EPERM; return -1;
+    }
+    if (egid >= 0 && !cap_can_setgid(current, egid)) {
+        current->t_errno = EPERM; return -1;
     }
     if (rgid >= 0) current->gid  = (uint32_t)rgid;
     if (egid >= 0) current->egid = (uint32_t)egid;
+    if (current->egid != 0) {
+        current->cap_effective &= ~(1ULL << CAP_SETGID);
+        current->cap_permitted &= ~(1ULL << CAP_SETGID);
+    }
     return 0;
 }
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_SETRESUID — Set real, effective, saved UID
  * An argument of -1 leaves that ID unchanged (POSIX).
+ *
+ * FIXED (v4.6.0): RPT-§4.2 — each non-(-1) argument is permission
+ * checked against the ORIGINAL credentials before any write.  The old
+ * code only checked "the first non-negative argument", so
+ * setresuid(-1,-1,0) silently set the saved uid to root.
  * ================================================================ */
 long sys_setresuid(int ruid, int euid, int suid) {
     if (ruid < -1 || euid < -1 || suid < -1) {
         current->t_errno = EINVAL;
         return -1;
     }
-    int target = (euid >= 0) ? euid : ruid;
-    if (target >= 0 && !cap_can_setuid(current, target)) {
-        current->t_errno = EPERM;
-        return -1;
+    if (ruid >= 0 && !cap_can_setuid(current, ruid)) {
+        current->t_errno = EPERM; return -1;
+    }
+    if (euid >= 0 && !cap_can_setuid(current, euid)) {
+        current->t_errno = EPERM; return -1;
+    }
+    if (suid >= 0 && !cap_can_setuid(current, suid)) {
+        current->t_errno = EPERM; return -1;
     }
     if (ruid >= 0) current->uid  = (uint32_t)ruid;
     if (euid >= 0) current->euid = (uint32_t)euid;
     if (suid >= 0) current->suid = (uint32_t)suid;
+    cap_drop_privileged(current);
     return 0;
 }
 
@@ -4245,14 +4900,22 @@ long sys_setresgid(int rgid, int egid, int sgid) {
         current->t_errno = EINVAL;
         return -1;
     }
-    int target = (egid >= 0) ? egid : rgid;
-    if (target >= 0 && !cap_can_setuid(current, target)) {
-        current->t_errno = EPERM;
-        return -1;
+    if (rgid >= 0 && !cap_can_setgid(current, rgid)) {
+        current->t_errno = EPERM; return -1;
+    }
+    if (egid >= 0 && !cap_can_setgid(current, egid)) {
+        current->t_errno = EPERM; return -1;
+    }
+    if (sgid >= 0 && !cap_can_setgid(current, sgid)) {
+        current->t_errno = EPERM; return -1;
     }
     if (rgid >= 0) current->gid  = (uint32_t)rgid;
     if (egid >= 0) current->egid = (uint32_t)egid;
     if (sgid >= 0) current->sgid = (uint32_t)sgid;
+    if (current->egid != 0) {
+        current->cap_effective &= ~(1ULL << CAP_SETGID);
+        current->cap_permitted &= ~(1ULL << CAP_SETGID);
+    }
     return 0;
 }
 
@@ -4280,10 +4943,23 @@ long sys_setresgid(int rgid, int egid, int sgid) {
 #define FUTEX_PRIVATE_FLAG   128
 #define FUTEX_CLOCK_REALTIME 256
 
-/* FIXED (v4.2.8): BUG-FUTEX-WAKE — Simple futex waiter list */
+/* FIXED (v4.2.8): BUG-FUTEX-WAKE — Simple futex waiter list
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — two correctness fixes:
+ *  - The wait key is (address space, uaddr), not uaddr alone.  Every
+ *    process has its own address space, so two unrelated processes
+ *    waiting on the same numeric virtual address used to wake each
+ *    other.  The owner pid is part of the key now.
+ *  - futex_wait_add() reports "no slot available"; the caller then fails
+ *    with EAGAIN instead of sleeping forever on a waiter that was never
+ *    registered (the old code marked the task BLOCKED anyway, so a full
+ *    64-slot table produced an unwakeable task - a local DoS).
+ *  - Wakeups go through task_wakeup(), the only legal re-queue entry.
+ */
 #define MAX_FUTEX_WAITERS 64
 static struct {
     int *uaddr;
+    int pid;                 /* address-space owner (futex key part) */
     struct task_struct *task;
     uint32_t bitset;
     uint64_t deadline;       /* FUTEX-002: uptime tick deadline, 0 = none */
@@ -4295,21 +4971,28 @@ static spinlock_t futex_lock = { 0 };
 static void futex_wake_one_unlocked(int i) {
     struct task_struct *t = futex_waiters[i].task;
     if (t && t->state == TASK_BLOCKED) {
-        t->state = TASK_READY;
+        /* FIXED (v4.6.0): RPT-§6.1 — re-queue through task_wakeup().  A
+         * bare "state = TASK_READY" left the task outside the run queue,
+         * so the waiter was never scheduled again. */
+        task_wakeup(t);
         futex_waiters[i].was_woken = 1;
     }
     futex_waiters[i].used = 0;
     futex_waiters[i].task = NULL;
     futex_waiters[i].uaddr = NULL;
+    futex_waiters[i].pid = 0;
     futex_waiters[i].bitset = 0;
     futex_waiters[i].deadline = 0;
 }
 
 static int futex_wake(int *uaddr, int max_wake) {
     int woken = 0;
+    int pid = current->pid;
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS && woken < max_wake; i++) {
-        if (futex_waiters[i].used && futex_waiters[i].uaddr == uaddr) {
+        if (futex_waiters[i].used &&
+            futex_waiters[i].uaddr == uaddr &&
+            futex_waiters[i].pid == pid) {
             futex_wake_one_unlocked(i);
             woken++;
         }
@@ -4323,9 +5006,12 @@ static int futex_wake(int *uaddr, int max_wake) {
  * (Linux return value for FUTEX_REQUEUE/FUTEX_CMP_REQUEUE). */
 static int futex_requeue(int *src, int max_wake, int *dst, int max_requeue) {
     int requeued = 0;
+    int pid = current->pid;
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
-        if (!futex_waiters[i].used || futex_waiters[i].uaddr != src) continue;
+        if (!futex_waiters[i].used ||
+            futex_waiters[i].uaddr != src ||
+            futex_waiters[i].pid != pid) continue;
         if (futex_waiters[i].task && futex_waiters[i].task->state == TASK_BLOCKED) {
             if (max_wake > 0) {
                 futex_wake_one_unlocked(i);
@@ -4342,21 +5028,27 @@ static int futex_requeue(int *src, int max_wake, int *dst, int max_requeue) {
     return requeued;
 }
 
-static void futex_wait_add(int *uaddr, struct task_struct *task, uint32_t bitset,
-                           uint64_t deadline) {
+/* Register a waiter.  Returns 0 on success, -1 when the global waiter
+ * table is full (the caller must not block in that case). */
+static int futex_wait_add(int *uaddr, struct task_struct *task, uint32_t bitset,
+                          uint64_t deadline) {
+    int ok = -1;
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
         if (!futex_waiters[i].used) {
             futex_waiters[i].uaddr = uaddr;
+            futex_waiters[i].pid = task ? task->pid : 0;
             futex_waiters[i].task = task;
             futex_waiters[i].bitset = bitset;
             futex_waiters[i].deadline = deadline;
             futex_waiters[i].was_woken = 0;
             futex_waiters[i].used = 1;
+            ok = 0;
             break;
         }
     }
     spin_unlock(&futex_lock);
+    return ok;
 }
 
 /* FUTEX-002: was this task released by futex_wake (rather than a
@@ -4388,6 +5080,7 @@ static void futex_wait_remove(struct task_struct *task) {
 static long sys_futex(int *uaddr, int futex_op, int val,
                       const struct timespec *timeout, int *uaddr2, int val3) {
 
+    if (!current) return -1;
     if (!uaddr || !user_addr_range_ok(uaddr, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
     }
@@ -4405,21 +5098,18 @@ static long sys_futex(int *uaddr, int futex_op, int val,
         }
         uint32_t bitset = 0xFFFFFFFFu;
         if (cmd == FUTEX_WAIT_BITSET) {
+            /* FIXED (v4.6.0): RPT-§9.1 — VAL3 is the bitset; zero is
+             * invalid (Linux).  The old `(val & 31) < 0` test was
+             * always false (unsigned) and its companion shift checked
+             * the wrong variable. */
             if (val3 == 0) { current->t_errno = EINVAL; return -1; }
-            if ((val & 31) < 0) { current->t_errno = EINVAL; return -1; }
-            if (!((1U << (val & 31)) & (uint32_t)val3)) {
-                current->t_errno = EINVAL; return -1;
-            }
             bitset = (uint32_t)val3;
         }
 
         /* FIXED (v4.5.1): FUTEX-002 — enforce the WAIT timeout with the
          * same deadline mechanism as nanosleep.  A zero timeout returns
          * ETIMEDOUT immediately (Linux semantics); a NULL timeout blocks
-         * indefinitely.  FUTEX_CLOCK_REALTIME is masked off above; the
-         * deadline is interpreted on the monotonic uptime tick (no
-         * realtime/monotonic separation in the kernel yet — documented
-         * in LIMITATIONS.md). */
+         * indefinitely. */
         uint64_t deadline = 0;
         if (timeout) {
             if (!user_addr_range_ok(timeout, sizeof(struct timespec))) {
@@ -4429,8 +5119,6 @@ static long sys_futex(int *uaddr, int futex_op, int val,
             if (safe_copy_from_user(&ts, timeout, sizeof(ts)) != 0) {
                 current->t_errno = EFAULT; return -1;
             }
-            /* timespec fields are uint64_t here; only the nsec bound
-             * needs checking (negative values are not representable). */
             if (ts.tv_nsec > 999999999) {
                 current->t_errno = EINVAL; return -1;
             }
@@ -4444,8 +5132,12 @@ static long sys_futex(int *uaddr, int futex_op, int val,
             deadline = perf.uptime_ticks + target_ticks;
         }
 
-        /* FIXED (v4.2.8): BUG-FUTEX-WAKE — Track waiter for futex_wake */
-        futex_wait_add(uaddr, current, bitset, deadline);
+        /* FIXED (v4.6.0): RPT-§9.1 — if the waiter table is full, fail
+         * the wait instead of blocking a task that nobody can wake. */
+        if (futex_wait_add(uaddr, current, bitset, deadline) != 0) {
+            current->t_errno = EAGAIN;
+            return -1;
+        }
         if (timeout) {
             current->sleep_until = deadline;
             sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
@@ -4455,7 +5147,8 @@ static long sys_futex(int *uaddr, int futex_op, int val,
              * BLOCKED task with a past non-zero deadline. */
             current->sleep_until = 0;
         }
-        current->state = TASK_BLOCKED;
+        /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
+        task_block_current();
         schedule();
         /* FUTEX-002: distinguish the wake reason before unlinking. */
         int woken_by_wake = (timeout != NULL) ? futex_was_woken(current) : 1;
@@ -4470,7 +5163,6 @@ static long sys_futex(int *uaddr, int futex_op, int val,
         }
         return 0;
     } else if (cmd == FUTEX_WAKE) {
-        /* FIXED (v4.2.8): BUG-FUTEX-WAKE — Wake up waiters on this uaddr */
         return futex_wake(uaddr, val);
     } else if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) {
         if (!uaddr2 || !user_addr_range_ok(uaddr2, sizeof(int))) {
@@ -4545,6 +5237,19 @@ static long sys_sched_setaffinity(int pid, unsigned int cpusetsize,
         if (!target) {
             current->t_errno = ESRCH; return -1;
         }
+        /* FIXED (v4.6.0): RPT-§9.1 — modifying ANOTHER task's CPU
+         * affinity requires CAP_SYS_NICE (or euid 0).  Previously any
+         * process could pin every task in the system to one CPU. */
+        if (current->euid != 0 && !cap_has_capability(CAP_SYS_NICE)) {
+            task_put(target);
+            current->t_errno = EPERM;
+            return -1;
+        }
+    }
+    if (k_mask == 0) {
+        if (target != current) task_put(target);
+        current->t_errno = EINVAL;
+        return -1;
     }
 
     /* FIXED (v4.3.8): SCHED-001 — Set cpu_affinity and update cpu_mask.
@@ -4758,10 +5463,11 @@ static long sys_fchmodat(int dirfd, const char *path, int mode) {
  * ================================================================ */
 static long sys_faccessat(int dirfd, const char *path, int mode, int flags) {
     /* FIXED (v4.5.1): P1-FACCESSAT-FLAGS — flags is not a dead
-     * parameter: AT_SYMLINK_NOFOLLOW (0x100) is accepted as a no-op
-     * because this kernel has no symlinks (behaviour identical by
-     * construction); any other flag (AT_EACCESS etc.) is unsupported
-     * and must fail with EINVAL instead of being silently ignored. */
+     * parameter: AT_SYMLINK_NOFOLLOW (0x100) is accepted; access() would
+     * normally follow a symlink, and the resolver change that made links
+     * real (v4.6.0/vfs-fs) keeps that behaviour for access().  Any other
+     * flag (AT_EACCESS etc.) is unsupported and must fail with EINVAL
+     * instead of being silently ignored. */
     if (flags & ~0x100) { /* AT_SYMLINK_NOFOLLOW */
         current->t_errno = EINVAL;
         return -1;
@@ -4857,7 +5563,7 @@ static long sys_name_to_handle_at(int dirfd, const char *path,
         return -1;
 
     struct inode *inode = vfs_lookup(kpath);
-    if (!inode) { current->t_errno = ENOENT; return -1; }
+    if (!inode) { set_lookup_errno(); return -1; }
 
     unsigned char fh[12];
     uint32_t ino = (uint32_t)inode->ino;
@@ -4950,18 +5656,82 @@ static uint32_t g_umask = 022;
 
 /* lstat -> stat (symlink semantics not tracked; dereference) */
 static long sys_lstat(const char *path, struct kstat_ext *buf) {
-    return sys_stat(path, buf);
+    /* FIXED (v4.6.0): RPT-§10.1 — lstat() must NOT follow the final
+     * symlink.  It used to alias stat(), which was harmless only while
+     * vfs_lookup() never followed links; now the resolver follows them, so
+     * lstat has to use the no-follow lookup to report the link itself. */
+    if (!path || !buf) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(buf, sizeof(struct kstat_ext))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+
+    struct inode *inode = vfs_lookup_nofollow(kpath);
+    if (!inode) {
+        if (current->t_errno != ENAMETOOLONG) current->t_errno = ENOENT;
+        return -1;
+    }
+    return kstat_ext_fill(inode, buf);
 }
 
-/* pread64 / pwrite64: positional read/write via lseek (offset not restored) */
+/* ================================================================
+ * pread64 / pwrite64: positional I/O
+ *
+ * FIXED (v4.6.0): RPT-§9.1 — the old implementation did
+ * lseek()+read()/write(), which (a) ended up permanently moving the file
+ * position (POSIX pread/pwrite must not), and (b) was two independent
+ * steps, so the "same file description" offset could be observed in
+ * between.  The position is now saved, the positional I/O performed and
+ * the original position restored before returning.  File descriptions
+ * are only shared between processes after fork() and this kernel has no
+ * threads, so save/restore also covers the practical concurrency cases.
+ * The fd type and the capability bits are validated like read/write.
+ * ================================================================ */
 static long sys_pread64(int fd, void *buf, size_t count, uint64_t offset) {
-    if (sys_lseek(fd, (off_t)offset, SEEK_SET) < 0) return -1;
-    return sys_read(fd, buf, count);
+    if (!current) return -1;
+    if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+    if (offset > 0x7FFFFFFFFFFFFFFFULL) { current->t_errno = EINVAL; return -1; }
+    int cap_ret = fd_validate(fd, CAP_READ);
+    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+    struct file *filp = (struct file *)fd_get(current, fd);
+    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (count == 0) return 0;
+    if (!buf || !user_addr_range_ok(buf, count)) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    off_t saved = filp->offset;
+    filp->offset = (off_t)offset;
+    stac();
+    long r = (long)vfs_read(filp, buf, count);
+    clac();
+    filp->offset = saved;
+    return r;
 }
 
 static long sys_pwrite64(int fd, const void *buf, size_t count, uint64_t offset) {
-    if (sys_lseek(fd, (off_t)offset, SEEK_SET) < 0) return -1;
-    return sys_write(fd, buf, count);
+    if (!current) return -1;
+    if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+    if (offset > 0x7FFFFFFFFFFFFFFFULL) { current->t_errno = EINVAL; return -1; }
+    int cap_ret = fd_validate(fd, CAP_WRITE);
+    if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
+    struct file *filp = (struct file *)fd_get(current, fd);
+    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (count == 0) return 0;
+    if (!buf || !user_addr_range_ok(buf, count)) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    off_t saved = filp->offset;
+    filp->offset = (off_t)offset;
+    stac();
+    long r = (long)vfs_write(filp, buf, count);
+    clac();
+    filp->offset = saved;
+    return r;
 }
 
 /* sendfile: read from in_fd then write to out_fd (offset arg ignored) */
@@ -5027,10 +5797,14 @@ static long sys_renameat(int olddirfd, const char *oldpath,
     return sys_rename(oldpath, newpath);
 }
 
-/* newfstatat -> stat (dirfd/flags ignored) */
+/* newfstatat: honour AT_SYMLINK_NOFOLLOW (0x100) by using lstat().
+ * FIXED (v4.6.0): RPT-§10.1 — flags was ignored while vfs_lookup() now
+ * follows symlinks; dirfd-relative resolution is still not implemented. */
+#define AT_SYMLINK_NOFOLLOW 0x100
 static long sys_newfstatat(int dirfd, const char *path,
                            struct kstat_ext *buf, int flags) {
-    (void)dirfd; (void)flags;
+    (void)dirfd;
+    if (flags & AT_SYMLINK_NOFOLLOW) return sys_lstat(path, buf);
     return sys_stat(path, buf);
 }
 
@@ -5334,6 +6108,11 @@ static long sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
 
 long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
                      uint64_t a4, uint64_t a5, uint64_t a6) {
+    /* FIXED (v4.6.0): RPT-§9.1 — a syscall without a task context (early
+     * boot / kernel threads without current) must fail cleanly instead of
+     * dereferencing NULL through every handler's current->t_errno. */
+    if (!current) return -1;
+
     /* Bounds check: reject invalid syscall numbers */
     if (num < 0 || num >= SYS_MAX_NUM) {
         current->t_errno = ENOSYS;
@@ -5345,7 +6124,11 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
 
     /* Seccomp filter check: deny if blocked by task's filter.
      * FIXED (v4.1.9): Pass syscall arguments for BPF-level validation.
-     * (H-29: seccomp BPF argument verification) */
+     * FIXED (v4.6.0): RPT-§9.3 — the denial path is documented as
+     * SECCOMP_RET_ERRNO-style (the syscall fails with EPERM and the task
+     * keeps running); it is NOT SECCOMP_RET_KILL.  The old comments in
+     * seccomp.c claimed process termination.  (H-29: seccomp BPF
+     * argument verification) */
     {
         uint64_t args[6] = { a1, a2, a3, a4, a5, a6 };
         if (seccomp_check(current, num, args) != 0) {
@@ -5575,6 +6358,10 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
 
 void syscall_trap(struct trapframe *tf) {
     if (!tf) return;
+    /* FIXED (v4.6.0): RPT-§9.1 — current was dereferenced before the
+     * (later) null check; a syscall taken without a task context must be
+     * a no-op instead of a NULL dereference. */
+    if (!current) return;
     int num       = (int)tf->rax;
     uint64_t a1   = tf->rdi;
     uint64_t a2   = tf->rsi;
@@ -5585,6 +6372,17 @@ void syscall_trap(struct trapframe *tf) {
 
     /* Set per-task trapframe for signal delivery (FIXED v4.1.4: BUG 4.4) */
     current->current_tf = tf;
+
+    /* FIXED (v4.6.0): RPT-§8.1 — IA32_FMASK clears IF on SYSCALL entry.  The
+     * handler may block and context-switch (do_exit_current, check_resched at
+     * the return path, futex/console waits).  Switching tasks with IF=0 makes
+     * the incoming task run with interrupts disabled for the rest of its
+     * turn: the first user task's write()/exit() left the kernel with
+     * interrupts off, froze perf.uptime_ticks and hung the boot-time DHCP
+     * wait loop forever.  Re-enable interrupts once the frame is saved and
+     * before any handler that can sleep; the return path restores the user
+     * RFLAGS via sysretq anyway. */
+    asm volatile ("sti" ::: "memory");
 
     /* FIXED (v4.5.0): P1-ERRNO — clear the per-task errno before dispatch
      * so a successful syscall cannot surface a stale error value. */

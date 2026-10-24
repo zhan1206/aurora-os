@@ -1,21 +1,27 @@
 /*
- * layout.h - Layout and component rendering utilities
+ * layout.h - Console UI layout and component rendering utilities
  *
- * Provides reusable UI primitives for VGA text mode (80x25).
- * All functions use design tokens from theme.h.
+ * Provides reusable UI primitives for the VGA text-mode console (80x25):
+ *   - centered text output
+ *   - horizontal separators / dividers
+ *   - box drawing (ASCII border)
+ *   - progress bar (with ETA)
+ *   - status labels
+ *   - simple table layout
+ *   - confirmation dialog
+ *   - notification banner
+ *   - lock screen / time display
  *
- * Components:
- *   - Centered text output
- *   - Horizontal separators / dividers
- *   - Box drawing (ASCII border)
- *   - Progress bar (with ETA)
- *   - Status labels
- *   - Simple table layout
- *   - Confirmation dialog
- *   - Notification banner
- *   - Lock screen / time display
+ * FIXED (v4.6.0): RPT-§5.6 — NAME NOTE.  This header is named "layout.h" but
+ * it is NOT the kernel memory layout: it is the console UI drawing layer.
+ * The real kernel memory layout constants live in:
+ *   - kernel/linker.ld        section placement, load address, stack/guard
+ *   - kernel/mem.h            PAGE_SIZE / MAX_ORDER / page flags
+ *   - kernel/pagetable.h      KERNEL_PHYS_MAX, page-table flags
+ *   - kernel/include/arch.h   kernel virtual base constants
+ * Renaming the file would touch many unrelated console users, so the honest
+ * fix is this explicit signpost instead of a misleading file name.
  */
-
 #ifndef LAYOUT_H
 #define LAYOUT_H
 
@@ -28,13 +34,31 @@
  * Text Layout
  * ================================================================ */
 
-/* Write string centered horizontally.  Strips ANSI codes for width calc. */
-static inline void console_write_centered(const char *s) {
+/*
+ * Number of visible (non-ANSI) characters in @s.
+ *
+ * FIXED (v4.6.0): RPT-§5.6 — the ANSI stripping loop ran past the
+ * terminating NUL when the string ended inside an escape sequence (ESC with
+ * no following 'm'): the inner `while (*p && *p != 'm') p++;` stops on NUL,
+ * `continue` then made the outer loop increment p once more and read the
+ * byte after the string.  It now stops at NUL as well.
+ */
+static inline int console_visible_len(const char *s) {
     int slen = 0;
     for (const char *p = s; *p; ++p) {
-        if (*p == '\x1b') { while (*p && *p != 'm') p++; continue; }
+        if (*p == '\x1b') {
+            while (*p && *p != 'm') p++;
+            if (!*p) break;          /* truncated escape sequence: stop */
+            continue;                /* the 'm' is consumed by the for ++ */
+        }
         slen++;
     }
+    return slen;
+}
+
+/* Write string centered horizontally.  Strips ANSI codes for width calc. */
+static inline void console_write_centered(const char *s) {
+    int slen = console_visible_len(s);
     int pad = (COLS - slen) / 2;
     if (pad < 0) pad = 0;
     for (int i = 0; i < pad; ++i) console_putc(' ');
@@ -43,11 +67,7 @@ static inline void console_write_centered(const char *s) {
 
 /* Write ANSI-colored string centered */
 static inline void console_write_centered_ansi(const char *s) {
-    int slen = 0;
-    for (const char *p = s; *p; ++p) {
-        if (*p == '\x1b') { while (*p && *p != 'm') p++; continue; }
-        slen++;
-    }
+    int slen = console_visible_len(s);
     int pad = (COLS - slen) / 2;
     if (pad < 0) pad = 0;
     for (int i = 0; i < pad; ++i) console_putc(' ');

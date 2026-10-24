@@ -1,6 +1,8 @@
 #!/bin/bash
 # 解析 M 刷屏调用者地址
-cd /mnt/d/自制操作系统 || exit 1
+# FIXED (v4.6.0): RPT-§16.3 — derive the root from the script location.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)" || exit 1
+cd "$ROOT" || exit 1
 echo "=== toolchain ==="
 ls /usr/local/bin | grep -i 'addr2line\|nm' || true
 which addr2line nm objdump 2>/dev/null

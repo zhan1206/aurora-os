@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """regression_test.py - AuroraOS automated regression test framework.
 
-Runs system call tests, filesystem tests, and network tests by booting
-the OS in QEMU with serial console on stdio, sending interactive commands
-via stdin, and checking serial output.
+FIXED (v4.6.0): RPT-§16.2 — the old "framework" only searched the boot log
+for substrings that self-test names already contained and never sent a
+command despite claiming to; --report-only always read an empty buffer.
+This version boots, logs in as root, strips the echoed command line and
+asserts on real responses.
+
+Boots the OS in QEMU with the serial console on stdio, waits for the
+kernel's own self-test verdict, logs in as `root`, then runs real shell
+commands and asserts on the *response* text (with the echoed command line
+removed, so an echo can never satisfy an assertion).
 
 Usage:
     python3 scripts/regression_test.py [--verbose] [--timeout SECONDS]
-    python3 scripts/regression_test.py --report-only
+    python3 scripts/regression_test.py --report-only --log serial.log
 
 Exit codes:
     0 - all tests passed
@@ -16,9 +23,10 @@ Exit codes:
 """
 
 import os
+import re
 import sys
-import time
 import json
+import time
 import signal
 import shutil
 import argparse
@@ -30,7 +38,12 @@ from datetime import datetime, timezone
 ISO_PATH = os.environ.get("ISO_PATH", "os.iso")
 QEMU_BIN = os.environ.get("QEMU", "qemu-system-x86_64")
 QEMU_MEM = os.environ.get("QEMU_MEM", "256M")
-REPORT_FILE = "test_report.json"
+REPORT_FILE = os.environ.get("REPORT_FILE", "test_report.json")
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+PROMPT = "guest@aurora:~$"
+VERDICT_RE = re.compile(
+    r"All Tests Passed \((\d+) executed, (\d+) recorded, 0 failed\)")
 
 # --- Test registry ---
 pass_count = 0
@@ -44,6 +57,19 @@ output_lock = threading.Lock()
 qemu_process = None
 
 
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+
+def strip_echo(segment, cmd):
+    """Drop the echoed command line so assertions cannot be satisfied by it."""
+    lines = segment.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if cmd in line:
+            return "".join(lines[index + 1:])
+    return segment
+
+
 class TestResult:
     def __init__(self, name, suite, status, message=""):
         self.name = name
@@ -53,42 +79,39 @@ class TestResult:
         self.timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def pass_test(name, suite, msg=""):
-    global pass_count
-    pass_count += 1
-    test_results.append(TestResult(name, suite, "pass", msg))
-    print(f"  [PASS] {name} {msg}")
+def record(name, suite, status, msg=""):
+    global pass_count, fail_count, skip_count
+    if status == "pass":
+        pass_count += 1
+        print(f"  [PASS] {name} {msg}")
+    elif status == "fail":
+        fail_count += 1
+        print(f"  [FAIL] {name} {msg}")
+    else:
+        skip_count += 1
+        print(f"  [SKIP] {name} {msg}")
+    test_results.append(TestResult(name, suite, status, msg))
 
 
-def fail_test(name, suite, msg=""):
-    global fail_count
-    fail_count += 1
-    test_results.append(TestResult(name, suite, "fail", msg))
-    print(f"  [FAIL] {name} {msg}")
+def check(desc, suite, condition, detail=""):
+    record(desc, suite, "pass" if condition else "fail", detail if not condition else "")
 
 
-def skip_test(name, suite, msg=""):
-    global skip_count
-    skip_count += 1
-    test_results.append(TestResult(name, suite, "skip", msg))
-    print(f"  [SKIP] {name} {msg}")
+def skip(desc, suite, detail=""):
+    record(desc, suite, "skip", detail)
 
 
 def get_output():
     """Get accumulated serial output as a single string."""
     with output_lock:
-        return ''.join(output_chunks)
+        return "".join(output_chunks)
 
 
-def wait_for(pattern, timeout_sec):
-    """Wait for a pattern to appear in the accumulated output.
-
-    Returns True if the pattern is found before the timeout.
-    """
+def wait_for(regex, timeout_sec):
+    """Wait for a regex to appear in the cleaned accumulated output."""
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        output = get_output()
-        if pattern in output:
+        if regex.search(strip_ansi(get_output())):
             return True
         time.sleep(0.1)
     return False
@@ -97,30 +120,27 @@ def wait_for(pattern, timeout_sec):
 def send_command(cmd):
     """Send a command string to QEMU via stdin (serial input)."""
     if qemu_process is None or qemu_process.poll() is not None:
-        return
+        return False
     try:
-        qemu_process.stdin.write((cmd + '\n').encode('utf-8'))
+        qemu_process.stdin.write((cmd + "\n").encode("utf-8"))
         qemu_process.stdin.flush()
+        return True
     except (IOError, BrokenPipeError, OSError):
-        pass
+        return False
 
 
-def check_output(desc, pattern, suite):
-    """Check if pattern exists in accumulated output."""
-    content = get_output()
-    if pattern in content:
-        pass_test(desc, suite)
-    else:
-        fail_test(desc, suite, f"pattern '{pattern}' not found")
-
-
-def check_output_not(desc, pattern, suite):
-    """Check if pattern does NOT exist in accumulated output."""
-    content = get_output()
-    if pattern not in content:
-        pass_test(desc, suite)
-    else:
-        fail_test(desc, suite, f"pattern '{pattern}' found unexpectedly")
+def run_command(cmd, timeout=10):
+    """Send `cmd`; return the response with the echoed command removed."""
+    before = len(get_output())
+    if not send_command(cmd):
+        return ""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        segment = strip_ansi(get_output()[before:])
+        if segment.count(PROMPT) >= 1:
+            break
+        time.sleep(0.1)
+    return strip_echo(strip_ansi(get_output()[before:]), cmd)
 
 
 def reader_thread(pipe):
@@ -132,18 +152,14 @@ def reader_thread(pipe):
             if not chunk:
                 break
             with output_lock:
-                output_chunks.append(chunk.decode('utf-8', errors='replace'))
+                output_chunks.append(chunk.decode("utf-8", errors="replace"))
     except (ValueError, IOError, OSError):
         pass
 
 
 # --- QEMU management ---
-def start_qemu(timeout=30):
-    """Start QEMU with serial on stdio and wait for boot to complete.
-
-    Returns (qemu_process, content_string).  The process is used for
-    sending commands and must be terminated by the caller.
-    """
+def start_qemu(timeout=90):
+    """Start QEMU with serial on stdio and wait for boot to complete."""
     global qemu_process, output_chunks
 
     if not os.path.exists(ISO_PATH):
@@ -154,11 +170,10 @@ def start_qemu(timeout=30):
         print(f"ERROR: QEMU not found: {QEMU_BIN}")
         sys.exit(2)
 
-    # Reset output accumulator
     output_chunks = []
 
     qemu = subprocess.Popen(
-        [QEMU_BIN, "-m", QEMU_MEM, "-cdrom", ISO_PATH,
+        [QEMU_BIN, "-m", QEMU_MEM, "-cpu", "max", "-cdrom", ISO_PATH,
          "-nographic", "-no-reboot",
          "-monitor", "none", "-display", "none"],
         stdin=subprocess.PIPE,
@@ -169,26 +184,16 @@ def start_qemu(timeout=30):
     qemu_process = qemu
     print(f"QEMU started (PID={qemu.pid})")
 
-    # Start background reader thread
     reader = threading.Thread(target=reader_thread, args=(qemu.stdout,), daemon=True)
     reader.start()
 
-    # Wait for boot
-    elapsed = 0
-    while elapsed < timeout:
-        content = get_output()
-        if "All Tests Passed" in content:
-            print("Boot complete (self-tests passed).")
-            return qemu, content
-        if "panic" in content:
-            print("WARNING: Kernel panic detected.")
-            return qemu, content
-        time.sleep(1)
-        elapsed += 1
-
-    print(f"WARNING: Boot timeout after {timeout}s.")
-    content = get_output()
-    return qemu, content
+    if wait_for(VERDICT_RE, timeout):
+        print("Boot complete (self-test verdict received).")
+    elif wait_for(re.compile(r"KERNEL PANIC|Selftest FAILED"), 5):
+        print("Kernel panic or failed self-test detected during boot.")
+    else:
+        print(f"WARNING: Boot timeout after {timeout}s.")
+    return qemu
 
 
 def stop_qemu(qemu):
@@ -204,107 +209,130 @@ def stop_qemu(qemu):
             qemu.wait()
 
 
-def read_log():
-    """Read the current accumulated output."""
-    return get_output()
+def login_shell(timeout=15):
+    """Log in as root (the shell's only accepted user) and await the prompt."""
+    if wait_for(re.compile(r"Username:"), timeout):
+        send_command("root")
+        if not wait_for(re.compile(r"Welcome,"), timeout):
+            return False
+    elif not wait_for(re.compile(re.escape(PROMPT)), timeout):
+        return False
+    return wait_for(re.compile(re.escape(PROMPT)), timeout)
 
 
 # --- Test suites ---
-def run_syscall_tests(content):
-    """Test system call functionality."""
-    print("\n--- System Call Tests ---")
-    suite = "syscall"
+def boot_suite(timeout):
+    """Assertions over the boot log (no shell interaction)."""
+    print("\n--- Boot / Self-Test ---")
+    suite = "boot"
+    clean = strip_ansi(get_output())
 
-    check_output("syscall init", "SYSCALL/SYSRET", suite)
-    check_output("process creation", "create_task", suite)
-    check_output("VFS lookup", "vfs_lookup", suite)
-    check_output("pipe support", "pipe", suite)
-    check_output("signal support", "signal", suite)
-    check_output("sysfs mounted", "sysfs", suite)
-    check_output("procfs available", "proc", suite)
+    verdict = VERDICT_RE.search(clean)
+    check("self-test verdict printed", suite, verdict is not None,
+          "no 'All Tests Passed (N executed, M recorded, 0 failed)' line")
+    check("no kernel panic", suite,
+          "KERNEL PANIC" not in clean and "Selftest FAILED" not in clean)
+    check("no incomplete selftest record", suite,
+          "Selftest record INCOMPLETE" not in clean)
 
-
-def run_filesystem_tests(content):
-    """Test filesystem operations."""
-    print("\n--- Filesystem Tests ---")
-    suite = "filesystem"
-
-    check_output("VFS init", "VFS", suite)
-    check_output("RamFS mounted", "RamFS", suite)
-    check_output("file read/write", "vfs_write", suite)
-    check_output("dentry cache", "dentry", suite)
-    check_output("inode operations", "inode", suite)
-
-    # FAT32: fail if not found, since it's a listed feature
-    if "FAT32" in content:
-        pass_test("FAT32 support", suite)
-    else:
-        fail_test("FAT32 support", suite, "FAT32 not mounted")
+    markers = [
+        ("serial console initialised", r"Serial port \(COM1 115200 8N1\)"),
+        ("slab allocator initialised", r"Slab allocator \(8 size classes\)"),
+        ("paging + NX enabled", r"Page tables \(4-level, NX enabled\)"),
+        ("scheduler initialised", r"Scheduler \(vruntime RB \+ idle task \+ PID bitmap\)"),
+        ("VFS + RamFS mounted", r"VFS \+ RamFS mounted"),
+        ("network stack initialised", r"TCP/IP network stack"),
+        ("KASLR not claimed", r"KASLR: not applied"),
+    ]
+    for desc, pattern in markers:
+        check(desc, suite, re.search(pattern, clean) is not None,
+              f"pattern {pattern!r} not found")
 
 
-def run_network_tests(content):
-    """Test network stack functionality."""
-    print("\n--- Network Tests ---")
-    suite = "network"
+def shell_suite():
+    """Interactive shell assertions; every check looks at command output."""
+    print("\n--- Interactive Shell ---")
+    suite = "shell"
 
-    check_output("network stack init", "TCP/IP", suite)
+    if not login_shell():
+        record("interactive shell login", suite, "fail",
+               "no root login prompt / no shell prompt")
+        return
+    record("interactive shell login", suite, "pass")
 
-    # DHCP: fail if not found, since dhcp_init should be called at boot
-    if "dhcp" in content.lower():
-        pass_test("DHCP client", suite)
-    else:
-        fail_test("DHCP client", suite, "DHCP not initialized")
+    out = run_command("uname -a")
+    check("uname -a reports version and machine", suite,
+          re.search(r"AuroraOS aurora \d+\.\d+\.\d+ #1 SMP .* x86_64", out) is not None,
+          repr(out[-200:]))
 
-    # DNS: fail if not found
-    if "dns" in content.lower():
-        pass_test("DNS resolver", suite)
-    else:
-        fail_test("DNS resolver", suite, "DNS not available")
+    out = run_command("cat /proc/version")
+    check("cat /proc/version returns the version", suite,
+          re.search(r"AuroraOS v\d+\.\d+\.\d+", out) is not None, repr(out[-200:]))
 
-    # HTTP: fail if not found
-    if "http" in content.lower():
-        pass_test("HTTP client", suite)
-    else:
-        fail_test("HTTP client", suite, "HTTP not available")
+    out = run_command("cat /proc/meminfo")
+    check("/proc/meminfo exposes MemTotal/MemFree", suite,
+          re.search(r"MemTotal:\s+\d+", out) is not None and
+          re.search(r"MemFree:\s+\d+", out) is not None, repr(out[-300:]))
 
-    check_output("ARP support", "ARP", suite)
+    out = run_command("free")
+    check("free prints a memory table", suite,
+          re.search(r"total\s+used\s+free", out) is not None and
+          re.search(r"Mem:\s+\d+ KiB", out) is not None, repr(out[-300:]))
 
-    if "ICMP" in content or "icmp" in content.lower():
-        pass_test("ICMP support", suite)
-    else:
-        skip_test("ICMP support", suite, "ICMP not in log")
+    out = run_command("date")
+    check("date prints an RTC date", suite,
+          re.search(r"\d{4}-\d{2}-\d{2}", out) is not None, repr(out[-200:]))
 
-    if "TCP" in content:
-        pass_test("TCP support", suite)
-    else:
-        skip_test("TCP support", suite, "TCP not in log")
+    out = run_command("help")
+    check("help prints the command reference", suite,
+          "Available Commands" in out and "Process Management" in out, repr(out[:200]))
+
+    out = run_command("ps")
+    check("ps prints a process table", suite,
+          re.search(r"\d+ process\(es\) running", out) is not None and
+          re.search(r"\bPID\b.*\bSTATE\b.*\bNAME\b", out) is not None, repr(out[-300:]))
+
+    out = run_command("echo AURORA_REGRESSION_PROBE")
+    check("echo prints its argument", suite, "AURORA_REGRESSION_PROBE" in out, repr(out[-200:]))
+
+    out = run_command("cat /no_such_file_aurora")
+    check("cat of a missing file reports an error", suite,
+          re.search(r"No such file|not found|cannot open", out, re.I) is not None,
+          repr(out[-200:]))
+
+    out = run_command("pwd")
+    check("pwd prints the working directory", suite, "/" in out, repr(out[-200:]))
+
+    out = run_command("uptime")
+    check("uptime reports elapsed time", suite, re.search(r"up\b", out) is not None,
+          repr(out[-200:]))
+
+    out = run_command("df")
+    check("df reports the RAM filesystem", suite,
+          "Filesystem" in out and "ramfs" in out, repr(out[-300:]))
+
+    out = run_command("which ls")
+    check("which resolves a shell builtin", suite,
+          "shell built-in command" in out, repr(out[-200:]))
+
+    out = run_command("env")
+    check("env lists HOME and PATH", suite,
+          re.search(r"\bHOME\b", out) is not None and re.search(r"\bPATH\b", out) is not None,
+          repr(out[-400:]))
 
 
-def run_memory_tests(content):
-    """Test memory management."""
-    print("\n--- Memory Tests ---")
-    suite = "memory"
-
-    check_output("buddy allocator", "Buddy", suite)
-    check_output("slab allocator", "Slab", suite)
-    check_output("page tables", "Page Table", suite)
-    check_output("physical memory", "Physical memory", suite)
-    check_output("ASLR", "ASLR", suite)
-
-
-def run_scheduler_tests(content):
-    """Test scheduler functionality."""
-    print("\n--- Scheduler Tests ---")
-    suite = "scheduler"
-
-    check_output("scheduler init", "Scheduler", suite)
-    check_output("round-robin", "RR", suite)
-    check_output("task creation", "create_task", suite)
-
-    if "SMP" in content:
-        pass_test("SMP support", suite)
-    else:
-        skip_test("SMP support", suite, "SMP not detected")
+def report_only_suite(log_path):
+    """Parse an existing serial log without starting QEMU."""
+    print("\n--- Boot / Self-Test (from log) ---")
+    if not os.path.exists(log_path):
+        print(f"ERROR: log not found: {log_path}")
+        sys.exit(2)
+    with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+        text = strip_ansi(handle.read())
+    global output_chunks
+    output_chunks = [text]
+    boot_suite(0)
+    skip("interactive shell suite", "shell", "--report-only cannot drive stdin")
 
 
 def generate_report():
@@ -312,6 +340,7 @@ def generate_report():
     report = {
         "title": "AuroraOS Regression Test Report",
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "iso": ISO_PATH,
         "summary": {
             "total": pass_count + fail_count + skip_count,
             "passed": pass_count,
@@ -330,8 +359,8 @@ def generate_report():
         ],
     }
 
-    with open(REPORT_FILE, "w") as f:
-        json.dump(report, f, indent=2)
+    with open(REPORT_FILE, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
     print(f"\nReport saved to {REPORT_FILE}")
 
 
@@ -340,10 +369,12 @@ def main():
     parser = argparse.ArgumentParser(description="AuroraOS Regression Tests")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Verbose output")
-    parser.add_argument("--timeout", "-t", type=int, default=30,
-                        help="Boot timeout in seconds (default: 30)")
+    parser.add_argument("--timeout", "-t", type=int, default=90,
+                        help="Boot timeout in seconds (default: 90)")
     parser.add_argument("--report-only", action="store_true",
-                        help="Only generate report from existing log")
+                        help="Only analyse an existing serial log (requires --log)")
+    parser.add_argument("--log", default="",
+                        help="Serial log to analyse together with --report-only")
     args = parser.parse_args()
 
     print("=== AuroraOS Regression Tests ===")
@@ -351,31 +382,24 @@ def main():
     print("")
 
     qemu = None
+    try:
+        if args.report_only:
+            if not args.log:
+                print("ERROR: --report-only requires --log <serial.log>")
+                sys.exit(2)
+            report_only_suite(args.log)
+        else:
+            qemu = start_qemu(timeout=args.timeout)
+            boot_suite(args.timeout)
+            shell_suite()
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu)
 
-    if args.report_only:
-        content = get_output()
-        if not content:
-            print("ERROR: No accumulated output available for --report-only")
-            sys.exit(2)
-    else:
-        qemu, content = start_qemu(timeout=args.timeout)
-
-    # Run all test suites
-    run_syscall_tests(content)
-    run_filesystem_tests(content)
-    run_network_tests(content)
-    run_memory_tests(content)
-    run_scheduler_tests(content)
-
-    if not args.report_only:
-        stop_qemu(qemu)
-
-    # Generate report
     generate_report()
 
-    # Summary
     total = pass_count + fail_count + skip_count
-    print(f"\n=== Regression Test Summary ===")
+    print("\n=== Regression Test Summary ===")
     print(f"  Total:   {total}")
     print(f"  Passed:  {pass_count}")
     print(f"  Failed:  {fail_count}")

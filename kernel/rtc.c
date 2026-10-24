@@ -67,24 +67,59 @@ void rtc_init(void) {
 int rtc_read_time(struct rtc_time *tm) {
     if (!tm || !g_rtc_ready) return -1;
 
-    /* Wait until RTC is not in the middle of an update */
-    int timeout = 10000;
-    while (rtc_is_updating() && --timeout > 0) {
-        /* spin */
+    /* Read the registers again if an update started in between: CMOS
+     * registers can be torn while UIP is set.  FIXED (v4.6.0): RPT-§11.3 */
+    uint8_t second = 0, minute = 0, hour = 0, day = 0, month = 0, year = 0;
+    uint8_t status_b = 0;
+    uint8_t prev[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    int stable = 0;
+
+    for (int attempt = 0; attempt < 4 && !stable; attempt++) {
+        /* Wait until RTC is not in the middle of an update */
+        int timeout = 10000;
+        while (rtc_is_updating() && --timeout > 0) {
+            asm volatile ("pause" ::: "memory");
+        }
+        if (timeout <= 0) return -1;
+
+        /* Read Status Register B to determine format */
+        status_b = rtc_read_reg(0x0B);
+
+        uint8_t cur[6];
+        cur[0] = rtc_read_reg(0x00);  /* seconds */
+        cur[1] = rtc_read_reg(0x02);  /* minutes */
+        cur[2] = rtc_read_reg(0x04);  /* hours   */
+        cur[3] = rtc_read_reg(0x07);  /* day     */
+        cur[4] = rtc_read_reg(0x08);  /* month   */
+        cur[5] = rtc_read_reg(0x09);  /* year    */
+
+        stable = 1;
+        for (int i = 0; i < 6; i++) {
+            if (cur[i] != prev[i]) { stable = 0; break; }
+        }
+        for (int i = 0; i < 6; i++) prev[i] = cur[i];
+
+        if (stable) {
+            second = cur[0]; minute = cur[1]; hour = cur[2];
+            day = cur[3]; month = cur[4]; year = cur[5];
+        }
     }
-    if (timeout <= 0) return -1;
+    if (!stable) return -1;
 
-    /* Read Status Register B to determine format */
-    uint8_t status_b = rtc_read_reg(0x0B);
     int is_binary = (status_b & RTC_B_BIN) ? 1 : 0;
+    int is_24h    = (status_b & RTC_B_24H) ? 1 : 0;
 
-    /* Read all time registers */
-    uint8_t second = rtc_read_reg(0x00);
-    uint8_t minute = rtc_read_reg(0x02);
-    uint8_t hour   = rtc_read_reg(0x04);
-    uint8_t day    = rtc_read_reg(0x07);
-    uint8_t month  = rtc_read_reg(0x08);
-    uint8_t year   = rtc_read_reg(0x09);
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — in 12-hour mode the hour register has
+     * the PM flag in bit 7, which the old code fed straight into the
+     * BCD conversion (e.g. 0x81 -> 81 instead of 21:xx).  Strip the flag
+     * first, convert, then fold it back in.
+     */
+    int pm = 0;
+    if (!is_24h) {
+        pm = (hour & 0x80) ? 1 : 0;
+        hour &= 0x7F;
+    }
 
     /* Convert BCD to binary if needed */
     if (!is_binary) {
@@ -96,16 +131,36 @@ int rtc_read_time(struct rtc_time *tm) {
         year   = bcd_to_bin(year);
     }
 
+    if (!is_24h) {
+        hour = (uint8_t)(hour % 12);
+        if (pm) hour = (uint8_t)(hour + 12);
+    }
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — validate every field before it is used
+     * as an index (rtc_get_timeval indexed month_days[] with month-1, and
+     * a corrupted month of 0 or 13 read outside the array).
+     */
+    if (second > 59 || minute > 59 || hour > 23 ||
+        day < 1 || day > 31 || month < 1 || month > 12) {
+        log_printf(LOG_LEVEL_WARN,
+                   "rtc: implausible time %u-%u-%u %u:%u:%u\n",
+                   (unsigned)year, (unsigned)month, (unsigned)day,
+                   (unsigned)hour, (unsigned)minute, (unsigned)second);
+        return -1;
+    }
+
     /* Fill output structure */
     tm->second = second;
     tm->minute = minute;
     tm->hour   = hour;
     tm->day    = day;
     tm->month  = month;
-    tm->year   = (uint16_t)year + 2000;  /* CMOS year is 0-99, assume 2000+ */
+    tm->year   = (uint16_t)(year + 2000);  /* CMOS year is 0-99, assume 2000+ */
 
     return 0;
 }
+
 
 uint64_t rtc_get_uptime_seconds(void) {
     return g_uptime_seconds;
@@ -168,7 +223,10 @@ int rtc_format_date(char *buf, size_t bufsize) {
     int k = y % 100, j = y / 100;
     int dow = (tm.day + (13 * (m + 1)) / 5 + k + k / 4 + j / 4 + 5 * j) % 7;
     if (dow < 0) dow += 7;
-    int dow_idx = (dow + 1) % 7;  /* Zeller: 0=Sat→days[0]=Sun */
+    /* Zeller's rule: 0 = Saturday, 1 = Sunday, ... 6 = Friday.
+     * FIXED (v4.6.0): RPT-§11.3 — Sunday-based index is (dow + 6) % 7;
+     * the old (dow + 1) % 7 shifted every day of the week by two. */
+    int dow_idx = (dow + 6) % 7;
 
     int n = 0;
     n += itoa(tm.year, buf + n, bufsize - (size_t)n);

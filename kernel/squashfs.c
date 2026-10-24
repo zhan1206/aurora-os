@@ -34,6 +34,9 @@ struct bitstream {
     uint32_t       size;       /* Total bytes */
     uint32_t       byte_pos;   /* Current byte position */
     uint32_t       bit_pos;    /* Current bit position within current byte (0-7) */
+    /* FIXED (v4.6.0): RPT-§10.6 — truncation must be an error, not a silent
+     * stream of zero bits (which made a corrupt block decode to garbage). */
+    int            error;
 };
 
 static void bs_init(struct bitstream *bs, const uint8_t *data, uint32_t size) {
@@ -41,12 +44,16 @@ static void bs_init(struct bitstream *bs, const uint8_t *data, uint32_t size) {
     bs->size = size;
     bs->byte_pos = 0;
     bs->bit_pos = 0;
+    bs->error = 0;
 }
 
 static uint32_t bs_read_bits(struct bitstream *bs, int nbits) {
     uint32_t result = 0;
     for (int i = 0; i < nbits; i++) {
-        if (bs->byte_pos >= bs->size) return result;
+        if (bs->byte_pos >= bs->size) {
+            bs->error = 1;
+            return result;
+        }
         uint32_t bit = (bs->data[bs->byte_pos] >> bs->bit_pos) & 1;
         result |= (bit << i);
         bs->bit_pos++;
@@ -150,7 +157,13 @@ static void huffman_build(struct huffman_tree *tree,
             tree->max_code[len] = code + bl_count[len] - 1;
             code = (uint16_t)((code + bl_count[len]) << 1);
         } else {
-            tree->max_code[len] = 0xFFFF;
+            /* FIXED (v4.6.0): RPT-§10.6 — an unused code length must never
+             * match.  The old 0xFFFF sentinel made `code <= max_code` true
+             * for every prefix, so the first symbol of every fixed-Huffman
+             * block (and of any tree with a missing length) decoded wrong —
+             * real mksquashfs images were unreadable.  val_ptrs[len] == -1
+             * is the "no such length" marker used by huffman_decode(). */
+            tree->max_code[len] = 0;
             tree->min_code[len] = 0xFFFF;
             tree->val_ptrs[len] = -1;
         }
@@ -161,8 +174,10 @@ static int huffman_decode(struct huffman_tree *tree, struct bitstream *bs) {
     uint16_t code = 0;
     for (int len = 1; len <= MAX_CODE_LEN; len++) {
         uint32_t bit = bs_read_bits(bs, 1);
+        if (bs->error) return -1;
         code = (uint16_t)((code << 1) | bit);
-        if (code <= tree->max_code[len]) {
+        if (tree->val_ptrs[len] >= 0 &&
+            code >= tree->min_code[len] && code <= tree->max_code[len]) {
             int idx = tree->val_ptrs[len] + (code - tree->min_code[len]);
             if (idx >= 0 && idx < (int)tree->count) {
                 return tree->symbols[idx];
@@ -233,6 +248,7 @@ static uint32_t inflate(const uint8_t *in, uint32_t in_size,
     do {
         bfinal = (int)bs_read_bits(&bs, 1);
         int btype = (int)bs_read_bits(&bs, 2);
+        if (bs.error) return 0;
 
         if (btype == 0) {
             /* Stored block (no compression) */
@@ -262,6 +278,7 @@ static uint32_t inflate(const uint8_t *in, uint32_t in_size,
                 int hlit = (int)bs_read_bits(&bs, 5) + 257;
                 int hdist = (int)bs_read_bits(&bs, 5) + 1;
                 int hclen = (int)bs_read_bits(&bs, 4) + 4;
+                if (bs.error) return 0;
 
                 if (hlit > 288 || hdist > 32) return 0;
 
@@ -270,6 +287,7 @@ static uint32_t inflate(const uint8_t *in, uint32_t in_size,
                 for (int i = 0; i < hclen; i++) {
                     cl_lengths[cl_order[i]] = (uint8_t)bs_read_bits(&bs, 3);
                 }
+                if (bs.error) return 0;
 
                 struct huffman_tree cl_tree;
                 huffman_build(&cl_tree, cl_lengths, 19);
@@ -350,6 +368,7 @@ static uint32_t inflate(const uint8_t *in, uint32_t in_size,
                     int extra = length_extra[len_idx];
                     if (extra > 0) {
                         length += bs_read_bits(&bs, extra);
+                        if (bs.error) return 0;
                     }
 
                     /* Distance */
@@ -359,6 +378,7 @@ static uint32_t inflate(const uint8_t *in, uint32_t in_size,
                     extra = dist_extra[dist_sym];
                     if (extra > 0) {
                         dist += bs_read_bits(&bs, extra);
+                        if (bs.error) return 0;
                     }
 
                     if (dist > out_pos) return 0;
@@ -382,13 +402,22 @@ static uint32_t inflate(const uint8_t *in, uint32_t in_size,
 
 /*
  * zlib_decompress: Decompress zlib-wrapped deflate data.
- * Skips the 2-byte zlib header and 4-byte Adler-32 trailer.
+ * Skips the 2-byte zlib header and verifies the 4-byte Adler-32 trailer.
  * @in: compressed input (zlib format)
  * @in_size: size of compressed data
  * @out: output buffer
  * @out_size: expected uncompressed size
  * Returns number of output bytes, or 0 on error.
  */
+static uint32_t adler32(const uint8_t *p, size_t len) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < len; i++) {
+        a = (a + p[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
 static uint32_t zlib_decompress(const uint8_t *in, uint32_t in_size,
                                 uint8_t *out, uint32_t out_size) {
     if (in_size < 6) return 0;
@@ -402,22 +431,34 @@ static uint32_t zlib_decompress(const uint8_t *in, uint32_t in_size,
         /* Not deflate compression */
         return 0;
     }
+    /* zlib window size must fit our 8K metadata / <=1M data blocks. */
+    if (cmf >> 4 > 7) return 0;
 
     /* Check header checksum: (CMF*256 + FLG) % 31 == 0 */
     if (((uint16_t)cmf * 256 + flg) % 31 != 0) {
         return 0;
     }
 
-    /* Skip dictionary if present (FDICT flag) */
-    uint32_t offset = 2;
-    if (flg & 0x20) {
-        /* Dictionary present, skip 4 bytes dict ID */
-        if (in_size < 10) return 0;
-        offset += 4;
-    }
+    /* FIXED (v4.6.0): RPT-§10.6 — a preset dictionary cannot be provided by
+     * squashfs.  The old code skipped the dictionary ID and inflated the
+     * stream anyway, producing silently wrong data. */
+    if (flg & 0x20) return 0;
 
     /* Decompress the deflate stream */
-    return inflate(in + offset, in_size - offset - 4, out, out_size);
+    uint32_t result = inflate(in + 2, in_size - 2 - 4, out, out_size);
+    if (result == 0) return 0;
+
+    /* FIXED (v4.6.0): RPT-§10.6 — verify the Adler-32 trailer instead of
+     * trusting the decompressor output. */
+    uint32_t stored = ((uint32_t)in[in_size - 4] << 24) |
+                      ((uint32_t)in[in_size - 3] << 16) |
+                      ((uint32_t)in[in_size - 2] << 8) |
+                      (uint32_t)in[in_size - 1];
+    if (stored != adler32(out, result)) {
+        log_printf(LOG_LEVEL_WARN, "squashfs: zlib Adler-32 mismatch\n");
+        return 0;
+    }
+    return result;
 }
 
 /* ================================================================
@@ -426,14 +467,23 @@ static uint32_t zlib_decompress(const uint8_t *in, uint32_t in_size,
 
 static int read_bytes(struct block_device *bdev, uint64_t offset,
                       uint32_t size, void *buf) {
-    uint64_t sector = offset / 512;
-    uint32_t sector_off = (uint32_t)(offset % 512);
-    uint32_t sectors_needed = (sector_off + size + 511) / 512;
+    /* FIXED (v4.6.0): RPT-§10.6/§10.7 — 512 was hardcoded as the sector size;
+     * derive it from the device and pass the exact buffer length. */
+    if (!bdev || !buf || size == 0) return -EINVAL;
+    uint32_t dev_bs = bdev->block_size;
+    if (dev_bs == 0) return -EINVAL;
+    uint64_t sector = offset / dev_bs;
+    uint32_t sector_off = (uint32_t)(offset % dev_bs);
+    uint64_t bytes_needed = (uint64_t)sector_off + size;
+    uint64_t sectors = (bytes_needed + dev_bs - 1) / dev_bs;
+    if (sectors == 0 || sectors > UINT32_MAX || sectors > SIZE_MAX / dev_bs)
+        return -EINVAL;
 
-    uint8_t *temp = (uint8_t *)kmalloc(sectors_needed * 512);
+    size_t alloc = (size_t)sectors * dev_bs;
+    uint8_t *temp = (uint8_t *)kmalloc(alloc);
     if (!temp) return -ENOMEM;
 
-    if (block_dev_read(bdev, temp, sector, (int)sectors_needed) < 0) {
+    if (block_dev_read(bdev, temp, sector, (int)sectors, alloc) < 0) {
         kfree(temp);
         return -EIO;
     }
@@ -453,7 +503,8 @@ static int read_bytes(struct block_device *bdev, uint64_t offset,
  * Returns the uncompressed data (caller must kfree), or NULL on error.
  */
 static uint8_t *squashfs_read_metadata(struct squashfs_sb_info *sbi,
-                                       uint64_t offset, uint32_t *out_size) {
+                                       uint64_t offset, uint32_t *out_size,
+                                       uint32_t *out_disk_size) {
     uint32_t meta_block_size = 8192;
     uint16_t size_field;
 
@@ -463,14 +514,26 @@ static uint8_t *squashfs_read_metadata(struct squashfs_sb_info *sbi,
 
     int compressed = !(size_field & 0x8000);
     uint32_t size = size_field & 0x7FFF;
+    if (out_disk_size) *out_disk_size = 2 + size;
 
     if (size == 0) {
         if (out_size) *out_size = 0;
         return NULL;
     }
 
+    /* FIXED (v4.6.0): RPT-§4.13 — a metadata block is at most 8 KiB; a
+     * compressed size larger than that is forged/corrupt input and cannot be
+     * a valid block.  This is also what made the old "fall back to reading
+     * it as uncompressed" path overflow uncomp_buf (kmalloc(8192) but
+     * size up to 32767). */
+    if (size > meta_block_size) {
+        log_printf(LOG_LEVEL_ERR,
+                   "squashfs: metadata size %u exceeds %u\n", size,
+                   meta_block_size);
+        return NULL;
+    }
+
     if (compressed) {
-        /* Compressed: allocate a full block for decompression */
         uint32_t uncomp_size = meta_block_size;
         uint8_t *comp_buf = (uint8_t *)kmalloc(size);
         uint8_t *uncomp_buf = (uint8_t *)kmalloc(uncomp_size);
@@ -490,14 +553,15 @@ static uint8_t *squashfs_read_metadata(struct squashfs_sb_info *sbi,
                                           uncomp_buf, uncomp_size);
         kfree(comp_buf);
 
+        /* FIXED (v4.6.0): RPT-§4.13 — NO fallback to "treat it as
+         * uncompressed": that path copied up to 32767 attacker-controlled
+         * bytes into an 8192-byte heap buffer.  A failed inflate is an I/O
+         * error, full stop. */
         if (result == 0) {
-            /* Try uncompressed read as fallback */
-            if (read_bytes(sbi->bdev, offset + 2, size, uncomp_buf) < 0) {
-                kfree(uncomp_buf);
-                return NULL;
-            }
-            if (out_size) *out_size = size;
-            return uncomp_buf;
+            log_printf(LOG_LEVEL_ERR,
+                       "squashfs: metadata decompression failed (size=%u)\n", size);
+            kfree(uncomp_buf);
+            return NULL;
         }
 
         if (out_size) *out_size = result;
@@ -540,6 +604,15 @@ static uint8_t *squashfs_read_data_block(struct squashfs_sb_info *sbi,
 
     if (compressed) {
         uint32_t bsize = sbi->sblk.block_size;
+        /* FIXED (v4.6.0): RPT-§10.6 — a compressed block can never be larger
+         * than the uncompressed block size; reject forged sizes instead of
+         * allocating/decompressing them. */
+        if (actual_size == 0 || actual_size > bsize) {
+            log_printf(LOG_LEVEL_ERR,
+                       "squashfs: invalid compressed block size %u (block %u)\n",
+                       actual_size, bsize);
+            return NULL;
+        }
         uint8_t *comp_buf = (uint8_t *)kmalloc(actual_size);
         uint8_t *uncomp_buf = (uint8_t *)kmalloc(bsize);
         if (!comp_buf || !uncomp_buf) {
@@ -607,9 +680,54 @@ static int squashfs_read_superblock(struct squashfs_sb_info *sbi) {
      * large or zero block sizes. Squashfs block_size is typically 4KB-1MB,
      * encoded as log2. (C-5: block size integer overflow)
      */
-    if (sbi->sblk.block_size == 0 || sbi->sblk.block_size > (1U << 20)) {
+    if (sbi->sblk.block_size == 0 || sbi->sblk.block_size > (1U << 20) ||
+        (sbi->sblk.block_size & (sbi->sblk.block_size - 1)) != 0 ||
+        sbi->sblk.block_size < 4096) {
         log_printf(LOG_LEVEL_ERR, "squashfs: invalid block_size %u (max 1MB)\n",
                    sbi->sblk.block_size);
+        return -EINVAL;
+    }
+    /* FIXED (v4.6.0): RPT-§10.6 — validate the rest of the superblock against
+     * the device and the format version before trusting any offset from it. */
+    if (sbi->sblk.block_log < 12 || sbi->sblk.block_log > 20 ||
+        (uint32_t)(1u << sbi->sblk.block_log) != sbi->sblk.block_size) {
+        log_printf(LOG_LEVEL_ERR, "squashfs: block_log %u inconsistent with size %u\n",
+                   sbi->sblk.block_log, sbi->sblk.block_size);
+        return -EINVAL;
+    }
+    if (sbi->sblk.major != 4 || sbi->sblk.minor != 0) {
+        log_printf(LOG_LEVEL_ERR, "squashfs: unsupported version %u.%u\n",
+                   sbi->sblk.major, sbi->sblk.minor);
+        return -EINVAL;
+    }
+    if (sbi->sblk.compression != SQUASHFS_COMP_ZLIB) {
+        /* This driver implements only zlib/deflate.  Silently trying to
+         * inflate e.g. an LZ4/XZ image produced garbage or an infinite loop
+         * of zeros; refuse the mount instead. */
+        log_printf(LOG_LEVEL_ERR,
+                   "squashfs: unsupported compression %u (only zlib supported)\n",
+                   sbi->sblk.compression);
+        return -EINVAL;
+    }
+    uint64_t dev_bytes = sbi->bdev->total_sectors *
+                         (uint64_t)sbi->bdev->block_size;
+    if (sbi->sblk.bytes_used == 0 || sbi->sblk.bytes_used > dev_bytes ||
+        sbi->sblk.bytes_used < sizeof(struct squashfs_superblock)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "squashfs: bytes_used %llu outside device (%llu bytes)\n",
+                   (unsigned long long)sbi->sblk.bytes_used,
+                   (unsigned long long)dev_bytes);
+        return -EINVAL;
+    }
+    if (sbi->sblk.inode_table_start >= sbi->sblk.bytes_used ||
+        sbi->sblk.directory_table_start >= sbi->sblk.bytes_used) {
+        log_printf(LOG_LEVEL_ERR, "squashfs: table offsets outside archive\n");
+        return -EINVAL;
+    }
+    if (sbi->sblk.fragment_table_start != UINT64_MAX &&
+        (sbi->sblk.fragment_table_start == 0 ||
+         sbi->sblk.fragment_table_start >= sbi->sblk.bytes_used)) {
+        log_printf(LOG_LEVEL_ERR, "squashfs: fragment table offset invalid\n");
         return -EINVAL;
     }
 
@@ -635,105 +753,182 @@ static int squashfs_read_superblock(struct squashfs_sb_info *sbi) {
  * metadata offset for the inode.
  */
 static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
-                                   uint64_t meta_offset,
+                                   uint64_t inode_ref,
                                    struct squashfs_inode_info *info) {
-    uint32_t meta_size;
-    uint8_t *meta = squashfs_read_metadata(sbi, meta_offset, &meta_size);
+    /* FIXED (v4.6.0): RPT-§10.6 — a Squashfs 4.0 inode reference is
+     * (metadata-block offset relative to inode_table_start) << 16 |
+     * (offset within the *uncompressed* metadata block).  The old code
+     * treated the reference as an absolute archive offset and parsed at
+     * offset 0, so real mksquashfs inode tables were read from the wrong
+     * place. */
+    uint64_t block_rel = inode_ref >> 16;
+    uint32_t inode_off = (uint32_t)(inode_ref & 0xFFFF);
+    if (block_rel > UINT64_MAX - sbi->sblk.inode_table_start) return -EIO;
+    uint64_t meta_offset = sbi->sblk.inode_table_start + block_rel;
+    if (meta_offset >= sbi->sblk.bytes_used) return -EIO;
+
+    uint32_t meta_size = 0;
+    uint8_t *meta = squashfs_read_metadata(sbi, meta_offset, &meta_size, NULL);
     if (!meta) return -EIO;
 
-    if (meta_size < 2) {
+    if (inode_off > meta_size || meta_size - inode_off < 2) {
         kfree(meta);
         return -EIO;
     }
+    uint8_t *inode_data = meta + inode_off;
+    uint32_t avail = meta_size - inode_off;
 
-    uint16_t inode_type = (uint16_t)meta[0] | ((uint16_t)meta[1] << 8);
+    uint16_t inode_type = (uint16_t)inode_data[0] |
+                          ((uint16_t)inode_data[1] << 8);
     info->inode_type = inode_type;
+    info->inode_ref = inode_ref;
 
     switch (inode_type) {
     case SQUASHFS_REG_TYPE: {
-        if (meta_size < sizeof(struct squashfs_reg_inode)) {
+        if (avail < sizeof(struct squashfs_reg_inode)) {
             kfree(meta);
             return -EIO;
         }
-        struct squashfs_reg_inode *ri = (struct squashfs_reg_inode *)meta;
+        struct squashfs_reg_inode *ri = (struct squashfs_reg_inode *)inode_data;
         info->mode = ri->mode;
+        info->inode_number = ri->inode_number;
+        info->is_dir = 0;
+        uint64_t fsize = ri->file_size;
+        if (fsize > UINT32_MAX) { kfree(meta); return -EFBIG; }
+        if ((uint64_t)ri->start_block >= sbi->sblk.bytes_used &&
+            fsize != 0) { kfree(meta); return -EIO; }
         info->start_block = ri->start_block;
-        info->file_size = ri->file_size;
+        info->file_size = (uint32_t)fsize;
         info->fragment_index = ri->fragment;
         info->fragment_offset = ri->offset;
-        info->is_dir = 0;
-
-        /* Read block list */
-        uint32_t block_size = sbi->sblk.block_size;
-        uint32_t num_blocks = (ri->file_size + block_size - 1) / block_size;
-        info->block_count = num_blocks;
+        info->block_count = 0;
         info->block_list = NULL;
 
-        if (num_blocks > 0) {
+        /* FIXED (v4.6.0): RPT-§10.6 — number of full data blocks.  When the
+         * tail lives in a fragment (the normal mksquashfs layout) the tail
+         * block is NOT in block_list; only the full blocks are. */
+        uint32_t block_size = sbi->sblk.block_size;
+        if (block_size == 0) { kfree(meta); return -EIO; }
+        uint64_t nblocks;
+        if (ri->fragment != SQUASHFS_FRAGMENT_INDEX_NONE &&
+            (fsize % block_size) != 0) {
+            nblocks = fsize / block_size;
+        } else {
+            nblocks = (fsize + block_size - 1) / block_size;
+        }
+        if (nblocks > UINT32_MAX) { kfree(meta); return -EFBIG; }
+        info->block_count = (uint32_t)nblocks;
+
+        if (nblocks > 0) {
             /* Bounds check: ensure block list fits within metadata buffer */
-            if (sizeof(struct squashfs_reg_inode) + num_blocks * 4 > meta_size) {
+            if ((uint64_t)sizeof(struct squashfs_reg_inode) + nblocks * 4 >
+                avail) {
                 kfree(meta);
                 return -EIO;
             }
-            info->block_list = (uint32_t *)kmalloc(num_blocks * sizeof(uint32_t));
+            info->block_list = (uint32_t *)kmalloc((size_t)nblocks *
+                                                   sizeof(uint32_t));
             if (!info->block_list) {
                 kfree(meta);
-                return -ENOMEM;  /* FIXED (v4.2.0): report allocation failure (BUG-FS-M7) */
+                return -ENOMEM;
             }
-            uint8_t *blist = meta + sizeof(struct squashfs_reg_inode);
-            for (uint32_t i = 0; i < num_blocks; i++) {
-                info->block_list[i] = ((uint32_t)blist[i * 4]) |
-                                      ((uint32_t)blist[i * 4 + 1] << 8) |
-                                      ((uint32_t)blist[i * 4 + 2] << 16) |
-                                      ((uint32_t)blist[i * 4 + 3] << 24);
+            uint8_t *blist = inode_data + sizeof(struct squashfs_reg_inode);
+            for (uint32_t i = 0; i < (uint32_t)nblocks; i++) {
+                uint32_t e = ((uint32_t)blist[i * 4]) |
+                             ((uint32_t)blist[i * 4 + 1] << 8) |
+                             ((uint32_t)blist[i * 4 + 2] << 16) |
+                             ((uint32_t)blist[i * 4 + 3] << 24);
+                if (SQUASHFS_COMPRESSED_SIZE(e) > block_size) {
+                    kfree(info->block_list);
+                    info->block_list = NULL;
+                    info->block_count = 0;
+                    kfree(meta);
+                    return -EIO;
+                }
+                info->block_list[i] = e;
             }
         }
         break;
     }
     case SQUASHFS_LREG_TYPE: {
-        if (meta_size < sizeof(struct squashfs_lreg_inode)) {
+        if (avail < sizeof(struct squashfs_lreg_inode)) {
             kfree(meta);
             return -EIO;
         }
-        struct squashfs_lreg_inode *lri = (struct squashfs_lreg_inode *)meta;
+        struct squashfs_lreg_inode *lri = (struct squashfs_lreg_inode *)inode_data;
         info->mode = lri->mode;
-        info->start_block = (uint32_t)lri->start_block;
-        info->file_size = (uint32_t)lri->file_size;
+        info->inode_number = lri->inode_number;
+        info->is_dir = 0;
+        /* FIXED (v4.6.0): RPT-§10.6 — parse the real 64-bit fields instead of
+         * the old misaligned struct (sparse/nlink/fragment/offset were read
+         * four bytes early).  This driver represents sizes in 32 bits. */
+        uint64_t fsize = lri->file_size;
+        uint64_t sblock = lri->start_block;
+        if (fsize > UINT32_MAX || sblock > UINT32_MAX) {
+            kfree(meta);
+            return -EFBIG;
+        }
+        if (sblock >= sbi->sblk.bytes_used && fsize != 0) {
+            kfree(meta);
+            return -EIO;
+        }
+        info->start_block = (uint32_t)sblock;
+        info->file_size = (uint32_t)fsize;
         info->fragment_index = lri->fragment;
         info->fragment_offset = lri->offset;
-        info->is_dir = 0;
-
-        uint32_t block_size = sbi->sblk.block_size;
-        uint32_t num_blocks = (info->file_size + block_size - 1) / block_size;
-        info->block_count = num_blocks;
+        info->block_count = 0;
         info->block_list = NULL;
 
-        if (num_blocks > 0) {
-            /* Bounds check: ensure block list fits within metadata buffer */
-            if (sizeof(struct squashfs_lreg_inode) + num_blocks * 4 > meta_size) {
+        uint32_t block_size = sbi->sblk.block_size;
+        if (block_size == 0) { kfree(meta); return -EIO; }
+        uint64_t nblocks;
+        if (lri->fragment != SQUASHFS_FRAGMENT_INDEX_NONE &&
+            (fsize % block_size) != 0) {
+            nblocks = fsize / block_size;
+        } else {
+            nblocks = (fsize + block_size - 1) / block_size;
+        }
+        if (nblocks > UINT32_MAX) { kfree(meta); return -EFBIG; }
+        info->block_count = (uint32_t)nblocks;
+
+        if (nblocks > 0) {
+            if ((uint64_t)sizeof(struct squashfs_lreg_inode) + nblocks * 4 >
+                avail) {
                 kfree(meta);
                 return -EIO;
             }
-            info->block_list = (uint32_t *)kmalloc(num_blocks * sizeof(uint32_t));
-            if (info->block_list) {
-                uint8_t *blist = meta + sizeof(struct squashfs_lreg_inode);
-                for (uint32_t i = 0; i < num_blocks; i++) {
-                    info->block_list[i] = ((uint32_t)blist[i * 4]) |
-                                          ((uint32_t)blist[i * 4 + 1] << 8) |
-                                          ((uint32_t)blist[i * 4 + 2] << 16) |
-                                          ((uint32_t)blist[i * 4 + 3] << 24);
+            info->block_list = (uint32_t *)kmalloc((size_t)nblocks *
+                                                   sizeof(uint32_t));
+            if (!info->block_list) {
+                kfree(meta);
+                return -ENOMEM;
+            }
+            uint8_t *blist = inode_data + sizeof(struct squashfs_lreg_inode);
+            for (uint32_t i = 0; i < (uint32_t)nblocks; i++) {
+                uint32_t e = ((uint32_t)blist[i * 4]) |
+                             ((uint32_t)blist[i * 4 + 1] << 8) |
+                             ((uint32_t)blist[i * 4 + 2] << 16) |
+                             ((uint32_t)blist[i * 4 + 3] << 24);
+                if (SQUASHFS_COMPRESSED_SIZE(e) > block_size) {
+                    kfree(info->block_list);
+                    info->block_list = NULL;
+                    info->block_count = 0;
+                    kfree(meta);
+                    return -EIO;
                 }
+                info->block_list[i] = e;
             }
         }
         break;
     }
     case SQUASHFS_DIR_TYPE: {
-        if (meta_size < sizeof(struct squashfs_dir_inode)) {
+        if (avail < sizeof(struct squashfs_dir_inode)) {
             kfree(meta);
             return -EIO;
         }
-        struct squashfs_dir_inode *di = (struct squashfs_dir_inode *)meta;
+        struct squashfs_dir_inode *di = (struct squashfs_dir_inode *)inode_data;
         info->mode = di->mode;
+        info->inode_number = di->inode_number;
         info->start_block = di->start_block;
         info->file_size = di->file_size;
         info->is_dir = 1;
@@ -744,12 +939,13 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         break;
     }
     case SQUASHFS_LDIR_TYPE: {
-        if (meta_size < sizeof(struct squashfs_ldir_inode)) {
+        if (avail < sizeof(struct squashfs_ldir_inode)) {
             kfree(meta);
             return -EIO;
         }
-        struct squashfs_ldir_inode *ldi = (struct squashfs_ldir_inode *)meta;
+        struct squashfs_ldir_inode *ldi = (struct squashfs_ldir_inode *)inode_data;
         info->mode = ldi->mode;
+        info->inode_number = ldi->inode_number;
         info->start_block = ldi->start_block;
         info->file_size = ldi->file_size;
         info->is_dir = 1;
@@ -799,7 +995,7 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
  * The callback receives: (name, inode_offset, inode_type, arg)
  * and should return 0 to continue, or non-zero to stop.
  */
-typedef int (*squashfs_dir_callback)(const char *name, uint32_t inode_offset,
+typedef int (*squashfs_dir_callback)(const char *name, uint64_t inode_ref,
                                      uint16_t type, void *arg);
 
 static int squashfs_read_directory(struct squashfs_sb_info *sbi,
@@ -807,22 +1003,35 @@ static int squashfs_read_directory(struct squashfs_sb_info *sbi,
                                    squashfs_dir_callback callback,
                                    void *arg) {
     uint32_t dir_size = info->file_size;
-    uint64_t meta_offset = info->start_block;
+    /* FIXED (v4.6.0): RPT-§10.6 — a directory inode's start_block is relative
+     * to the directory table, not an absolute archive offset. */
+    uint64_t meta_offset = sbi->sblk.directory_table_start + info->start_block;
+    if (sbi->sblk.directory_table_start == UINT64_MAX ||
+        meta_offset >= sbi->sblk.bytes_used) return -EIO;
     uint32_t offset = info->fragment_offset;
+    if (dir_size == 0) return 0;
     if (offset >= dir_size) return -EINVAL;
+    if (dir_size > (1u << 20)) {
+        log_printf(LOG_LEVEL_ERR, "squashfs: implausible directory size %u\n",
+                   dir_size);
+        return -EINVAL;
+    }
     uint32_t remaining = dir_size - offset;
 
     /* Read the directory data from metadata */
     uint8_t *dir_data = (uint8_t *)kmalloc(remaining);
     if (!dir_data) return -ENOMEM;
+    memset(dir_data, 0, remaining);
 
     /* Read sequentially from metadata blocks */
     uint32_t read_pos = 0;
     uint64_t cur_offset = meta_offset;
 
     while (read_pos < remaining) {
-        uint32_t meta_size;
-        uint8_t *block = squashfs_read_metadata(sbi, cur_offset, &meta_size);
+        uint32_t meta_size = 0;
+        uint32_t disk_size = 0;
+        uint8_t *block = squashfs_read_metadata(sbi, cur_offset, &meta_size,
+                                                &disk_size);
         if (!block) {
             kfree(dir_data);
             return -EIO;
@@ -839,13 +1048,15 @@ static int squashfs_read_directory(struct squashfs_sb_info *sbi,
             read_pos += (to_copy - skip);
         }
 
-        cur_offset += 2 + meta_size;  /* 2-byte header + data */
+        /* FIXED (v4.6.0): RPT-§10.6 — the next metadata block is located
+         * after the *on-disk* (possibly compressed) block, not after the
+         * decompressed size; the old code walked into the middle of data. */
+        cur_offset += disk_size;
+        kfree(block);
         if (meta_size < 8192 && read_pos < remaining) {
             /* This was the last metadata block — no more data to read */
-            kfree(block);
             break;
         }
-        kfree(block);
     }
 
     /* Parse directory entries */
@@ -858,6 +1069,12 @@ static int squashfs_read_directory(struct squashfs_sb_info *sbi,
             continue;
         }
         uint32_t count = dh->count - 1;
+        /* FIXED (v4.6.0): RPT-§10.6 — a directory header can describe at most
+         * one metadata block worth of entries; bound it before the loop. */
+        if (count > 256) {
+            kfree(dir_data);
+            return -EIO;
+        }
         uint32_t dir_start = dh->start_block;
 
         pos += sizeof(struct squashfs_dir_header);
@@ -870,6 +1087,10 @@ static int squashfs_read_directory(struct squashfs_sb_info *sbi,
 
             struct squashfs_dir_entry *de =
                 (struct squashfs_dir_entry *)(dir_data + pos);
+            if (de->name_size == 0) {
+                kfree(dir_data);
+                return -EIO;
+            }
             uint16_t name_size = de->name_size - 1;
 
             pos += sizeof(struct squashfs_dir_entry);
@@ -886,10 +1107,11 @@ static int squashfs_read_directory(struct squashfs_sb_info *sbi,
             name_buf[copy_len] = '\0';
             pos += name_size;
 
-            /* Calculate the inode metadata offset */
-            uint32_t inode_meta_offset = dir_start + de->offset;
+            /* FIXED (v4.6.0): RPT-§10.6 — build the 64-bit inode reference
+             * (inode-table metadata block offset << 16 | in-block offset). */
+            uint64_t inode_ref = ((uint64_t)dir_start << 16) | de->offset;
 
-            int ret = callback(name_buf, inode_meta_offset, de->type, arg);
+            int ret = callback(name_buf, inode_ref, de->type, arg);
             if (ret != 0) {
                 kfree(dir_data);
                 return ret;
@@ -910,14 +1132,14 @@ struct squashfs_lookup_data {
     int found;
 };
 
-static int squashfs_lookup_cb(const char *name, uint32_t inode_offset,
+static int squashfs_lookup_cb(const char *name, uint64_t inode_ref,
                               uint16_t type, void *arg) {
     struct squashfs_lookup_data *data = (struct squashfs_lookup_data *)arg;
     if (strcmp(name, data->name) == 0) {
         data->found = 1;
         /* We can't read the inode here because we don't have sbi */
-        /* Store the offset for later */
-        data->found_info->start_block = inode_offset;
+        /* Store the reference for later */
+        data->found_info->inode_ref = inode_ref;
         data->found_info->inode_type = type;
         return 1; /* Stop iteration */
     }
@@ -943,12 +1165,58 @@ static int squashfs_lookup(struct squashfs_sb_info *sbi,
 
     /* Read the actual inode info */
     out_info->sbi = sbi;
-    return squashfs_read_inode_raw(sbi, out_info->start_block, out_info);
+    return squashfs_read_inode_raw(sbi, out_info->inode_ref, out_info);
 }
 
 /* ================================================================
  * File reading
  * ================================================================ */
+
+/*
+ * FIXED (v4.6.0): RPT-§10.6 — resolve a fragment table entry.  The fragment
+ * table is two-level: an array of u64 metadata-block offsets at
+ * sblk.fragment_table_start, followed by metadata blocks containing 16-byte
+ * squashfs_fragment_entry records.  The old driver never read it, so any
+ * file with a tail block in a fragment (the default mksquashfs layout) read
+ * short.
+ */
+static int squashfs_read_fragment_entry(struct squashfs_sb_info *sbi,
+                                        uint32_t index,
+                                        struct squashfs_fragment_entry *out) {
+    if (!sbi || !out) return -EINVAL;
+    if (index >= sbi->sblk.frag_count) return -EINVAL;
+    if (sbi->sblk.fragment_table_start == UINT64_MAX ||
+        sbi->sblk.fragment_table_start == 0 ||
+        sbi->sblk.fragment_table_start >= sbi->sblk.bytes_used)
+        return -EINVAL;
+
+    const uint64_t entries_per_meta =
+        8192 / sizeof(struct squashfs_fragment_entry);
+    uint64_t idx_block = (uint64_t)index / entries_per_meta;
+    uint64_t entry_off = ((uint64_t)index % entries_per_meta) *
+                         sizeof(struct squashfs_fragment_entry);
+
+    uint64_t ptr_table_off = sbi->sblk.fragment_table_start + idx_block * 8;
+    if (ptr_table_off + 8 > sbi->sblk.bytes_used) return -EIO;
+
+    uint64_t meta_pos = 0;
+    if (read_bytes(sbi->bdev, ptr_table_off, 8, &meta_pos) < 0) return -EIO;
+    if (meta_pos == UINT64_MAX || meta_pos >= sbi->sblk.bytes_used) return -EIO;
+
+    uint32_t meta_size = 0;
+    uint8_t *meta = squashfs_read_metadata(sbi, meta_pos, &meta_size, NULL);
+    if (!meta) return -EIO;
+
+    if (entry_off + sizeof(struct squashfs_fragment_entry) > meta_size) {
+        kfree(meta);
+        return -EIO;
+    }
+    memcpy(out, meta + entry_off, sizeof(*out));
+    kfree(meta);
+
+    if (out->start_block >= sbi->sblk.bytes_used) return -EIO;
+    return 0;
+}
 
 /*
  * squashfs_read_file: Read file content from a regular file inode.
@@ -959,26 +1227,59 @@ static ssize_t squashfs_read_file(struct squashfs_sb_info *sbi,
                                   uint64_t offset) {
     uint32_t file_size = info->file_size;
     if (offset >= file_size) return 0;
-    if (offset + count > (uint64_t)file_size)
+    /* FIXED (v4.6.0): RPT-§10.6 — bounds-check without a 64-bit addition that
+     * could wrap for a huge caller count. */
+    if (count > (size_t)((uint64_t)file_size - offset))
         count = (size_t)((uint64_t)file_size - offset);
 
     uint32_t block_size = sbi->sblk.block_size;
+    if (block_size == 0) return -EIO;
     size_t total_read = 0;
+
+    /* Offset at which the block list ends and the fragment tail begins. */
+    uint64_t data_blocks_bytes = (uint64_t)info->block_count * block_size;
 
     while (total_read < count) {
         uint32_t block_idx = (uint32_t)(offset / block_size);
         uint32_t block_off = (uint32_t)(offset % block_size);
 
-        if (block_idx >= info->block_count) {
-            /* Past the block list — must be fragment data */
-            break;
+        if (offset >= data_blocks_bytes) {
+            /* FIXED (v4.6.0): RPT-§10.6 — tail data lives in a fragment
+             * block.  Read the fragment once and serve this chunk from it. */
+            if (info->fragment_index == SQUASHFS_FRAGMENT_INDEX_NONE) break;
+
+            struct squashfs_fragment_entry fe;
+            if (squashfs_read_fragment_entry(sbi, info->fragment_index,
+                                             &fe) < 0) break;
+
+            uint32_t frag_uncomp = 0;
+            uint8_t *frag_data = squashfs_read_data_block(
+                sbi, fe.start_block, fe.size, &frag_uncomp);
+            if (!frag_data) {
+                return total_read > 0 ? (ssize_t)total_read : -EIO;
+            }
+
+            uint64_t within = (uint64_t)info->fragment_offset +
+                              (offset - data_blocks_bytes);
+            if (within >= frag_uncomp) {
+                kfree(frag_data);
+                break;
+            }
+            size_t chunk = frag_uncomp - (size_t)within;
+            if (chunk > count - total_read) chunk = count - total_read;
+            memcpy(buf + total_read, frag_data + within, chunk);
+            kfree(frag_data);
+
+            offset += chunk;
+            total_read += chunk;
+            continue;
         }
+
+        if (block_idx >= info->block_count) break;
 
         /* If the block_list allocation failed during inode read, avoid
          * NULL pointer dereference. */
-        if (!info->block_list) {
-            break;
-        }
+        if (!info->block_list) break;
 
         uint32_t csize = info->block_list[block_idx];
         uint32_t uncomp_size;
@@ -1027,15 +1328,20 @@ static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
     if (!priv) return NULL;
     memcpy(priv, info, sizeof(*priv));
     priv->sbi = sbi;
+    priv->block_list = NULL;
 
     /* Copy block_list if present */
     if (info->block_list && info->block_count > 0) {
         priv->block_list = (uint32_t *)kmalloc(
             info->block_count * sizeof(uint32_t));
-        if (priv->block_list) {
-            memcpy(priv->block_list, info->block_list,
-                   info->block_count * sizeof(uint32_t));
+        if (!priv->block_list) {
+            /* FIXED (v4.6.0): RPT-§10.6 — a failed copy must not leave the
+             * priv pointing at the caller's buffer (dangling after kfree). */
+            kfree(priv);
+            return NULL;
         }
+        memcpy(priv->block_list, info->block_list,
+               info->block_count * sizeof(uint32_t));
     }
 
     struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
@@ -1046,6 +1352,9 @@ static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
     }
     memset(inode, 0, sizeof(*inode));
     inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
+    /* FIXED (v4.6.0): RPT-§4.9 — creator reference for the frozen fs.h
+     * inode reference protocol. */
+    inode->refcount = 1;
 
     char *name_copy = NULL;
     if (name) {
@@ -1081,6 +1390,24 @@ static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
     return inode;
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§4.9 — squashfs inodes own a nested block_list, so they
+ * must provide the container release callback required by the fs.h inode
+ * reference protocol (VFS calls it once at refcount 0).
+ */
+static void squashfs_release_inode(struct inode *inode) {
+    if (!inode) return;
+    struct squashfs_inode_info *priv =
+        (struct squashfs_inode_info *)inode->priv;
+    if (priv) {
+        if (priv->block_list) kfree(priv->block_list);
+        kfree(priv);
+    }
+    if (inode->name) kfree((void *)inode->name);
+    if (inode->symlink_target) kfree(inode->symlink_target);
+    kfree(inode);
+}
+
 /* ================================================================
  * VFS file operations for Squashfs files
  * ================================================================ */
@@ -1095,6 +1422,8 @@ static ssize_t squashfs_file_read(struct file *filp, void *buf, size_t count,
                                   off_t *offset) {
     if (!filp || !filp->inode || !filp->inode->priv) return -EINVAL;
     if (!buf || !offset) return -EINVAL;
+    /* FIXED (v4.6.0): RPT-§10.6 — reject a negative file offset. */
+    if (*offset < 0) return -EINVAL;
 
     struct squashfs_inode_info *info =
         (struct squashfs_inode_info *)filp->inode->priv;
@@ -1138,6 +1467,12 @@ static int squashfs_dir_lookup(struct inode *dir, struct dentry *dentry) {
 
     struct inode *child_inode = squashfs_make_inode(sbi, lookup_name,
                                                     &found_info, dentry);
+    /* FIXED (v4.6.0): RPT-§10.6 — make_inode deep-copies block_list; release
+     * the parse-time array so every lookup does not leak it. */
+    if (found_info.block_list) {
+        kfree(found_info.block_list);
+        found_info.block_list = NULL;
+    }
     if (!child_inode) return -ENOMEM;
 
     dentry->inode = child_inode;
@@ -1178,6 +1513,7 @@ static struct file_ops squashfs_file_ops = {
     .mkdir  = NULL,
     .rmdir  = NULL,
     .unlink = NULL,
+    .release_inode = squashfs_release_inode,  /* FIXED (v4.6.0): RPT-§4.9 */
 };
 
 static struct file_ops squashfs_dir_ops = {
@@ -1190,6 +1526,7 @@ static struct file_ops squashfs_dir_ops = {
     .mkdir  = squashfs_dir_mkdir,
     .rmdir  = squashfs_dir_rmdir,
     .unlink = squashfs_dir_unlink,
+    .release_inode = squashfs_release_inode,  /* FIXED (v4.6.0): RPT-§4.9 */
 };
 
 /* ================================================================
@@ -1223,6 +1560,7 @@ struct super_block *squashfs_mount(struct block_device *bdev) {
     if (ret < 0) {
         log_printf(LOG_LEVEL_ERR,
                    "squashfs: failed to read root inode\n");
+        if (root_info.block_list) kfree(root_info.block_list);
         kfree(sbi);
         return NULL;
     }

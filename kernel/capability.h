@@ -42,6 +42,15 @@ struct task_struct;
 #define CAP_SETUID  6   /* FIXED (v4.3.2): CAP-001 */
 #define CAP_SETGID  7   /* FIXED (v4.3.2): CAP-001 */
 #define CAP_CHOWN   8   /* FIXED (v4.3.2): CAP-001 */
+#define CAP_SYS_NICE 9  /* FIXED (v4.6.0): RPT-§9.1 — affinity/priority of other tasks */
+
+/* FIXED (v4.6.0): RPT-§4.2 — kernel capability set layout.
+ * create_task() grants nothing; init (pid 1) is the only task created
+ * with the full set.  Every process that changes its euid to a non-zero
+ * uid drops the uid/gid/chown/nice authority so a setuid()-based
+ * privilege drop cannot be undone by re-acquiring capabilities. */
+#define CAP_FULL_SET ((1ULL << CAP_SETUID) | (1ULL << CAP_SETGID) | \
+                      (1ULL << CAP_CHOWN)  | (1ULL << CAP_SYS_NICE))
 
 /* Common combinations */
 #define CAP_RW       (CAP_READ | CAP_WRITE)
@@ -93,13 +102,24 @@ int fd_check_cap(int fd, uint32_t required);
 
 /* FIXED (v4.5.1): P3-COMMENT — these are real checks since v4.5.0:
  * kill → euid/same-uid semantics; setuid/chown → euid==0 or the
- * corresponding capability bit (see capability.c). */
+ * corresponding capability bit (see capability.c).
+ * FIXED (v4.6.0): RPT-§4.2 — cap_can_setuid() now also allows a
+ * non-root task to move between its own real/effective/saved ids
+ * (POSIX), and sys_setuid() clears the privilege capability bits when
+ * the effective uid becomes non-zero. */
 int cap_can_kill(struct task_struct *caller, int target_pid);
 int cap_can_setuid(struct task_struct *caller, int new_uid);
+int cap_can_setgid(struct task_struct *caller, int new_gid);
 int cap_can_chown(struct task_struct *caller, const char *path, int uid, int gid);
 
 /* FIXED (v4.3.2): CAP-001 — Check if current task has a capability.
  * Returns 1 if the task has the capability, 0 otherwise. */
 int cap_has_capability(int cap);
+
+/* FIXED (v4.6.0): RPT-§4.2 — clear capabilities when a task's effective
+ * uid becomes non-zero.  Called by setuid/setreuid/setresuid after the
+ * transition (kernel-exec path included).  Keeping this in one helper
+ * guarantees every uid-changing syscall drops the same authority. */
+void cap_drop_privileged(struct task_struct *t);
 
 #endif /* CAPABILITY_H */

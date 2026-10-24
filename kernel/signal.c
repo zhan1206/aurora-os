@@ -9,6 +9,7 @@
 #include "include/userspace.h"
 /* FIXED (v4.3.6): UA-001 */
 #include "include/user_access.h"
+#include "include/errno.h"    /* FIXED (v4.6.0): RPT-§4.17 — signal_raise_current() error codes */
 #include "include/trapframe.h"
 #include "smp.h"
 #include "mem.h"
@@ -28,11 +29,24 @@ struct signal_state *signal_alloc(void) {
  * do_sys_kill
  * ================================================================ */
 int do_sys_kill(int pid, int sig) {
-    if (sig < 1 || sig >= NSIG) return -1;
-    if (pid < 0) return -1;
+    /* FIXED (v4.6.0): RPT-§7.3 — the internal helper used to return -1
+     * without setting the caller's errno, so POSIX callers (and the stricter
+     * selftests) could not distinguish ESRCH from EINVAL.  Set the standard
+     * errors on every rejection path. */
+    if (sig < 1 || sig >= NSIG) {
+        if (current) current->t_errno = EINVAL;
+        return -1;
+    }
+    if (pid < 0) {
+        if (current) current->t_errno = EINVAL;
+        return -1;
+    }
 
     struct task_struct *target = task_get_by_pid(pid);
-    if (!target) return -1;
+    if (!target) {
+        if (current) current->t_errno = ESRCH;
+        return -1;
+    }
 
     /* Permission checks:
      *   - Sending to self
@@ -62,19 +76,15 @@ int do_sys_kill(int pid, int sig) {
         }
     }
 
-    if (target->pid != current->pid) {
-        /* UID check lives in wrap_sys_kill()/sys_tgkill() via
-         * cap_can_kill() (capability.c).  This helper itself is used
-         * by kernel-internal senders (page-fault SIGSEGV, keyboard
-         * SIGINT, selftest), which are trusted by design. */
-    }
-
     log_printf(LOG_LEVEL_DEBUG, "signal: kill(pid=%d, sig=%d)\n", pid, sig);
+
+    int wake = 0;
+    int resume_stopped = 0;
 
     spin_lock(&signal_lock);
 
     if (target->sig) {
-        target->sig->pending |= (1U << sig);
+        target->sig->pending |= (1ULL << sig);
     } else {
         target->sig = signal_alloc();
         if (!target->sig) {
@@ -83,38 +93,44 @@ int do_sys_kill(int pid, int sig) {
             task_put(target);
             return -1;
         }
-        target->sig->pending |= (1U << sig);
+        target->sig->pending |= (1ULL << sig);
     }
 
+    /* FIXED (v4.6.0): RPT-§7.3 — SIGCONT resumes a SIGSTOP-stop task even
+     * if the signal itself is blocked; clear the job-control stop flag. */
+    if (sig == SIGCONT && target->stopped) {
+        target->stopped = 0;
+        resume_stopped = 1;
+    }
+
+    /* A SIGSTOP-stopped task is in TASK_BLOCKED (with task->stopped set),
+     * so one test covers both blocking and job-control stops. */
     if (target->state == TASK_BLOCKED) {
         /* Don't wake a blocked task if the signal is in its blocked mask */
-        if (!(target->sig->blocked & (1U << sig))) {
-            if (sig == SIGKILL ||
-                (target->sig->actions[sig].sa_handler != SIG_IGN)) {
-                /*
-                 * FIXED (v4.2.0): Release signal_lock before modifying
-                 * task state to avoid lock ordering violation with the
-                 * runqueue lock.  The signal is already recorded in
-                 * target->sig->pending, so the task will process it
-                 * when it wakes up.  (BUG-PROC-M2)
-                 */
-                spin_unlock(&signal_lock);
-                /* FIXED (v4.5.1): P0-SIG-WAKE — the raw
-                 * `target->state = TASK_READY` left the task invisible
-                 * to the RB-tree scheduler: a blocked task's rb_node is
-                 * erased when it blocks (sched.c), so without
-                 * re-insertion the woken task never gets picked again.
-                 * Observed: the fork child's exit sent SIGCHLD to the
-                 * shell blocked in waitpid; the shell became READY but
-                 * was never scheduled and waitpid never returned. */
-                task_wakeup(target);
-                /* REFCOUNT (v4.2.6): Release reference held by task_get_by_pid */
-                task_put(target);
-                return 0;
+        if (!(target->sig->blocked & (1ULL << sig))) {
+            /* FIXED (v4.6.0): RPT-§7.3 — default-ignored SIGCHLD must not
+             * wake a blocked task (signal_would_deliver() already had this
+             * rule; do_sys_kill did not, so an orphaned SIGCHLD turned
+             * legitimate blocking waits into spurious wakeups). */
+            int default_ignored = (sig == SIGCHLD &&
+                                   target->sig->actions[sig].sa_handler == SIG_DFL);
+            if (sig == SIGKILL || sig == SIGCONT ||
+                (target->sig->actions[sig].sa_handler != SIG_IGN &&
+                 !default_ignored)) {
+                wake = 1;
             }
         }
     }
+    if (resume_stopped) wake = 1;
+
     spin_unlock(&signal_lock);
+
+    if (wake) {
+        /* FIXED (v4.5.1): P0-SIG-WAKE — wake through task_wakeup(): it
+         * re-READYs the task AND re-inserts it into its run queue's RB
+         * tree (a blocked task's node is erased by task_block_current). */
+        task_wakeup(target);
+    }
 
     /* REFCOUNT (v4.2.6): Release reference held by task_get_by_pid */
     task_put(target);
@@ -127,23 +143,34 @@ int do_sys_kill(int pid, int sig) {
 int do_sys_sigaction(int signo, const struct sigaction *act,
                       struct sigaction *oldact) {
     if (signo < 1 || signo >= NSIG) return -1;
-    if (signo == SIGKILL) return -1;
+    /* FIXED (v4.6.0): RPT-§7.3 — SIGSTOP cannot be caught or ignored. */
+    if (signo == SIGKILL || signo == SIGSTOP) return -1;
+
+    /* FIXED (v4.6.0): RPT-§7.3 — copy the new action into a kernel-local
+     * first.  The old code copied the old action out to user memory before
+     * reading the new one, so sigaction(sig, &act, &act) (act == oldact,
+     * a legal POSIX alias) installed the OLD action back instead of the
+     * requested one. */
+    struct sigaction newact;
+    int have_new = 0;
+    if (act) {
+        if (copy_from_user(&newact, act, sizeof(newact)) != 0) return -1;
+        have_new = 1;
+    }
 
     if (!current->sig) {
         current->sig = signal_alloc();
         if (!current->sig) return -1;
     }
 
-    if (oldact) {
-        if (copy_to_user(oldact, &current->sig->actions[signo],
-                         sizeof(struct sigaction)) != 0)
-            return -1;
-    }
+    spin_lock(&signal_lock);
+    struct sigaction old = current->sig->actions[signo];
+    if (have_new) current->sig->actions[signo] = newact;
+    spin_unlock(&signal_lock);
 
-    if (act) {
-        if (copy_from_user(&current->sig->actions[signo], act,
-                           sizeof(struct sigaction)) != 0)
-            return -1;
+    if (oldact) {
+        /* FIXED (v4.6.0): RPT-§7.3 — oldact write is lock-free (local copy). */
+        if (copy_to_user(oldact, &old, sizeof(old)) != 0) return -1;
     }
 
     return 0;
@@ -188,6 +215,11 @@ void do_sys_sigreturn(void) {
         uint64_t frame_addr = user_rsp - sizeof(struct sigframe);
 
         struct sigframe frame;
+        /* FIXED (v4.6.0): RPT-§7.3 — zero the local before copy_from_user:
+         * the failure path used to restore ->blocked from uninitialised
+         * stack memory (arbitrary signal masks, including unblocking
+         * SIGKILL-adjacent state). */
+        memset(&frame, 0, sizeof(frame));
         if (copy_from_user(&frame, (void *)(uintptr_t)frame_addr,
                            sizeof(frame)) == 0 &&
             frame.signo > 0 && frame.signo < NSIG) {
@@ -244,8 +276,19 @@ void do_sys_sigreturn(void) {
          * which is the pattern followed here. */
         asm volatile ("mov %0, %%gs:208" :: "r"(current->current_tf->rsp) : "memory");
 
-        /* FIXED (v4.2.8): BUG-SIGRETURN-MASK — Restore saved signal mask from sigframe */
-        current->sig->blocked = frame.blocked;
+        /* FIXED (v4.2.8): BUG-SIGRETURN-MASK — Restore saved signal mask from sigframe.
+         * FIXED (v4.6.0): RPT-§7.3 — if the sigframe could not be read back
+         * (copy_from_user failure / bad signo) the delivery-time mask saved
+         * in signal_state is authoritative; never restore stack garbage.
+         * SIGKILL/SIGSTOP can never be blocked. */
+        if (frame.signo > 0 && frame.signo < NSIG) {
+            current->sig->blocked = frame.blocked &
+                                    ((1ULL << NSIG) - 1) &
+                                    ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
+        } else {
+            current->sig->blocked = current->sig->saved_blocked;
+        }
+        current->sig->saved_blocked = 0;
 
         log_printf(LOG_LEVEL_DEBUG, "signal: sigreturn restored RIP=%p RSP=%p\n",
                    (void *)current->current_tf->rip, (void *)current->current_tf->rsp);
@@ -263,17 +306,24 @@ int signal_would_deliver(const struct task_struct *t) {
      * handlers and default-ignored signals (SIGCHLD) must not turn a
      * timed wait into EINTR.  Observed in QEMU: bootstrap's orphan
      * SIGCHLD (from early create_task children) forced futex WAIT to
-     * EINTR even though the timeout had legitimately expired. */
+     * EINTR even though the timeout had legitimately expired.
+     * FIXED (v4.6.0): RPT-§7.3 — the pending/blocked masks and the action
+     * table are read under signal_lock (do_sys_kill modifies them from
+     * other CPUs). */
     if (!t->sig) return 0;
+    int result = 0;
+    spin_lock(&signal_lock);
     uint64_t pend = t->sig->pending & ~t->sig->blocked;
     for (int s = 1; s < NSIG; s++) {
         if (!(pend & (1ULL << s))) continue;
         const struct sigaction *a = &t->sig->actions[s];
         if (a->sa_handler == SIG_IGN) continue;
         if (s == SIGCHLD && a->sa_handler == SIG_DFL) continue;
-        return 1;
+        result = 1;
+        break;
     }
-    return 0;
+    spin_unlock(&signal_lock);
+    return result;
 }
 
 void do_signal_default(int sig) {
@@ -286,6 +336,48 @@ void do_signal_default(int sig) {
             do_exit_current(128 + sig);
             break;
         case SIGCHLD:
+            break;
+        case SIGCONT:
+            /* FIXED (v4.6.0): RPT-§7.3 — default SIGCONT action: resume a
+             * stopped task.  do_sys_kill() already cleared `stopped` before
+             * waking us; nothing else to do. */
+            break;
+        case SIGSTOP:
+            /*
+             * FIXED (v4.6.0): RPT-§7.3 — SIGSTOP used to fall into the
+             * "default" branch and TERMINATE the process.  POSIX says the
+             * default action of SIGSTOP is to stop the process until
+             * SIGCONT.  Stop here until SIGCONT (or a fatal signal) is
+             * pending; the task is out of the ready tree while stopped.
+             */
+            /* If SIGCONT is already pending, it wins (POSIX: a process with
+             * a pending SIGCONT is not stopped). */
+            {
+                int have_cont = 0;
+                spin_lock(&signal_lock);
+                if (current->sig && (current->sig->pending & (1ULL << SIGCONT))) {
+                    current->sig->pending &= ~(1ULL << SIGCONT);
+                    have_cont = 1;
+                }
+                spin_unlock(&signal_lock);
+                if (have_cont) break;
+            }
+            log_printf(LOG_LEVEL_INFO, "signal: stopping pid=%d on SIGSTOP\n",
+                       current->pid);
+            current->stopped = 1;
+            while (current->stopped) {
+                /* A fatal pending signal must be able to kill a stopped
+                 * task: let check_signals() continue with it. */
+                if (current->sig && (current->sig->pending & (1ULL << SIGKILL)))
+                    break;
+                task_block_current();
+                /* The `stopped` flag, not a distinct task_state, models the
+                 * POSIX stop: task_wakeup() only knows TASK_BLOCKED, and
+                 * SIGCONT clears `stopped` in do_sys_kill() before waking
+                 * us, so the loop above terminates. */
+                schedule();
+                /* Woken (SIGCONT/SIGKILL): loop re-checks stopped. */
+            }
             break;
         default:
             log_printf(LOG_LEVEL_INFO, "signal: terminating pid=%d on sig=%d\n",
@@ -313,20 +405,24 @@ void check_signals(void) {
         /* FIXED (v4.4.4): P1-10 — Signal pending: hold signal_lock for
          * pending bit operations.  Without the lock, concurrent signal
          * delivery from different CPUs can miss pending signals or
-         * corrupt the bitmask. */
+         * corrupt the bitmask.
+         * FIXED (v4.6.0): RPT-§7.3 — use 1ULL shifts (1U << 31 is UB) and
+         * copy the handler out under the same lock (the SIG_DFL/ignore
+         * disposition cannot change under our feet mid-delivery). */
         spin_lock(&signal_lock);
-        if (!(sig->pending & (1U << s))) {
+        if (!(sig->pending & (1ULL << s))) {
             spin_unlock(&signal_lock);
             continue;
         }
-        if (sig->blocked & (1U << s)) {
+        if (sig->blocked & (1ULL << s)) {
             spin_unlock(&signal_lock);
             continue;
         }
 
-        sig->pending &= ~(1U << s);
-        spin_unlock(&signal_lock);
+        sig->pending &= ~(1ULL << s);
         sighandler_t handler = sig->actions[s].sa_handler;
+        uint64_t sa_mask = sig->actions[s].sa_mask;
+        spin_unlock(&signal_lock);
 
         if (handler == SIG_DFL) {
             do_signal_default(s);
@@ -352,7 +448,7 @@ void check_signals(void) {
             /* Signal already being handled — defer this signal */
             /* FIXED (v4.4.4): P1-10 — hold signal_lock for re-queue */
             spin_lock(&signal_lock);
-            sig->pending |= (1U << s);  /* re-queue */
+            sig->pending |= (1ULL << s);  /* re-queue */
             spin_unlock(&signal_lock);
             continue;
         }
@@ -462,27 +558,51 @@ void check_signals(void) {
         /* Store saved context in per-task signal_state (thread-safe) */
         sig->saved_rsp = frame.rsp;
         sig->saved_rip = frame.rip;
+        /* FIXED (v4.6.0): RPT-§7.3 — remember the mask to restore if the
+         * sigframe cannot be read back on sigreturn. */
+        sig->saved_blocked = sig->blocked;
 
-        /* Copy sigframe to user stack with SMAP temporarily disabled */
+        /* Copy sigframe to user stack with SMAP temporarily disabled.
+         * FIXED (v4.6.0): the raw `stac`/`clac` instructions are #UD on CPUs
+         * without SMAP; use the pagetable.h helpers, which CPUID-check first
+         * and are no-ops when SMAP is unavailable. */
         {
             uint64_t frame_addr = new_rsp + 8 + SIG_TRAMPOLINE_SIZE;
-            asm volatile ("stac" ::: "memory");
+            stac();
             memcpy((void *)(uintptr_t)frame_addr, &frame, sizeof(frame));
-            asm volatile ("clac" ::: "memory");
+            clac();
         }
 
-        /* Modify trapframe: redirect to handler (kernel memory, no SMAP issue) */
-        current->current_tf->rip = (uint64_t)(uintptr_t)handler;
-        current->current_tf->rsp = new_rsp;
+        /*
+         * Modify trapframe: redirect to handler.
+         *
+         * FIXED (v4.6.0): RPT-§4.17 — the syscall return path is sysretq,
+         * which takes the user RIP from RCX and the user RFLAGS from R11
+         * (both popped from the trapframe in arch/x86_64/syscall.S).  The
+         * old code only wrote ->rip and ->rsp, so the CPU returned to the
+         * ORIGINAL user RIP with the new (lower) RSP: user signal handlers
+         * never ran, the process faulted on a corrupted stack, and the
+         * non-zero saved_rip then defered every later custom signal
+         * forever.  The execve fix (syscall.c) documents the required
+         * three-field contract: rcx = RIP, rip = RIP (signal context),
+         * rsp = new user RSP.  gs:208 is updated as well for coherence
+         * (syscall.S re-captures it from trapframe->rsp on the way out).
+         */
+        current->current_tf->rcx = (uint64_t)(uintptr_t)handler; /* sysretq RIP */
+        current->current_tf->rip = (uint64_t)(uintptr_t)handler; /* signal-delivery context */
+        current->current_tf->rsp = new_rsp;                      /* sysretq user RSP */
         current->current_tf->rdi = (uint64_t)s;  /* arg0 = signo */
+        asm volatile ("mov %0, %%gs:208" :: "r"(new_rsp) : "memory");
 
-        /* Write return address and trampoline to user stack with SMAP temporarily disabled */
+        /* Write return address and trampoline to user stack with SMAP temporarily disabled.
+         * FIXED (v4.6.0): checked stac()/clac() (SMAP-less CPUs are #UD on
+         * the raw instructions). */
         {
             uint64_t ret_addr = new_rsp + 8;
-            asm volatile ("stac" ::: "memory");
+            stac();
             memcpy((void *)(uintptr_t)new_rsp, &ret_addr, sizeof(ret_addr));
             memcpy((void *)(uintptr_t)(new_rsp + 8), tramp_buf, SIG_TRAMPOLINE_SIZE);
-            asm volatile ("clac" ::: "memory");
+            clac();
         }
 
         /*
@@ -492,12 +612,77 @@ void check_signals(void) {
          * ignoring sa_mask which allows users to specify additional signals
          * to be blocked during handler execution (POSIX requirement).
          */
-        sig->blocked |= (1U << s) | sig->actions[s].sa_mask;
+        sig->blocked |= (1ULL << s) | sa_mask;
 
         log_printf(LOG_LEVEL_DEBUG, "signal: delivering sig=%d handler=%p\n",
                    s, (void *)handler);
         return;
     }
+}
+
+/* ================================================================
+ * signal_raise_current — Lead-frozen interface (RPT-§8.2/§4.17)
+ *
+ * Queue @signo on the current task and deliver it immediately through the
+ * normal signal machinery (including the SYSRET RCX contract).  Used by
+ * the exception dispatcher (boot-arch, kernel/exception.c) to turn
+ * user-mode #DE/#UD/#GP/#NP/#SS into SIGFPE/SIGILL/SIGSEGV instead of
+ * panicking the whole machine.
+ *
+ * Return value:
+ *    0  signal was queued and handled now (a user handler was entered, or
+ *       the default action was SIG_IGN/SIGCONT-type).
+ *   <0  cannot be delivered right now (invalid signal, no memory, blocked
+ *       by the signal mask, or a kernel context without a trapframe).  The
+ *       signal stays queued in that case and will be delivered by
+ *       check_signals() at the next syscall-return point.
+ * ================================================================ */
+int signal_raise_current(int signo) {
+    if (!current) return -EINVAL;
+    if (signo < 1 || signo >= NSIG) return -EINVAL;
+
+    if (!current->sig) {
+        current->sig = signal_alloc();
+        if (!current->sig) return -ENOMEM;
+    }
+
+    spin_lock(&signal_lock);
+    current->sig->pending |= (1ULL << signo);
+    int blocked = (current->sig->blocked & (1ULL << signo)) != 0;
+    sighandler_t handler = current->sig->actions[signo].sa_handler;
+    spin_unlock(&signal_lock);
+
+    if (blocked) return -EAGAIN;
+
+    if (!current->current_tf) {
+        /* No trapped user frame to redirect (kernel thread or exception
+         * context).  If the disposition is the default action, the signal
+         * semantics are still meaningful — apply them here; a user handler
+         * needs a trapframe and stays pending. */
+        if (handler == SIG_DFL) {
+            spin_lock(&signal_lock);
+            current->sig->pending &= ~(1ULL << signo);
+            spin_unlock(&signal_lock);
+            do_signal_default(signo);
+            return 0;
+        }
+        if (handler == SIG_IGN) {
+            spin_lock(&signal_lock);
+            current->sig->pending &= ~(1ULL << signo);
+            spin_unlock(&signal_lock);
+            return 0;
+        }
+        return -EAGAIN;
+    }
+
+    check_signals();
+
+    /* If it is still pending, the delivery was deferred (already inside a
+     * handler, or another signal was delivered first). */
+    spin_lock(&signal_lock);
+    int delivered = (current->sig->pending & (1ULL << signo)) == 0;
+    spin_unlock(&signal_lock);
+    return delivered ? 0 : -EAGAIN;
 }
 
 /* ================================================================
@@ -542,9 +727,15 @@ void signal_reset_on_exec(struct task_struct *task) {
     }
 
     /* FIXED (v4.4.4): P1-10 — hold signal_lock for clearing pending/blocked
-     * bitmasks to prevent race with concurrent do_sys_kill from another CPU. */
+     * bitmasks to prevent race with concurrent do_sys_kill from another CPU.
+     * FIXED (v4.6.0): RPT-§7.3 — also drop stale handler-return context:
+     * after execve there is no in-flight handler, and a stale saved_rip
+     * would defer every future custom signal indefinitely. */
     spin_lock(&signal_lock);
     task->sig->pending = 0;
     task->sig->blocked = 0;
+    task->sig->saved_rip = 0;
+    task->sig->saved_rsp = 0;
+    task->sig->saved_blocked = 0;
     spin_unlock(&signal_lock);
 }

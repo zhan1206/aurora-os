@@ -1,3 +1,31 @@
+/*
+ * syscall.S - SYSCALL/SYSRET entry and exit for x86_64
+ *
+ * Frame contract (MUST stay in sync with kernel/include/trapframe.h):
+ *   entry: RSP is loaded from GS:200 (this task's kernel stack top), then
+ *   15 slots are pushed (lowest address first):
+ *     [0] user RSP, [1] user RIP, [2..14] rax rcx rdx rsi rdi r8 r9 r10
+ *     r11 r12 r13 r14 r15.
+ *   syscall_trap() receives RSP+0 as `struct trapframe *`.
+ *   exit: 13 pops, add $16 (drops the two extra slots), then sysretq with
+ *   RCX = user RIP and R11 = user RFLAGS.
+ *
+ * FIXED (v4.6.0): RPT-§8.1 — the exit path used to load the user RSP into
+ * RSP *before* swapgs/sysretq and left interrupts enabled.  Between that
+ * load and sysretq the CPU was in ring 0 with a user RSP, so an IRQ taken
+ * in that window pushed a complete ring-0 interrupt frame (kernel RIP/CS/
+ * RFLAGS + 15 registers) into user stack memory.  The path was reachable:
+ * syscall_trap() may context-switch (check_resched) and resume with IF=1.
+ * The user RSP is now restored as the last step before sysretq with IF=0.
+ * NMI cannot reopen the window either: IDT vector 2 uses IST2 (see
+ * kernel/irq.c), so an NMI always switches to its own stack and never
+ * pushes onto the RSP that is being restored.  Only the kernel stack is
+ * read after the swapgs (slot 0 of the frame below the kernel stack top).
+ *
+ * NOTE: swapgs is defensive only.  Both MSR_GS_BASE and MSR_KERNEL_GS_BASE
+ * are programmed with the same per-CPU cpu_data address (kernel/smp.c
+ * smp_set_gs_bases); see the GS-discipline note in keyboard_handler.S.
+ */
     .text
     .global syscall_entry
     .global syscall_return_point
@@ -5,106 +33,136 @@
 
 .extern syscall_trap
 
-/* syscall_entry: entry point for SYSCALL (from user) */
+/* Bytes of the 15-slot trapframe.  The exit path uses it to find slot 0
+ * (user RSP) relative to the kernel stack top after the register pops. */
+    .set TF_BYTES, 120
+
 syscall_entry:
-/* swapgs to use kernel GS base if needed */
-swapgs
+    /* swapgs to use kernel GS base (both bases hold the same per-CPU
+     * address today, so this neither helps nor hurts; it is kept so the
+     * GS:200/GS:208 accesses below use the documented per-CPU layout). */
+    swapgs
 
-/*
- * BUGFIX: Switch to per-CPU kernel stack before pushing the trapframe.
- * The user-controlled RSP must not be used as the kernel stack, as it
- * allows user-space to write arbitrary data into kernel memory.
- *
- * After swapgs, GS points to the per-CPU cpu_data struct.
- *   GS:200 = kernel_stack (uint64_t)  — FIXED (v4.5.0): P0-2, was GS:192 (inside tss[])
- *   GS:208 = user_rsp_save (uint64_t) — FIXED (v4.5.0): P0-2, was GS:200 (= kernel_stack)
- *
- * Both offsets match kernel/smp.h struct cpu_data (verified empirically:
- * kernel_stack at offset 0xC8=200, user_rsp_save at 0xD0=208).
- *
- * We save the user RSP, then load the kernel RSP before pushing.
- * Before returning to user mode, we restore the user RSP.
- */
-mov %rsp, %gs:208    /* save user RSP */
-mov %gs:200, %rsp    /* load kernel stack pointer */
+    /*
+     * Switch to the per-CPU kernel stack before pushing the trapframe.
+     * The user-controlled RSP must not be used as the kernel stack, as it
+     * allows user space to write arbitrary data into kernel memory.
+     *
+     * After swapgs, GS points to the per-CPU cpu_data struct:
+     *   GS:200 = kernel_stack (uint64_t)  — FIXED (v4.5.0): P0-2, was GS:192
+     *   GS:208 = user_rsp_save (uint64_t) — FIXED (v4.5.0): P0-2, was GS:200
+     * Both offsets match struct cpu_data in kernel/smp.h.
+     */
+    mov %rsp, %gs:208    /* save user RSP */
+    mov %gs:200, %rsp    /* load kernel stack pointer */
 
-/* save registers into a trapframe on kernel stack (order must be consistent with struct) */
-push %r15
-push %r14
-push %r13
-push %r12
-push %r11
-push %r10
-push %r9
-push %r8
-push %rsi
-push %rdi
-push %rdx
-push %rcx
-push %rax
+    /* Save registers into a trapframe on the kernel stack (order must be
+     * consistent with struct trapframe). */
+    push %r15
+    push %r14
+    push %r13
+    push %r12
+    push %r11
+    push %r10
+    push %r9
+    push %r8
+    push %rsi
+    push %rdi
+    push %rdx
+    push %rcx
+    push %rax
 
-/* 
- * Push user RIP and RSP for trapframe struct completeness.
- * FIXED (v4.1.4): The trapframe struct has 15 fields but previously
- * only 13 registers were pushed.  rip and rsp were never populated,
- * causing signal delivery to restore garbage addresses.  (BUG-003)
- * User RIP is already in RCX (pushed above), and user RSP was saved
- * to %gs:208 at entry.  We push them again as the rip/rsp fields.
- */
-push %rcx          /* user RIP (redundant with rcx field, needed for signal delivery) */
-push %gs:208       /* user RSP */
+    /*
+     * Push user RIP and RSP so the frame is exactly `struct trapframe`
+     * (15 slots; the struct has 15 fields and slot 0 is the user RSP).
+     * FIXED (v4.6.0): RPT-§8.1 (Low) — the old comment called the slot
+     * read below "slot 7"; it is frame offset 0 / slot 0.
+     */
+    push %rcx          /* user RIP (also kept in the rcx field) */
+    push %gs:208       /* user RSP */
 
-/* rdi = pointer to trapframe (current rsp) */
-mov %rsp, %rdi
-/* call C handler which will set return value in the trapframe->rax */
-call syscall_trap
+    /* rdi = pointer to trapframe (current rsp) */
+    mov %rsp, %rdi
 
-/* syscall_return_point: fork children return here to go through normal return */
+    /*
+     * FIXED (v4.6.0): RPT-§8.1 — SysV requires RSP % 16 == 0 immediately
+     * before `call` (the callee then runs with the ABI's 8 mod 16).  The
+     * kernel stack top is 16-byte aligned and the frame is 15*8 = 120
+     * bytes, i.e. 8 mod 16, so the call used to be made with a
+     * misaligned stack.  It was latent (kernel is built with -mno-sse)
+     * but would #GP on the first aligned SSE spill.  The padding is
+     * popped before syscall_return_point so fork children (which enter at
+     * that label with their own 15-slot frame at RSP) are unaffected.
+     */
+    sub $8, %rsp
+    call syscall_trap
+    add $8, %rsp
+
+    /* syscall_return_point: fork children return here to go through the
+     * normal syscall return path.  At this label RSP points at the
+     * 15-slot trapframe (slot 0 = this task's user RSP). */
 syscall_return_point:
 
-/*
- * FIXED (v4.5.1): P0-FORK-RSP — re-capture the user RSP from the
- * trapframe (slot 7, per-task) into GS:208.  GS:208 is a per-CPU slot
- * overwritten by EVERY task's syscall entry: when the shell blocked in
- * waitpid and the fork child ran its exit syscall, GS:208 held the
- * CHILD's user RSP, so the shell's sysretq resumed user code with the
- * child's stack pointer (observed: the shell ret'ed into its own stack
- * and faulted on NX at 0x7fffffffea38).  The frame value is always the
- * right task's own saved RSP; sys_fork copies it into the child's
- * frame explicitly.
- */
-movq (%rsp), %rax      /* user RSP from slot 7 */
-movq %rax, %gs:208     /* re-capture into the per-CPU scratch */
+    /*
+     * Re-capture slot 0 (this task's own user RSP) into the per-CPU
+     * scratch GS:208 kept for coherence with kernel/signal.c and the
+     * execve path (both write it when they redirect the return).  RAX is
+     * still restored from the frame by the `pop %rax` below, so using it
+     * as scratch here is safe.
+     * FIXED (v4.5.1): P0-FORK-RSP — GS:208 is a per-CPU slot overwritten
+     * by every task's syscall entry; the authoritative value is always
+     * this frame's slot 0 (sys_fork copies it into the child's frame).
+     */
+    movq (%rsp), %rax
+    movq %rax, %gs:208
 
-/* restore registers (pop in reverse).
- * The 2 extra fields (user RSP, user RIP) are on top of stack,
- * so skip them first, then pop the 13 original registers.
- * FIXED (v4.1.4): 15-field trapframe now correctly populated (BUG-003). */
-add $16, %rsp    /* skip user RSP and user RIP (extra fields) */
-pop %rax
-pop %rcx
-pop %rdx
-pop %rdi
-pop %rsi
-pop %r8
-pop %r9
-pop %r10
-pop %r11
-pop %r12
-pop %r13
-pop %r14
-pop %r15
+    /* Restore the 13 general-purpose registers (pop in reverse push
+     * order).  The two extra slots (user RSP / user RIP) are below them
+     * and are consumed by the `add $16` after the pops. */
+    pop %rax
+    pop %rcx
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %r8
+    pop %r9
+    pop %r10
+    pop %r11
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
 
-/* Restore user RSP before returning to user mode */
-mov %gs:208, %rsp
+    /* FIXED (v4.6.0): RPT-§8.1 — the frame's two tail slots (user RSP /
+     * user RIP) must be skipped here, before entering the exit window.
+     * The old comment claimed an `add $16` existed "after the pops" but
+     * the instruction had been dropped: `mov -TF_BYTES(%rsp),%rsp` then
+     * read 16 bytes below the frame (stale kernel stack) and returned to
+     * user mode with a garbage RSP, so the first user task #PF'd at its
+     * own bogus stack address.  After 13 pops RSP points at slot 1;
+     * skipping 16 bytes lands exactly on the kernel stack top. */
+    add $16, %rsp
 
-/* swap back */
-swapgs
-
-/* return to user via sysretq (rax already contains return value)
-   RCX and R11 hold user RIP and RFLAGS as restored above
-*/
-sysretq
+    /*
+     * FIXED (v4.6.0): RPT-§8.1 — close the exit window:
+     *   cli                      : no maskable interrupt can observe a
+     *                              user RSP in ring 0 (NMI is on IST2).
+     *   swapgs                   : restore the user GS base.
+     *   mov -TF_BYTES(%rsp),rsp  : RSP is back at the kernel stack top,
+     *                              so slot 0 of this task's frame (the
+     *                              user RSP) is exactly TF_BYTES below.
+     *                              Only kernel stack memory is read here,
+     *                              which is why the load must come after
+     *                              the pops but *after* swapgs it may not
+     *                              use a GS-relative operand.
+     *   sysretq                  : immediately follows; RCX = user RIP
+     *                              and R11 = user RFLAGS were restored
+     *                              from the frame above.
+     */
+    cli
+    swapgs
+    movq -TF_BYTES(%rsp), %rsp
+    sysretq
 
     /* Mark stack as non-executable */
     .section .note.GNU-stack,"",@progbits

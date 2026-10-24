@@ -98,6 +98,9 @@ typedef struct {
 /* --- x86_64 relocation types --- */
 #define R_X86_64_64        1
 #define R_X86_64_PC32      2
+/* FIXED (v4.6.0): RPT-§9.4 — GCC emits this for `call sym` in -fno-pic code
+ * (kernel modules).  Resolved like PC32 (no PLT in freestanding modules). */
+#define R_X86_64_PLT32     4
 #define R_X86_64_32        10
 #define R_X86_64_32S       11
 #define R_X86_64_RELATIVE  8

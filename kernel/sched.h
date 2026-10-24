@@ -43,21 +43,29 @@ struct file;  /* FIXED (v4.5.1): P1-MMAP-FILE — forward decl for vm_area */
 /* CFS/EEVDF-inspired scheduling constants */
 #define BASE_SLICE 10  /* base time slice in ticks */
 
-/* FIXED (v4.5.0): P0-TASK-STACK — task kernel stack size.  Was ONE page
- * (4KB); the bootstrap task runs the selftest (multiple 1KB buffers +
- * 512B log buffer) and silently overflowed 4KB, corrupting heap objects
- * and hanging the boot after the pipe tests (observed in QEMU).  The
- * BSS-001 fix enlarged the boot stack to 64KB but the v4.3.9 BOOT-06
- * change moved the selftest onto a 4KB TASK stack, reintroducing the
- * same bug class.  16KB (order 2) with the selftest's ~4-5KB peak depth
- * leaves comfortable headroom. */
-#define KERNEL_STACK_SIZE 16384  /* 16 KB kernel stack per task */
+/* Task kernel stack size.
+ *
+ * History: 4KB was too small (selftest overflowed it silently); 16KB was
+ * still too small for the exec chain.  The v3 audit measured the kernel
+ * shell's exec path at ~20KB of stack (shell_execute buffers + path
+ * resolution + exec_elf's header/segment work inside a 16KB stack), i.e.
+ * it already ran past the stack bottom before calling into the loader.
+ * Whether that crashed depended on what the overflow landed on, which is
+ * why `exec hello` panicked only sometimes (audit finding V-01).
+ *
+ * 32KB (order 3, 8 pages) with one guard page at the bottom gives 28KB of
+ * usable stack and turns any future overflow into a clean page fault at
+ * the guard instead of silent corruption of an adjacent kernel object.
+ * KERNEL_STACK_GUARD_BYTES is carved out of the allocation. */
+#define KERNEL_STACK_SIZE       32768   /* 32 KB allocation per task */
+#define KERNEL_STACK_ORDER      3       /* 8 pages */
+#define KERNEL_STACK_GUARD_SIZE 4096    /* unmapped page below the stack */
 
 /* Task states */
 typedef enum {
     TASK_RUNNING = 0,  /* currently executing */
     TASK_READY   = 1,  /* runnable, in ready queue */
-    TASK_BLOCKED = 2,  /* waiting for event */
+    TASK_BLOCKED = 2,  /* waiting for event (includes SIGSTOP-stopped tasks) */
     TASK_ZOMBIE  = 3,  /* exited, awaiting parent waitpid */
     TASK_DEAD    = 4,  /* fully cleaned up */
 } task_state_t;
@@ -164,6 +172,19 @@ struct task_struct {
     uint64_t  vruntime;        /* virtual runtime for CFS/EEVDF fair scheduling */
     int       need_resched;    /* set to 1 when this task should be preempted */
     int       preempt_count;   /* preemption disable count (>0 = preemption disabled) */
+    /* FIXED (v4.6.0): RPT-§6.1 — explicit ready-tree membership.
+     * task_block_current()/task_wakeup() are the only legal ownership
+     * transfer points; keeping this flag lets them be idempotent and
+     * prevents rb_insert()/rb_erase() on a node that is already
+     * (un)linked (the v4.5.x "wakeup before schedule erased" double
+     * insertion corrupted the RB tree).  Protected by rq->lock. */
+    int       in_ready_tree;
+    /* FIXED (v4.6.0): RPT-§7.3 — POSIX job control: 1 while the task is
+     * stopped by SIGSTOP and waiting for SIGCONT.  A stopped task stays in
+     * TASK_BLOCKED (no new task_state_t value, so procfs/shell switch
+     * statements need no change); do_sys_kill(SIGCONT) clears this flag and
+     * wakes the task through task_wakeup(). */
+    int       stopped;
 
     /* --- Fork state --- */
     int       is_fork_child;   /* 1 if this task is a fresh fork child (returns 0) */
@@ -185,8 +206,16 @@ struct task_struct {
     uint64_t  brk;             /* program break (heap end) for this process */
     uint64_t  mmap_base;       /* next mmap allocation address (ASLR-randomized) */
     struct vm_area *vm_areas;  /* FIXED (v4.1.4): VMA linked list for guard page support (BUG 3.1) */
-    /* FIXED (v4.2.7): BUG-VMA-MERGE-ATOMIC — spinlock protects VMA list from concurrent modifications */
-    int       vma_lock;       /* spinlock for vm_areas linked list */
+    /* FIXED (v4.6.0): RPT-§5.5 — was `int`, cast to spinlock_t* at every use
+     * site (strict-aliasing/type-punning hazard).  spinlock_t is a single
+     * 32-bit word (mcs_lock.h), so the layout is unchanged, but the field is
+     * now a real lock: callers no longer need casts. */
+    spinlock_t vma_lock;      /* spinlock for vm_areas linked list */
+    /* FIXED (v4.6.0): RPT-§4.7/§6.1 — 1 if this task OWNS the page table in
+     * ->cr3 (and task_free must free it).  False for kernel tasks (they use
+     * the kernel PML4) and for vfork children (they share the parent's cr3),
+     * which previously made task_free() free a page table it did not own. */
+    int       cr3_owned;
 
     /* --- Environment variables --- */
     char      env_keys[16][64];   /* environment variable keys */
@@ -270,6 +299,14 @@ struct run_queue {
     struct rb_root ready_tree; /* red-black tree for O(log n) vruntime-ordered scheduling */
     int count;                 /* number of tasks in queue */
     spinlock_t lock;           /* FIXED (v4.1.6): proper spinlock_t instead of int */
+    /* FIXED (v4.6.0): RPT-§4.7 — deferred release of the running reference
+     * of a task that just left the CPU for the last time (do_exit_current).
+     * The exiting task installs itself here right before its final
+     * schedule(); the *next* task that schedules on this CPU drops the
+     * reference (task_put) from a different kernel stack, so a concurrent
+     * waitpid() can never reach ref_count 0 while the zombie is still
+     * executing on its own stack.  Guarded by rq->lock. */
+    struct task_struct *exit_pending;
 } __attribute__((aligned(64))); /* cache-line isolation per CPU: per_cpu_rq[] is
                                    a per-CPU array, and two adjacent rq->lock
                                    words sharing a line would ping-pong */
@@ -282,6 +319,22 @@ void schedule(void);
 void yield(void);
 void check_resched(void);
 void task_wakeup(struct task_struct *t);  /* FIXED (v4.5.1): P1-CONSOLE-WAKE */
+
+/*
+ * FIXED (v4.6.0): RPT-§6.1 — atomic block protocol.
+ *
+ * task_block_current() removes the current task from its run queue and
+ * marks it TASK_BLOCKED as one critical section under rq->lock.  This
+ * closes the v4.5.x race where "state = TASK_BLOCKED" happened before
+ * schedule() erased the task from the ready tree: a wakeup in that
+ * window inserted the task a second time, corrupting the RB tree.
+ * Callers do not hold any run-queue lock; they call schedule() right
+ * after (or return to the kernel exit path, which reschedules).
+ *
+ * task_wakeup() is the only legal wakeup entry: it is idempotent per
+ * blocked task, inserts exactly once and bumps the rq count.
+ */
+void task_block_current(void);
 
 /*
  * schedule_tick: Called from the timer interrupt (PIT/APIC) on each tick.

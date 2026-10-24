@@ -368,6 +368,10 @@ int ndp_send_solicitation(const ipv6_addr_t *target) {
 /* ================================================================
  * IPv6 Packet Sending
  * ================================================================ */
+/* FIXED (v4.6.0): RPT-§11.5 — forward declaration: ipv6_send() (below)
+ * uses this helper before its definition further down the file. */
+static int ipv6_is_multicast(const uint8_t addr[16]);
+
 int ipv6_send(const ipv6_addr_t *dst, uint8_t next_header,
               const void *data, uint16_t len) {
     if (!dst || !data) return -1;
@@ -383,20 +387,42 @@ int ipv6_send(const ipv6_addr_t *dst, uint8_t next_header,
     }
     if (!iface || !iface->netdev) return -1;
 
+    /*
+     * FIXED (v4.6.0): RPT-§11.5 — enforce the link MTU instead of handing
+     * an oversized frame to the driver, which silently dropped anything
+     * above 1454 bytes of payload (the caller saw "sent").
+     */
+    if (len > 65535 - (int)sizeof(struct ipv6_hdr)) return -1;
+    int total = (int)(sizeof(struct ipv6_hdr) + len);
+    if (iface->netdev->mtu > 0 && total > iface->netdev->mtu) {
+        return -1;
+    }
+
     /* Resolve destination MAC using NDP */
     uint8_t dst_mac[6];
     int ndp_ret = ndp_lookup(dst, dst_mac);
     if (ndp_ret != 0) {
-        /* Use multicast MAC for solicited-node multicast */
-        dst_mac[0] = 0x33;
-        dst_mac[1] = 0x33;
-        dst_mac[2] = 0xFF;
-        dst_mac[3] = dst->addr[13];
-        dst_mac[4] = dst->addr[14];
-        dst_mac[5] = dst->addr[15];
+        if (ipv6_is_multicast(dst->addr)) {
+            /* IPv6 multicast maps into 33:33:xx:xx:xx:xx (low 32 bits). */
+            dst_mac[0] = 0x33;
+            dst_mac[1] = 0x33;
+            dst_mac[2] = dst->addr[12];
+            dst_mac[3] = dst->addr[13];
+            dst_mac[4] = dst->addr[14];
+            dst_mac[5] = dst->addr[15];
+        } else {
+            /*
+             * FIXED (v4.6.0): RPT-§11.5 — for a UNICAST destination with
+             * no neighbour entry the old code fabricated a multicast MAC
+             * and sent the frame into the void (and, worse, a receiver
+             * could see it).  ndp_lookup() already emitted the Neighbor
+             * Solicitation; drop this packet and let the retry succeed
+             * once the advertisement caches the mapping.
+             */
+            return -1;
+        }
     }
 
-    int total = (int)(sizeof(struct ipv6_hdr) + len);
     uint8_t *packet = (uint8_t *)kmalloc((size_t)total);
     if (!packet) return -1;
 
@@ -555,10 +581,72 @@ static uint16_t ipv6_icmp_checksum(const uint8_t *src_ip, const uint8_t *dst_ip,
 }
 
 /* ================================================================
- * IPv6 Packet Handler (called from Ethernet layer)
+ * FIXED (v4.6.0): RPT-§11.5 — ICMPv6 checksum VERIFICATION.
+ *
+ * The receive path never validated the ICMPv6 checksum, so any forged
+ * Neighbor Advertisement (or echo reply) was processed.  Verification is
+ * a ones-complement sum over the IPv6 pseudo-header plus the ICMPv6
+ * message *including* its checksum field; a valid message folds to 0.
+ * Returns 1 when the checksum is valid, 0 when it is not.
  * ================================================================ */
+static int ipv6_icmp_verify(const uint8_t *src_ip, const uint8_t *dst_ip,
+                            const uint8_t *icmp_data, uint16_t icmp_len) {
+    uint32_t sum = 0;
+    int i;
+
+    for (i = 0; i < 16; i += 2) {
+        sum += ((uint16_t)src_ip[i] << 8) | src_ip[i + 1];
+        sum += ((uint16_t)dst_ip[i] << 8) | dst_ip[i + 1];
+    }
+    sum += (icmp_len >> 16) & 0xFFFF;
+    sum += icmp_len & 0xFFFF;
+    sum += (uint32_t)IPV6_PROTO_ICMPV6;
+
+    for (i = 0; i < (int)icmp_len; i += 2) {
+        uint16_t word;
+        if (i + 1 < (int)icmp_len) {
+            word = ((uint16_t)icmp_data[i] << 8) | icmp_data[i + 1];
+        } else {
+            word = (uint16_t)icmp_data[i] << 8;
+        }
+        sum += word;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return (sum == 0xFFFF);
+}
+
+/* The link-local address this stack uses as the source of every IPv6
+ * packet it sends (first active interface).  NULL when IPv6 has no
+ * interface configured. */
+static const ipv6_addr_t *ipv6_our_link_local(void) {
+    for (int i = 0; i < ipv6_iface_count; i++) {
+        if (ipv6_ifaces[i].in_use && ipv6_ifaces[i].netdev) {
+            return &ipv6_ifaces[i].link_local;
+        }
+    }
+    return NULL;
+}
+
+/* Is this address multicast? */
+static int ipv6_is_multicast(const uint8_t addr[16]) {
+    return (addr[0] == 0xFF);
+}
+
+/* Is this address a valid unicast source for a Neighbor Solicitation /
+ * Advertisement (link-local, or unspecified for DAD)? */
+static int ipv6_nd_source_ok(const uint8_t addr[16], int allow_unspecified) {
+    if (ipv6_is_multicast(addr)) return 0;
+    if (allow_unspecified && IPV6_IS_UNSPECIFIED((const ipv6_addr_t *)addr)) {
+        return 1;
+    }
+    return IPV6_IS_LINKLOCAL((const ipv6_addr_t *)addr);
+}
+
 void ipv6_handle_packet(struct net_device *netdev,
-                                const uint8_t *data, int len) {
+                        const uint8_t *data, int len,
+                        const uint8_t src_mac[6]) {
     (void)netdev;
     if (len < (int)sizeof(struct ipv6_hdr)) return;
 
@@ -611,10 +699,42 @@ void ipv6_handle_packet(struct net_device *netdev,
     if (actual_proto == IPV6_PROTO_ICMPV6) {
         if (payload_len < 4) return;
 
+        /*
+         * FIXED (v4.6.0): RPT-§11.5 — the checksum was never verified, so
+         * any on-link attacker could forge Neighbor Advertisements (and
+         * echo replies) at will.  Verify it over the pseudo-header before
+         * looking at the type.
+         */
+        if (!ipv6_icmp_verify(ip6->src_addr, ip6->dst_addr, payload,
+                              (uint16_t)payload_len)) {
+            log_printf(LOG_LEVEL_DEBUG, "ipv6: bad ICMPv6 checksum, dropped\n");
+            return;
+        }
+
         uint8_t icmp_type = payload[0];
 
         switch (icmp_type) {
         case ICMPV6_ECHO_REQUEST: {
+            /* FIXED (v4.6.0): RPT-§11.5 — remember the sender's
+             * link-layer address from the frame we just received, so the
+             * reply is unicast immediately instead of being dropped while
+             * a Neighbour Solicitation is still outstanding. */
+            if (ipv6_nd_source_ok(ip6->src_addr, 0) &&
+                !(src_mac[0] & 0x01)) {
+                ipv6_addr_t peer;
+                memcpy(peer.addr, ip6->src_addr, 16);
+                spin_lock(&ipv6_neighbor_lock);
+                ipv6_neighbor_add(&peer, src_mac);
+                spin_unlock(&ipv6_neighbor_lock);
+            }
+
+            /* The IPv6 source of our reply is whatever ipv6_send() puts in
+             * the header: the interface link-local address.  The checksum
+             * pseudo-header must use exactly that address (using the
+             * incoming destination was wrong for multicast pings). */
+            const ipv6_addr_t *our = ipv6_our_link_local();
+            if (!our) break;
+
             /* Build echo reply */
             int reply_len = (int)payload_len;
             uint8_t *reply = (uint8_t *)kmalloc((size_t)reply_len);
@@ -627,22 +747,14 @@ void ipv6_handle_packet(struct net_device *netdev,
             reply[2] = 0;
             reply[3] = 0;
 
-            /* FIXED (v4.3.3): IPV6-001 — Use correct pseudo-header addresses.
-             * For the reply, the source is our address (original dst) and
-             * the destination is the remote (original src).  Previously
-             * the incoming packet's src/dst were used directly, which
-             * don't match the outgoing IPv6 header's addresses. */
             {
-                /* Build source address for reply (our address = original dst) */
                 ipv6_addr_t reply_src;
-                memcpy(reply_src.addr, ip6->dst_addr, 16);
+                memcpy(reply_src.addr, our->addr, 16);
 
                 /* Build destination for reply (remote = original src) */
                 ipv6_addr_t reply_dst;
                 memcpy(reply_dst.addr, ip6->src_addr, 16);
 
-                /* FIXED (v4.3.3): IPV6-001 — Compute checksum with correct
-                 * pseudo-header: src = reply_src (our address), dst = reply_dst */
                 uint16_t csum = ipv6_icmp_checksum(reply_src.addr, reply_dst.addr,
                                                     reply, (uint16_t)reply_len);
                 reply[2] = (uint8_t)((csum >> 8) & 0xFF);
@@ -656,11 +768,20 @@ void ipv6_handle_packet(struct net_device *netdev,
         }
 
         case ICMPV6_ND_NEIGHBOR_SOL: {
-            /* Handle Neighbor Solicitation */
+            /*
+             * FIXED (v4.6.0): RPT-§11.5 — RFC 4861 §7.1.1 validation:
+             * ND messages must carry Hop Limit 255 and a non-multicast
+             * source (unspecified is only legal for DAD); the solicited
+             * target must be a unicast address.  Without this a forged
+             * NS could overwrite neighbour entries for arbitrary peers.
+             */
+            if (ip6->hop_limit != 255) break;
+            if (!ipv6_nd_source_ok(ip6->src_addr, 1)) break;
             if (payload_len < (int)sizeof(struct ndp_neighbor_sol)) break;
 
             const struct ndp_neighbor_sol *ns =
                 (const struct ndp_neighbor_sol *)payload;
+            if (ipv6_is_multicast(ns->target_addr)) break;
 
             /* Check if target is our address */
             int target_is_ours = 0;
@@ -675,25 +796,26 @@ void ipv6_handle_packet(struct net_device *netdev,
 
             if (!target_is_ours) break;
 
-            /* Parse Source Link-Layer Address option */
+            /* Parse Source Link-Layer Address option (length is in 8-byte
+             * units and must fit the message). */
             int opt_offset = (int)sizeof(struct ndp_neighbor_sol);
-            uint8_t src_mac[6] = {0};
+            uint8_t ns_src_mac[6] = {0};
             int has_src_mac = 0;
 
             if (opt_offset + 8 <= (int)payload_len) {
                 const uint8_t *opt = payload + opt_offset;
-                if (opt[0] == NDP_OPT_SOURCE_LLADDR) {
-                    memcpy(src_mac, opt + 2, 6);
+                if (opt[0] == NDP_OPT_SOURCE_LLADDR && opt[1] == 1) {
+                    memcpy(ns_src_mac, opt + 2, 6);
                     has_src_mac = 1;
                 }
             }
 
-            /* Update neighbor cache */
-            if (has_src_mac) {
+            /* Update neighbour cache (never for an unspecified/DAD source) */
+            if (has_src_mac && !IPV6_IS_UNSPECIFIED((const ipv6_addr_t *)ip6->src_addr)) {
                 ipv6_addr_t src_addr;
                 memcpy(src_addr.addr, ip6->src_addr, 16);
                 spin_lock(&ipv6_neighbor_lock);
-                ipv6_neighbor_add(&src_addr, src_mac);
+                ipv6_neighbor_add(&src_addr, ns_src_mac);
                 spin_unlock(&ipv6_neighbor_lock);
             }
 
@@ -735,25 +857,68 @@ void ipv6_handle_packet(struct net_device *netdev,
         }
 
         case ICMPV6_ND_NEIGHBOR_ADV: {
-            /* Handle Neighbor Advertisement */
+            /*
+             * FIXED (v4.6.0): RPT-§11.5 — Neighbor Advertisement validation.
+             *
+             * The old code cached ANY target/L2-address pair from ANY NA,
+             * so a single forged (checksum-valid) NA let an on-link
+             * attacker redirect every IPv6 destination — a trivial MITM.
+             * RFC 4861 requires Hop Limit 255 for ND; the advertisement
+             * must originate from the target address itself (the D-flag
+             * router-proxy case is deliberately not accepted: this host is
+             * not a router); the target must be unicast; and an existing
+             * mapping is only replaced when the Override flag is set.
+             */
+            if (ip6->hop_limit != 255) break;
+            if (!ipv6_nd_source_ok(ip6->src_addr, 0)) break;
             if (payload_len < (int)sizeof(struct ndp_neighbor_adv)) break;
 
             const struct ndp_neighbor_adv *na =
                 (const struct ndp_neighbor_adv *)payload;
 
+            if (ipv6_is_multicast(na->target_addr)) break;
+            if (memcmp(na->target_addr, ip6->src_addr, 16) != 0) {
+                log_printf(LOG_LEVEL_DEBUG,
+                           "ipv6: NA target != source, dropped\n");
+                break;
+            }
+
             /* Parse Target Link-Layer Address option */
+            uint8_t na_mac[6];
+            int have_mac = 0;
             int opt_offset = (int)sizeof(struct ndp_neighbor_adv);
             if (opt_offset + 8 <= (int)payload_len) {
                 const uint8_t *opt = payload + opt_offset;
-                if (opt[0] == NDP_OPT_TARGET_LLADDR) {
-                    ipv6_addr_t na_addr;
-                    memcpy(na_addr.addr, na->target_addr, 16);
-
-                    spin_lock(&ipv6_neighbor_lock);
-                    ipv6_neighbor_add(&na_addr, opt + 2);
-                    spin_unlock(&ipv6_neighbor_lock);
+                if (opt[0] == NDP_OPT_TARGET_LLADDR && opt[1] == 1) {
+                    memcpy(na_mac, opt + 2, 6);
+                    have_mac = 1;
                 }
             }
+            /* Fall back to the Ethernet frame source when the option is
+             * absent (the NA came from that MAC in any case). */
+            if (!have_mac && !(src_mac[0] & 0x01)) {
+                memcpy(na_mac, src_mac, 6);
+                have_mac = 1;
+            }
+            if (!have_mac) break;
+
+            ipv6_addr_t na_addr;
+            memcpy(na_addr.addr, na->target_addr, 16);
+
+            spin_lock(&ipv6_neighbor_lock);
+            struct ipv6_neighbor_entry *entry = ipv6_neighbor_find(&na_addr);
+            if (entry) {
+                if (memcmp(entry->mac, na_mac, 6) != 0) {
+                    if (na->flags & NDP_FLAG_OVERRIDE) {
+                        memcpy(entry->mac, na_mac, 6);
+                    }
+                    /* else: keep the already-trusted mapping */
+                }
+                entry->state = 1;   /* reachable again */
+            } else {
+                ipv6_neighbor_add(&na_addr, na_mac);
+            }
+            spin_unlock(&ipv6_neighbor_lock);
             break;
         }
 

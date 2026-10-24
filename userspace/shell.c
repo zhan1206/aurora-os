@@ -9,81 +9,9 @@
  * epoch-to-date
  * conversion) is self-implemented here — no external libraries.
  */
-#include <stddef.h>
-
-/* Forward declarations from libc.c */
-int printf(const char *fmt, ...);
-int puts(const char *s);
-int read(int fd, void *buf, unsigned long count);
-int write(int fd, const void *buf, unsigned long count);
-int open(const char *path, int flags);
-int close(int fd);
-int getdents(unsigned int fd, void *dirp, unsigned int count);
-int getcwd(char *buf, unsigned long size);
-int chdir(const char *path);
-int mkdir(const char *path, int mode);
-int rmdir(const char *path);
-int unlink(const char *path);
-int kill(int pid, int sig);
-int getppid(void);
-int getpgid(int pid);
-int sched_yield(void);
-int execve(const char *path, char *const argv[], char *const envp[]);
-int getpid(void);
-int fork(void);
-int waitpid(int pid, int *status, int options);
-void exit(int code);
-int atoi(const char *s);
-void *malloc(unsigned long size);
-void free(void *ptr);
-int sprintf(char *buf, const char *fmt, ...);
-int strcmp(const char *a, const char *b);
-int strncmp(const char *a, const char *b, unsigned long n);
-unsigned long strlen(const char *s);
-extern int errno;  /* userspace errno (set by the libc wrapper on errors) */
-
-/* Kernel ABI structs (must match kernel/syscall.h / syscall.c). */
-struct utsname {
-    char sysname[65];
-    char nodename[65];
-    char release[65];
-    char version[65];
-    char machine[65];
-};
-int uname(struct utsname *buf);
-
-struct sysinfo_u {
-    unsigned long long uptime;
-    unsigned long long loads[3];
-    unsigned long long totalram;
-    unsigned long long freeram;
-    unsigned long long sharedram;
-    unsigned long long bufferram;
-    unsigned long long totalswap;
-    unsigned long long freeswap;
-    unsigned short procs;
-    unsigned short pad;
-};
-long sysinfo(struct sysinfo_u *buf);
-
-struct timeval_u {
-    unsigned long long tv_sec;
-    unsigned long long tv_usec;
-};
-int gettimeofday(struct timeval_u *tv, void *tz);
-
-/* Kernel ABI constants (must match kernel/syscall.h). */
-#define O_RDONLY 0
-#define O_CREAT  0100
-
-/* getdents entry layout (must match kernel struct linux_dirent64). */
-struct dirent64 {
-    unsigned long long d_ino;
-    long long          d_off;
-    unsigned short     d_reclen;
-    unsigned char      d_type;
-    char               d_name[];
-};
+/* FIXED (v4.6.0): RPT-S14.3 - use the one public libc header instead of a
+ * hand-maintained copy of every prototype and ABI structure. */
+#include "libc.h"
 
 static void trim_newline(char *s) {
     int len = (int)strlen(s);
@@ -126,15 +54,52 @@ static void cmd_help(void) {
  * cmd_echo / cmd_hello / cmd_clear
  * ================================================================ */
 static void cmd_echo(const char *args) {
-    if (args && *args) puts(args);
-    else puts("");
+    /* FIXED (v4.6.0): RPT-S14.3 - `echo  x` used to copy the second space
+     * into the output (the dispatcher sliced at a fixed offset).  Word-split
+     * the argument text and join the words with exactly one space. */
+    int first = 1;
+    while (args && *args) {
+        while (*args == ' ' || *args == '\t') args++;
+        if (!*args) break;
+        const char *start = args;
+        while (*args && *args != ' ' && *args != '\t') args++;
+        if (!first) write(1, " ", 1);
+        write(1, start, (unsigned long)(args - start));
+        first = 0;
+    }
+    write(1, "\n", 1);
 }
 
 /* ================================================================
- * cmd_ls — real getdents(2) directory listing
+ * cmd_ls - real getdents(2) directory listing
+ *
+ * FIXED (v4.6.0): RPT-S14.3 - the old code opened "." , which the kernel's
+ * vfs_lookup() rejects (it only resolves absolute paths), and read a single
+ * 1024-byte getdents batch.  Resolve the cwd to an absolute path and loop
+ * until the kernel returns 0.
  * ================================================================ */
 static void cmd_ls(const char *path) {
-    const char *dir = (path && *path) ? path : ".";
+    char dir[256];
+    if (path && *path) {
+        if (path[0] == '/') {
+            snprintf(dir, sizeof(dir), "%s", path);
+        } else {
+            char cwd[200];
+            if (getcwd(cwd, sizeof(cwd)) < 0) {
+                cwd[0] = '/';
+                cwd[1] = '\0';
+            }
+            unsigned long len = strlen(cwd);
+            if (len > 0 && cwd[len - 1] == '/')
+                snprintf(dir, sizeof(dir), "%s%s", cwd, path);
+            else
+                snprintf(dir, sizeof(dir), "%s/%s", cwd, path);
+        }
+    } else if (getcwd(dir, sizeof(dir)) < 0) {
+        dir[0] = '/';
+        dir[1] = '\0';
+    }
+
     int fd = open(dir, O_RDONLY);
     if (fd < 0) {
         printf("ls: cannot open '%s' (errno %d)\n", dir, errno);
@@ -142,23 +107,30 @@ static void cmd_ls(const char *path) {
     }
 
     char buf[1024];
-    int n = getdents((unsigned int)fd, buf, sizeof(buf));
-    if (n < 0) {
-        printf("ls: getdents failed (errno %d)\n", errno);
-        close(fd);
-        return;
-    }
-
-    int pos = 0;
-    while (pos < n) {
-        struct dirent64 *d = (struct dirent64 *)(buf + pos);
-        if (d->d_reclen == 0) break;   /* defensive: malformed entry */
-        if (strcmp(d->d_name, ".") != 0 && strcmp(d->d_name, "..") != 0) {
-            printf("%s  ", d->d_name);
+    ssize_t n;
+    int printed = 0;
+    for (;;) {
+        n = getdents((unsigned int)fd, buf, sizeof(buf));
+        if (n < 0) {
+            printf("ls: getdents failed (errno %d)\n", errno);
+            close(fd);
+            return;
         }
-        pos += d->d_reclen;
+        if (n == 0) break;
+
+        long pos = 0;
+        while (pos < n) {
+            struct dirent64 *d = (struct dirent64 *)(buf + pos);
+            if (d->d_reclen < 19 || pos + d->d_reclen > n) break;
+            if (strcmp(d->d_name, ".") != 0 && strcmp(d->d_name, "..") != 0) {
+                printf("%s%s  ", d->d_name,
+                       d->d_type == DT_DIR ? "/" : "");
+                printed = 1;
+            }
+            pos += d->d_reclen;
+        }
     }
-    puts("");
+    if (printed) puts("");
     close(fd);
 }
 
@@ -171,9 +143,14 @@ static void cmd_cat(const char *path) {
     if (fd < 0) { printf("cat: cannot open '%s' (errno %d)\n", path, errno); return; }
 
     char buf[256];
-    int n;
+    ssize_t n;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        write(1, buf, (unsigned long)n);
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(1, buf + off, (unsigned long)(n - off));
+            if (w <= 0) break;
+            off += w;
+        }
     }
     close(fd);
 }
@@ -188,9 +165,10 @@ static void cmd_head(const char *path, int max_lines) {
     if (fd < 0) { printf("head: cannot open '%s'\n", path); return; }
 
     char buf[256];
-    int n, lines = 0;
+    ssize_t n;
+    int lines = 0;
     while ((n = read(fd, buf, sizeof(buf))) > 0 && lines < max_lines) {
-        for (int i = 0; i < n && lines < max_lines; i++) {
+        for (ssize_t i = 0; i < n && lines < max_lines; i++) {
             write(1, &buf[i], 1);
             if (buf[i] == '\n') lines++;
         }
@@ -204,10 +182,10 @@ static void cmd_wc(const char *path) {
     if (fd < 0) { printf("wc: cannot open '%s'\n", path); return; }
 
     char buf[256];
-    int n;
+    ssize_t n;
     int lines = 0, words = 0, bytes = 0, in_word = 0;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        for (int i = 0; i < n; i++) {
+        for (ssize_t i = 0; i < n; i++) {
             bytes++;
             char c = buf[i];
             if (c == '\n') lines++;
@@ -299,13 +277,46 @@ static void cmd_touch(const char *path) {
 }
 
 static void cmd_exec(const char *args) {
+    while (args && *args == ' ') args++;
     if (!args || !*args) { puts("exec: missing path"); return; }
-    char path[128];
-    int i = 0;
-    while (*args && *args != ' ' && i < 127) path[i++] = *args++;
-    path[i] = '\0';
-    char *const argv[] = { path, (char*)0 };
-    int ret = execve(path, argv, (char *const*)0);
+
+    /* FIXED (v4.6.0): RPT-S14.3 - exec always passed argc=1: the tail of
+     * the command line was dropped.  Parse a real argv vector; execve()
+     * replaces this shell, so the buffer only has to stay alive until the
+     * syscall. */
+    char work[256];
+    snprintf(work, sizeof(work), "%s", args);
+    char *argv[17];
+    int argc = 0;
+    char *p = work;
+    while (*p && argc < 16) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) *p++ = '\0';
+    }
+    argv[argc] = (char *)0;
+    if (argc == 0) { puts("exec: missing path"); return; }
+
+    /* The kernel resolves absolute paths; qualify a relative program name
+     * against the cwd before exec. */
+    char path[256];
+    if (argv[0][0] != '/') {
+        char cwd[200];
+        if (getcwd(cwd, sizeof(cwd)) < 0) {
+            cwd[0] = '/';
+            cwd[1] = '\0';
+        }
+        unsigned long len = strlen(cwd);
+        if (len > 0 && cwd[len - 1] == '/')
+            snprintf(path, sizeof(path), "%s%s", cwd, argv[0]);
+        else
+            snprintf(path, sizeof(path), "%s/%s", cwd, argv[0]);
+        argv[0] = path;
+    }
+
+    int ret = execve(argv[0], argv, (char *const *)0);
     if (ret < 0) printf("exec failed: errno=%d\n", errno);
 }
 
@@ -323,6 +334,27 @@ static void cmd_fork(void) {
     }
 }
 
+/*
+ * FIXED (v4.6.0): RPT-S14.3 - `kill abc` was atoi()'d to 0, i.e. kill(0,
+ * SIGTERM), which signals the whole process group (and may hit the idle
+ * task).  Require a positive decimal pid and reject trailing junk.
+ */
+static int parse_pid(const char *s, int *out) {
+    while (*s == ' ') s++;
+    if (*s < '0' || *s > '9') return -1;
+    long v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        if (v > 0x7FFFFFFF) return -1;
+        s++;
+    }
+    while (*s == ' ') s++;
+    if (*s != '\0') return -1;
+    if (v <= 0) return -1;
+    *out = (int)v;
+    return 0;
+}
+
 int main(void) {
     char buf[256];
 
@@ -331,8 +363,7 @@ int main(void) {
 
     for (;;) {
         printf("user$ ");
-        int n = 0;
-        n = read(0, buf, sizeof(buf) - 1);
+        ssize_t n = read(0, buf, sizeof(buf) - 1);
         if (n <= 0) { sched_yield(); continue; }
         buf[n] = '\0';
         trim_newline(buf);
@@ -342,7 +373,7 @@ int main(void) {
         if (strcmp(buf, "help") == 0) {
             cmd_help();
         } else if (strncmp(buf, "echo", 4) == 0 && (buf[4] == '\0' || buf[4] == ' ')) {
-            cmd_echo(buf[4] ? buf + 5 : "");
+            cmd_echo(buf + 4);
         } else if (strcmp(buf, "hello") == 0) {
             puts("Hello from userspace shell!");
         } else if (strcmp(buf, "clear") == 0) {
@@ -393,9 +424,14 @@ int main(void) {
         } else if (strcmp(buf, "getpgid") == 0) {
             printf("PGID=%d\n", getpgid(0));
         } else if (strncmp(buf, "kill ", 5) == 0) {
-            int pid = atoi(buf + 5);
-            if (kill(pid, 15) < 0) printf("kill: failed (errno %d)\n", errno);
-            else printf("kill: SIGTERM sent to %d\n", pid);
+            int pid = 0;
+            if (parse_pid(buf + 5, &pid) != 0) {
+                puts("kill: invalid pid (usage: kill <positive-pid>)");
+            } else if (kill(pid, 15) < 0) {
+                printf("kill: failed (errno %d)\n", errno);
+            } else {
+                printf("kill: SIGTERM sent to %d\n", pid);
+            }
         } else if (strcmp(buf, "yield") == 0) {
             sched_yield();
             puts("yield ok");

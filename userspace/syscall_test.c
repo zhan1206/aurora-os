@@ -8,71 +8,10 @@
  * uid queries.  Prints one line per check and a final summary; the
  * test harness greps for "SYSCALL-TEST: all passed".
  */
-#include <stddef.h>
+#include "libc.h"
 
-/* Kernel ABI structures (must match kernel/syscall.h) */
-struct utsname {
-    char sysname[65];
-    char nodename[65];
-    char release[65];
-    char version[65];
-    char machine[65];
-};
-
-struct sysinfo_u {
-    unsigned long long uptime;
-    unsigned long long loads[3];
-    unsigned long long totalram;
-    unsigned long long freeram;
-    unsigned long long sharedram;
-    unsigned long long bufferram;
-    unsigned long long totalswap;
-    unsigned long long freeswap;
-    unsigned short procs;
-    unsigned short pad;
-};
-
-struct timeval_u {
-    unsigned long long tv_sec;
-    unsigned long long tv_usec;
-};
-
-/* libc wrappers */
-int printf(const char *fmt, ...);
-int puts(const char *s);
-int read(int fd, void *buf, unsigned long count);
-int write(int fd, const void *buf, unsigned long count);
-int open(const char *path, int flags);
-int close(int fd);
-int lseek(int fd, long offset, int whence);
-void *mmap(void *addr, unsigned long len, int prot, int flags, int fd,
-           long offset);
-int munmap(void *addr, unsigned long len);
-int msync(void *addr, unsigned long len, int flags);
-int pipe(int fds[2]);
-int dup(int fd);
-int getdents(unsigned int fd, void *dirp, unsigned int count);
-int getcwd(char *buf, unsigned long size);
-int chdir(const char *path);
-int mkdir(const char *path, int mode);
-int rmdir(const char *path);
-int unlink(const char *path);
-int access(const char *path, int mode);
-int fstat(int fd, void *st);
-long times(void *tms);
-int getpid(void);
-int getppid(void);
-int getuid(void);
-int geteuid(void);
-int fork(void);
-int waitpid(int pid, int *status, int options);
-int sched_yield(void);
-int uname(struct utsname *buf);
-long sysinfo(struct sysinfo_u *buf);
-int gettimeofday(struct timeval_u *tv, void *tz);
-void exit(int code);
-int strcmp(const char *a, const char *b);
-unsigned long strlen(const char *s);
+/* libc.h provides the kernel ABI structs (utsname/sysinfo/timeval/dirent64),
+ * the wrappers and the SYS_* numbers.  Only test-local structures remain. */
 
 struct kstat {
     unsigned long long st_dev;
@@ -84,15 +23,6 @@ struct kstat {
     unsigned long long st_size;
     unsigned long long st_blksize;
     unsigned long long st_blocks;
-};
-
-/* getdents entry layout (must match kernel struct linux_dirent64). */
-struct dirent64 {
-    unsigned long long d_ino;
-    long long          d_off;
-    unsigned short     d_reclen;
-    unsigned char      d_type;
-    char               d_name[];
 };
 
 struct tms {
@@ -118,8 +48,6 @@ static int g_fail = 0;
     if (cond) { g_pass++; printf("  [PASS] %s\n", name); } \
     else { g_fail++; printf("  [FAIL] %s (errno=%d)\n", name, errno); } \
 } while (0)
-
-extern int errno;
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
@@ -155,7 +83,7 @@ int main(int argc, char **argv) {
     CHECK("open /hello.txt", fd >= 0);
     if (fd >= 0) {
         char buf[64];
-        int n = read(fd, buf, sizeof(buf) - 1);
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
         CHECK("read /hello.txt", n > 0);
         if (n > 0) {
             buf[n] = '\0';
@@ -177,12 +105,12 @@ int main(int argc, char **argv) {
         int dfd0 = open("/", 0);
         if (dfd0 >= 0) {
             char dbuf[512];
-            int dn = getdents((unsigned int)dfd0, dbuf, sizeof(dbuf));
-            int pos = 0;
+            ssize_t dn = getdents((unsigned int)dfd0, dbuf, sizeof(dbuf));
+            ssize_t pos = 0;
             printf("  [INFO] / contains:");
             while (pos < dn) {
                 struct dirent64 *d = (struct dirent64 *)(dbuf + pos);
-                if (d->d_reclen == 0) break;
+                if (d->d_reclen == 0 || pos + d->d_reclen > dn) break;
                 printf(" [%s]", d->d_name);
                 pos += d->d_reclen;
             }
@@ -216,14 +144,16 @@ int main(int argc, char **argv) {
         CHECK("munmap", munmap(map, 4096) == 0);
     }
 
-    /* --- pipe round trip --- */
-    int pfd[2];
-    CHECK("pipe", pipe(pfd) == 0);
-    if (pfd[0] >= 0) {
+    /* --- pipe round trip ---
+     * FIXED (v4.6.0): RPT-S14.3 - pfd[] was read uninitialised when pipe()
+     * failed.  Start at -1 and require both descriptors. */
+    int pfd[2] = {-1, -1};
+    CHECK("pipe", pipe(pfd) == 0 && pfd[0] >= 0 && pfd[1] >= 0);
+    if (pfd[0] >= 0 && pfd[1] >= 0) {
         const char *ping = "ping";
         char pbuf[8];
         CHECK("pipe write", write(pfd[1], ping, 5) == 5);
-        int pn = read(pfd[0], pbuf, sizeof(pbuf) - 1);
+        ssize_t pn = read(pfd[0], pbuf, sizeof(pbuf) - 1);
         pbuf[pn > 0 ? pn : 0] = '\0';
         CHECK("pipe read back", pn == 5 && strcmp(pbuf, "ping") == 0);
         close(pfd[0]);

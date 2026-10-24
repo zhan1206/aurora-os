@@ -111,6 +111,10 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr);
 uint32_t lapic_read_id(void);
 int lapic_is_bsp(void);
 
+/* Hardware LAPIC id captured by lapic_init().  Lets an AP learn its own
+ * id without touching LAPIC MMIO before its per-CPU state is ready. */
+int lapic_get_cached_id(void);
+
 void ioapic_init(uint64_t ioapic_base);
 /* FIXED (v4.3.9): RUN-06/RUN-07 — I/O APIC interrupt routing */
 void ioapic_route(int irq, int vector, int dest);

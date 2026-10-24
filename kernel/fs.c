@@ -71,10 +71,14 @@ void fs_init(void) {
             uint32_t spb = block_size / ramdisk->block_size;
             uint64_t total_device_blocks = ramdisk->total_sectors / spb;
 
-            /* Read s_blocks_count from the superblock */
+            /* Read s_blocks_count from the superblock.
+             * FIXED (v4.6.0): RPT-§10.4/block_dev API — block_dev_read()
+             * now takes a byte-count argument and validates it against the
+             * device block size.  The superblock sits at byte offset 1024
+             * (2 x 512-byte blocks) and is 1024 bytes long. */
             uint8_t raw_sb[1024];
             uint64_t ext2_blocks = 0;
-            if (block_dev_read(ramdisk, raw_sb, 2, 2) == 0) {
+            if (block_dev_read(ramdisk, raw_sb, 2, 2, sizeof(raw_sb)) == 0) {
                 struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
                 if (sb->s_magic == EXT2_SUPER_MAGIC) {
                     ext2_blocks = sb->s_blocks_count;

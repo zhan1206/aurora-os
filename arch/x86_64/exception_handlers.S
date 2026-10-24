@@ -1,19 +1,36 @@
 /*
- * exception_handlers.S - Exception entry wrappers for x86_64 (NEW)
+ * exception_handlers.S - Exception entry wrappers for x86_64
  *
  * Each exception handler:
  *   1. Saves caller-saved registers
- *   2. Calls generic_exception_handler(vector, error_code, RIP)
- *   3. Halts (exceptions are fatal in this kernel)
+ *   2. If the fault came from ring 3, dispatches it to the C signal layer
+ *      (exception_user_dispatch) and returns to user mode on success.
+ *      Otherwise it calls the generic handler, which panics.
  *
  * Vectors with error code: 8 (#DF), 10 (#TS), 11 (#NP), 12 (#SS),
  *                           13 (#GP), 14 (#PF), 17 (#AC), 30 (#SX)
  * Vectors without error code: all others
+ *
+ * Raw frame layout built here (byte offsets from RSP, which is also the
+ * pointer handed to the C dispatcher):
+ *      0 rax     8 rcx    16 rdx    24 rsi    32 rdi
+ *     40 r8     48 r9     56 r10    64 r11    72 r12
+ *     80 r13    88 r14    96 r15   104 vector 112 error
+ *    120 rip   128 cs    136 rflags
+ *    144 rsp   152 ss        (CPU-pushed only when CS.RPL changed to 0,
+ *                             i.e. only for a ring-3 fault)
  */
 
     .text
 
     .extern generic_exception_handler
+    .extern exception_user_dispatch
+
+/* Offsets of the raw frame (bytes). */
+    .set EXC_CS,     16*8
+    .set EXC_VECTOR, 13*8
+    .set EXC_ERROR,  14*8
+    .set EXC_RIP,    15*8
 
 /*
  * Macro: EXC_HANDLER_NOERR(vector)
@@ -50,8 +67,26 @@ exc_handler_\vector:
  *   [RSP+8]  = error code (pushed by CPU, or the zero slot)
  *   [RSP+0]  = vector number (pushed by macro)
  *
- * We save all caller-saved registers, then call the C handler.
- * Exceptions are fatal — we panic and halt.
+ * FIXED (v4.6.0): RPT-§8.2 — exceptions taken in ring 3 used to be
+ * funneled into generic_exception_handler() unconditionally, i.e. a user
+ * program executing `div $0` or `ud2` panicked the whole machine (and
+ * with panic=reboot, rebooted it).  The frame's CS.RPL now selects the
+ * path:
+ *   RPL == 3 : exception_user_dispatch() maps the vector to SIGFPE/
+ *              SIGILL/SIGSEGV and hands it to the signal layer.  When it
+ *              can return to user mode (task terminated by the default
+ *              action, or a user handler was installed) it returns 0 and
+ *              we restore the (possibly redirected) frame and iretq.
+ *              A return value != 0 means "this vector is a kernel-class
+ *              failure" (#DF/#TS/#MC/NMI/...): fall through to the
+ *              generic panic path with the frame still intact.
+ *   RPL == 0 : unchanged kernel-mode panic path.
+ *
+ * iretq return path: the 13 GPRs are popped first, then vector/error are
+ * skipped (16 bytes) so RSP points at the CPU frame (rip/cs/rflags/rsp/ss)
+ * and iretq returns to ring 3 with the user RSP restored from the frame.
+ * No swapgs is needed on either edge: both GS bases hold the same per-CPU
+ * address (see the GS-discipline note in keyboard_handler.S).
  * ================================================================ */
 exc_common:
     /* Save caller-saved registers */
@@ -69,15 +104,54 @@ exc_common:
     push %rcx
     push %rax
 
+    /* Ring-3 fault?  CS is the CPU-pushed code selector. */
+    testb $3, EXC_CS(%rsp)
+    jz exc_common_kernel
+
+    /*
+     * Arguments for exception_user_dispatch:
+     *   %rdi = vector number
+     *   %rsi = error code
+     *   %rdx = pointer to the raw frame (see the layout above)
+     * Stack alignment: the kernel stack top is 16-byte aligned; a ring-3
+     * fault pushes 5 qwords + 2 (vector/error) + 13 = 160 bytes, so RSP is
+     * 16-byte aligned here and RSP%16 == 0 at the `call` (SysV ABI).
+     */
+    mov EXC_VECTOR(%rsp), %rdi
+    mov EXC_ERROR(%rsp), %rsi
+    mov %rsp, %rdx
+    call exception_user_dispatch
+
+    test %rax, %rax
+    jnz exc_common_kernel      /* kernel-class vector: panic instead */
+
+    /* Return to ring 3 through the (possibly redirected) frame. */
+    pop %rax
+    pop %rcx
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %r8
+    pop %r9
+    pop %r10
+    pop %r11
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    add $16, %rsp              /* drop vector + error-code slots */
+    iretq
+
+exc_common_kernel:
     /*
      * Arguments for generic_exception_handler:
      *   %rdi = vector number   (at RSP + 13*8)
-     *   %rsi = error code       (at RSP + 14*8)
-     *   %rdx = RIP              (at RSP + 15*8)
+     *   %rsi = error code      (at RSP + 14*8)
+     *   %rdx = RIP             (at RSP + 15*8)
      */
-    mov 13*8(%rsp), %rdi       /* vector number */
-    mov 14*8(%rsp), %rsi       /* error code */
-    mov 15*8(%rsp), %rdx       /* RIP */
+    mov EXC_VECTOR(%rsp), %rdi
+    mov EXC_ERROR(%rsp), %rsi
+    mov EXC_RIP(%rsp), %rdx
 
     call generic_exception_handler
 
@@ -96,7 +170,7 @@ exc_common:
 /* Vector 1: Debug (no error code) */
     EXC_HANDLER_NOERR 1
 
-/* Vector 2: NMI (no error code) */
+/* Vector 2: NMI (no error code) — IDT gate uses IST2 */
     EXC_HANDLER_NOERR 2
 
 /* Vector 3: Breakpoint (no error code) */
@@ -114,7 +188,7 @@ exc_common:
 /* Vector 7: Device Not Available (no error code) */
     EXC_HANDLER_NOERR 7
 
-/* Vector 8: Double Fault (has error code, always 0) */
+/* Vector 8: Double Fault (has error code, always 0) — IDT gate uses IST1 */
     EXC_HANDLER_ERR 8
 
 /* Vector 9: Coprocessor Segment Overrun (no error code) */
@@ -141,7 +215,7 @@ exc_common:
 /* Vector 17: Alignment Check (has error code) */
     EXC_HANDLER_ERR 17
 
-/* Vector 18: Machine Check (no error code) */
+/* Vector 18: Machine Check (no error code) — IDT gate uses IST3 */
     EXC_HANDLER_NOERR 18
 
 /* Vector 19: SIMD Exception (no error code) */
@@ -181,8 +255,18 @@ exc_common:
 
 /*
  * KGDB (v4.2.6) - Common entry for kgdb INT3 (#BP) and #DB handlers.
- * Saves all registers including RBX, RBP, then calls the C handler
- * whose address is passed in %r12 (set before jumping here).
+ * Saves all registers including RBX, RBP, then calls the C handler that
+ * matches the vector number in the frame.
+ *
+ * FIXED (v4.6.0): RPT-§8.2 — the two stubs used to do
+ *     movabs $kgdb_handle_exception, %r12
+ * *before* the register save, so every single-step/breakpoint silently
+ * replaced the interrupted code's R12 with the address of the kgdb
+ * handler.  The address is now selected in the common path *after* R12
+ * has been pushed: R12 is read-only there and is restored by the final
+ * `pop %r12`, and RAX (also already saved) is free for the comparison.
+ * The frame layout below is unchanged, so struct kgdb_exc_frame in
+ * kernel/kgdb.h keeps matching it.
  *
  * Stack layout after all pushes:
  *   [RSP + 0]  = rax
@@ -228,7 +312,13 @@ kgdb_exc_common:
     /* Pass stack frame pointer in %rdi */
     mov %rsp, %rdi
 
-    /* Call the handler stored in %r12 (set by caller) */
+    /* Select the C handler by vector (R12/RAX are saved on the stack). */
+    movabs $kgdb_handle_debug, %r12
+    cmpq $3, 15*8(%rsp)              /* vector == 3 (#BP/INT3)? */
+    jne 1f
+    movabs $kgdb_handle_exception, %r12
+1:
+    /* Call the handler stored in %r12 */
     call *%r12
 
     /* Restore all registers */
@@ -262,7 +352,6 @@ kgdb_exc_common:
 kgdb_exc_handler_3:
     pushq $0                        /* zero-filled error-code slot */
     pushq $3                        /* vector number */
-    movabs $kgdb_handle_exception, %r12
     jmp kgdb_exc_common
 
 /*
@@ -274,7 +363,6 @@ kgdb_exc_handler_3:
 kgdb_exc_handler_1:
     pushq $0                        /* zero-filled error-code slot */
     pushq $1                        /* vector number */
-    movabs $kgdb_handle_debug, %r12
     jmp kgdb_exc_common
 
     /* Mark stack as non-executable */

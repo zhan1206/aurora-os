@@ -101,16 +101,26 @@ static void ipc_perm_init(struct ipc_perm *perm, int key, int mode) {
  * ================================================================ */
 
 /* Free a segment's physical pages and unlink+free the struct.  Caller
- * must hold shm_lock.  Uses free_page() directly (segment owns the
- * pages; ref_count is reset by the allocator on reuse). */
+ * must hold shm_lock.
+ *
+ * FIXED (v4.6.0): RPT-§4.5/§7.2 — each segment page was allocated with
+ * page_ref == 1 for the segment itself; every shmat() mapping takes an
+ * additional page_ref_inc() (and every shmdt/exit a page_ref_dec()).  The
+ * segment's own reference is dropped here through page_ref_dec() instead
+ * of free_page(): a page that a forked child still maps keeps its mapping
+ * reference and is only returned to the buddy allocator when the last
+ * reference goes away (the old free_page() here destroyed pages that were
+ * still mapped by a child → cross-process memory corruption). */
 static void shm_release_segment(struct shm_segment *seg) {
     struct shm_segment **pp = &shm_list;
     while (*pp && *pp != seg) pp = &(*pp)->next;
     if (*pp) *pp = seg->next;
 
     if (seg->pages) {
-        for (uint32_t i = 0; i < seg->num_pages; i++)
-            if (seg->pages[i]) free_page(seg->pages[i]);
+        for (uint32_t i = 0; i < seg->num_pages; i++) {
+            if (seg->pages[i])
+                (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[i]);
+        }
         kfree(seg->pages);
     }
     kfree(seg);
@@ -119,12 +129,19 @@ static void shm_release_segment(struct shm_segment *seg) {
 long sys_shmget(int key, size_t size, int shmflg) {
     int create = shmflg & IPC_CREAT;
     int excl   = shmflg & IPC_EXCL;
+    /* FIXED (v4.6.0): RPT-§7.2 — IPC_PRIVATE (key 0) must ALWAYS create a
+     * new object; the old lookup matched any other private segment (key 0)
+     * and returned it, silently sharing one segment between unrelated
+     * processes. */
+    int priv = (key == IPC_PRIVATE);
 
     spin_lock(&shm_lock);
 
-    struct shm_segment *seg;
-    for (seg = shm_list; seg; seg = seg->next)
-        if (seg->key == key && !seg->deleted) break;
+    struct shm_segment *seg = NULL;
+    if (!priv) {
+        for (seg = shm_list; seg; seg = seg->next)
+            if (seg->key == key && !seg->deleted) break;
+    }
 
     if (seg) {
         /* Existing segment */
@@ -216,19 +233,27 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
         spin_unlock(&shm_lock); current->t_errno = ENOMEM; return -1;
     }
 
-    /* Map the segment's physical pages into the caller's address space. */
+    /* Map the segment's physical pages into the caller's address space.
+     * FIXED (v4.6.0): RPT-§4.5/§7.2 — every mapping takes a reference; a
+     * partial failure rolls the reference/mapping changes back. */
     uint64_t pte_flags = PTE_USER | (rdonly ? 0 : PTE_RW);
     uint32_t i;
     for (i = 0; i < npages; i++) {
         if (map_page(current->cr3, map_va + (uint64_t)i * PAGE_SIZE,
                      (uint64_t)(uintptr_t)seg->pages[i], pte_flags) != 0) {
-            for (uint32_t j = 0; j < i; j++)
+            for (uint32_t j = 0; j < i; j++) {
                 unmap_page(current->cr3, map_va + (uint64_t)j * PAGE_SIZE);
+                (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[j]);
+            }
             spin_unlock(&shm_lock);
             current->t_errno = ENOMEM;
             return -1;
         }
+        /* Successful mappings below are committed only after the loop,
+         * so record the intended increments and apply them at the end. */
     }
+    for (uint32_t k = 0; k < npages; k++)
+        (void)page_ref_inc((uint64_t)(uintptr_t)seg->pages[k]);
 
     /* Register a VMA for the range (page-fault / fork / exit accounting).
      * VM_SHM marks it as shared memory so the swap subsystem skips it. */
@@ -237,14 +262,25 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
 
     /* Record the attach so shmdt can locate the region by address. */
     struct shm_attach *att = kmalloc(sizeof(*att));
-    if (att) {
-        att->task = current;
-        att->seg  = seg;
-        att->va   = map_va;
-        att->num_pages = npages;
-        att->next = shm_attach_list;
-        shm_attach_list = att;
+    if (!att) {
+        /* FIXED (v4.6.0): RPT-§7.2 — the old code kept the mapping and
+         * counted nattch even when the attach record could not be
+         * allocated: shmdt could never find it, so nattch stayed >0 and the
+         * segment (with its pages) leaked forever.  Roll the mapping back. */
+        for (uint32_t j = 0; j < npages; j++) {
+            unmap_page(current->cr3, map_va + (uint64_t)j * PAGE_SIZE);
+            (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[j]);
+        }
+        spin_unlock(&shm_lock);
+        current->t_errno = ENOMEM;
+        return -1;
     }
+    att->task = current;
+    att->seg  = seg;
+    att->va   = map_va;
+    att->num_pages = npages;
+    att->next = shm_attach_list;
+    shm_attach_list = att;
 
     seg->nattch++;
     seg->shm_lpid = current->pid;
@@ -256,18 +292,23 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
 
 /* Unmap an attach and free its accounting.  Caller holds shm_lock. */
 static void shm_detach(struct shm_attach *att, struct shm_attach *prev) {
-    for (uint32_t i = 0; i < att->num_pages; i++)
+    for (uint32_t i = 0; i < att->num_pages; i++) {
         unmap_page(att->task->cr3, att->va + (uint64_t)i * PAGE_SIZE);
+        /* FIXED (v4.6.0): RPT-§4.5/§5.2 — drop the mapping reference; the
+         * segment keeps its own reference until shm_release_segment(). */
+        if (att->seg && att->seg->pages)
+            (void)page_ref_dec((uint64_t)(uintptr_t)att->seg->pages[i]);
+    }
 
     /* Unlink the exact VMA for this attach. */
-    spin_lock((spinlock_t *)&att->task->vma_lock);
+    spin_lock(&att->task->vma_lock);
     struct vm_area *v = att->task->vm_areas, *vp = NULL;
     while (v && v->vm_start != att->va) { vp = v; v = v->next; }
     if (v) {
         if (vp) vp->next = v->next; else att->task->vm_areas = v->next;
         kfree(v);
     }
-    spin_unlock((spinlock_t *)&att->task->vma_lock);
+    spin_unlock(&att->task->vma_lock);
 
     att->seg->nattch--;
     att->seg->dtime = perf.uptime_ticks;
@@ -370,9 +411,15 @@ void sysv_ipc_exit(struct task_struct *t) {
         if (att->task == t) {
             struct shm_segment *seg = att->seg;
             /* Clear the caller's PTEs only; the physical pages belong to
-             * the segment and are freed at shm_release_segment(). */
-            for (uint32_t i = 0; i < att->num_pages; i++)
+             * the segment and are freed at shm_release_segment().
+             * FIXED (v4.6.0): RPT-§4.5 — release the mapping reference of
+             * each page as the PTE goes away (forked children that still
+             * map the page keep their own reference). */
+            for (uint32_t i = 0; i < att->num_pages; i++) {
                 unmap_page(t->cr3, att->va + (uint64_t)i * PAGE_SIZE);
+                if (seg && seg->pages)
+                    (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[i]);
+            }
             seg->nattch--;
             seg->dtime = perf.uptime_ticks;
             if (prev) prev->next = next; else shm_attach_list = next;
@@ -398,20 +445,38 @@ static struct sem_array *sem_find(int semid) {
     return NULL;
 }
 
-static int sem_would_succeed(struct sem_array *arr, struct sembuf *sops, uint32_t nsops) {
+/*
+ * FIXED (v4.6.0): RPT-§7.2 — semop batch validation must consider the
+ * CUMULATIVE effect of all operations in the same batch on the same
+ * semaphore.  The old check validated each op against the unchanged value:
+ *   val=5, ops { -5, -5 }  → each item passed individually, then the
+ *   uint16 arithmetic wrapped to 65531 and the semaphore semantics were
+ *   inverted.  Positive ops are also bounded by SEMVMX now.
+ */
+static int sem_batch_ok(struct sem_array *arr, struct sembuf *sops, uint32_t nsops) {
     for (uint32_t i = 0; i < nsops; i++) {
-        if (sops[i].sem_num >= arr->nsems) return 0;
-        int32_t val = arr->vals[sops[i].sem_num];
-        int16_t op  = sops[i].sem_op;
-        if (op < 0 && val + op < 0) return 0;
-        if (op == 0 && val != 0) return 0;
+        uint32_t num = sops[i].sem_num;
+        if (num >= arr->nsems) return 0;
+        int32_t cur = (int32_t)arr->vals[num];
+        for (uint32_t j = 0; j < i; j++)
+            if (sops[j].sem_num == num) cur += sops[j].sem_op;
+        int16_t op = sops[i].sem_op;
+        if (op < 0 && cur + op < 0) return 0;
+        if (op == 0 && cur != 0) return 0;
+        if (op > 0 && cur + op > SEMVMX) return 0;
     }
     return 1;
 }
 
 static void sem_do_ops(struct sem_array *arr, struct sembuf *sops, uint32_t nsops) {
-    for (uint32_t i = 0; i < nsops; i++)
-        arr->vals[sops[i].sem_num] = (uint16_t)(arr->vals[sops[i].sem_num] + sops[i].sem_op);
+    for (uint32_t i = 0; i < nsops; i++) {
+        int32_t v = (int32_t)arr->vals[sops[i].sem_num] + sops[i].sem_op;
+        /* Defensive clamp: sem_batch_ok() guarantees this range already, but
+         * the stored value must never wrap even if a caller slips past. */
+        if (v < 0) v = 0;
+        if (v > SEMVMX) v = SEMVMX;
+        arr->vals[sops[i].sem_num] = (uint16_t)v;
+    }
 }
 
 static void sem_remove_pending(struct sem_array *arr, struct sem_pending *pend) {
@@ -425,10 +490,17 @@ static void sem_remove_pending(struct sem_array *arr, struct sem_pending *pend) 
 static void sem_wake_satisfied(struct sem_array *arr) {
     struct sem_pending *p = arr->pending;
     while (p) {
-        if (p->task->state == TASK_BLOCKED && sem_would_succeed(arr, p->sops, p->nsops))
+        if (p->task->state == TASK_BLOCKED && sem_batch_ok(arr, p->sops, p->nsops))
             task_wakeup(p->task);
         p = p->next;
     }
+}
+
+/* Unlink a (deleted) array from the global list; caller holds sem_lock. */
+static void sem_unlink(struct sem_array *arr) {
+    struct sem_array **pp = &sem_list;
+    while (*pp && *pp != arr) pp = &(*pp)->next;
+    if (*pp) *pp = arr->next;
 }
 
 static int sem_has_nowait(struct sembuf *sops, uint32_t nsops) {
@@ -440,11 +512,15 @@ static int sem_has_nowait(struct sembuf *sops, uint32_t nsops) {
 long sys_semget(int key, int nsems, int semflg) {
     int create = semflg & IPC_CREAT;
     int excl   = semflg & IPC_EXCL;
+    /* FIXED (v4.6.0): RPT-§7.2 — IPC_PRIVATE always creates a new set. */
+    int priv = (key == IPC_PRIVATE);
 
     spin_lock(&sem_lock);
-    struct sem_array *arr;
-    for (arr = sem_list; arr; arr = arr->next)
-        if (arr->key == key && !arr->deleted) break;
+    struct sem_array *arr = NULL;
+    if (!priv) {
+        for (arr = sem_list; arr; arr = arr->next)
+            if (arr->key == key && !arr->deleted) break;
+    }
 
     if (arr) {
         if (create && excl) { spin_unlock(&sem_lock); current->t_errno = EEXIST; return -1; }
@@ -483,7 +559,9 @@ long sys_semget(int key, int nsems, int semflg) {
 }
 
 long sys_semop(int semid, void *sops, unsigned nsops) {
-    if (nsops == 0) return 0;
+    /* FIXED (v4.6.0): RPT-§7.2 — POSIX: a zero-length batch is EINVAL
+     * (the old code returned success). */
+    if (nsops == 0) { current->t_errno = EINVAL; return -1; }
     if (nsops > SYSV_SEMOP_MAX) { current->t_errno = E2BIG; return -1; }
 
     struct sembuf *kbuf = kmalloc((size_t)nsops * sizeof(struct sembuf));
@@ -493,31 +571,46 @@ long sys_semop(int semid, void *sops, unsigned nsops) {
         kfree(kbuf); current->t_errno = EFAULT; return -1;
     }
 
-    spin_lock(&sem_lock);
-    struct sem_array *arr = sem_find(semid);
-    if (!arr) { spin_unlock(&sem_lock); kfree(kbuf); current->t_errno = EINVAL; return -1; }
-
-    /* Write (non-zero) ops need write perm; zero-test ops need read. */
-    int need = 0;
-    for (unsigned i = 0; i < nsops; i++) {
-        if (kbuf[i].sem_op != 0) need |= 2;
-        else need |= 4;
-        if (kbuf[i].sem_num >= arr->nsems) {
-            spin_unlock(&sem_lock); kfree(kbuf); current->t_errno = EINVAL; return -1;
-        }
-    }
-    if (ipc_check_perm(&arr->perm, need) != 0) {
-        spin_unlock(&sem_lock); kfree(kbuf); current->t_errno = EACCES; return -1;
-    }
-
     struct sem_pending pend;
     pend.task  = current;
     pend.sops  = kbuf;
     pend.nsops = (uint32_t)nsops;
+    pend.next  = NULL;
     pend.queued = 0;
 
+    /*
+     * FIXED (v4.6.0): RPT-§7.2 — the set is looked up again after every
+     * wakeup and the waiter node is unlinked under the lock before the
+     * re-check.  semctl(IPC_RMID) now wakes all waiters and frees the set,
+     * so the old code's stale `arr` pointer (and its pending-node unlink)
+     * would have been a use-after-free; the waiter now observes EIDRM.
+     */
     for (;;) {
-        if (sem_would_succeed(arr, kbuf, (uint32_t)nsops)) {
+        spin_lock(&sem_lock);
+        struct sem_array *arr = sem_find(semid);
+        if (!arr) {
+            spin_unlock(&sem_lock);
+            kfree(kbuf);
+            current->t_errno = EIDRM;
+            return -1;
+        }
+
+        /* Write (non-zero) ops need write perm; zero-test ops need read. */
+        int need = 0;
+        int bad = 0;
+        for (unsigned i = 0; i < nsops; i++) {
+            if (kbuf[i].sem_op != 0) need |= 2;
+            else need |= 4;
+            if (kbuf[i].sem_num >= arr->nsems) { bad = 1; break; }
+        }
+        if (bad || ipc_check_perm(&arr->perm, need) != 0) {
+            spin_unlock(&sem_lock);
+            kfree(kbuf);
+            current->t_errno = bad ? EINVAL : EACCES;
+            return -1;
+        }
+
+        if (sem_batch_ok(arr, kbuf, (uint32_t)nsops)) {
             sem_do_ops(arr, kbuf, (uint32_t)nsops);
             if (pend.queued) sem_remove_pending(arr, &pend);
             arr->otime = perf.uptime_ticks;
@@ -537,20 +630,35 @@ long sys_semop(int semid, void *sops, unsigned nsops) {
 
         /* Block.  pend lives on the kernel stack of this syscall; the
          * task cannot run elsewhere until woken, so the pointer stays
-         * valid while it is queued. */
-        if (!pend.queued) {
-            pend.next = arr->pending;
-            arr->pending = &pend;
-            pend.queued = 1;
-        }
-        current->state = TASK_BLOCKED;
+         * valid while it is queued.  The +BLOCKED transition and the
+         * ready-tree removal are atomic under rq->lock. */
+        pend.next = arr->pending;
+        arr->pending = &pend;
+        pend.queued = 1;
+        task_block_current();
         spin_unlock(&sem_lock);
-        schedule();
-        spin_lock(&sem_lock);
 
-        if (signal_would_deliver(current)) {
+        schedule();
+
+        /* Woken: re-acquire, unlink ourselves (the RMID path may already
+         * have) and re-evaluate against a fresh lookup. */
+        spin_lock(&sem_lock);
+        arr = sem_find(semid);
+        if (arr) {
             if (pend.queued) sem_remove_pending(arr, &pend);
-            spin_unlock(&sem_lock);
+        } else {
+            pend.queued = 0;
+        }
+        int gone = (arr == NULL);
+        int sig = signal_would_deliver(current);
+        spin_unlock(&sem_lock);
+
+        if (gone) {
+            kfree(kbuf);
+            current->t_errno = EIDRM;
+            return -1;
+        }
+        if (sig) {
             kfree(kbuf);
             current->t_errno = EINTR;
             return -1;
@@ -598,9 +706,31 @@ long sys_semctl(int semid, int semnum, int cmd, unsigned long arg) {
             current->euid != 0) {
             spin_unlock(&sem_lock); current->t_errno = EPERM; return -1;
         }
+        /* FIXED (v4.6.0): RPT-§7.2 — semctl(IPC_RMID) used to set the
+         * deleted flag and return without waking anyone: every blocked
+         * semop stayed asleep forever on a set that would never change
+         * again (and its stack-allocated pending node stayed linked, so the
+         * sem_array could never be released).  Now: unlink the set from the
+         * lookup list (new semops get EIDRM), wake and unlink every waiter,
+         * then free the set.  A woken waiter re-looks the set up by id,
+         * finds nothing and returns EIDRM; it never touches the freed
+         * memory (its own pending node is on its own stack). */
         arr->deleted = 1;
-        /* Wake any blocked semop so they re-check and fail with EIDRM. */
+        sem_unlink(arr);
+        {
+            struct sem_pending *p = arr->pending;
+            arr->pending = NULL;
+            while (p) {
+                struct sem_pending *nextp = p->next;
+                p->next = NULL;
+                p->queued = 0;
+                task_wakeup(p->task);
+                p = nextp;
+            }
+        }
         spin_unlock(&sem_lock);
+        kfree(arr->vals);
+        kfree(arr);
         return 0;
 
     case GETVAL:
@@ -611,8 +741,15 @@ long sys_semctl(int semid, int semnum, int cmd, unsigned long arg) {
         if (semnum < 0 || (uint32_t)semnum >= arr->nsems) {
             spin_unlock(&sem_lock); current->t_errno = EINVAL; return -1;
         }
-        if (cmd == GETVAL) { int v = arr->vals[semnum]; spin_unlock(&sem_lock); return v; }
+        /* FIXED (v4.6.0): RPT-§7.2 — the read-only GET* commands had no
+         * permission check while SETVAL/SETALL did. */
+        if (cmd != SETVAL && ipc_check_perm(&arr->perm, 4) != 0) {
+            spin_unlock(&sem_lock); current->t_errno = EACCES; return -1;
+        }
         if (cmd == SETVAL) {
+            if (ipc_check_perm(&arr->perm, 2) != 0) {
+                spin_unlock(&sem_lock); current->t_errno = EACCES; return -1;
+            }
             if ((int)arg < 0 || (int)arg > SEMVMX) {
                 spin_unlock(&sem_lock); current->t_errno = ERANGE; return -1;
             }
@@ -621,6 +758,7 @@ long sys_semctl(int semid, int semnum, int cmd, unsigned long arg) {
             spin_unlock(&sem_lock);
             return 0;
         }
+        if (cmd == GETVAL) { int v = arr->vals[semnum]; spin_unlock(&sem_lock); return v; }
         if (cmd == GETPID) { spin_unlock(&sem_lock); return 0; }  /* no per-sem pid tracked */
         /* GETNCNT / GETZCNT: count blocked ops waiting on this sem */
         {
@@ -639,8 +777,21 @@ long sys_semctl(int semid, int semnum, int cmd, unsigned long arg) {
         }
 
     case GETALL: {
+        /* FIXED (v4.6.0): RPT-§7.2 — the old code dropped sem_lock and then
+         * read arr->vals (the array can be freed by a concurrent IPC_RMID →
+         * use-after-free); snapshot under the lock, copy out after unlock.
+         * Also enforce the read permission. */
+        if (ipc_check_perm(&arr->perm, 4) != 0) {
+            spin_unlock(&sem_lock); current->t_errno = EACCES; return -1;
+        }
+        uint16_t *snap = kmalloc(arr->nsems * sizeof(uint16_t));
+        if (!snap) { spin_unlock(&sem_lock); current->t_errno = ENOMEM; return -1; }
+        memcpy(snap, arr->vals, arr->nsems * sizeof(uint16_t));
+        uint32_t nsems = arr->nsems;
         spin_unlock(&sem_lock);
-        if (safe_copy_to_user((void *)arg, arr->vals, arr->nsems * sizeof(uint16_t)) != 0) {
+        int rc = safe_copy_to_user((void *)arg, snap, nsems * sizeof(uint16_t));
+        kfree(snap);
+        if (rc != 0) {
             current->t_errno = EFAULT; return -1;
         }
         return 0;
@@ -710,10 +861,38 @@ static void msg_unlink(struct msg_queue *q, struct msg_node *n) {
     q->qnum--;
 }
 
+/* FIXED (v4.6.0): RPT-§7.2 — multi-waiter helpers.  Waiter nodes live on
+ * the blocked task's kernel stack; every wake path unlinks the node before
+ * calling task_wakeup() so a returning waiter can never be reached through
+ * a stale list.  Callers hold msg_lock. */
+static void msg_waiter_unlink(struct msg_waiter **list, struct msg_waiter *w) {
+    struct msg_waiter **pp = list;
+    while (*pp) {
+        if (*pp == w) { *pp = w->next; w->next = NULL; return; }
+        pp = &(*pp)->next;
+    }
+}
+
+static void msg_wake_waiters(struct msg_waiter **list) {
+    struct msg_waiter *w = *list;
+    *list = NULL;
+    while (w) {
+        struct msg_waiter *next = w->next;
+        w->next = NULL;
+        task_wakeup(w->task);
+        w = next;
+    }
+}
+
 static void msg_release_queue(struct msg_queue *q) {
     struct msg_queue **pp = &msg_list;
     while (*pp && *pp != q) pp = &(*pp)->next;
     if (*pp) *pp = q->next;
+
+    /* Wake everyone blocked on this queue: after RMID every waiter sees
+     * msg_find() == NULL and returns EIDRM. */
+    msg_wake_waiters(&q->rwaiters);
+    msg_wake_waiters(&q->swaiters);
 
     struct msg_node *n = q->messages;
     while (n) { struct msg_node *nx = n->next; kfree(n); n = nx; }
@@ -723,11 +902,15 @@ static void msg_release_queue(struct msg_queue *q) {
 long sys_msgget(int key, int msgflg) {
     int create = msgflg & IPC_CREAT;
     int excl   = msgflg & IPC_EXCL;
+    /* FIXED (v4.6.0): RPT-§7.2 — IPC_PRIVATE always creates a new queue. */
+    int priv = (key == IPC_PRIVATE);
 
     spin_lock(&msg_lock);
-    struct msg_queue *q;
-    for (q = msg_list; q; q = q->next)
-        if (q->key == key && !q->deleted) break;
+    struct msg_queue *q = NULL;
+    if (!priv) {
+        for (q = msg_list; q; q = q->next)
+            if (q->key == key && !q->deleted) break;
+    }
 
     if (q) {
         if (create && excl) { spin_unlock(&msg_lock); current->t_errno = EEXIST; return -1; }
@@ -776,10 +959,19 @@ long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
         kfree(node); current->t_errno = EFAULT; return -1;
     }
 
+    struct msg_waiter w;
+    w.task = current;
+    w.next = NULL;
+
     for (;;) {
         spin_lock(&msg_lock);
         struct msg_queue *q = msg_find(msqid);
-        if (!q) { spin_unlock(&msg_lock); kfree(node); current->t_errno = EINVAL; return -1; }
+        if (!q) {
+            /* FIXED (v4.6.0): RPT-§7.2 — the queue really can disappear while
+             * we sleep (IPC_RMID), and it must be re-looked-up by id, never
+             * dereferenced through a stale pointer. */
+            spin_unlock(&msg_lock); kfree(node); current->t_errno = EIDRM; return -1;
+        }
         if (ipc_check_perm(&q->perm, 2) != 0) {
             spin_unlock(&msg_lock); kfree(node); current->t_errno = EACCES; return -1;
         }
@@ -794,7 +986,7 @@ long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
             q->lspid = current->pid;
             q->stime = perf.uptime_ticks;
 
-            if (q->rwait) { task_wakeup(q->rwait); q->rwait = NULL; }
+            msg_wake_waiters(&q->rwaiters);
             spin_unlock(&msg_lock);
             return 0;
         }
@@ -803,29 +995,39 @@ long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg) {
             spin_unlock(&msg_lock); kfree(node); current->t_errno = EAGAIN; return -1;
         }
 
-        q->swait = current;
-        current->state = TASK_BLOCKED;
+        /* FIXED (v4.6.0): RPT-§7.2/§6.1 — multi-waiter list + atomic block. */
+        w.next = q->swaiters;
+        q->swaiters = &w;
+        task_block_current();
         spin_unlock(&msg_lock);
+
         schedule();
 
-        if (signal_would_deliver(current)) {
-            spin_lock(&msg_lock);
-            if (q && q->swait == current) q->swait = NULL;
-            spin_unlock(&msg_lock);
-            kfree(node);
-            current->t_errno = EINTR;
-            return -1;
-        }
+        spin_lock(&msg_lock);
+        struct msg_queue *q2 = msg_find(msqid);
+        if (q2) msg_waiter_unlink(&q2->swaiters, &w);
+        int gone = (q2 == NULL);
+        int sig = signal_would_deliver(current);
+        spin_unlock(&msg_lock);
+
+        if (gone) { kfree(node); current->t_errno = EIDRM; return -1; }
+        if (sig) { kfree(node); current->t_errno = EINTR; return -1; }
     }
 }
 
 long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
     if (!msgp) { current->t_errno = EFAULT; return -1; }
 
+    struct msg_waiter w;
+    w.task = current;
+    w.next = NULL;
+
     for (;;) {
         spin_lock(&msg_lock);
         struct msg_queue *q = msg_find(msqid);
-        if (!q) { spin_unlock(&msg_lock); current->t_errno = EINVAL; return -1; }
+        if (!q) {
+            spin_unlock(&msg_lock); current->t_errno = EIDRM; return -1;
+        }
         if (ipc_check_perm(&q->perm, 4) != 0) {
             spin_unlock(&msg_lock); current->t_errno = EACCES; return -1;
         }
@@ -845,7 +1047,7 @@ long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
             q->lrpid = current->pid;
             q->rtime = perf.uptime_ticks;
 
-            if (q->swait) { task_wakeup(q->swait); q->swait = NULL; }
+            msg_wake_waiters(&q->swaiters);
             spin_unlock(&msg_lock);
 
             /* copy out */
@@ -864,18 +1066,22 @@ long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg) {
             spin_unlock(&msg_lock); current->t_errno = ENOMSG; return -1;
         }
 
-        q->rwait = current;
-        current->state = TASK_BLOCKED;
+        w.next = q->rwaiters;
+        q->rwaiters = &w;
+        task_block_current();
         spin_unlock(&msg_lock);
+
         schedule();
 
-        if (signal_would_deliver(current)) {
-            spin_lock(&msg_lock);
-            if (q && q->rwait == current) q->rwait = NULL;
-            spin_unlock(&msg_lock);
-            current->t_errno = EINTR;
-            return -1;
-        }
+        spin_lock(&msg_lock);
+        struct msg_queue *q2 = msg_find(msqid);
+        if (q2) msg_waiter_unlink(&q2->rwaiters, &w);
+        int gone = (q2 == NULL);
+        int sig = signal_would_deliver(current);
+        spin_unlock(&msg_lock);
+
+        if (gone) { current->t_errno = EIDRM; return -1; }
+        if (sig) { current->t_errno = EINTR; return -1; }
     }
 }
 
@@ -926,10 +1132,11 @@ long sys_msgctl(int msqid, int cmd, void *buf) {
             current->euid != 0) {
             spin_unlock(&msg_lock); current->t_errno = EPERM; return -1;
         }
+        /* FIXED (v4.6.0): RPT-§7.2 — msg_release_queue() now wakes and
+         * unlinks ALL blocked senders/receivers (not just one slot) before
+         * freeing the queue and its messages.  A woken waiter re-looks the
+         * queue up by id and returns EIDRM; it never touches freed memory. */
         q->deleted = 1;
-        if (q->rwait) { task_wakeup(q->rwait); q->rwait = NULL; }
-        if (q->swait) { task_wakeup(q->swait); q->swait = NULL; }
-        /* Messages are freed when the last waiter releases; reclaim now. */
         msg_release_queue(q);
         spin_unlock(&msg_lock);
         return 0;

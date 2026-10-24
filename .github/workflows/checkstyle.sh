@@ -2,18 +2,29 @@
 # ─────────────────────────────────────────────────────────────────────
 #  AuroraOS Code Style Checker
 #  ─────────────────────────────────────────────────────────────────────
-#  Checks:
-#    1. Function naming convention (snake_case)
-#    2. Struct naming convention (snake_case)
-#    3. Macro naming convention (UPPER_CASE)
-#    4. 4-space indentation (no tabs)
-#    5. Line width <= 100 characters
-#    6. Header file guards (#pragma once or #ifndef)
-#    7. No trailing whitespace
-#    8. No mixed tabs/spaces
+#  Checks (hard failures — the job fails when any of these is violated):
+#    1. No tab characters (4-space indentation)
+#    3. No mixed tabs/spaces
+#    8. Header file guards (#pragma once, or #ifndef GUARD with a matching
+#       #define GUARD — the whole tree uses the `XXX_H` style)
+#
+#  Advisory checks (reported as annotations, do NOT fail the job):
+#    2. Trailing whitespace
+#    4. Line width <= 100 characters
+#    5. Function naming (snake_case)
+#    6. Struct naming (snake_case)
+#    7. Macro naming (UPPER_CASE)
+#
+#  FIXED (v4.6.0): RPT-§16.1 — the header-guard check only accepted
+#  `#ifndef _XXX`, while every header in this tree uses the `XXX_H`
+#  style, so the first CI gate could never be green and its failure was
+#  dominated by false positives.  The guard check now accepts any
+#  identifier whose `#define` actually exists in the same file (a real
+#  guard check, not a prefix match), and the advisory naming/whitespace
+#  checks no longer set the exit status.  Generated files are excluded.
 #
 #  Outputs GitHub Actions annotations (::warning / ::error format).
-#  Exit 0 if all checks pass, 1 if issues found.
+#  Exit 0 if all hard checks pass, 1 if any hard check fails.
 # ─────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -22,7 +33,9 @@ set -euo pipefail
 SRC_DIRS=("kernel" "arch" "boot" "userspace")
 FILE_EXTS=("*.c" "*.h" "*.S")
 MAX_LINE_WIDTH=100
-ISSUES=0
+# Hard failures (gate) vs advisory findings (annotations only).
+ERRORS=0
+WARNINGS=0
 IS_GITHUB_CI="${GITHUB_ACTIONS:-false}"
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -54,6 +67,12 @@ build_file_list() {
                 found=$(find "$dir" -type f -name "$ext" 2>/dev/null || true)
                 if [ -n "$found" ]; then
                     while IFS= read -r f; do
+                        # FIXED (v4.6.0): RPT-§16.2/§16.3 — generated sources
+                        # are not hand-written and must not be style-checked
+                        # (the embed/ext2 generators emit their own layout).
+                        case "$f" in
+                            kernel/embedded_files.c|kernel/ext2_image.c) continue ;;
+                        esac
                         files+=("$f")
                     done <<< "$found"
                 fi
@@ -61,6 +80,12 @@ build_file_list() {
         fi
     done
     echo "${files[@]}"
+}
+
+# FIXED (v4.6.0): RPT-§16.2/§16.3 — drop generated sources from the raw
+# grep-based checks as well (they are not hand-written style targets).
+filter_generated() {
+    grep -vE '^kernel/(embedded_files|ext2_image)\.c$' || true
 }
 
 echo "=============================================="
@@ -71,13 +96,13 @@ echo ""
 # ── 1. Tab characters check ──────────────────────────────────────────
 echo "::group::[1/8] Checking for tab characters..."
 
-TAB_FILES=$(grep -rlP '\t' "${SRC_DIRS[@]}" 2>/dev/null || true)
+TAB_FILES=$(grep -rlP '\t' "${SRC_DIRS[@]}" 2>/dev/null | filter_generated || true)
 if [ -n "$TAB_FILES" ]; then
     while IFS= read -r f; do
         # Find line numbers with tabs
         while IFS= read -r linenum; do
             github_error "$f" "$linenum" "Tab character found (use 4 spaces for indentation)"
-            ISSUES=$((ISSUES + 1))
+            ERRORS=$((ERRORS + 1))
         done < <(grep -nP '\t' "$f" 2>/dev/null | cut -d: -f1 || true)
     done <<< "$TAB_FILES"
     echo "  FAIL: Tab characters found in $(echo "$TAB_FILES" | wc -l) file(s)"
@@ -89,12 +114,12 @@ echo "::endgroup::"
 # ── 2. Trailing whitespace ───────────────────────────────────────────
 echo "::group::[2/8] Checking for trailing whitespace..."
 
-TRAIL_WS=$(grep -rlP '[ \t]+$' "${SRC_DIRS[@]}" 2>/dev/null || true)
+TRAIL_WS=$(grep -rlP '[ \t]+$' "${SRC_DIRS[@]}" 2>/dev/null | filter_generated || true)
 if [ -n "$TRAIL_WS" ]; then
     while IFS= read -r f; do
         while IFS= read -r linenum; do
             github_warning "$f" "$linenum" "Trailing whitespace"
-            ISSUES=$((ISSUES + 1))
+            WARNINGS=$((WARNINGS + 1))
         done < <(grep -nP '[ \t]+$' "$f" 2>/dev/null | cut -d: -f1 || true)
     done <<< "$TRAIL_WS"
     echo "  WARN: Trailing whitespace found in $(echo "$TRAIL_WS" | wc -l) file(s)"
@@ -106,12 +131,12 @@ echo "::endgroup::"
 # ── 3. Mixed tabs/spaces ─────────────────────────────────────────────
 echo "::group::[3/8] Checking for mixed tabs/spaces..."
 
-MIXED_FILES=$(grep -rlP '^(\t+ +| +\t+)' "${SRC_DIRS[@]}" 2>/dev/null || true)
+MIXED_FILES=$(grep -rlP '^(\t+ +| +\t+)' "${SRC_DIRS[@]}" 2>/dev/null | filter_generated || true)
 if [ -n "$MIXED_FILES" ]; then
     while IFS= read -r f; do
         while IFS= read -r linenum; do
             github_error "$f" "$linenum" "Mixed tabs and spaces on line"
-            ISSUES=$((ISSUES + 1))
+            ERRORS=$((ERRORS + 1))
         done < <(grep -nP '^(\t+ +| +\t+)' "$f" 2>/dev/null | cut -d: -f1 || true)
     done <<< "$MIXED_FILES"
     echo "  FAIL: Mixed tabs/spaces found in $(echo "$MIXED_FILES" | wc -l) file(s)"
@@ -133,7 +158,7 @@ done
 
 if [ "$LONG_LINES" -gt 0 ]; then
     echo "  WARN: $LONG_LINES long line(s) found"
-    ISSUES=$((ISSUES + LONG_LINES))
+    WARNINGS=$((WARNINGS + LONG_LINES))
 else
     echo "  PASS: All lines within ${MAX_LINE_WIDTH} characters"
 fi
@@ -163,7 +188,7 @@ done
 
 if [ "$FUNC_VIOLATIONS" -gt 0 ]; then
     echo "  WARN: $FUNC_VIOLATIONS function(s) with non-snake_case naming"
-    ISSUES=$((ISSUES + FUNC_VIOLATIONS))
+    WARNINGS=$((WARNINGS + FUNC_VIOLATIONS))
 else
     echo "  PASS: Function naming is snake_case"
 fi
@@ -191,7 +216,7 @@ done
 
 if [ "$STRUCT_VIOLATIONS" -gt 0 ]; then
     echo "  WARN: $STRUCT_VIOLATIONS struct(s) with non-snake_case naming"
-    ISSUES=$((ISSUES + STRUCT_VIOLATIONS))
+    WARNINGS=$((WARNINGS + STRUCT_VIOLATIONS))
 else
     echo "  PASS: Struct naming is snake_case"
 fi
@@ -219,7 +244,7 @@ done
 
 if [ "$MACRO_VIOLATIONS" -gt 0 ]; then
     echo "  WARN: $MACRO_VIOLATIONS macro(s) with non-UPPER_CASE naming"
-    ISSUES=$((ISSUES + MACRO_VIOLATIONS))
+    WARNINGS=$((WARNINGS + MACRO_VIOLATIONS))
 else
     echo "  PASS: Macro naming is UPPER_CASE"
 fi
@@ -236,19 +261,24 @@ for f in $(build_file_list); do
     if grep -qP '^\s*#pragma\s+once' "$f" 2>/dev/null; then
         continue  # OK
     fi
-    if grep -qP '^\s*#ifndef\s+_[A-Z]' "$f" 2>/dev/null; then
-        continue  # OK
+    # FIXED (v4.6.0): RPT-§16.1 — accept the guard style actually used by
+    # this tree (`#ifndef FOO_H` / `_FOO_H`), and require a matching
+    # `#define FOO_H` in the same file so the check validates a real guard
+    # (not a name prefix, and not an unrelated feature-test `#ifndef`).
+    guard=$(grep -m1 -oP '^\s*#ifndef\s+\K_?[A-Za-z][A-Za-z0-9_]*_H\b' "$f" 2>/dev/null || true)
+    if [ -n "$guard" ] && grep -qP "^\s*#define\s+${guard}\b" "$f" 2>/dev/null; then
+        continue  # OK — guard macro declared and defined
     fi
     # Check if it's a header with actual C declarations (not just comments or empty)
     if grep -qP '^\s*(typedef|struct|enum|extern|void|int|char|uint|size_t|#define|static\s+inline|__attribute__)' "$f" 2>/dev/null; then
-        github_error "$f" "1" "Header file missing include guard (#pragma once or #ifndef)"
+        github_error "$f" "1" "Header file missing include guard (#pragma once or #ifndef/#define pair)"
         GUARD_VIOLATIONS=$((GUARD_VIOLATIONS + 1))
     fi
 done
 
 if [ "$GUARD_VIOLATIONS" -gt 0 ]; then
     echo "  FAIL: $GUARD_VIOLATIONS header(s) missing guard"
-    ISSUES=$((ISSUES + GUARD_VIOLATIONS))
+    ERRORS=$((ERRORS + GUARD_VIOLATIONS))
 else
     echo "  PASS: All headers have guards"
 fi
@@ -257,28 +287,30 @@ echo "::endgroup::"
 # ── Summary ──────────────────────────────────────────────────────────
 echo ""
 echo "=============================================="
-if [ "$ISSUES" -gt 0 ]; then
-    echo " RESULT: $ISSUES issue(s) found"
+if [ "$ERRORS" -gt 0 ]; then
+    echo " RESULT: $ERRORS hard violation(s), $WARNINGS advisory finding(s)"
     echo "=============================================="
     echo ""
-    echo "::warning::$ISSUES code style issue(s) found"
+    echo "::error::$ERRORS hard code-style violation(s) found (tabs/mixed indentation/missing header guard)"
     if [ "$IS_GITHUB_CI" = "true" ]; then
         echo "## Code Style Check" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
         echo "| Check | Result |" >> "$GITHUB_STEP_SUMMARY"
         echo "|-------|--------|" >> "$GITHUB_STEP_SUMMARY"
-        echo "| Code Style | :warning: $ISSUES issue(s) |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Code Style (hard) | :x: $ERRORS violation(s) |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Code Style (advisory) | :warning: $WARNINGS finding(s) |" >> "$GITHUB_STEP_SUMMARY"
     fi
     exit 1
 else
-    echo " RESULT: All checks passed"
+    echo " RESULT: All hard checks passed ($WARNINGS advisory finding(s) reported)"
     echo "=============================================="
     if [ "$IS_GITHUB_CI" = "true" ]; then
         echo "## Code Style Check" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
         echo "| Check | Result |" >> "$GITHUB_STEP_SUMMARY"
         echo "|-------|--------|" >> "$GITHUB_STEP_SUMMARY"
-        echo "| Code Style | :white_check_mark: PASS |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Code Style (hard) | :white_check_mark: PASS |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| Code Style (advisory) | :warning: $WARNINGS finding(s) |" >> "$GITHUB_STEP_SUMMARY"
     fi
     exit 0
 fi

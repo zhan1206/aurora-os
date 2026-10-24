@@ -18,6 +18,20 @@
  * Each file is backed by a function that generates its content on read.
  * Uses the existing VFS infrastructure (struct file_ops, struct inode,
  * struct super_block, struct dentry).
+ *
+ * FIXED (v4.6.0): RPT-§4.9 / RPT-§10.3 —
+ *   - every lookup-created inode starts with refcount == 1, a real mode,
+ *     a real (dev,ino) identity and a heap-owned name; the dentry binding
+ *     takes that creation reference over, so close/dentry eviction no
+ *     longer frees an inode that is still cached (the v4.5.0 heap_allocated
+ *     shortcut did exactly that: `cat /proc/version` twice / a dentry
+ *     eviction after close was a UAF);
+ *   - partial reads resume at *offset instead of discarding the rest of the
+ *     generated content;
+ *   - /proc and /proc/self implement getdents;
+ *   - /proc/self/maps hides the <1 GiB kernel identity map and walks the
+ *     page table with preemption disabled;
+ *   - /proc/interrupts reports truncation instead of silently stopping.
  */
 
 #include "procfs.h"
@@ -43,9 +57,16 @@
 #define PROC_INODE_ROOT    1
 #define PROC_INODE_SELF    2
 
+/* Device id for procfs instances (diagnostics / *at paths). */
+#define PROCFS_DEV_ID      0x00000300u
+
+/* Kernel identity map (0..1 GiB) is never shown to userspace. */
+#define PROCFS_HIDDEN_LIMIT  0x40000000ULL
+
 struct procfs_inode_data {
     struct procfs_entry *entry;  /* pointer to the procfs entry */
     int type;                    /* PROC_INODE_* */
+    int is_dir;                  /* 1 for the /proc/self directory */
 };
 
 /* ================================================================
@@ -60,6 +81,51 @@ static int read_self_stat(char *buf, size_t size);
 static int read_self_cmdline(char *buf, size_t size);
 static int output_region(char *buf, size_t size, uint64_t start, uint64_t end, int flags);
 static int u64toa_hex_append(char *buf, size_t size, uint64_t val);
+
+/* Synthetic inode numbers for diagnostics (one counter, never reused) */
+static uint32_t procfs_next_ino = 1;
+
+/* ================================================================
+ * Inode construction (v4.6.0 reference protocol)
+ * ================================================================ */
+
+/* Allocate a procfs inode with a heap-owned name (the VFS generic release
+ * frees name/symlink_target/priv/inode).  Returns with refcount == 1: the
+ * dentry binding takes that creation reference over. */
+static struct inode *procfs_alloc_inode(const char *name, int type, int is_dir,
+                                        struct procfs_entry *entry) {
+    struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
+    if (!inode) return NULL;
+    memset(inode, 0, sizeof(*inode));
+
+    struct procfs_inode_data *data =
+        (struct procfs_inode_data *)kmalloc(sizeof(*data));
+    if (!data) { kfree(inode); return NULL; }
+    memset(data, 0, sizeof(*data));
+
+    char *name_copy = NULL;
+    if (name) {
+        size_t nlen = strlen(name);
+        name_copy = (char *)kmalloc(nlen + 1);
+        if (!name_copy) { kfree(data); kfree(inode); return NULL; }
+        memcpy(name_copy, name, nlen + 1);
+    }
+
+    data->entry  = entry;
+    data->type   = type;
+    data->is_dir = is_dir;
+
+    inode->name     = name_copy;
+    inode->priv     = data;
+    inode->is_dir   = is_dir;
+    inode->ops      = is_dir ? &procfs_dir_ops : &procfs_file_ops;
+    inode->mode     = is_dir ? 0555 : 0444;
+    inode->nlink    = is_dir ? 2 : 1;
+    inode->refcount = 1;                 /* creation reference */
+    inode->dev      = PROCFS_DEV_ID;
+    inode->ino      = procfs_next_ino++;
+    return inode;
+}
 
 /* ================================================================
  * Helper: append functions for building strings
@@ -284,6 +350,16 @@ static int read_self_cmdline(char *buf, size_t size) {
     return len;
 }
 
+/* Emit one maps line unless the region belongs to the kernel identity map.
+ * FIXED (v4.6.0): RPT-§10.3 — the old walk printed the 0..1 GiB kernel
+ * layout to userspace (KASLR is decorative here, so that was the true
+ * kernel layout). */
+static int maps_emit(char *buf, size_t size, uint64_t start, uint64_t end,
+                     int flags) {
+    if (start < PROCFS_HIDDEN_LIMIT) return 0;   /* hide kernel identity map */
+    return output_region(buf, size, start, end, flags);
+}
+
 /*
  * read_self_maps: Returns the memory map of the current process.
  * Walks the page table to find all mapped regions and their permissions.
@@ -294,7 +370,16 @@ static int read_self_maps(char *buf, size_t size) {
     if (!current) return -1;
 
     int len = 0;
-    uint64_t *pml4 = phys_to_virt(current->cr3);
+    int truncated = 0;
+
+    /* FIXED (v4.6.0): RPT-§10.3 — the page-table walk used to run with
+     * preemption enabled, so the task (and cr3) could change mid-walk.
+     * Pin preemption and snapshot CR3 for the duration; the page tables of
+     * the running task stay alive because the task cannot exit while it is
+     * executing its own /proc/self/maps read. */
+    preempt_disable();
+    uint64_t cr3 = current->cr3;
+    uint64_t *pml4 = phys_to_virt(cr3);
 
     /* Walk the page table to find contiguous mapped regions */
     uint64_t region_start = 0;
@@ -303,9 +388,6 @@ static int read_self_maps(char *buf, size_t size) {
     int in_region = 0;
 
     for (uint64_t va = 0; va < 0x0000800000000000ULL; va += PAGE_SIZE) {
-        /* Skip kernel space */
-        if (va >= 0x0000800000000000ULL) break;
-
         uint64_t pml4_idx = (va >> 39) & 0x1FF;
         if (!(pml4[pml4_idx] & PTE_PRESENT)) {
             /* Skip the entire 512GB region */
@@ -342,9 +424,9 @@ static int read_self_maps(char *buf, size_t size) {
                 } else {
                     if (in_region) {
                         /* Output previous region */
-                        len += output_region(buf + len, size - (size_t)len,
+                        len += maps_emit(buf + len, size - (size_t)len,
                             region_start, region_end, region_flags);
-                        if (len >= (int)size - 1) goto done;
+                        if (len >= (int)size - 1) { truncated = 1; goto done; }
                     }
                     region_start = va;
                     region_end = va + (1ULL << 21);
@@ -372,9 +454,9 @@ static int read_self_maps(char *buf, size_t size) {
             } else {
                 if (in_region) {
                     /* Output previous region */
-                    len += output_region(buf + len, size - (size_t)len,
+                    len += maps_emit(buf + len, size - (size_t)len,
                         region_start, region_end, region_flags);
-                    if (len >= (int)size - 1) goto done;
+                    if (len >= (int)size - 1) { truncated = 1; goto done; }
                 }
                 region_start = va;
                 region_end = va + PAGE_SIZE;
@@ -386,11 +468,15 @@ static int read_self_maps(char *buf, size_t size) {
 
     /* Output the last region */
     if (in_region) {
-        len += output_region(buf + len, size - (size_t)len,
+        len += maps_emit(buf + len, size - (size_t)len,
             region_start, region_end, region_flags);
     }
 
 done:
+    preempt_enable();
+    if (truncated && len < (int)size - 1) {
+        len += append_str(buf + len, size - (size_t)len, "[truncated]\n");
+    }
     if (len >= (int)size) len = (int)size - 1;
     buf[len] = '\0';
     return len;
@@ -476,6 +562,10 @@ static int read_self_stat(char *buf, size_t size) {
             case TASK_ZOMBIE:  state_char = 'Z'; break;
             case TASK_DEAD:    state_char = 'X'; break;
         }
+        /* FIXED (v4.6.0): RPT-§10.3 — SIGSTOP is represented by
+         * task_struct.stopped (the task stays TASK_BLOCKED), so report the
+         * POSIX 'T' state here rather than relying on a task_state_t value. */
+        if (current->stopped && current->state == TASK_BLOCKED) state_char = 'T';
         if (len < (int)size - 1) buf[len++] = state_char;
         if (len < (int)size - 1) buf[len++] = '\n';
 
@@ -504,15 +594,23 @@ static int read_self_stat(char *buf, size_t size) {
 
 /*
  * read_interrupts: Returns IRQ counts per CPU (CoolPotOS-inspired).
+ *
+ * FIXED (v4.6.0): RPT-§10.3 — the counters live in struct perf_stats and
+ * are 64-bit aligned fields written from IRQ context (atomic single loads
+ * on x86-64); a spinlock here would deadlock against the IRQ handler that
+ * updates them.  Instead the output explicitly reports truncation instead
+ * of silently ending mid-table.
  */
 static int read_interrupts(char *buf, size_t size) {
     if (size < 512) return -1;
     int len = 0;
+    int truncated = 0;
 
     len += append_str(buf + len, size - (size_t)len, "           CPU0       \n");
 
     for (int i = 0; i < 256; i++) {
         if (perf.irq_counts[i].count > 0 || perf.irq_counts[i].name) {
+            if (len >= (int)size - 80) { truncated = 1; break; }
             /* Vector number */
             len += append_str(buf + len, size - (size_t)len, "  ");
             len += itoa_append(buf + len, size - (size_t)len, i);
@@ -537,6 +635,10 @@ static int read_interrupts(char *buf, size_t size) {
             len += u64toa_append(buf + len, size - (size_t)len, perf.irq_counts[i].count);
             if (len < (int)size - 1) buf[len++] = '\n';
         }
+    }
+
+    if (truncated && len < (int)size - 1) {
+        len += append_str(buf + len, size - (size_t)len, "[truncated]\n");
     }
 
     if (len >= (int)size) len = (int)size - 1;
@@ -585,43 +687,94 @@ static int read_kmsg(char *buf, size_t size) {
 }
 
 /* FIXED (v4.4.3): P2-2.2 — /proc/selftest node */
+/*
+ * FIXED (v4.5.2): R-01 — /proc/selftest used to disagree with the boot log.
+ * The selftest result cache was capped at 128 entries, so this node printed
+ * "Total: 128" (a truncated record) while the console printed 196 PASS lines,
+ * and it still claimed "Status: ALL PASSED".  Three fixes:
+ *
+ *   1. the executed count and the recorded (stored) count are both printed,
+ *      so a truncation is visible as "Executed: N / Recorded: M" with M < N;
+ *   2. "ALL PASSED" is only printed when the record is complete (no
+ *      truncation), nothing failed, and at least one test actually ran —
+ *      an incomplete record is reported as INCOMPLETE instead;
+ *   3. the per-test listing, which does not fit the procfs output buffer for
+ *      ~200 tests, now ends with an explicit "listing truncated" notice
+ *      instead of silently stopping mid-list.
+ *
+ * The helper below clamps the running length after every snprintf, because
+ * snprintf returns the length it WOULD have written; without the clamp a
+ * full buffer makes (size - len) underflow and would corrupt memory.
+ */
+#define SELFTEST_APPEND(...) do { \
+    if ((size_t)len < size) { \
+        len += snprintf(buf + len, size - (size_t)len, __VA_ARGS__); \
+        if ((size_t)len > size - 1) len = (int)size - 1; \
+    } \
+} while (0)
+
 static int read_selftest(char *buf, size_t size) {
-    if (size < 256) return -1;
-    int total, passed, failed;
-    selftest_get_summary(&total, &passed, &failed);
+    if (size < 512) return -1;
+
+    int executed = 0, passed = 0, failed = 0;
+    selftest_get_summary(&executed, &passed, &failed);
+    int recorded = selftest_get_result_count();
+    int lost = executed - recorded;
+    if (lost < 0) lost = 0;   /* defensive: never report a negative loss */
 
     int len = 0;
-    len += snprintf(buf + len, size - (size_t)len,
-                    "AuroraOS Selftest Results\n"
+    SELFTEST_APPEND("AuroraOS Selftest Results\n"
                     "========================\n"
-                    "Total:  %d\n"
-                    "Passed: %d\n"
-                    "Failed: %d\n"
-                    "Status: %s\n\n",
-                    total, passed, failed,
-                    failed == 0 ? "ALL PASSED" : "SOME FAILED");
+                    "Executed: %d\n"
+                    "Recorded: %d\n"
+                    "Passed:   %d\n"
+                    "Failed:   %d\n"
+                    "Status:   ", executed, recorded, passed, failed);
 
-    len += snprintf(buf + len, size - (size_t)len,
-                    "Test Name                                       Result\n");
-    len += snprintf(buf + len, size - (size_t)len,
-                    "----------------------------------------        ------\n");
-
-    for (int i = 0; i < selftest_get_result_count(); i++) {
-        const struct selftest_result *r = selftest_get_result(i);
-        if (!r) continue;
-        /* Pad name to 48 chars with spaces */
-        int name_len = strlen(r->name);
-        len += snprintf(buf + len, size - (size_t)len, "%s", r->name);
-        for (int p = name_len; p < 48 && len < (int)size - 1; p++)
-            buf[len++] = ' ';
-        len += snprintf(buf + len, size - (size_t)len, " %s\n",
-                        r->passed ? "[PASS]" : "[FAIL]");
+    if (executed == 0) {
+        SELFTEST_APPEND("NOT RUN (selftest has not executed yet)\n\n");
+    } else if (lost > 0) {
+        SELFTEST_APPEND("INCOMPLETE (%d of %d results not stored: "
+                        "result cache full)\n\n", lost, executed);
+    } else if (failed > 0) {
+        SELFTEST_APPEND("SOME FAILED\n\n");
+    } else {
+        SELFTEST_APPEND("ALL PASSED (record complete: %d/%d)\n\n",
+                        recorded, executed);
     }
 
-    if (len >= (int)size) len = (int)size - 1;
+    SELFTEST_APPEND("Test Name                                       Result\n"
+                    "----------------------------------------        ------\n");
+
+    /* Reserve room so the truncation notice below always fits. */
+    const size_t reserve = 160;
+    int listed = 0;
+
+    for (int i = 0; i < recorded; i++) {
+        const struct selftest_result *r = selftest_get_result(i);
+        if (!r) continue;
+        /* 48 (name pad) + 8 (" [PASS]\n") is the worst case per entry. */
+        if ((size_t)len + 56 + reserve > size) break;
+
+        int name_len = strlen(r->name);
+        SELFTEST_APPEND("%s", r->name);
+        for (int p = name_len; p < 48 && (size_t)len + reserve < size - 1; p++)
+            buf[len++] = ' ';
+        SELFTEST_APPEND(" %s\n", r->passed ? "[PASS]" : "[FAIL]");
+        listed++;
+    }
+
+    if (listed < recorded) {
+        SELFTEST_APPEND("\n[listing truncated: %d of %d recorded results shown; "
+                        "procfs output buffer is %d bytes]\n",
+                        listed, recorded, (int)size);
+    }
+
+    if ((size_t)len > size - 1) len = (int)size - 1;
     buf[len] = '\0';
     return len;
 }
+#undef SELFTEST_APPEND
 
 /* ================================================================
  * Procfs entry table
@@ -641,6 +794,11 @@ static struct procfs_entry procfs_entries[] = {
     { NULL,          NULL,             0 },  /* sentinel */
 };
 
+/* Entries of /proc/self (a virtual directory). */
+static const char *procfs_self_entries[] = {
+    "stat", "maps", "cmdline", NULL
+};
+
 /* ================================================================
  * Procfs file operations
  * ================================================================ */
@@ -650,16 +808,21 @@ static int procfs_open(struct inode *inode, struct file *filp) {
     return 0;
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§10.3 — the old reader generated the content and only
+ * delivered count bytes from offset 0; `if (*offset > 0) return 0` made
+ * everything past the first read count disappear forever (e.g. a 3000-byte
+ * /proc/interrupts read with a 512-byte buffer truncated the file).  The
+ * content is regenerated deterministically and the read resumes at *offset.
+ */
 static ssize_t procfs_read(struct file *filp, void *buf, size_t count,
                            off_t *offset) {
-    if (!filp || !filp->inode || !buf) return -1;
+    if (!filp || !filp->inode || !buf || !offset) return -1;
+    if (*offset < 0) return -1;
 
     struct procfs_inode_data *data =
         (struct procfs_inode_data *)filp->inode->priv;
     if (!data) return -1;
-
-    /* Only support reading from the beginning */
-    if (*offset > 0) return 0;
 
     /* Generate content into a temporary buffer, then copy to user buffer.
      * FIXED (v4.1.4): Increased buffer from 1024 to 4096 to prevent
@@ -675,7 +838,7 @@ static ssize_t procfs_read(struct file *filp, void *buf, size_t count,
 
     if (data->type == PROC_INODE_FILE && data->entry && data->entry->read_func) {
         len = data->entry->read_func(tmp, PROCFS_TMP_BUF_SIZE);
-    } else if (data->type == PROC_INODE_SELF) {
+    } else if (data->type == PROC_INODE_SELF && !filp->inode->is_dir) {
         /* /proc/self/<name> */
         if (filp->inode->name && strcmp(filp->inode->name, "maps") == 0) {
             len = read_self_maps(tmp, PROCFS_TMP_BUF_SIZE);
@@ -693,9 +856,11 @@ static ssize_t procfs_read(struct file *filp, void *buf, size_t count,
     if (len < 0) { kfree(tmp); return -1; }
     if (len == 0) { kfree(tmp); return 0; }
 
-    size_t to_copy = (size_t)len;
+    if (*offset >= (off_t)len) { kfree(tmp); return 0; }
+
+    size_t to_copy = (size_t)len - (size_t)(*offset);
     if (to_copy > count) to_copy = count;
-    memcpy(buf, tmp, to_copy);
+    memcpy(buf, tmp + (*offset), to_copy);
     *offset += (off_t)to_copy;
     kfree(tmp);
 
@@ -705,6 +870,79 @@ static ssize_t procfs_read(struct file *filp, void *buf, size_t count,
 static int procfs_close(struct inode *inode, struct file *filp) {
     (void)inode; (void)filp;
     return 0;
+}
+
+/* ================================================================
+ * Directory reads (getdents support)
+ *
+ * FIXED (v4.6.0): RPT-§10.3 — /proc and /proc/self had dir_ops.read == NULL,
+ * so userspace getdents64()/ls failed on them (the same defect that was
+ * fixed for ramfs/tmpfs in v4.5.1).  Render ext2_dir_entry records.
+ * ================================================================ */
+static int procfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
+                              off_t *stream_pos, off_t offset,
+                              const char *name, size_t name_len,
+                              uint8_t file_type) {
+    size_t rec_len = (8 + name_len + 3) & ~3UL;
+    off_t start = *stream_pos;
+    if (start < offset) {                   /* already consumed */
+        *stream_pos = start + (off_t)rec_len;
+        return 0;
+    }
+    if (*used + rec_len > count) return 1;  /* no room — do not consume */
+
+    uint8_t *p = out + *used;
+    p[0] = p[1] = p[2] = p[3] = 0;
+    p[4] = (uint8_t)(rec_len & 0xFF);
+    p[5] = (uint8_t)((rec_len >> 8) & 0xFF);
+    p[6] = (uint8_t)name_len;
+    p[7] = file_type;
+    memcpy(p + 8, name, name_len);
+    *used += rec_len;
+    *stream_pos = start + (off_t)rec_len;
+    return 0;
+}
+
+static ssize_t procfs_dir_read(struct file *filp, void *buf, size_t count,
+                               off_t *offset) {
+    if (!filp || !filp->inode || !buf || !offset) return -1;
+    if (!filp->inode->is_dir) return -1;
+    if (count < 16) return 0;
+
+    struct procfs_inode_data *data =
+        (struct procfs_inode_data *)filp->inode->priv;
+    if (!data) return -1;
+
+    uint8_t *out = (uint8_t *)buf;
+    size_t used = 0;
+    off_t stream_pos = 0;
+    int stop = 0;
+
+    if (procfs_emit_dirent(out, &used, count, &stream_pos, *offset, ".", 1, 2))
+        stop = 1;
+    if (!stop &&
+        procfs_emit_dirent(out, &used, count, &stream_pos, *offset, "..", 2, 2))
+        stop = 1;
+
+    if (!stop && data->type == PROC_INODE_SELF) {
+        for (int i = 0; procfs_self_entries[i] && !stop; i++) {
+            const char *nm = procfs_self_entries[i];
+            if (procfs_emit_dirent(out, &used, count, &stream_pos, *offset,
+                                   nm, strlen(nm), 1))
+                stop = 1;
+        }
+    } else if (!stop && data->type == PROC_INODE_ROOT) {
+        for (int i = 0; procfs_entries[i].name && !stop; i++) {
+            const char *nm = procfs_entries[i].name;
+            if (procfs_emit_dirent(out, &used, count, &stream_pos, *offset,
+                                   nm, strlen(nm),
+                                   procfs_entries[i].is_dir ? 2 : 1))
+                stop = 1;
+        }
+    }
+
+    *offset = stream_pos;
+    return (ssize_t)used;
 }
 
 /* ================================================================
@@ -721,7 +959,7 @@ static struct file_ops procfs_file_ops = {
 
 static struct file_ops procfs_dir_ops = {
     .open   = procfs_open,
-    .read   = NULL,
+    .read   = procfs_dir_read,   /* FIXED (v4.6.0): RPT-§10.3 getdents */
     .write  = NULL,
     .close  = procfs_close,
     .lookup = procfs_lookup,
@@ -738,7 +976,7 @@ static int procfs_lookup(struct inode *dir, struct dentry *dentry) {
         (struct procfs_inode_data *)dir->priv;
 
     /* If we're in the "self" directory, use its own lookup */
-    if (dir_data && dir_data->type == PROC_INODE_SELF) {
+    if (dir_data && dir_data->type == PROC_INODE_SELF && dir_data->is_dir) {
         return procfs_self_lookup(dir, dentry);
     }
 
@@ -746,33 +984,12 @@ static int procfs_lookup(struct inode *dir, struct dentry *dentry) {
     for (int i = 0; procfs_entries[i].name != NULL; i++) {
         struct procfs_entry *e = &procfs_entries[i];
         if (strcmp(e->name, dentry->name) == 0) {
-            /* Create an inode for this entry */
-            struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
+            int is_dir = e->is_dir ? 1 : 0;
+            int type = is_dir ? PROC_INODE_SELF : PROC_INODE_FILE;
+            /* FIXED (v4.6.0): RPT-§4.9 — refcount == 1 and a heap-owned
+             * name; the dentry binding inherits the creation reference. */
+            struct inode *inode = procfs_alloc_inode(e->name, type, is_dir, e);
             if (!inode) return -1;
-            memset(inode, 0, sizeof(*inode));
-            inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
-
-            struct procfs_inode_data *data =
-                (struct procfs_inode_data *)kmalloc(sizeof(*data));
-            if (!data) { kfree(inode); return -1; }
-            memset(data, 0, sizeof(*data));
-
-            data->entry = e;
-            if (e->is_dir) {
-                /* Self directory */
-                data->type = PROC_INODE_SELF;
-                inode->is_dir = 1;
-                inode->ops = &procfs_dir_ops;
-                inode->nlink = 2;   /* P1-NLINK: static dir, "." self-link */
-            } else {
-                /* Regular file */
-                data->type = PROC_INODE_FILE;
-                inode->is_dir = 0;
-                inode->ops = &procfs_file_ops;
-                inode->nlink = 1;   /* P1-NLINK */
-            }
-            inode->name = e->name;
-            inode->priv = data;
             inode->dentry = dentry;
             dentry->inode = inode;
             return 0;
@@ -790,42 +1007,16 @@ static int procfs_self_lookup(struct inode *dir, struct dentry *dentry) {
     (void)dir;
     if (!dentry || !dentry->name) return -1;
 
-    /* Helper to create a virtual inode for /proc/self/<name> */
-    #define CREATE_SELF_INODE(fname) do { \
-        struct inode *inode = (struct inode *)kmalloc(sizeof(*inode)); \
-        if (!inode) return -1; \
-        memset(inode, 0, sizeof(*inode)); \
-        /* FIXED (v4.5.0): P1-INODE-LEAK */ \
-        inode->heap_allocated = 1; \
-        struct procfs_inode_data *data = \
-            (struct procfs_inode_data *)kmalloc(sizeof(*data)); \
-        if (!data) { kfree(inode); return -1; } \
-        memset(data, 0, sizeof(*data)); \
-        data->type = PROC_INODE_SELF; \
-        data->entry = NULL; \
-        inode->name = fname; \
-        inode->priv = data; \
-        inode->is_dir = 0; \
-        inode->ops = &procfs_file_ops; \
-        inode->nlink = 1;   /* P1-NLINK */ \
-        inode->dentry = dentry; \
-        dentry->inode = inode; \
-        return 0; \
-    } while (0)
-
-    if (strcmp(dentry->name, "stat") == 0) {
-        CREATE_SELF_INODE("stat");
+    for (int i = 0; procfs_self_entries[i]; i++) {
+        if (strcmp(dentry->name, procfs_self_entries[i]) == 0) {
+            struct inode *inode = procfs_alloc_inode(procfs_self_entries[i],
+                                                     PROC_INODE_SELF, 0, NULL);
+            if (!inode) return -1;
+            inode->dentry = dentry;
+            dentry->inode = inode;
+            return 0;
+        }
     }
-
-    if (strcmp(dentry->name, "maps") == 0) {
-        CREATE_SELF_INODE("maps");
-    }
-
-    if (strcmp(dentry->name, "cmdline") == 0) {
-        CREATE_SELF_INODE("cmdline");
-    }
-
-    #undef CREATE_SELF_INODE
     return -1;
 }
 
@@ -834,28 +1025,22 @@ static int procfs_self_lookup(struct inode *dir, struct dentry *dentry) {
  * ================================================================ */
 
 struct super_block *procfs_create(void) {
-    /* Create the root inode for procfs */
-    struct inode *root_inode = (struct inode *)kmalloc(sizeof(*root_inode));
+    /* Root inode: heap-owned name ("") is the static literal and is never
+     * freed (the mount dentry keeps the root alive forever). */
+    struct inode *root_inode = procfs_alloc_inode("", PROC_INODE_ROOT, 1, NULL);
     if (!root_inode) return NULL;
-    memset(root_inode, 0, sizeof(*root_inode));
 
-    struct procfs_inode_data *root_data =
-        (struct procfs_inode_data *)kmalloc(sizeof(*root_data));
-    if (!root_data) { kfree(root_inode); return NULL; }
-    memset(root_data, 0, sizeof(*root_data));
+    /* The root name copy above is a real kmalloc allocation, so the generic
+     * release path stays uniform if it ever gets destroyed. */
 
-    root_data->type = PROC_INODE_ROOT;
-    root_data->entry = NULL;
-
-    root_inode->name = "";
-    root_inode->priv = root_data;
-    root_inode->is_dir = 1;
-    root_inode->ops = &procfs_dir_ops;
-    root_inode->nlink = 2;   /* P1-NLINK: static root dir, "." self-link */
-
-    /* Create the super block */
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
-    if (!sb) { kfree(root_data); kfree(root_inode); return NULL; }
+    if (!sb) {
+        struct procfs_inode_data *d = (struct procfs_inode_data *)root_inode->priv;
+        if (root_inode->name) kfree((void *)root_inode->name);
+        if (d) kfree(d);
+        kfree(root_inode);
+        return NULL;
+    }
     memset(sb, 0, sizeof(*sb));
 
     sb->fs_name = "proc";
@@ -877,7 +1062,16 @@ void procfs_init(void) {
     }
 
     if (vfs_mount("/proc", proc_sb) < 0) {
+        /* FIXED (v4.6.0): RPT-§10.2 — release the root inode/priv instead of
+         * leaking them when the mount fails. */
         log_printf(LOG_LEVEL_ERR, "procfs: failed to mount at /proc\n");
+        struct inode *root = proc_sb->root;
+        if (root) {
+            struct procfs_inode_data *d = (struct procfs_inode_data *)root->priv;
+            if (root->name) kfree((void *)root->name);
+            if (d) kfree(d);
+            kfree(root);
+        }
         kfree(proc_sb);
         return;
     }

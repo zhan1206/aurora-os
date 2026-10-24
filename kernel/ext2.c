@@ -60,9 +60,19 @@ struct ext2_inode_info {
 
 static int read_block(struct block_device *bdev, uint32_t block_size,
                       uint32_t block_num, void *buf) {
+    /* FIXED (v4.6.0): RPT-§10.7 — an ext2 block must be an integral number
+     * of device sectors and at least one sector.  If the device sector is
+     * larger than the fs block (e.g. 4K logical sectors + 1K ext2 blocks)
+     * the addressing cannot be represented; reject instead of truncating
+     * to a zero sector count.  The byte length is passed explicitly so the
+     * block layer can verify the caller's buffer. */
+    if (!bdev || !buf) return -EINVAL;
+    if (block_size < bdev->block_size ||
+        (block_size % bdev->block_size) != 0) return -EINVAL;
     uint32_t sectors_per_block = block_size / bdev->block_size;
     uint64_t sector = (uint64_t)block_num * sectors_per_block;
-    return block_dev_read(bdev, buf, sector, sectors_per_block);
+    return block_dev_read(bdev, buf, sector, (int)sectors_per_block,
+                          (size_t)block_size);
 }
 
 static int write_block(struct block_device *bdev, uint32_t block_size,
@@ -73,16 +83,26 @@ static int write_block(struct block_device *bdev, uint32_t block_size,
      * crash-recovery guarantee never applied to the real filesystem
      * (audit finding).  On journal errors fall back to a direct write. */
     if (journal_check_bdev(bdev, block_size)) {
-        if (journal_begin(1) == 0) {
+        /* FIXED (v4.6.0): RPT-§10.4 — inside a compound transaction a plain
+         * journal_begin() must not be used; add the block to the active
+         * transaction instead (it is committed once by ext2_txn_end()). */
+        if (journal_compound_active()) {
+            if (journal_write(block_num, buf) == 0) return 0;
+        } else if (journal_begin(1) == 0) {
             if (journal_write(block_num, buf) == 0 && journal_commit() == 0)
                 return 0;
             journal_rollback();
         }
         /* Fall through to the direct write on journal failure */
     }
+    /* FIXED (v4.6.0): RPT-§10.7 — same geometry/length contract as read_block. */
+    if (!bdev || !buf) return -EINVAL;
+    if (block_size < bdev->block_size ||
+        (block_size % bdev->block_size) != 0) return -EINVAL;
     uint32_t sectors_per_block = block_size / bdev->block_size;
     uint64_t sector = (uint64_t)block_num * sectors_per_block;
-    return block_dev_write(bdev, buf, sector, sectors_per_block);
+    return block_dev_write(bdev, buf, sector, (int)sectors_per_block,
+                           (size_t)block_size);
 }
 
 /*
@@ -92,12 +112,16 @@ static int write_block(struct block_device *bdev, uint32_t block_size,
  * and lost on reboot, causing filesystem inconsistency.  (BUG 4.11)
  */
 static int ext2_write_gd(struct ext2_sb_info *sbi, uint32_t group) {
-    uint32_t gd_offset = group * sizeof(struct ext2_group_desc);
-    uint32_t gd_block = sbi->gd_start + (gd_offset / sbi->block_size);
-    /* Write the entire GD block containing this group descriptor */
-    uint32_t block_offset = (gd_offset / sbi->block_size) * sbi->block_size;
-    uint8_t *gd_data = (uint8_t *)sbi->gd + block_offset;
-    return write_block(sbi->bdev, sbi->block_size, gd_block, gd_data);
+    /* FIXED (v4.6.0): RPT-§4.11/§10.4 — never index the GD table past the
+     * number of groups/allocated GD bytes, whatever the caller passes. */
+    if (!sbi || !sbi->gd || group >= sbi->num_groups) return -EINVAL;
+    uint64_t gd_offset = (uint64_t)group * sizeof(struct ext2_group_desc);
+    uint64_t gd_block_off = gd_offset / sbi->block_size;
+    if (gd_block_off >= sbi->gd_blocks) return -EINVAL;
+    uint64_t gd_block = (uint64_t)sbi->gd_start + gd_block_off;
+    uint64_t block_offset = gd_block_off * sbi->block_size;
+    uint8_t *gd_data = (uint8_t *)sbi->gd + (size_t)block_offset;
+    return write_block(sbi->bdev, sbi->block_size, (uint32_t)gd_block, gd_data);
 }
 
 /* ================================================================
@@ -110,6 +134,67 @@ static int ext2_write_gd(struct ext2_sb_info *sbi, uint32_t group) {
 static inline uint16_t rec_len_for_name(uint8_t name_len) {
     uint16_t len = (uint16_t)(sizeof(struct ext2_dir_entry) + name_len);
     return (uint16_t)((len + 3) & ~3u);
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§4.11/§10.4 — validate a directory entry against the
+ * block buffer it lives in.  A forged rec_len/name_len used to let the
+ * lookup/readdir/create paths memcpy or strncmp up to 255 bytes past the
+ * kmalloc(block_size) directory block, and let create split a slot and
+ * write outside the block.  Returns 1 when the entry is fully contained in
+ * [offset, block_size) with sane length fields, 0 otherwise.
+ */
+static int ext2_dir_entry_valid(const uint8_t *block, uint32_t block_size,
+                                uint32_t offset) {
+    if (!block || block_size < sizeof(struct ext2_dir_entry)) return 0;
+    if (offset + sizeof(struct ext2_dir_entry) > block_size) return 0;
+    const struct ext2_dir_entry *de =
+        (const struct ext2_dir_entry *)(block + offset);
+    uint16_t rec_len = de->rec_len;
+    if (rec_len < sizeof(struct ext2_dir_entry)) return 0;
+    if ((rec_len & 3u) != 0) return 0;
+    if ((uint32_t)rec_len > block_size - offset) return 0;
+    /* The in-block name (8 bytes header + name_len) must fit in the entry. */
+    if ((uint32_t)sizeof(struct ext2_dir_entry) + de->name_len > rec_len)
+        return 0;
+    return 1;
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§10.4 — multi-block filesystem operations must be one
+ * journal transaction, not one transaction per block.  journal_begin() is
+ * nestable (see journal.h), so wrapping the whole operation here while the
+ * per-block write_block() helper keeps its begin/write/commit pattern makes
+ * e.g. "inode + directory entry + bitmaps + GD" crash-atomic.
+ * Returns 1 when a transaction was opened, 0 when journaling is unavailable.
+ */
+static int ext2_txn_begin(struct ext2_sb_info *sbi, uint32_t max_blocks) {
+    if (!journal_check_bdev(sbi->bdev, sbi->block_size)) return 0;
+    if (journal_begin_compound(max_blocks) != 0) {
+        log_printf(LOG_LEVEL_WARN,
+                   "ext2: journal_begin_compound(%u) failed, using per-block writes\n",
+                   max_blocks);
+        return 0;
+    }
+    return 1;
+}
+
+static void ext2_txn_end(struct ext2_sb_info *sbi, int active) {
+    (void)sbi;
+    if (!active) return;
+    if (journal_end_compound() != 0)
+        log_printf(LOG_LEVEL_ERR, "ext2: journal commit failed\n");
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§4.11 — every GD-table entry that is dereferenced must
+ * point inside the filesystem; the mount-time validation below uses this to
+ * reject forged group descriptors before any of them is used for I/O.
+ */
+static int ext2_block_in_fs(struct ext2_sb_info *sbi, uint32_t blk) {
+    if (!sbi || !sbi->sb_raw) return 0;
+    if (blk < sbi->first_data_block) return 0;
+    return blk < sbi->sb_raw->s_blocks_count;
 }
 
 /*
@@ -156,6 +241,14 @@ static int ext2_read_inode_raw(struct ext2_sb_info *sbi, uint32_t inum,
     uint32_t block_offset = index / inodes_per_block;
     uint32_t offset_in_block = (index % inodes_per_block) * sbi->inode_size;
 
+    /* FIXED (v4.6.0): RPT-§4.11 — the group descriptor came from disk; make
+     * sure the computed inode-table block is really inside the filesystem
+     * before issuing I/O. */
+    if (!ext2_block_in_fs(sbi, inode_table_block) ||
+        block_offset >= sbi->sb_raw->s_blocks_count - inode_table_block) {
+        return -EIO;
+    }
+
     uint8_t *block_buf = (uint8_t *)kmalloc(sbi->block_size);
     if (!block_buf) return -ENOMEM;
 
@@ -185,6 +278,13 @@ static int ext2_write_inode_raw(struct ext2_sb_info *sbi, uint32_t inum,
                                 const struct ext2_inode *raw) {
     if (inum == 0) return -EINVAL;
 
+    /* FIXED (v4.6.0): RPT-§10.4 — the read path already rejected a bogus
+     * s_inode_size, but this write path divided by it unguarded: a forged
+     * superblock (inode_size=0) or a caller reaching here before mount-time
+     * normalization caused a #DE panic.  Mirror the read-side checks. */
+    if (sbi->inode_size == 0 || sbi->inode_size > sbi->block_size)
+        return -EINVAL;
+
     /* FIXED (v4.2.5): BUG-EXT2-BOUNDS — validate inode number against
      * total inode count. */
     if (inum > sbi->sb_raw->s_inodes_count) return -EINVAL;
@@ -198,6 +298,12 @@ static int ext2_write_inode_raw(struct ext2_sb_info *sbi, uint32_t inum,
     uint32_t inodes_per_block = sbi->block_size / sbi->inode_size;
     uint32_t block_offset = index / inodes_per_block;
     uint32_t offset_in_block = (index % inodes_per_block) * sbi->inode_size;
+
+    /* FIXED (v4.6.0): RPT-§4.11 — keep the write inside the filesystem. */
+    if (!ext2_block_in_fs(sbi, inode_table_block) ||
+        block_offset >= sbi->sb_raw->s_blocks_count - inode_table_block) {
+        return -EIO;
+    }
 
     uint8_t *block_buf = (uint8_t *)kmalloc(sbi->block_size);
     if (!block_buf) return -ENOMEM;
@@ -234,6 +340,16 @@ static int ext2_read_data_block(struct ext2_sb_info *sbi,
                                 uint32_t logical_block, void *buf) {
     uint32_t block_size = sbi->block_size;
     uint32_t ptrs_per_block = block_size / 4;
+
+    /* FIXED (v4.6.0): RPT-§10.4 — reject logical blocks beyond the
+     * triple-indirect address range *before* walking the chain.  Without
+     * this, logical_block - (12 + p + p*p) could exceed p^3 and the
+     * tind_idx computed from it indexed the triple-indirect block out of
+     * bounds; the trailing -EFBIG return was dead code. */
+    uint64_t max_blocks = (uint64_t)EXT2_NDIR_BLOCKS + ptrs_per_block
+        + (uint64_t)ptrs_per_block * ptrs_per_block
+        + (uint64_t)ptrs_per_block * ptrs_per_block * ptrs_per_block;
+    if ((uint64_t)logical_block >= max_blocks) return -EFBIG;
 
     /* Direct blocks */
     if (logical_block < EXT2_NDIR_BLOCKS) {
@@ -431,9 +547,8 @@ static int ext2_read_data_block(struct ext2_sb_info *sbi,
     /* FIXED (v4.2.5): BUG-EXT2-BOUNDS — validate resolved block number. */
     if (blk >= sbi->sb_raw->s_blocks_count) return -EIO;
     return read_block(sbi->bdev, block_size, blk, buf);
-
-    /* Beyond triple indirect — file too large */
-    return -EFBIG;
+    /* (The "beyond triple indirect" -EFBIG case is checked at the top of this
+     * function; the former trailing return was unreachable dead code.) */
 }
 
 /*
@@ -446,6 +561,12 @@ static int ext2_write_data_block(struct ext2_sb_info *sbi,
                                  uint32_t logical_block, const void *buf) {
     uint32_t block_size = sbi->block_size;
     uint32_t ptrs_per_block = block_size / 4;
+
+    /* FIXED (v4.6.0): RPT-§10.4 — same upper-bound check as the read path. */
+    uint64_t max_blocks = (uint64_t)EXT2_NDIR_BLOCKS + ptrs_per_block
+        + (uint64_t)ptrs_per_block * ptrs_per_block
+        + (uint64_t)ptrs_per_block * ptrs_per_block * ptrs_per_block;
+    if ((uint64_t)logical_block >= max_blocks) return -EFBIG;
 
     if (logical_block < EXT2_NDIR_BLOCKS) {
         uint32_t blk = raw->i_block[logical_block];
@@ -597,9 +718,8 @@ static int ext2_write_data_block(struct ext2_sb_info *sbi,
     /* FIXED (v4.2.5): BUG-EXT2-BOUNDS — validate resolved block number. */
     if (blk >= sbi->sb_raw->s_blocks_count) return -EIO;
     return write_block(sbi->bdev, block_size, blk, buf);
-
-    /* Beyond triple indirect — file too large */
-    return -EFBIG;
+    /* (The "beyond triple indirect" case is rejected at the top of this
+     * function; the former trailing return was unreachable dead code.) */
 }
 
 /*
@@ -616,6 +736,23 @@ static inline void ext2_alloc_lock(void) {
 
 static inline void ext2_alloc_unlock(void) {
     spin_unlock(&ext2_alloc_lock_);
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§10.4 — directory mutations (create/unlink/rmdir) were
+ * not serialized at all: two SMP writers could split the same slot, append
+ * two entries at one offset, or unlink while another writer was compacting
+ * the block.  One lock for all on-disk directory updates is enough here
+ * (the directory data is tiny and mutations are rare in this kernel).
+ */
+static spinlock_t ext2_dir_lock_ = {0};
+
+static inline void ext2_dir_lock(void) {
+    spin_lock(&ext2_dir_lock_);
+}
+
+static inline void ext2_dir_unlock(void) {
+    spin_unlock(&ext2_dir_lock_);
 }
 
 static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
@@ -644,11 +781,19 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
              * bitmap and found "free" bits past the last real block,
              * allocating out-of-range block numbers (observed: block 980 on
              * a 512-block image → #GP in write_block). */
-            {
-                uint32_t group_start = group * sbi->blocks_per_group;
-                uint32_t remaining = sbi->sb_raw->s_blocks_count - group_start;
-                if (blocks_in_group > remaining) blocks_in_group = remaining;
+            /* FIXED (v4.6.0): RPT-§10.4 — group 0 starts at first_data_block,
+             * so the last group's real block count must be computed from
+             * first_data_block + group*bpg; the old expression allowed one
+             * out-of-range block to be allocated at the end of a small
+             * filesystem (bit index past s_blocks_count). */
+            uint32_t group_start = sbi->first_data_block +
+                                   group * sbi->blocks_per_group;
+            if (group_start >= sbi->sb_raw->s_blocks_count) {
+                kfree(bitmap);
+                continue;
             }
+            uint32_t remaining = sbi->sb_raw->s_blocks_count - group_start;
+            if (blocks_in_group > remaining) blocks_in_group = remaining;
             uint32_t found = 0;
             for (uint32_t i = 0; i < blocks_in_group && i < sbi->block_size * 8; i++) {
                 uint32_t byte_idx = i / 8;
@@ -659,7 +804,7 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
                     write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
                     sbi->gd[group].bg_free_blocks_count--;
                     ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
-                    found = group * sbi->blocks_per_group + i + sbi->first_data_block;
+                    found = group_start + i;
                     kfree(bitmap);
                     ext2_alloc_unlock();
                     return found;
@@ -699,6 +844,12 @@ static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
              * → write_inode_raw walks off the inode table → #GP). */
             {
                 uint32_t group_start_ino = group * sbi->inodes_per_group;
+                /* FIXED (v4.6.0): RPT-§10.4 — guard against a group whose
+                 * first inode is already past s_inodes_count (underflow). */
+                if (group_start_ino >= sbi->sb_raw->s_inodes_count) {
+                    kfree(bitmap);
+                    continue;
+                }
                 uint32_t remaining_ino = sbi->sb_raw->s_inodes_count - group_start_ino;
                 if (inodes_in_group > remaining_ino) inodes_in_group = remaining_ino;
             }
@@ -727,11 +878,18 @@ static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
  */
 static void ext2_free_block(struct ext2_sb_info *sbi, uint32_t blk) {
     if (blk == 0) return;
+    /* FIXED (v4.6.0): RPT-§10.4 — a block number below the first data block
+     * (or past the end of the fs) made the group/index subtraction wrap and
+     * freed a bit in an unrelated bitmap group. */
+    if (blk < sbi->first_data_block || blk >= sbi->sb_raw->s_blocks_count)
+        return;
     uint32_t group = (blk - sbi->first_data_block) / sbi->blocks_per_group;
     uint32_t index = (blk - sbi->first_data_block) % sbi->blocks_per_group;
     if (group >= sbi->num_groups) return;
+    if (index >= sbi->block_size * 8) return;
 
     uint32_t bitmap_block = sbi->gd[group].bg_block_bitmap;
+    if (!ext2_block_in_fs(sbi, bitmap_block)) return;
     uint8_t *bitmap = (uint8_t *)kmalloc(sbi->block_size);
     if (!bitmap) return;
 
@@ -754,11 +912,16 @@ static void ext2_free_block(struct ext2_sb_info *sbi, uint32_t blk) {
  */
 static void ext2_free_inode(struct ext2_sb_info *sbi, uint32_t ino) {
     if (ino == 0) return;
+    /* FIXED (v4.6.0): RPT-§10.4 — never free a bit for a non-existent inode
+     * (forged/corrupt inode number wrapped the group math before). */
+    if (ino > sbi->sb_raw->s_inodes_count) return;
     uint32_t group = (ino - 1) / sbi->inodes_per_group;
     uint32_t index = (ino - 1) % sbi->inodes_per_group;
     if (group >= sbi->num_groups) return;
+    if (index >= sbi->block_size * 8) return;
 
     uint32_t bitmap_block = sbi->gd[group].bg_inode_bitmap;
+    if (!ext2_block_in_fs(sbi, bitmap_block)) return;
     uint8_t *bitmap = (uint8_t *)kmalloc(sbi->block_size);
     if (!bitmap) return;
 
@@ -777,6 +940,42 @@ static void ext2_free_inode(struct ext2_sb_info *sbi, uint32_t ino) {
 }
 
 /*
+ * FIXED (v4.6.0): RPT-§10.4 — release an inode's whole data-block tree
+ * (direct, single, double and triple indirect).  unlink used to clear only
+ * the directory entry: the data blocks and the inode's bitmap bit leaked
+ * forever, and a deleted-then-reused inode number inherited stale blocks.
+ * @level: 0 = @blk is a data block; n > 0 = @blk is an indirect block whose
+ * entries are (n-1)-level trees.
+ */
+static void ext2_free_block_tree(struct ext2_sb_info *sbi, uint32_t blk,
+                                 int level) {
+    if (blk == 0) return;
+    if (blk >= sbi->sb_raw->s_blocks_count) return;
+    if (level > 0) {
+        uint32_t *ind = (uint32_t *)kmalloc(sbi->block_size);
+        if (!ind) return;   /* keep the block allocated rather than leak bits */
+        if (read_block(sbi->bdev, sbi->block_size, blk, ind) < 0) {
+            kfree(ind);
+            return;
+        }
+        uint32_t n = sbi->block_size / 4;
+        for (uint32_t i = 0; i < n; i++)
+            ext2_free_block_tree(sbi, ind[i], level - 1);
+        kfree(ind);
+    }
+    ext2_free_block(sbi, blk);
+}
+
+static void ext2_free_inode_blocks(struct ext2_sb_info *sbi,
+                                   const struct ext2_inode *raw) {
+    for (int i = 0; i < EXT2_NDIR_BLOCKS; i++)
+        ext2_free_block_tree(sbi, raw->i_block[i], 0);
+    ext2_free_block_tree(sbi, raw->i_block[EXT2_IND_BLOCK], 1);
+    ext2_free_block_tree(sbi, raw->i_block[EXT2_DIND_BLOCK], 2);
+    ext2_free_block_tree(sbi, raw->i_block[EXT2_TIND_BLOCK], 3);
+}
+
+/*
  * FIXED (v4.3.4): EXT2-001 — Allocate and resolve a data block through
  * the indirect chain for writing.  Creates intermediate indirect blocks
  * (single, double, triple) as needed.  The newly allocated data block
@@ -791,6 +990,15 @@ static uint32_t ext2_alloc_block_indirect(struct ext2_sb_info *sbi,
     uint32_t ptrs_per_block = block_size / 4;
     uint32_t *buf;
     uint32_t blk;
+
+    /* FIXED (v4.6.0): RPT-§10.4 — bound the logical block before walking /
+     * extending the address chain (same limit as the read/write helpers). */
+    {
+        uint64_t max_blocks = (uint64_t)EXT2_NDIR_BLOCKS + ptrs_per_block
+            + (uint64_t)ptrs_per_block * ptrs_per_block
+            + (uint64_t)ptrs_per_block * ptrs_per_block * ptrs_per_block;
+        if ((uint64_t)logical_block >= max_blocks) return 0;
+    }
 
     /* --- Direct blocks --- */
     if (logical_block < EXT2_NDIR_BLOCKS) {
@@ -981,8 +1189,9 @@ static uint32_t ext2_alloc_block_indirect(struct ext2_sb_info *sbi,
         return blk;
     }
 
-    /* Beyond triple indirect — file too large */
-    return 0;
+    /* FIXED (v4.6.0): RPT-§10.4 — the "beyond triple indirect" trailing
+     * return was unreachable dead code; logical_block is bounded at the
+     * entry of the allocator helper. */
 }
 
 /* ================================================================
@@ -1002,16 +1211,21 @@ static ssize_t ext2_file_read(struct file *filp, void *buf, size_t count,
 
     struct ext2_inode_info *info = (struct ext2_inode_info *)filp->inode->priv;
     struct ext2_sb_info *sbi = info->sbi;
-    uint32_t file_size = info->raw.i_size;
+    /* FIXED (v4.6.0): RPT-§10.4 — i_size is treated in 64-bit arithmetic so
+     * offset+chunk comparisons cannot wrap for huge offsets. */
+    uint64_t file_size = info->raw.i_size;
     uint32_t block_size = sbi->block_size;
 
+    /* FIXED (v4.6.0): RPT-§10.4 — never trust the caller with a negative
+     * offset (the old code only relied on sys_lseek to filter it). */
+    if (*offset < 0) return -EINVAL;
     if (*offset >= (off_t)file_size) return 0;
 
     size_t total_read = 0;
     uint8_t *block_buf = (uint8_t *)kmalloc(block_size);
     if (!block_buf) return -ENOMEM;
 
-    while (count > 0 && *offset < (off_t)file_size) {
+    while (count > 0 && (uint64_t)(*offset) < file_size) {
         uint32_t logical_block = (uint32_t)(*offset / block_size);
         uint32_t block_offset  = (uint32_t)(*offset % block_size);
 
@@ -1022,8 +1236,8 @@ static ssize_t ext2_file_read(struct file *filp, void *buf, size_t count,
 
         size_t chunk = (size_t)(block_size - block_offset);
         if (chunk > count) chunk = count;
-        if ((size_t)(*offset) + chunk > (size_t)file_size)
-            chunk = (size_t)(file_size - (size_t)(*offset));
+        if ((uint64_t)(*offset) + chunk > file_size)
+            chunk = (size_t)(file_size - (uint64_t)(*offset));
 
         memcpy((uint8_t *)buf + total_read, block_buf + block_offset, chunk);
         *offset += (off_t)chunk;
@@ -1039,6 +1253,8 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
                                off_t *offset) {
     if (!filp || !filp->inode || !filp->inode->priv) return -EINVAL;
     if (!buf || !offset) return -EINVAL;
+    /* FIXED (v4.6.0): RPT-§10.4 — reject negative offsets before locking. */
+    if (*offset < 0) return -EINVAL;
 
     struct ext2_inode_info *info = (struct ext2_inode_info *)filp->inode->priv;
     struct ext2_sb_info *sbi = info->sbi;
@@ -1065,9 +1281,17 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
                         + ptrs_per_block * ptrs_per_block * ptrs_per_block; /* FIXED (v4.3.4): EXT2-001 */
     uint64_t max_offset = (uint64_t)max_blocks * block_size;
 
+    /* FIXED (v4.6.0): RPT-§10.4 — this driver has no large-file support:
+     * the on-disk i_size is a 32-bit field (there is no i_dir_acl high-word
+     * handling here), so cap the addressable size at 4 GiB-1 and return
+     * EFBIG beyond it.  Previously the final `i_size = (uint32_t)*offset`
+     * silently wrapped a >4 GiB write to a tiny file size. */
+    if (max_offset > (uint64_t)UINT32_MAX)
+        max_offset = (uint64_t)UINT32_MAX;
+
     if ((uint64_t)(*offset) >= max_offset) {
         spin_unlock(&info->write_lock);
-        return -ENOSPC;
+        return -EFBIG;
     }
 
     size_t total_written = 0;
@@ -1104,6 +1328,11 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
 
         size_t chunk = (size_t)(block_size - block_offset);
         if (chunk > count) chunk = count;
+        /* FIXED (v4.6.0): RPT-§10.4 — never write past the 32-bit i_size
+         * limit, so offset+chunk can never wrap when stored. */
+        if ((uint64_t)(*offset) + chunk > max_offset)
+            chunk = (size_t)(max_offset - (uint64_t)(*offset));
+        if (chunk == 0) break;
 
         memcpy(block_buf + block_offset, (const uint8_t *)buf + total_written, chunk);
 
@@ -1118,8 +1347,10 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
         count -= chunk;
     }
 
-    /* Update file size if we wrote past the end */
-    if ((uint32_t)(*offset) > info->raw.i_size)
+    /* Update file size if we wrote past the end.  FIXED (v4.6.0):
+     * RPT-§10.4 — widen the comparison to 64 bits; the 32-bit cast used to
+     * wrap for offsets >= 4 GiB (now impossible thanks to the cap above). */
+    if ((uint64_t)(*offset) > (uint64_t)info->raw.i_size)
         info->raw.i_size = (uint32_t)(*offset);
 
     /* Write updated inode back to disk */
@@ -1175,17 +1406,20 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
             }
 
             /*
-             * FIXED (v4.1.8): Validate rec_len BEFORE accessing de->inode
-             * or de->name_len. If rec_len is 0, the directory entry is
-             * corrupted and accessing other fields may read garbage.
-             * (C-4: rec_len=0 still accesses de->inode)
+             * FIXED (v4.6.0): RPT-§10.4 — a directory entry is only trusted
+             * after it has been proven to lie completely inside this block
+             * with rec_len >= 8, 4-byte aligned, and name_len fitting inside
+             * rec_len.  Before this, a forged rec_len/name_len let the
+             * strncmp below read up to 255 bytes past the kmalloc'd block.
              */
-            struct ext2_dir_entry *de = (struct ext2_dir_entry *)(block_buf + block_offset);
-            if (de->rec_len == 0) {
-                /* rec_len=0: corrupted entry, treat as end of directory */
+            if (!ext2_dir_entry_valid(block_buf, block_size, block_offset)) {
+                log_printf(LOG_LEVEL_ERR,
+                           "ext2: corrupt dir entry (off=%u block_offset=%u)\n",
+                           off, block_offset);
                 kfree(block_buf);
-                return -ENOENT;
+                return -EIO;
             }
+            struct ext2_dir_entry *de = (struct ext2_dir_entry *)(block_buf + block_offset);
             if (de->inode == 0) {
                 /* Skip deleted/unused entries */
                 off += de->rec_len;
@@ -1247,6 +1481,10 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
                 child_inode->name  = name_copy;
                 child_inode->priv  = child_info;
                 child_inode->dentry = dentry;
+                /* FIXED (v4.6.0): RPT-§4.9 — creator reference; this inode is
+                 * heap-allocated, so the VFS must own its release. */
+                child_inode->heap_allocated = 1;
+                child_inode->refcount = 1;
 
                 /* Assign operations based on type */
                 if (child_info->raw.i_mode & EXT2_S_IFDIR) {
@@ -1336,6 +1574,9 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
     }
     memset(inode, 0, sizeof(*inode));
     inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
+    /* FIXED (v4.6.0): RPT-§4.9 — every fs-created inode carries one
+     * reference for its creator (frozen fs.h protocol). */
+    inode->refcount = 1;
 
     inode->name  = NULL;
     inode->priv  = info;
@@ -1377,6 +1618,9 @@ ssize_t ext2_readdir(struct inode *dir, void *buf, size_t bufsize,
     uint32_t block_size = sbi->block_size;
     uint32_t dir_size = info->raw.i_size;
 
+    /* FIXED (v4.6.0): RPT-§10.4 — reject negative offsets explicitly (the
+     * uint32 cast below would otherwise turn -1 into 0xFFFFFFFF). */
+    if (*offset < 0) return -EINVAL;
     if (*offset >= (off_t)dir_size) return 0;
 
     uint8_t *block_buf = (uint8_t *)kmalloc(block_size);
@@ -1402,19 +1646,18 @@ ssize_t ext2_readdir(struct inode *dir, void *buf, size_t bufsize,
                 return (ssize_t)total;
             }
 
-            /*
-             * FIXED (v4.1.8): Validate rec_len BEFORE accessing de->inode
-             * or de->name_len. Same fix as ext2_lookup().
-             * (C-4: rec_len=0 still accesses de->inode)
-             */
-            struct ext2_dir_entry *de = (struct ext2_dir_entry *)(block_buf + block_offset);
-
-            if (de->rec_len == 0) {
-                /* rec_len=0: corrupted entry, end of directory */
+            /* FIXED (v4.6.0): RPT-§10.4 — see ext2_dir_lookup: every entry
+             * is bounds-validated before any field is copied out, otherwise
+             * the memcpy below could read past the directory block. */
+            if (!ext2_dir_entry_valid(block_buf, block_size, block_offset)) {
+                log_printf(LOG_LEVEL_ERR,
+                           "ext2: corrupt dir entry in readdir (pos=%u)\n", pos);
                 kfree(block_buf);
                 *offset = (off_t)pos;
-                return (ssize_t)total;
+                return total > 0 ? (ssize_t)total : -EIO;
             }
+            struct ext2_dir_entry *de = (struct ext2_dir_entry *)(block_buf + block_offset);
+
             if (de->inode == 0) {
                 /* Skip deleted/unused entries */
                 pos += de->rec_len;
@@ -1423,6 +1666,13 @@ ssize_t ext2_readdir(struct inode *dir, void *buf, size_t bufsize,
             }
 
             uint16_t entry_size = rec_len_for_name(de->name_len);
+            /* FIXED (v4.6.0): RPT-§10.4 — the compacted output entry must
+             * still fit inside the validated on-disk entry. */
+            if (entry_size > de->rec_len) {
+                kfree(block_buf);
+                *offset = (off_t)pos;
+                return total > 0 ? (ssize_t)total : -EIO;
+            }
             if (total + entry_size > bufsize) {
                 /* Buffer full — stop here */
                 kfree(block_buf);
@@ -1471,13 +1721,20 @@ static struct inode *ext2_create(struct inode *dir,
     /* name_len is uint8_t, so < 256 always; check if name is too long via strlen */
     if (strlen(name) > 255) return NULL;
 
+    /* FIXED (v4.6.0): RPT-§10.4 — serialize all directory mutations. */
+    ext2_dir_lock();
+
+    /* FIXED (v4.6.0): RPT-§10.4 — one crash-atomic transaction for the whole
+     * create (inode + directory entry + bitmaps + GD). */
+    int txn = ext2_txn_begin(sbi, 48);
+
     uint32_t new_ino = 0;
     uint32_t new_blk = 0;
     uint8_t *block_buf = NULL;
 
     /* Allocate a new inode */
     new_ino = ext2_alloc_inode(sbi);
-    if (new_ino == 0) return NULL;
+    if (new_ino == 0) goto out_free_inode;
 
     /* Initialize the new inode on disk */
     struct ext2_inode new_raw;
@@ -1501,25 +1758,29 @@ static struct inode *ext2_create(struct inode *dir,
     uint32_t new_offset = dir_size;
 
     if (dir_size > 0) {
+        /* FIXED (v4.6.0): RPT-§10.4 — read the last directory block through
+         * the full indirect chain instead of poking i_block[] directly.
+         * Previously a directory whose last block was a hole (i_block==0)
+         * fell through to "append at dir_size", read physical block 0 and
+         * overwrote the boot block; directories beyond 12 blocks also could
+         * not grow.  A hole now reads as zeroes (no slot found) and the
+         * append path allocates the block properly. */
         uint32_t last_block_idx = (dir_size - 1) / block_size;
-
-        if (last_block_idx < EXT2_NDIR_BLOCKS &&
-            dir_info->raw.i_block[last_block_idx] != 0) {
-
-            if (read_block(sbi->bdev, block_size,
-                           dir_info->raw.i_block[last_block_idx],
-                           block_buf) < 0) {
-                goto out_free_inode;
-            }
-
+        if ((uint64_t)(last_block_idx + 1) * block_size > UINT32_MAX)
+            goto out_free_inode;
+        if (ext2_read_data_block(sbi, &dir_info->raw, last_block_idx,
+                                 block_buf) == 0) {
             /* Scan the last block for a slot */
             uint32_t off = 0;
             while (off < block_size) {
-                struct ext2_dir_entry *de = (struct ext2_dir_entry *)(block_buf + off);
-                if (de->rec_len == 0) break;
-
+                /* FIXED (v4.6.0): RPT-§10.4 — never split a corrupt entry. */
+                if (!ext2_dir_entry_valid(block_buf, block_size, off))
+                    break;
+                struct ext2_dir_entry *de =
+                    (struct ext2_dir_entry *)(block_buf + off);
                 uint16_t min_rec = rec_len_for_name(de->name_len);
-                if (de->rec_len >= min_rec + new_rec_len) {
+                if (min_rec > de->rec_len) break;
+                if (de->rec_len >= (uint16_t)(min_rec + new_rec_len)) {
                     /* Split this entry */
                     uint16_t old_rec_len = de->rec_len;
                     de->rec_len = min_rec;
@@ -1532,8 +1793,9 @@ static struct inode *ext2_create(struct inode *dir,
                     new_de->file_type = (mode & EXT2_S_IFDIR) ? EXT2_FT_DIR : EXT2_FT_REG_FILE;
                     memcpy(new_de->name, name, name_len);
 
-                    if (write_block(sbi->bdev, block_size,
-                                dir_info->raw.i_block[last_block_idx], block_buf) < 0) {
+                    if (ext2_write_data_block(sbi, &dir_info->raw,
+                                              last_block_idx,
+                                              block_buf) < 0) {
                         goto out_free_inode;
                     }
                     found_slot = 1;
@@ -1541,32 +1803,39 @@ static struct inode *ext2_create(struct inode *dir,
                 }
                 off += de->rec_len;
             }
+        }
 
-            if (!found_slot) {
-                new_offset = ((last_block_idx + 1) * block_size);
-            }
+        if (!found_slot) {
+            uint64_t next = (uint64_t)(last_block_idx + 1) * block_size;
+            if (next > (uint64_t)UINT32_MAX) goto out_free_inode;
+            new_offset = (uint32_t)next;
         }
     }
 
     if (!found_slot) {
-        /* Append a new entry */
+        /* Append a new entry. */
         uint32_t blk_idx = new_offset / block_size;
         uint32_t blk_off = new_offset % block_size;
 
+        /* FIXED (v4.6.0): RPT-§4.11/§10.4 — allocate/resolve the block via
+         * the indirect-chain helper: it verifies every intermediate pointer
+         * against the filesystem, zero-fills a fresh block and never lets a
+         * hole turn into a write to physical block 0. */
+        uint32_t phys_block = ext2_alloc_block_indirect(sbi, &dir_info->raw,
+                                                        blk_idx);
+        if (phys_block == 0) goto out_free_inode;
+        /* Only track a block for cleanup when we know it is fresh (no
+         * indirect chain can point at it yet): the first 12 direct slots. */
+        if (blk_idx < EXT2_NDIR_BLOCKS) {
+            new_blk = phys_block;
+        }
+
         if (blk_off == 0) {
-            /* Need a new block */
-            new_blk = ext2_alloc_block(sbi);
-            if (new_blk == 0) goto out_free_inode;
-            if (blk_idx >= EXT2_NDIR_BLOCKS) goto out_free_block;
-            dir_info->raw.i_block[blk_idx] = new_blk;
-            dir_info->raw.i_blocks += (block_size / 512);
             memset(block_buf, 0, block_size);
         } else {
-            /* Read the existing block */
-            if (read_block(sbi->bdev, block_size,
-                           dir_info->raw.i_block[blk_idx], block_buf) < 0) {
+            /* Read the (now allocated) existing block. */
+            if (read_block(sbi->bdev, block_size, phys_block, block_buf) < 0)
                 goto out_free_inode;
-            }
         }
 
         struct ext2_dir_entry *new_de =
@@ -1582,8 +1851,7 @@ static struct inode *ext2_create(struct inode *dir,
          * i_size correctly.  i_size is the total directory size in bytes;
          * it should be set to the end of the last entry.  (BUG-FS-M4, M5)
          */
-        if (write_block(sbi->bdev, block_size,
-                        dir_info->raw.i_block[blk_idx], block_buf) < 0) {
+        if (write_block(sbi->bdev, block_size, phys_block, block_buf) < 0) {
             goto out_free_block;
         }
 
@@ -1649,7 +1917,12 @@ static struct inode *ext2_create(struct inode *dir,
     kfree(block_buf);
 
     /* Build the VFS inode for the new file */
-    return ext2_read_inode_sbi(sbi, new_ino);
+    struct inode *new_inode = ext2_read_inode_sbi(sbi, new_ino);
+    /* FIXED (v4.6.0): RPT-§10.4 — commit the creation transaction and drop
+     * the directory mutation lock. */
+    ext2_txn_end(sbi, txn);
+    ext2_dir_unlock();
+    return new_inode;
 
 out_free_block:
     ext2_free_block(sbi, new_blk);
@@ -1659,6 +1932,10 @@ out_free_inode:
      * clears the inode bitmap and decrements the free inode count. */
     ext2_free_inode(sbi, new_ino);
     kfree(block_buf);
+    /* FIXED (v4.6.0): RPT-§10.4 — commit the (now-rolled-forward) partial
+     * state as one transaction; allocation and its cleanup stay atomic. */
+    ext2_txn_end(sbi, txn);
+    ext2_dir_unlock();
     return NULL;
 }
 
@@ -1690,10 +1967,14 @@ static uint32_t ext2_find_dir_entry(struct ext2_sb_info *sbi,
             break;
 
         while (block_offset < block_size) {
+            /* FIXED (v4.6.0): RPT-§10.4 — same entry bounds validation as the
+             * lookup/readdir paths (forged rec_len/name_len). */
+            if (!ext2_dir_entry_valid(block_buf, block_size, block_offset))
+                break;
             struct ext2_dir_entry *de =
                 (struct ext2_dir_entry *)(block_buf + block_offset);
-            if (de->rec_len == 0) break;
             if (de->inode != 0 && de->name_len == name_len &&
+                name_len <= 255 &&
                 strncmp(de->name, name, name_len) == 0) {
                 result = de->inode;
                 goto done;
@@ -1727,10 +2008,14 @@ static uint32_t ext2_remove_dir_entry(struct ext2_sb_info *sbi,
             break;
 
         while (block_offset < block_size) {
+            /* FIXED (v4.6.0): RPT-§10.4 — validate before dereferencing; the
+             * write-back of the modified entry must stay inside this block. */
+            if (!ext2_dir_entry_valid(block_buf, block_size, block_offset))
+                break;
             struct ext2_dir_entry *de =
                 (struct ext2_dir_entry *)(block_buf + block_offset);
-            if (de->rec_len == 0) break;
             if (de->inode != 0 && de->name_len == name_len &&
+                name_len <= 255 &&
                 strncmp(de->name, name, name_len) == 0) {
                 result = de->inode;
                 de->inode = 0;   /* deleted slot; lookup skips inode==0 */
@@ -1767,9 +2052,12 @@ static int ext2_dir_is_empty(struct ext2_sb_info *sbi,
             break;
 
         while (block_offset < block_size) {
+            /* FIXED (v4.6.0): RPT-§10.4 — validate entries before reading
+             * name bytes (forged name_len could read past the block). */
+            if (!ext2_dir_entry_valid(block_buf, block_size, block_offset))
+                break;
             struct ext2_dir_entry *de =
                 (struct ext2_dir_entry *)(block_buf + block_offset);
-            if (de->rec_len == 0) break;
             if (de->inode != 0 &&
                 !(de->name_len == 1 && de->name[0] == '.') &&
                 !(de->name_len == 2 && de->name[0] == '.' && de->name[1] == '.')) {
@@ -1801,41 +2089,125 @@ static int ext2_ops_mkdir(struct inode *dir, const char *name) {
 }
 
 static int ext2_ops_unlink(struct inode *dir, const char *name) {
-    if (!dir || !dir->priv) return -EINVAL;
+    if (!dir || !dir->priv || !name) return -EINVAL;
     struct ext2_inode_info *di = (struct ext2_inode_info *)dir->priv;
     struct ext2_sb_info *sbi = di->sbi;
 
-    uint32_t ino = ext2_remove_dir_entry(sbi, di, name);
-    if (ino == 0) return -ENOENT;
-    ext2_free_inode(sbi, ino);
+    /* FIXED (v4.6.0): RPT-§10.4 — the whole find/remove/free sequence is
+     * serialized against concurrent directory mutation. */
+    ext2_dir_lock();
+
+    uint32_t ino = ext2_find_dir_entry(sbi, di, name);
+    if (ino == 0) {
+        ext2_dir_unlock();
+        return -ENOENT;
+    }
+
+    struct ext2_inode raw;
+    if (ext2_read_inode_raw(sbi, ino, &raw) < 0) {
+        ext2_dir_unlock();
+        return -EIO;
+    }
+    /* FIXED (v4.6.0): RPT-§10.4 — unlink must not remove a directory (that
+     * is rmdir's job and would leave a dangling subdirectory tree). */
+    if (raw.i_mode & EXT2_S_IFDIR) {
+        ext2_dir_unlock();
+        return -EISDIR;
+    }
+
+    /* FIXED (v4.6.0): RPT-§10.4 — the entry removal, inode/link update and
+     * block freeing form one journal transaction. */
+    int txn = ext2_txn_begin(sbi, 48);
+
+    uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
+    if (removed == 0 || removed != ino) {
+        ext2_txn_end(sbi, txn);
+        ext2_dir_unlock();
+        return -EIO;
+    }
+
+    if (raw.i_links_count > 1) {
+        /* FIXED (v4.6.0): RPT-§10.4 — maintain the on-disk link count. */
+        raw.i_links_count--;
+        if (ext2_write_inode_raw(sbi, ino, &raw) < 0) {
+            ext2_txn_end(sbi, txn);
+            ext2_dir_unlock();
+            return -EIO;
+        }
+    } else {
+        /* FIXED (v4.6.0): RPT-§10.4 — release the data blocks, then the
+         * inode; previously the blocks/inode bitmap bit were simply leaked. */
+        ext2_free_inode_blocks(sbi, &raw);
+        memset(&raw, 0, sizeof(raw));
+        raw.i_links_count = 0;
+        (void)ext2_write_inode_raw(sbi, ino, &raw);
+        ext2_free_inode(sbi, ino);
+    }
+
+    ext2_txn_end(sbi, txn);
+    ext2_dir_unlock();
     return 0;
 }
 
 static int ext2_ops_rmdir(struct inode *dir, const char *name) {
-    if (!dir || !dir->priv) return -EINVAL;
+    if (!dir || !dir->priv || !name) return -EINVAL;
     struct ext2_inode_info *di = (struct ext2_inode_info *)dir->priv;
     struct ext2_sb_info *sbi = di->sbi;
 
+    /* FIXED (v4.6.0): RPT-§10.4 — serialize the emptiness check + removal. */
+    ext2_dir_lock();
+
     uint32_t ino = ext2_find_dir_entry(sbi, di, name);
-    if (ino == 0) return -ENOENT;
+    if (ino == 0) {
+        ext2_dir_unlock();
+        return -ENOENT;
+    }
 
     struct ext2_inode raw;
-    if (ext2_read_inode_raw(sbi, ino, &raw) < 0) return -EIO;
-    if (!(raw.i_mode & EXT2_S_IFDIR)) return -ENOTDIR;
+    if (ext2_read_inode_raw(sbi, ino, &raw) < 0) {
+        ext2_dir_unlock();
+        return -EIO;
+    }
+    if (!(raw.i_mode & EXT2_S_IFDIR)) {
+        ext2_dir_unlock();
+        return -ENOTDIR;
+    }
 
     struct ext2_inode_info child_info;
+    memset(&child_info, 0, sizeof(child_info));
     child_info.raw = raw;
     child_info.inode_num = ino;
     child_info.sbi = sbi;
-    if (!ext2_dir_is_empty(sbi, &child_info)) return -ENOTEMPTY;
+    if (!ext2_dir_is_empty(sbi, &child_info)) {
+        ext2_dir_unlock();
+        return -ENOTEMPTY;
+    }
+
+    /* FIXED (v4.6.0): RPT-§10.4 — transaction: entry removal + inode/block
+     * freeing + parent link update. */
+    int txn = ext2_txn_begin(sbi, 48);
 
     uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
-    if (removed == 0) return -ENOENT;
-    ext2_free_inode(sbi, removed);
+    if (removed == 0 || removed != ino) {
+        ext2_txn_end(sbi, txn);
+        ext2_dir_unlock();
+        return -EIO;
+    }
+
+    /* FIXED (v4.6.0): RPT-§10.4 — free the child's "."/".." block and every
+     * other block it may own before releasing the inode. */
+    ext2_free_inode_blocks(sbi, &raw);
+    memset(&raw, 0, sizeof(raw));
+    raw.i_links_count = 0;
+    (void)ext2_write_inode_raw(sbi, ino, &raw);
+    ext2_free_inode(sbi, ino);
 
     /* Decrement the parent's subdirectory link count (the ".." backref). */
     if (di->raw.i_links_count > 1) di->raw.i_links_count--;
     ext2_write_inode_raw(sbi, di->inode_num, &di->raw);
+
+    ext2_txn_end(sbi, txn);
+    ext2_dir_unlock();
     return 0;
 }
 
@@ -1862,38 +2234,41 @@ struct super_block *ext2_mount(struct block_device *bdev) {
     memset(sbi, 0, sizeof(*sbi));
     sbi->bdev = bdev;
 
-    /* Read the superblock (offset 1024 bytes from start of filesystem) */
-    /* The superblock is always 1024 bytes, regardless of block size */
-    /* For block_size >= 1024, the superblock is in block 1 */
-    /* For block_size == 512 (not used in ext2), it would be in block 2 */
+    /* Read the superblock (offset 1024 bytes from start of filesystem).
+     * FIXED (v4.6.0): RPT-§10.7 — do not guess sector numbers: derive them
+     * from the device's real block size, and pass the exact buffer length.
+     * The old probe read 2 sectors at sector 2 and fell back to bogus reads
+     * on any device whose logical sector is not 512 bytes. */
     uint8_t *sb_buf = (uint8_t *)kmalloc(1024);
     if (!sb_buf) {
         kfree(sbi);
         return NULL;
     }
-
-    /* Read the superblock at offset 1024.
-     * With 512-byte sectors, the superblock starts at sector 2.
-     * Read 2 sectors (1024 bytes) starting at sector 2. */
-    if (block_dev_read(bdev, sb_buf, 2, 2) < 0) {
-        /* Try reading sector 1 in case of 1024-byte sectors */
-        if (block_dev_read(bdev, sb_buf, 1, 1) < 0) {
-            /* Last resort: read 2048 bytes from sector 0, extract SB */
-            uint8_t *temp = (uint8_t *)kmalloc(2048);
-            if (!temp) {
-                kfree(sb_buf);
-                kfree(sbi);
-                return NULL;
-            }
-            if (block_dev_read(bdev, temp, 0, 4) < 0) {
-                kfree(temp);
-                kfree(sb_buf);
-                kfree(sbi);
-                return NULL;
-            }
-            memcpy(sb_buf, temp + 1024, 1024);
-            kfree(temp);
+    int sb_read_rc = -1;
+    if (bdev->block_size <= 1024) {
+        uint64_t sb_sector = 1024u / bdev->block_size;   /* 2 for 512B, 1 for 1K */
+        int sb_count = (int)(1024u / bdev->block_size);
+        sb_read_rc = block_dev_read(bdev, sb_buf, sb_sector, sb_count, 1024);
+    } else {
+        /* Logical sector larger than the 1 KiB superblock (e.g. 4K) —
+         * load the first sector and extract the superblock at offset 1024. */
+        uint8_t *sector0 = (uint8_t *)kmalloc(bdev->block_size);
+        if (!sector0) {
+            kfree(sb_buf);
+            kfree(sbi);
+            return NULL;
         }
+        sb_read_rc = block_dev_read(bdev, sector0, 0, 1, bdev->block_size);
+        if (sb_read_rc == 0)
+            memcpy(sb_buf, sector0 + 1024, 1024);
+        kfree(sector0);
+    }
+    if (sb_read_rc < 0) {
+        log_printf(LOG_LEVEL_DEBUG, "ext2: cannot read superblock from '%s'\n",
+                   bdev->name);
+        kfree(sb_buf);
+        kfree(sbi);
+        return NULL;
     }
 
     struct ext2_superblock *sb_raw = (struct ext2_superblock *)sb_buf;
@@ -1920,82 +2295,193 @@ struct super_block *ext2_mount(struct block_device *bdev) {
         return NULL;
     }
 
-    /* Compute block size: 1024 << s_log_block_size */
-    sbi->block_size = (uint32_t)(1024 << sbi->sb_raw->s_log_block_size);
+    /* ================================================================
+     * FIXED (v4.6.0): RPT-§4.11 — full mount-time geometry validation.
+     *
+     * Every value below comes from the on-disk superblock or from block
+     * group descriptors; all are checked in 64-bit arithmetic against the
+     * format limits AND the real device capacity before we allocate or
+     * write anything.  This closes the 32-bit overflow that let
+     * s_blocks_count=0x800007F1 / s_blocks_per_group=16 wrap the GD-table
+     * allocation down to 4 KB and then overflow it 4 KB per iteration.
+     * ================================================================ */
+
+    /* Block size: 1024 << s_log_block_size; bound the shift before using it. */
+    if (sbi->sb_raw->s_log_block_size > 2) {
+        log_printf(LOG_LEVEL_ERR, "ext2: unsupported s_log_block_size %u\n",
+                   sbi->sb_raw->s_log_block_size);
+        goto fail;
+    }
+    sbi->block_size = 1024u << sbi->sb_raw->s_log_block_size;
     if (sbi->block_size < EXT2_MIN_BLOCK_SIZE ||
         sbi->block_size > EXT2_MAX_BLOCK_SIZE) {
         log_printf(LOG_LEVEL_ERR, "ext2: unsupported block size %u\n",
                    sbi->block_size);
-        kfree(sbi->sb_raw);
-        kfree(sbi);
-        return NULL;
+        goto fail;
     }
 
-    sbi->blocks_per_group = sbi->sb_raw->s_blocks_per_group;
-    sbi->inodes_per_group = sbi->sb_raw->s_inodes_per_group;
-    sbi->inode_size       = sbi->sb_raw->s_inode_size;
-    if (sbi->inode_size == 0) sbi->inode_size = 128;
-
-    /* Validate critical fields: zero blocks_per_group or inodes_per_group
-     * indicate a corrupted or malicious superblock. Division by zero in
-     * group count computation would trigger a panic. */
-    if (sbi->blocks_per_group == 0 || sbi->inodes_per_group == 0) {
-        log_printf(LOG_LEVEL_ERR, "ext2: corrupted superblock: blocks_per_group=%u inodes_per_group=%u\n",
-                   sbi->blocks_per_group, sbi->inodes_per_group);
-        kfree(sbi->sb_raw);
-        kfree(sbi);
-        return NULL;
-    }
-    sbi->first_data_block = sbi->sb_raw->s_first_data_block;
-
-    /* Compute number of block groups */
-    uint32_t total_blocks = sbi->sb_raw->s_blocks_count;
-    sbi->num_groups = (total_blocks + sbi->blocks_per_group - 1) /
-                      sbi->blocks_per_group;
-
-    /* Load the group descriptor table */
-    sbi->gd_blocks = (sbi->num_groups * sizeof(struct ext2_group_desc) +
-                      sbi->block_size - 1) / sbi->block_size;
-    sbi->gd = (struct ext2_group_desc *)kmalloc(sbi->gd_blocks * sbi->block_size);
-    if (!sbi->gd) {
-        kfree(sbi->sb_raw);
-        kfree(sbi);
-        return NULL;
+    /* The device must be able to address one fs block as whole sectors.
+     * A 4K-logical-sector device cannot represent a 1K/2K ext2 block; we
+     * reject it explicitly instead of truncating sector math to zero. */
+    if (sbi->block_size < bdev->block_size ||
+        (sbi->block_size % bdev->block_size) != 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: block size %u incompatible with device sector %u\n",
+                   sbi->block_size, bdev->block_size);
+        goto fail;
     }
 
-    /* The GD table starts at block 2 (block 0 = boot, block 1 = superblock) */
-    uint32_t gd_start = (sbi->block_size == 1024) ? 2 : 1;
-    sbi->gd_start = gd_start;  /* FIXED (v4.1.4): save for later GD sync (BUG 4.11) */
-    for (uint32_t i = 0; i < sbi->gd_blocks; i++) {
-        if (read_block(bdev, sbi->block_size, gd_start + i,
-                       (uint8_t *)sbi->gd + i * sbi->block_size) < 0) {
-            log_printf(LOG_LEVEL_ERR, "ext2: failed to read GD table\n");
-            kfree(sbi->gd);
-            kfree(sbi->sb_raw);
-            kfree(sbi);
-            return NULL;
+    uint64_t dev_bytes = bdev->total_sectors * (uint64_t)bdev->block_size;
+    uint64_t dev_blocks = dev_bytes / sbi->block_size;
+
+    uint64_t blocks_count = sbi->sb_raw->s_blocks_count;
+    uint32_t bpg = sbi->sb_raw->s_blocks_per_group;
+    uint32_t ipg = sbi->sb_raw->s_inodes_per_group;
+    uint32_t inodes_count = sbi->sb_raw->s_inodes_count;
+    uint32_t first_data_block = sbi->sb_raw->s_first_data_block;
+    uint32_t inode_size = 128;
+
+    if (blocks_count == 0 || blocks_count > dev_blocks) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: s_blocks_count=%llu beyond device capacity %llu blocks\n",
+                   (unsigned long long)blocks_count,
+                   (unsigned long long)dev_blocks);
+        goto fail;
+    }
+    if (inodes_count < 2) {
+        log_printf(LOG_LEVEL_ERR, "ext2: implausible s_inodes_count=%u\n",
+                   inodes_count);
+        goto fail;
+    }
+    /* One bitmap block caps a group at 8*block_size blocks and inodes;
+     * ext2 also requires s_blocks_per_group to be a multiple of 8. */
+    if (bpg == 0 || (bpg & 7u) != 0 ||
+        (uint64_t)bpg > (uint64_t)sbi->block_size * 8) {
+        log_printf(LOG_LEVEL_ERR, "ext2: bad s_blocks_per_group=%u\n", bpg);
+        goto fail;
+    }
+    if (ipg == 0 || (uint64_t)ipg > (uint64_t)sbi->block_size * 8) {
+        log_printf(LOG_LEVEL_ERR, "ext2: bad s_inodes_per_group=%u\n", ipg);
+        goto fail;
+    }
+    /* The superblock block number is fixed by the format. */
+    uint32_t expected_fdb = (sbi->block_size == 1024) ? 1 : 0;
+    if (first_data_block != expected_fdb) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: s_first_data_block=%u (expected %u)\n",
+                   first_data_block, expected_fdb);
+        goto fail;
+    }
+    if (blocks_count <= first_data_block) goto fail;
+
+    /* Inode size: 128 for revision 0, otherwise a power of two in
+     * [128, block_size]. */
+    if (sbi->sb_raw->s_rev_level != 0) {
+        inode_size = sbi->sb_raw->s_inode_size;
+        if (inode_size < 128 || inode_size > sbi->block_size ||
+            (inode_size & (inode_size - 1)) != 0) {
+            log_printf(LOG_LEVEL_ERR, "ext2: bad s_inode_size=%u\n", inode_size);
+            goto fail;
         }
     }
 
-    /* Create the root inode (inode 2) */
+    /* Number of block groups, then everything derived from it. */
+    uint64_t num_groups64 = (blocks_count + bpg - 1) / bpg;
+    if (num_groups64 == 0 || num_groups64 > UINT32_MAX) goto fail;
+    /* No inode number may exceed the per-group capacity. */
+    if ((uint64_t)inodes_count > num_groups64 * (uint64_t)ipg) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: s_inodes_count=%u exceeds groups*inodes_per_group=%llu\n",
+                   inodes_count,
+                   (unsigned long long)(num_groups64 * (uint64_t)ipg));
+        goto fail;
+    }
+
+    uint64_t gd_bytes = num_groups64 * (uint64_t)sizeof(struct ext2_group_desc);
+    uint64_t gd_blocks64 = (gd_bytes + sbi->block_size - 1) / sbi->block_size;
+    uint64_t gd_start64 = (uint64_t)first_data_block + 1;
+    if (gd_blocks64 == 0 || gd_blocks64 > UINT32_MAX) goto fail;
+    /* Double check against the filesystem *and* the device: both must be
+     * able to hold the whole GD table before we allocate it. */
+    if (gd_start64 + gd_blocks64 > blocks_count ||
+        gd_start64 + gd_blocks64 > dev_blocks) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: GD table (%llu blocks at %llu) does not fit in %llu blocks\n",
+                   (unsigned long long)gd_blocks64,
+                   (unsigned long long)gd_start64,
+                   (unsigned long long)blocks_count);
+        goto fail;
+    }
+    /* The byte size used for the kmalloc must be representable in size_t. */
+    if (gd_blocks64 > (uint64_t)SIZE_MAX / (uint64_t)sbi->block_size) goto fail;
+
+    sbi->blocks_per_group = bpg;
+    sbi->inodes_per_group = ipg;
+    sbi->inode_size       = inode_size;
+    sbi->first_data_block = first_data_block;
+    sbi->num_groups       = (uint32_t)num_groups64;
+    sbi->gd_blocks        = (uint32_t)gd_blocks64;
+    sbi->gd_start         = (uint32_t)gd_start64;
+
+    /* Load the group descriptor table. */
+    sbi->gd = (struct ext2_group_desc *)
+        kmalloc((size_t)gd_blocks64 * sbi->block_size);
+    if (!sbi->gd) goto fail;
+    for (uint32_t i = 0; i < sbi->gd_blocks; i++) {
+        if (read_block(bdev, sbi->block_size, sbi->gd_start + i,
+                       (uint8_t *)sbi->gd + (size_t)i * sbi->block_size) < 0) {
+            log_printf(LOG_LEVEL_ERR, "ext2: failed to read GD table\n");
+            goto fail;
+        }
+    }
+
+    /* Validate every group descriptor before it can drive any I/O. */
+    for (uint32_t g = 0; g < sbi->num_groups; g++) {
+        const struct ext2_group_desc *gd = &sbi->gd[g];
+        if (!ext2_block_in_fs(sbi, gd->bg_block_bitmap) ||
+            !ext2_block_in_fs(sbi, gd->bg_inode_bitmap) ||
+            !ext2_block_in_fs(sbi, gd->bg_inode_table)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "ext2: group %u out-of-range descriptors (bitmap %u/%u table %u)\n",
+                       g, gd->bg_block_bitmap, gd->bg_inode_bitmap,
+                       gd->bg_inode_table);
+            goto fail;
+        }
+        if (gd->bg_block_bitmap == gd->bg_inode_bitmap) {
+            log_printf(LOG_LEVEL_ERR, "ext2: group %u block/inode bitmap alias\n", g);
+            goto fail;
+        }
+        uint64_t group_ino_start = (uint64_t)g * ipg;
+        uint64_t inodes_in_group = ipg;
+        if (group_ino_start + inodes_in_group > inodes_count)
+            inodes_in_group = (uint64_t)inodes_count - group_ino_start;
+        if (inodes_in_group == 0) goto fail;
+        uint64_t itable_blocks =
+            (inodes_in_group * inode_size + sbi->block_size - 1) / sbi->block_size;
+        if ((uint64_t)gd->bg_inode_table + itable_blocks > blocks_count ||
+            (uint64_t)gd->bg_inode_table + itable_blocks > dev_blocks) {
+            log_printf(LOG_LEVEL_ERR,
+                       "ext2: group %u inode table (%u + %llu) outside fs/%llu blocks\n",
+                       g, gd->bg_inode_table,
+                       (unsigned long long)itable_blocks,
+                       (unsigned long long)blocks_count);
+            goto fail;
+        }
+    }
+
+    /* Create the root inode (inode 2). */
     struct inode *root_inode = ext2_read_inode_sbi(sbi, 2);
     if (!root_inode) {
         log_printf(LOG_LEVEL_ERR, "ext2: failed to read root inode\n");
-        kfree(sbi->gd);
-        kfree(sbi->sb_raw);
-        kfree(sbi);
-        return NULL;
+        goto fail;
     }
 
-    /* Create the super_block */
+    /* Create the super_block. */
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
     if (!sb) {
         kfree(root_inode->priv);
         kfree(root_inode);
-        kfree(sbi->gd);
-        kfree(sbi->sb_raw);
-        kfree(sbi);
-        return NULL;
+        goto fail;
     }
     memset(sb, 0, sizeof(*sb));
     sb->fs_name = "ext2";
@@ -2008,4 +2494,10 @@ struct super_block *ext2_mount(struct block_device *bdev) {
                sbi->sb_raw->s_blocks_count);
 
     return sb;
+
+fail:
+    kfree(sbi->gd);
+    kfree(sbi->sb_raw);
+    kfree(sbi);
+    return NULL;
 }

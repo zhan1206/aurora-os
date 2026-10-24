@@ -27,6 +27,10 @@
 #define PCI_CONFIG_BAR3             0x1C
 #define PCI_CONFIG_BAR4             0x20
 #define PCI_CONFIG_BAR5             0x24
+/* Type-1 (PCI-to-PCI bridge) header fields.  Fixed (v4.6.0): RPT-§11.3 —
+ * the scanner needs the secondary bus number to walk behind bridges. */
+#define PCI_CONFIG_SECONDARY_BUS    0x19
+#define PCI_CONFIG_SUBORDINATE_BUS  0x1A
 #define PCI_CONFIG_CARDBUS_CIS      0x28
 #define PCI_CONFIG_SUBSYS_VENDOR    0x2C
 #define PCI_CONFIG_SUBSYS_ID        0x2E
@@ -102,7 +106,7 @@ struct pci_device {
  * PCI BAR info (after probing size)
  * ================================================================ */
 struct pci_bar_info {
-    uint32_t base;
+    uint64_t base;     /* FIXED (v4.6.0): RPT-§11.3 — keep 64-bit BARs intact */
     uint32_t size;
     uint8_t  is_io;
     uint8_t  is_64bit;

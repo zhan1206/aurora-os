@@ -1,14 +1,21 @@
 /*
  * stack_protect.h - Stack canary and guard page protection
  *
- * Stack canary: A random 64-bit value placed between the return address
- * and local variables.  GCC's -fstack-protector-strong inserts checks
- * that compare the canary before function return.  If the canary is
- * corrupted, __stack_chk_fail() is called to panic.
+ * Stack canary: a random 64-bit value placed between the return address and
+ * local variables.  GCC's -fstack-protector-strong inserts checks that
+ * compare the canary before function return; a mismatch calls
+ * __stack_chk_fail(), which panics.
  *
- * Guard pages: A non-present page mapped at the bottom of each user
- * stack.  Any stack overflow into this page triggers a page fault,
- * which the kernel converts to a SIGSEGV delivered to the process.
+ * LIMITATION (documented, FIXED (v4.6.0): RPT-§5.4): the canary is a single
+ * process-wide value, not per-task.  Per-task canaries need the compiler to
+ * read the guard from a per-CPU register (or an arch asm hook at the exact
+ * context-switch point), and switching a global guard in schedule() is
+ * unsound because every kernel frame alive across the switch saved the old
+ * value in its prologue — see stack_protect.c for the full explanation.
+ *
+ * Guard pages: a non-present page mapped at the bottom of each user stack.
+ * Any stack overflow into this page triggers a page fault, which the kernel
+ * converts to a SIGSEGV delivered to the process.
  */
 #ifndef STACK_PROTECT_H
 #define STACK_PROTECT_H

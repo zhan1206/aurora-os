@@ -14,6 +14,24 @@ void log_printf(int level, const char *fmt, ...);
 void log_vprintf(int level, const char *fmt, va_list ap);
 
 /*
+ * log_trace: serial-only diagnostic output.
+ *
+ * Formats into a per-CPU buffer and writes straight to the serial port
+ * through serial_trace(), bypassing both the shared log ring and the
+ * console (and therefore console_out_lock).  Use this from bring-up and
+ * fault paths, where a nested IRQ may already be inside log_vprintf, or
+ * where the caller may already hold the console lock.
+ */
+void log_trace(const char *fmt, ...);
+
+/*
+ * serial_trace: raw, lock-free COM1 output.  The only safe way to report
+ * a failure from inside a spinlock's panic handler: printk() reaches the
+ * console, whose lock the interrupted frame may still hold.
+ */
+void serial_trace(const char *s);
+
+/*
  * log_ring_dump: Iterate over the log ring buffer.
  * Calls emit(c) for each character from oldest to newest.
  * Useful for panic-time dump or syslog export.

@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include "block_dev.h"
+#include "mcs_lock.h"   /* spinlock_t: FIXED (v4.6.0): RPT-§11.1 */
 
 /* Forward declarations for types used in this header */
 struct pci_device;
@@ -237,6 +238,20 @@ struct nvme_identify_ctrl {
 } __attribute__((packed));
 
 /* ================================================================
+ * NVMe LBA Format entry (4 bytes on the wire)
+ *
+ * FIXED (v4.6.0): RPT-§11.1 — per NVMe 1.4 Figure 253:
+ *   bits 15:0  MS    (metadata size in bytes)
+ *   bits 23:16 LBADS (log2 of the LBA data size)
+ *   bits 31:24 RP    (relative performance)
+ * ================================================================ */
+struct nvme_lbaf {
+    uint16_t ms;
+    uint8_t  ds;   /* LBADS */
+    uint8_t  rp;
+} __attribute__((packed));
+
+/* ================================================================
  * NVMe Identify Namespace Data Structure (partial)
  * ================================================================ */
 struct nvme_identify_ns {
@@ -277,14 +292,13 @@ struct nvme_identify_ns {
     uint16_t endgid;
     uint8_t  nguid[16];
     uint64_t eui64;
-    struct {
-        uint64_t ms;
-        uint8_t  ds;
-        uint16_t rp;
-    } __attribute__((packed)) lbaf[16];
+    struct nvme_lbaf lbaf[16];
     uint8_t  rsvd3[192];
     uint8_t  vendor_specific[3712];
 } __attribute__((packed));
+
+/* The Identify Namespace payload the controller DMAs is exactly one page. */
+#define NVME_IDENTIFY_BUF_SIZE  4096
 
 /* ================================================================
  * NVMe PRP List
@@ -337,6 +351,23 @@ struct nvme_controller {
     struct nvme_namespace *namespaces;   /* Linked list of namespaces */
     struct block_device  bdev;          /* Block device abstraction */
     int                  msix_enabled;
+    /* FIXED (v4.6.0): RPT-§11.1 — new controller state:
+     *   mqes      : CAP.MQES (0-based max queue entries) so every queue is
+     *               sized within what the controller actually supports;
+     *   cap_to    : CAP.TO (500 ms units) used to bound command waits with
+     *               a real wall clock instead of a CPU-speed spin count;
+     *   mdts      : max data transfer size exponent from Identify Controller
+     *               (0 = no limit) so oversized I/O is rejected up front;
+     *   dead      : set when a command timed out.  The controller may still
+     *               be DMAing from ring/PRP memory, so the driver never
+     *               frees that memory and refuses all further commands;
+     *   cmd_lock  : serializes SQ submission + completion reaping (single
+     *               outstanding command per queue) across CPUs. */
+    uint16_t             mqes;
+    uint32_t             cap_to;
+    uint8_t              mdts;
+    int                  dead;
+    spinlock_t           cmd_lock;
     struct nvme_controller *next;
 };
 

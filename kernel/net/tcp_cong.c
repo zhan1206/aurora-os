@@ -78,7 +78,7 @@ void tcp_cong_init(void) {
  * Internal: Initialize congestion data for a new socket
  * ================================================================ */
 void tcp_cong_socket_init(int sock_id) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
 
     /* Find existing congestion state, or allocate a fresh node. */
     struct tcp_cong_data *cd = NULL;
@@ -87,7 +87,7 @@ void tcp_cong_socket_init(int sock_id) {
     }
     if (!cd) {
         cd = kmalloc(sizeof(*cd));
-        if (!cd) { spin_unlock(&tcp_cong_lock); return; }
+        if (!cd) { spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags); return; }
         memset(cd, 0, sizeof(*cd));
         cd->sock_id = sock_id;
         cd->next = tcp_cong_head;
@@ -108,13 +108,13 @@ void tcp_cong_socket_init(int sock_id) {
     cd->sack_ok = 0;
     cd->timestamp_ok = 0;
 
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }
 
 /* FIXED (v4.5.1): P2-TCP-DYNAMIC — release a socket's congestion state
  * (called from tcp_socket_free in net.c when a socket is destroyed). */
 void tcp_cong_socket_free(int sock_id) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data **pp = &tcp_cong_head;
     while (*pp && (*pp)->sock_id != sock_id) pp = &(*pp)->next;
     if (*pp) {
@@ -122,7 +122,27 @@ void tcp_cong_socket_free(int sock_id) {
         *pp = victim->next;
         kfree(victim);
     }
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
+}
+
+/* FIXED (v4.6.0): RPT-§11.4 — seed the ACK bookkeeping at handshake time.
+ *
+ * tcp_cong_socket_init() starts last_ack/high_seq at 0.  The first ACK
+ * after the 3-way handshake would then look like it acknowledged the whole
+ * 32-bit ISN range, and tcp_cong_on_ack() would grow cwnd by ~isn bytes in
+ * one step (effectively disabling congestion control).  net.c calls this
+ * right after establishing the connection with the real snd_una. */
+static struct tcp_cong_data *tcp_cong_find_slot(int sock_id);  /* defined below */
+
+void tcp_cong_set_initial_snd_una(int sock, uint32_t snd_una) {
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
+    struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
+    if (cd) {
+        cd->last_ack = snd_una;
+        cd->high_seq = snd_una;
+        cd->dup_ack_count = 0;
+    }
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }
 
 /* ================================================================
@@ -134,6 +154,21 @@ static struct tcp_cong_data *tcp_cong_find_slot(int sock_id) {
     }
     return NULL;
 }
+
+/* Serial-number comparison for ACK values (RFC 1982). */
+static inline int cong_seq_gt(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) > 0;
+}
+
+/* FIXED (v4.6.0): RPT-§11.4 — every tcp_cong_* entry point is reachable
+ * from the retransmit timer IRQ (tcp_retransmit_timer → tcp_cong_on_timeout)
+ * while the same lock is held from task context (tcp_process_ack →
+ * tcp_cong_on_ack).  A plain spin_lock here self-deadlocked whenever the
+ * timer interrupted a task inside one of these critical sections — the
+ * same class of bug v4.5.2 fixed for tcp_lock but only half-way (the
+ * report's "timer IRQ path holds an ordinary spin_lock" finding).
+ * All critical sections below now disable interrupts on the local CPU via
+ * spin_lock_irqsave_ex()/spin_unlock_irqrestore_ex(). */
 
 /* ================================================================
  * RTT Estimation (Karn's algorithm)
@@ -162,143 +197,111 @@ static void tcp_cong_update_rtt(struct tcp_cong_data *cd, uint32_t measured_rtt)
 }
 
 /* ================================================================
- * Congestion Control on ACK — NewReno (FIXED v4.3.4: TCP-003)
+ * Congestion Control on ACK — Reno / NewReno
  *
- * NewReno improves upon basic Reno by handling partial ACKs during
- * Fast Recovery.  When multiple segments are lost in a single window,
- * a partial ACK (ack < recover_seq) indicates another lost segment
- * that should be retransmitted immediately, avoiding a costly timeout.
+ * FIXED (v4.6.0): RPT-§11.4 — correctness rewrite:
+ *  - cwnd grows only on a NEW ACK; duplicate ACKs must not inflate the
+ *    window (the old code ran the slow-start/avoidance growth path for
+ *    duplicate ACKs too, so a loss burst inflated instead of shrinking);
+ *  - fast retransmit is decided from the CURRENT congestion state, not
+ *    from a snapshot taken before the state machine ran;
+ *  - an ACK that does not advance last_ack is ignored.
  * ================================================================ */
 void tcp_cong_on_ack(int sock, uint32_t ack_seq, int dup_ack_count) {
-    /* dup_ack_count is part of the API surface; the NewReno state
-     * machine tracks duplicate ACKs itself in cd->dup_ack_count. */
-    (void)dup_ack_count;
-    spin_lock(&tcp_cong_lock);
+    (void)dup_ack_count;   /* duplicate counting is tracked below */
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     if (!cd || cd->cwnd == 0) {
-        spin_unlock(&tcp_cong_lock);
+        spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
         return;
     }
 
-    /* FIXED (v4.3.4): TCP-003 — Track highest sequence sent */
-    if (ack_seq > cd->high_seq) {
-        cd->high_seq = ack_seq;
-    }
-
-    /* Duplicate ACK detection */
     if (ack_seq == cd->last_ack) {
+        /* Duplicate ACK: count only (no window growth). */
         cd->dup_ack_count++;
-    } else if (ack_seq > cd->last_ack) {
-        /* New ACK */
+    } else if (cong_seq_gt(ack_seq, cd->last_ack)) {
+        uint32_t newly_acked = ack_seq - cd->last_ack;
         cd->dup_ack_count = 0;
-        cd->last_ack = ack_seq;
+
+        if (cong_seq_gt(ack_seq, cd->high_seq)) cd->high_seq = ack_seq;
+
         /* FIXED (v4.2.1): Reset RTO backoff on successful ACK. */
         if (cd->srto > TCP_RTO_INITIAL && cd->rtt > 0) {
             cd->srto = cd->rtt + 4 * cd->rttvar;
             if (cd->srto < TCP_RTO_MIN) cd->srto = TCP_RTO_MIN;
             if (cd->srto > TCP_RTO_MAX) cd->srto = TCP_RTO_MAX;
         }
-    }
 
-    int state = cd->cong_state;
-
-    /* FIXED (v4.3.4): TCP-003 — NewReno state machine */
-    switch (state) {
-    case TCP_CONG_SLOW_START:
-        /* Slow Start: Each ACK increases cwnd by MSS */
-        if (cd->cwnd < cd->ssthresh) {
-            if (cd->cwnd <= UINT32_MAX - TCP_MSS) {
-                cd->cwnd += TCP_MSS;
-            }
-            if (cd->cwnd > cd->ssthresh) {
+        switch (cd->cong_state) {
+        case TCP_CONG_SLOW_START:
+            /* Slow start: grow by the number of bytes acknowledged. */
+            cd->cwnd += newly_acked;
+            if (cd->cwnd >= cd->ssthresh) {
                 cd->cwnd = cd->ssthresh;
+                cd->cong_state = TCP_CONG_AVOIDANCE;
             }
-        } else {
-            /* Transition to congestion avoidance */
-            cd->cong_state = TCP_CONG_AVOIDANCE;
-        }
-        /* Fall through to congestion avoidance if we just transitioned */
-        if (cd->cong_state == TCP_CONG_AVOIDANCE && cd->cwnd >= cd->ssthresh) {
-            /* Congestion Avoidance: cwnd += MSS * MSS / cwnd per ACK */
-            uint32_t increment = (uint32_t)(((uint64_t)TCP_MSS * TCP_MSS) / cd->cwnd);
-            if (increment == 0) increment = 1;
-            cd->cwnd += increment;
-        }
-        break;
+            break;
 
-    case TCP_CONG_AVOIDANCE:
-        /* Congestion Avoidance: linear growth */
-        {
-            uint32_t increment = (uint32_t)(((uint64_t)TCP_MSS * TCP_MSS) / cd->cwnd);
-            if (increment == 0) increment = 1;
-            cd->cwnd += increment;
+        case TCP_CONG_AVOIDANCE: {
+            /* Congestion avoidance: cwnd += MSS*MSS/cwnd per ACK. */
+            uint32_t inc = (uint32_t)(((uint64_t)TCP_MSS * TCP_MSS) / cd->cwnd);
+            if (inc == 0) inc = 1;
+            cd->cwnd += inc;
+            break;
         }
-        break;
 
-    case TCP_CONG_RECOVERY:
-        /* FIXED (v4.3.4): TCP-003 — NewReno partial ACK handling */
-        if (ack_seq > cd->last_ack) {
-            /* This is a new ACK (not a duplicate) */
-            if (ack_seq < cd->recover_seq) {
-                /* Partial ACK: another segment was lost in the same window.
-                 * Retransmit the next lost segment and reduce cwnd further. */
-                cd->cwnd -= TCP_MSS;
-                if (cd->cwnd < TCP_MSS) cd->cwnd = TCP_MSS;
+        case TCP_CONG_RECOVERY:
+            if (cong_seq_gt(cd->recover_seq, ack_seq)) {
+                /* Partial ACK (NewReno): another segment was lost in the
+                 * same window — retransmit it and deflate the window. */
+                cd->ssthresh = cd->cwnd / 2;
+                if (cd->ssthresh < 2 * TCP_MSS) cd->ssthresh = 2 * TCP_MSS;
+                cd->cwnd = cd->ssthresh + 3 * TCP_MSS;
                 cd->dup_ack_count = 0;
-                /* The caller should retransmit starting at ack_seq */
             } else {
-                /* Full ACK: all outstanding data acknowledged.
-                 * Exit recovery, deflate cwnd to ssthresh. */
+                /* Full ACK: leave fast recovery. */
                 cd->cwnd = cd->ssthresh;
                 cd->cong_state = TCP_CONG_AVOIDANCE;
                 cd->dup_ack_count = 0;
             }
-        } else {
-            /* Duplicate ACK during recovery: inflate cwnd */
-            cd->cwnd += TCP_MSS;
-        }
-        break;
+            break;
 
-    case TCP_CONG_LOSS:
-        /* FIXED (v4.3.4): TCP-003 — Timeout recovery state */
-        if (ack_seq >= cd->recover_seq) {
-            /* All data acknowledged after timeout */
-            cd->cong_state = TCP_CONG_SLOW_START;
-            cd->dup_ack_count = 0;
+        case TCP_CONG_LOSS:
+            if (cong_seq_gt(ack_seq, cd->recover_seq) ||
+                ack_seq == cd->recover_seq) {
+                cd->cong_state = TCP_CONG_SLOW_START;
+                cd->dup_ack_count = 0;
+            }
+            break;
         }
-        break;
+        cd->last_ack = ack_seq;
     }
 
-    /* FIXED (v4.3.4): TCP-003 — Fast Retransmit: 3 duplicate ACKs */
-    if (cd->dup_ack_count >= 3 && state != TCP_CONG_RECOVERY &&
-        state != TCP_CONG_LOSS) {
-        /* Set ssthresh to max(cwnd/2, 2*MSS) */
+    /* Fast Retransmit: the third duplicate ACK of an outstanding segment.
+     * net.c then re-sends from snd_una (tcp_enter_fast_recovery()). */
+    if (cd->dup_ack_count == 3 &&
+        cd->cong_state != TCP_CONG_RECOVERY && cd->cong_state != TCP_CONG_LOSS) {
         cd->ssthresh = cd->cwnd / 2;
-        if (cd->ssthresh < 2 * TCP_MSS) {
-            cd->ssthresh = 2 * TCP_MSS;
-        }
-
-        /* Enter fast recovery with NewReno recovery point */
+        if (cd->ssthresh < 2 * TCP_MSS) cd->ssthresh = 2 * TCP_MSS;
         cd->cwnd = cd->ssthresh + 3 * TCP_MSS;
-        cd->recover_seq = cd->high_seq;  /* NewReno: highest seq sent */
+        cd->recover_seq = cd->high_seq;
         cd->cong_state = TCP_CONG_RECOVERY;
-
         log_printf(LOG_LEVEL_DEBUG,
-                   "tcp_cong: fast retransmit sock=%d, cwnd=%u, ssthresh=%u, recover=%u\n",
+                   "tcp_cong: fast retransmit sock=%d cwnd=%u ssthresh=%u recover=%u\n",
                    sock, cd->cwnd, cd->ssthresh, cd->recover_seq);
     }
 
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }
 
 /* ================================================================
  * Congestion Control on Timeout — NewReno (FIXED v4.3.4: TCP-003)
  * ================================================================ */
 void tcp_cong_on_timeout(int sock) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     if (!cd || cd->cwnd == 0) {
-        spin_unlock(&tcp_cong_lock);
+        spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
         return;
     }
 
@@ -329,39 +332,44 @@ void tcp_cong_on_timeout(int sock) {
                "tcp_cong: timeout sock=%d, cwnd=%u, ssthresh=%u, rto=%u\n",
                sock, cd->cwnd, cd->ssthresh, cd->srto);
 
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }
 
 /* ================================================================
  * Window Scale Option (RFC 1323) - Helpers
  * ================================================================ */
 void tcp_cong_set_window_scale(int sock, int shift_cnt) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     if (cd) {
         if (shift_cnt >= 0 && shift_cnt <= 14) {
             cd->window_scale = shift_cnt;
         }
     }
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }
 
 int tcp_cong_get_window_scale(int sock) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     int scale = 0;
     if (cd) {
         scale = cd->window_scale;
     }
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
     return scale;
 }
 
 /* ================================================================
  * Get effective send window (min of cwnd and receiver window)
+ *
+ * FIXED (v4.6.0): RPT-§11.4 — the old version floored the result at one
+ * MSS, so a peer advertising a ZERO window still got a full segment every
+ * call (and the caller had no way to tell "blocked").  Return the true
+ * minimum, including 0; tcp_send() treats 0 as "cannot send now".
  * ================================================================ */
 uint32_t tcp_cong_get_effective_window(int sock, uint16_t rcv_window) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     uint32_t eff_win = TCP_MSS;
 
@@ -370,10 +378,11 @@ uint32_t tcp_cong_get_effective_window(int sock, uint16_t rcv_window) {
         uint32_t scaled_rwnd = (uint32_t)rcv_window << cd->window_scale;
         eff_win = cd->cwnd;
         if (scaled_rwnd < eff_win) eff_win = scaled_rwnd;
-        if (eff_win < TCP_MSS) eff_win = TCP_MSS;
+    } else {
+        eff_win = 0;   /* no congestion state: do not send */
     }
 
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
     return eff_win;
 }
 
@@ -381,13 +390,13 @@ uint32_t tcp_cong_get_effective_window(int sock, uint16_t rcv_window) {
  * Get current RTO for a socket
  * ================================================================ */
 uint32_t tcp_cong_get_rto(int sock) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     uint32_t rto = TCP_RTO_INITIAL;
     if (cd) {
         rto = cd->srto;
     }
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
     return rto;
 }
 
@@ -395,7 +404,7 @@ uint32_t tcp_cong_get_rto(int sock) {
  * Start RTT measurement for a sequence number
  * ================================================================ */
 void tcp_cong_start_rtt_measure(int sock, uint32_t seq) {
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     if (cd && !cd->rtt_measuring) {
         cd->rtt_seq = seq;
@@ -403,7 +412,7 @@ void tcp_cong_start_rtt_measure(int sock, uint32_t seq) {
         /* Use a simple counter as timestamp proxy */
         cd->rtt_ts = 0;
     }
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }
 
 /* ================================================================
@@ -414,7 +423,7 @@ void tcp_cong_complete_rtt_measure(int sock, uint32_t ack_seq,
     /* ack_seq anchors the measurement window in the API; the stored
      * rtt_sample_seq is updated by the caller. */
     (void)ack_seq;
-    spin_lock(&tcp_cong_lock);
+    uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
     if (cd && cd->rtt_measuring) {
         /* Karn's algorithm: only update RTT for non-retransmitted segments */
@@ -422,5 +431,5 @@ void tcp_cong_complete_rtt_measure(int sock, uint32_t ack_seq,
         tcp_cong_update_rtt(cd, measured_rtt);
         cd->rtt_measuring = 0;
     }
-    spin_unlock(&tcp_cong_lock);
+    spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }

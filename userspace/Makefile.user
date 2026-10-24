@@ -1,28 +1,11 @@
-CC := x86_64-linux-gnu-gcc
-CFLAGS := -O2 -nostdlib -ffreestanding -fno-stack-protector
-
-# FIXED (v4.5.1): P0-6-LDSO — the dynamic-linking chain: libdyn.so is a
-# shared library, dynhello is a PIE whose PT_INTERP requests /ld.so and
-# whose DT_NEEDED requests libdyn.so.  ld.so itself lives in ld-so/.
-PIC_CFLAGS := $(CFLAGS) -fPIC
-
-all: hello shell syscall_test libdyn.so dynhello
-
-hello: hello.c libc.c
-	$(CC) $(CFLAGS) -static -o hello hello.c libc.c
-
-shell: shell.c libc.c
-	$(CC) $(CFLAGS) -static -o shell shell.c libc.c
-
-syscall_test: syscall_test.c libc.c
-	$(CC) $(CFLAGS) -static -o syscall_test syscall_test.c libc.c
-
-libdyn.so: libdyn.c
-	$(CC) $(PIC_CFLAGS) -shared -Wl,-soname,libdyn.so -o libdyn.so libdyn.c
-
-dynhello: dynhello.c libdyn.so
-	$(CC) $(PIC_CFLAGS) -pie -Wl,--dynamic-linker=/ld.so -Wl,-e,_start \
-		-Wl,-rpath-link,. dynhello.c -L. -ldyn -o dynhello
-
-clean:
-	rm -f hello shell syscall_test libdyn.so dynhello
+# ================================================================
+# userspace/Makefile.user - compatibility entry point.
+#
+# FIXED (v4.6.0): RPT-S14.3 - this file used to be a second, partially
+# maintained copy of the user-space build rules (scripts/build_all.sh invokes
+# `make -f Makefile.user all`).  It now includes the single authoritative
+# userspace/Makefile so both historical invocation styles build the same
+# artifacts with the same flags.
+# ================================================================
+AURORA_USERSPACE_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+include $(AURORA_USERSPACE_DIR)Makefile

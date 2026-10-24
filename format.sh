@@ -39,10 +39,32 @@ echo "=============================================="
 echo ""
 
 # ── Collect all source files ─────────────────────────────────────────
+# FIXED (v4.6.0): RPT-§16.2 — kernel/embedded_files.c and
+# kernel/ext2_image.c are generated data (33k+ lines of byte arrays).
+# Formatting them fought the generators and produced a huge diff on every
+# regeneration; they are excluded here.
+GENERATED_FILES=(
+    "kernel/embedded_files.c"
+    "kernel/ext2_image.c"
+)
+is_generated() {
+    local candidate="$1"
+    local gen
+    for gen in "${GENERATED_FILES[@]}"; do
+        if [ "$candidate" = "./${gen}" ] || [ "$candidate" = "${gen}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 FILES=()
 for dir in "${SRC_DIRS[@]}"; do
     if [ -d "$dir" ]; then
         while IFS= read -r -d '' f; do
+            if is_generated "$f"; then
+                continue
+            fi
             FILES+=("$f")
         done < <(find "$dir" -type f \( -name '*.c' -o -name '*.h' \) -print0 2>/dev/null || true)
     fi

@@ -1,16 +1,28 @@
 /*
- * tss.S - Task State Segment for x86_64 (NEW)
+ * tss.S - Task State Segment for x86_64
  *
- * Provides IST (Interrupt Stack Table) entries for critical exceptions.
- * IST1 is used by Double Fault (#DF) to ensure it has a valid stack
- * even if the main kernel stack is corrupted.
+ * Provides IST (Interrupt Stack Table) entries for critical exceptions and
+ * the ring-0 stack pointer (RSP0) used by ring-3 -> ring-0 transitions.
  *
- * (Report §5.1, issue #3: no IST for critical exceptions)
- * (Report §13.3: no interrupt stack isolation)
+ * IST wiring (kernel/irq.c irq_init):
+ *   IST1 -> #DF  (vector 8,  idt_set_gate(..., ist=1))
+ *   IST2 -> NMI  (vector 2,  idt_set_gate(..., ist=2))
+ *   IST3 -> #MC  (vector 18, idt_set_gate(..., ist=3))
+ * FIXED (v4.6.0): RPT-§8.3 — IST2/IST3 used to be dead configuration
+ * (no IDT gate referenced them, so NMI and #MC ran on whatever stack was
+ * current).  The gates now select them; this file keeps them programmed.
+ * NMI-on-IST2 is also what makes the syscall.S exit window safe: an NMI
+ * taken while the kernel is restoring a user RSP switches to IST2 instead
+ * of pushing a frame onto that RSP.
+ *
+ * NOTE: the per-CPU TSS copies used by APs are programmed by
+ * kernel/smp.c smp_init_percpu() (RSP0/IST1/IST2/IST3) and TSS.RSP0 is
+ * switched per task by kernel/sched.c schedule(); this file only owns the
+ * BSP's TSS.
  *
  * TSS layout (long mode, 104 bytes + IST + IOPB):
  *   [0x00] reserved  (4 bytes)
- *   [0x04] RSP0      (8 bytes) — stack for ring 0 (not used with IST)
+ *   [0x04] RSP0      (8 bytes) — stack for ring 0 transitions
  *   [0x0C] RSP1      (8 bytes)
  *   [0x14] RSP2      (8 bytes)
  *   [0x1C] reserved  (8 bytes)
@@ -111,9 +123,11 @@ tss_init:
     /* Load TSS via LTR instruction.
      * TSS selector must be in GDT. Our GDT has 6 entries:
      *   0: null, 1: kernel code, 2: kernel data,
-     *   3: user code, 4: user data, 5: TSS
+     *   3: user data, 4: user code, 5: TSS (2 slots in long mode)
      * TSS selector = 5 * 8 = 0x28
-     * FIXED (v4.1.8): Comment said 5 entries, actual is 6. (L-2) */
+     * FIXED (v4.1.8): Comment said 5 entries, actual is 6. (L-2)
+     * FIXED (v4.6.0): RPT-§8.3 — entry 3/4 labels were swapped (entry 3
+     * is user DATA, entry 4 is user CODE; see gdt.S and include/gdt.h). */
     mov $0x28, %ax
     ltr %ax
 

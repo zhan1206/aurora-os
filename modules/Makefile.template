@@ -3,12 +3,25 @@
 #
 # Usage:
 #   make -f Makefile.template MODULE=mymodule
-#   make -f Makefile.template MODULE=mymodule format=km
+#   make -f Makefile.template MODULE=mymodule FORMAT=km
 #   make -f Makefile.template MODULE=mymodule clean
 #
-# Supports output formats:
-#   .ko - ELF relocatable object (standard format)
-#   .km - ELF relocatable with module metadata (version info embedded)
+# Output formats:
+#   .ko - ELF relocatable object (loader-compatible; metadata sections come
+#         from the MODULE_* macros in the module source)
+#   .km - ELF relocatable object plus the packaged .modinfo manifest
+#         generated here (modinfo.bin) with objcopy
+#
+# FIXED (v4.6.0): RPT-S14.5 - FORMAT=km used to be a silent no-op: OBJCOPY
+# was never defined, modinfo.bin was never generated and the `2>/dev/null ||
+# cp` fallback hid every failure, so the promised ".km with version
+# metadata" format never existed.  The .km rule now really generates the
+# manifest, embeds it as a section and FAILS LOUDLY if objcopy or the
+# loader-parsed .modinfo.* sections are missing.
+#
+# The loader (kernel/module.c) parses these sections from the module source:
+#   .modinfo.version, .modinfo.author, .modinfo.desc, .modinfo.license
+# so those are verified in the .km output as well.
 # ================================================================
 
 # Toolchain
@@ -27,20 +40,27 @@ else
   LD := $(LD_CROSS)
 endif
 
+# objcopy is required for the .km format (previously undefined).
+OBJCOPY := $(or $(shell which x86_64-elf-objcopy 2>/dev/null), $(shell which objcopy 2>/dev/null), objcopy)
+
 # Module name (required)
 MODULE ?= mod_hello
 
-# Output format: ko (standard) or km (with metadata)
+# Output format: ko (standard) or km (with generated metadata manifest)
 FORMAT ?= ko
+
+ifeq ($(filter $(FORMAT),ko km),)
+  $(error FORMAT must be 'ko' or 'km' (got '$(FORMAT)'))
+endif
 
 # Kernel source include paths
 KERNEL_INCLUDE := ../kernel/include
 KERNEL_SRC     := ../kernel
 
-# Module CFLAGS: freestanding, no standard library, no red zone
+# Module CFLAGS: freestanding, no standard library, no red zone, no SSE
 MODULE_CFLAGS := -ffreestanding -Wall -Wextra -fno-pic -fno-stack-protector \
-                 -mno-sse -mgeneral-regs-only -mno-red-zone \
-                 -std=gnu17 -O2 -DNDEBUG \
+                 -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only \
+                 -mno-red-zone -std=gnu17 -O2 -DNDEBUG \
                  -I$(KERNEL_INCLUDE) -I$(KERNEL_SRC)
 
 # Detect kernel version from version.h
@@ -54,12 +74,32 @@ ifdef KERNEL_MAJOR
                    -DKERNEL_VERSION_PATCH=$(KERNEL_PATCH)
 endif
 
-# Build directory
-BUILDDIR := build
+# Build directory (overridable by the top-level Makefile)
+BUILDDIR ?= build
 
 # Source files
 MODULE_SRC := $(MODULE).c
 MODULE_OBJ := $(BUILDDIR)/$(MODULE).o
+
+# Metadata for the generated manifest, taken from the module source itself
+# (the same MODULE_* macros the loader parses) so the two cannot drift.
+MODULE_VERSION_STR := $(shell grep -m1 '^MODULE_VERSION' $(MODULE_SRC) 2>/dev/null | sed -e 's/.*(//' -e 's/).*//' -e 's/, */./g')
+MODULE_AUTHOR_STR  := $(shell grep -m1 '^MODULE_AUTHOR' $(MODULE_SRC) 2>/dev/null | sed -e 's/.*("//' -e 's/").*//')
+MODULE_DESC_STR    := $(shell grep -m1 '^MODULE_DESCRIPTION' $(MODULE_SRC) 2>/dev/null | sed -e 's/.*("//' -e 's/").*//')
+MODULE_LICENSE_STR := $(shell grep -m1 '^MODULE_LICENSE' $(MODULE_SRC) 2>/dev/null | sed -e 's/.*("//' -e 's/").*//')
+
+ifeq ($(strip $(MODULE_VERSION_STR)),)
+  MODULE_VERSION_STR := $(if $(KERNEL_MAJOR),$(KERNEL_MAJOR).$(KERNEL_MINOR).$(KERNEL_PATCH),0.0.0)
+endif
+ifeq ($(strip $(MODULE_AUTHOR_STR)),)
+  MODULE_AUTHOR_STR := unknown
+endif
+ifeq ($(strip $(MODULE_DESC_STR)),)
+  MODULE_DESC_STR := $(MODULE) kernel module
+endif
+ifeq ($(strip $(MODULE_LICENSE_STR)),)
+  MODULE_LICENSE_STR := unspecified
+endif
 
 # Output targets
 ifeq ($(FORMAT),km)
@@ -68,8 +108,7 @@ else
   MODULE_OUT := $(BUILDDIR)/$(MODULE).ko
 endif
 
-# Default target
-.PHONY: all clean help
+.PHONY: all clean help verify
 
 all: $(MODULE_OUT)
 
@@ -85,16 +124,32 @@ $(BUILDDIR)/$(MODULE).ko: $(MODULE_OBJ)
 	@echo "  LD[M] $(MODULE_OBJ) -> $@"
 	$(LD) -r -o $@ $<
 
-# .km format: relocatable link with version metadata section
-# Uses objcopy to add a .modinfo section containing version info
-$(BUILDDIR)/$(MODULE).km: $(MODULE_OBJ)
+# .km: relocatable link + generated manifest embedded as .modinfo
+$(BUILDDIR)/$(MODULE).km: $(MODULE_OBJ) | $(BUILDDIR)
 	@echo "  LD[M] $(MODULE_OBJ) -> $@ (with metadata)"
-	$(LD) -r -o $(BUILDDIR)/$(MODULE).tmp.o $<
-	$(OBJCOPY) \
-		--add-section .modinfo=$(BUILDDIR)/modinfo.bin \
-		$(BUILDDIR)/$(MODULE).tmp.o $@ 2>/dev/null || \
-		(cp $(BUILDDIR)/$(MODULE).tmp.o $@)
-	@rm -f $(BUILDDIR)/$(MODULE).tmp.o $(BUILDDIR)/modinfo.bin
+	$(LD) -r -o $(BUILDDIR)/$(MODULE).tmp.o $(MODULE_OBJ)
+	@printf 'name=%s\nformat=km\nversion=%s\nauthor=%s\ndescription=%s\nlicense=%s\n' \
+		'$(MODULE)' '$(MODULE_VERSION_STR)' '$(MODULE_AUTHOR_STR)' \
+		'$(MODULE_DESC_STR)' '$(MODULE_LICENSE_STR)' \
+		> $(BUILDDIR)/modinfo.bin
+	@echo "  META  $(BUILDDIR)/modinfo.bin"
+	$(OBJCOPY) --add-section .modinfo=$(BUILDDIR)/modinfo.bin \
+		$(BUILDDIR)/$(MODULE).tmp.o $@
+	@# The kernel loader parses .modinfo.version/.author/.desc/.license from
+	@# the C source.  Fail the build if the source forgot them.
+	$(OBJCOPY) --dump-section .modinfo.version=$(BUILDDIR)/.vercheck $@
+	$(OBJCOPY) --dump-section .modinfo.author=$(BUILDDIR)/.authorcheck $@
+	$(OBJCOPY) --dump-section .modinfo.desc=$(BUILDDIR)/.desccheck $@
+	$(OBJCOPY) --dump-section .modinfo.license=$(BUILDDIR)/.liccheck $@
+	@rm -f $(BUILDDIR)/$(MODULE).tmp.o $(BUILDDIR)/modinfo.bin \
+		$(BUILDDIR)/.vercheck $(BUILDDIR)/.authorcheck \
+		$(BUILDDIR)/.desccheck $(BUILDDIR)/.liccheck
+
+# Verify that the produced image carries the loader metadata.
+verify: $(MODULE_OUT)
+	$(OBJCOPY) --dump-section .modinfo.version=$(BUILDDIR)/.vercheck $(MODULE_OUT)
+	@echo "  MODINFO $(MODULE_OUT): version $(MODULE_VERSION_STR), author $(MODULE_AUTHOR_STR)"
+	@rm -f $(BUILDDIR)/.vercheck
 
 clean:
 	rm -rf $(BUILDDIR)
@@ -108,7 +163,9 @@ help:
 	@echo "  make -f Makefile.template MODULE=<name> clean     - clean build artifacts"
 	@echo ""
 	@echo "Variables:"
-	@echo "  MODULE  - module name (default: mod_hello)"
-	@echo "  FORMAT  - output format: ko or km (default: ko)"
-	@echo "  CC      - C compiler (auto-detected)"
-	@echo "  LD      - linker (auto-detected)"
+	@echo "  MODULE   - module name (default: mod_hello)"
+	@echo "  FORMAT   - output format: ko or km (default: ko)"
+	@echo "  BUILDDIR - output directory (default: build)"
+	@echo "  CC       - C compiler (auto-detected)"
+	@echo "  LD       - linker (auto-detected)"
+	@echo "  OBJCOPY  - objcopy used for the .km manifest (auto-detected)"

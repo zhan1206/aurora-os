@@ -1,20 +1,30 @@
 /*
- * swap.h - Swap subsystem (anonymous page swapping, first revision)
+ * swap.h - Swap subsystem (anonymous page swapping)
  *
- * Implements page-out / page-in for user anonymous pages using a
- * reserved in-kernel backing store (synchronous memcpy).  This keeps
- * the mechanism fully testable end-to-end in selftest without the
- * complexity of async block-device I/O inside the page-fault path; the
- * backing store can later be swapped for a real disk partition.
+ * HONESTY NOTE (v4.6.0): this is NOT a disk-backed swap.  The "backing
+ * store" is a single 64-page (256 KiB) kernel-RAM block, swapped to and
+ * from with memcpy.  It exists as a bounded, testable OOM-relief mechanism
+ * for anonymous user pages; calling it "swap" is only accurate in the sense
+ * of "page out to a slower backing area".  Do not expect it to save a
+ * system that is genuinely out of memory beyond a few hundred KiB, and do
+ * not treat the data as persistent.
  *
  * PTE encoding: when a page is swapped out, its leaf PTE has
  * PRESENT=0, bit 62 (PTE_SWAP_MARK) set, and the swap-slot index in
- * the low 40 bits.  pf_handler_c() recognises this and pages in.
+ * bits 11..3.  The original RW/NX protection bits and the USER bit are
+ * stored in the spare low bits so a swapped page keeps its permissions on
+ * the way back in (the old code unconditionally restored RW|NX, which
+ * silently changed W^X semantics for executable pages and forced every
+ * swapped page to be NX).
  *
- * Swap-out policy (conservative, safe): only swap out pages that are
+ * Swap-out policy (conservative, safe): only pages that are
  *   - present + user + writable,
- *   - ref_count == 2  (alloc + single mapping; NOT COW-shared),
- *   - anonymous (no backing file, not shared-memory, not the stack).
+ *   - referenced exactly once (single mapping; COW-shared pages are kept),
+ *   - anonymous (no backing file, not shared memory, not the stack),
+ *   - outside the low 1GiB kernel identity region,
+ * are candidates.  PTE updates go through pagetable_get_pte() /
+ * pagetable_replace_pte(), which serialise them with map/unmap/COW under
+ * pt_lock.
  */
 #ifndef SWAP_H
 #define SWAP_H
@@ -24,12 +34,19 @@
 #define SWAP_SLOT_ORDER   6                /* 2^6 = 64 slots */
 #define SWAP_SLOTS        (1u << SWAP_SLOT_ORDER)
 
-/* Swap PTE encoding (PRESENT=0 leaves the other 63 bits free).
- * The slot index is shifted left by 3 so bits 0/1/2 stay free for the
- * hardware PRESENT/RW/USER semantics — bit 2 (PTE_USER) is preserved so
- * a fault on a swapped page still reads as a user fault in pf_handler_c. */
+/* Swap PTE encoding (PRESENT=0 leaves the other 63 bits free). */
 #define PTE_SWAP_MARK         (1ULL << 62)
-#define PTE_SWAP_SLOT_SHIFT   3
+
+/* Protection bits preserved across swap-out live in the low bits of the
+ * non-present swap entry.  FIXED (v4.6.0): RPT-§5.3 — the slot index was
+ * shifted by 3, i.e. it overlapped the RW (bit 3) and NX (bit 4) flags:
+ * swapping out a writable non-exec page encoded slot 0 but decoded it as
+ * slot 3, so page-in rejected the (valid) slot and the fault handler fell
+ * through to a kernel panic.  The slot now starts above all flag bits. */
+#define PTE_SWAP_RW_FLAG      (1ULL << 3)  /* original PTE had PTE_RW */
+#define PTE_SWAP_NX_FLAG      (1ULL << 4)  /* original PTE had PTE_NX */
+#define PTE_SWAP_USER_FLAG    (1ULL << 2)  /* keep USER semantics for faults */
+#define PTE_SWAP_SLOT_SHIFT   5            /* bits 0..4 are protection flags */
 #define PTE_SWAP_INDEX_MASK   0x000000FFFFFFFFFFULL
 
 /* Is this leaf PTE a swap entry? */
@@ -49,8 +66,21 @@ int  swap_out_any(void);
 int  swap_out_vaddr(uint64_t vaddr);
 
 /* Page in the swap entry at vaddr.  Returns 0 on success, -1 on error.
- * On success the leaf PTE is restored (present + USER|RW|NX). */
+ * On success the leaf PTE is restored with the permissions recorded at
+ * swap-out time. */
 int  swap_in(uint64_t vaddr);
+
+/*
+ * FIXED (v4.6.0): RPT-§5.3 — fork() support for swapped-out pages.
+ *
+ * Returns in @child_pte_out a PRESENT, private, writable leaf PTE holding a
+ * copy of the swapped page's data, or -1 on failure.  The child must not
+ * share the parent's swap slot: paging one process in frees/overwrites that
+ * slot, which would silently lose the other process's data.  The parent's
+ * swap entry is left untouched.  The returned page is allocated with one
+ * reference, which is exactly the child's mapping reference.
+ */
+int  swap_fork_dup(uint64_t swap_pte, uint64_t *child_pte_out);
 
 /* Statistics: total slots and currently-used slots. */
 void swap_get_stats(uint64_t *total, uint64_t *used);

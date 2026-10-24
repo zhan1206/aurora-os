@@ -8,6 +8,7 @@
 #define CMDLINE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* Maximum length of the kernel command line */
 #define CMDLINE_MAX_LEN  256
@@ -20,6 +21,16 @@ void cmdline_set(const char *cmdline);
 
 /* Initialize the command line from bootloader info */
 void cmdline_init(const char *default_cmdline);
+
+/*
+ * FIXED (v4.6.0): RPT-§15.5 — install the REAL bootloader command line.
+ * Parses the Multiboot1 (magic 0x2BADB002) or Multiboot2 (magic
+ * 0x36D76289) information structure handed to kernel_main over the
+ * identity-mapped physical range and copies its cmdline tag into this
+ * module.  Leaves the current value untouched when the structure is
+ * absent, malformed or the bootloader supplied no command line.
+ */
+void cmdline_parse_multiboot(uint32_t magic, const void *mb_info);
 
 /* Check if a command line option is present */
 int cmdline_has_flag(const char *flag);

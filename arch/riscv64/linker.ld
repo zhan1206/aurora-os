@@ -25,6 +25,16 @@ SECTIONS
 
     . = ALIGN(4096);
     .data : {
+        /*
+         * FIXED (v4.6.0): RPT-§13.1 — the RISC-V psABI reserves gp as the
+         * anchor of the "small data" area; boot.S now loads it from
+         * __global_pointer$.  .sdata is placed first and the anchor is
+         * defined 0x800 bytes into the data region so the ±2 KiB
+         * gp-relative window covers it.
+         */
+        *(.sdata .sdata.*)
+        . = ALIGN(16);
+        __global_pointer$ = . + 0x800;
         *(.data .data.*)
     }
 
@@ -32,6 +42,7 @@ SECTIONS
     .bss : {
         _bss_start = .;
         *(.bss .bss.*)
+        *(.sbss .sbss.*)
         *(COMMON)
         _bss_end = .;
     }

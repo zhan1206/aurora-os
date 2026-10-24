@@ -12,6 +12,13 @@
 #define ROWS 25
 #define COLS 80
 
+/* FIXED (v4.6.0): RPT-§15.1 — the VGA constants ROWS/COLS are only the
+ * geometry of the text-mode fallback.  The framebuffer console can be
+ * 128x48 or smaller than 80x25, so cell bounds must come from the active
+ * console.  Callers that lay out screens (panic, boot UI) use these. */
+int console_get_rows(void);
+int console_get_cols(void);
+
 /* VGA 16-color palette */
 enum vga_color {
     VGA_BLACK        = 0,
@@ -79,6 +86,20 @@ void console_input_char(char c);
 int  console_getline(char *buf, size_t buflen);
 int  console_has_input(void);
 void console_poll_serial(void); /* FIXED (v4.5.1): P0-USHELL — feed serial RX into the editor */
+
+/*
+ * FIXED (v4.6.0): RPT-§15.1 — the line-editor state was protected by a
+ * plain spin_lock shared with keyboard IRQ context.  The MCS lock treats
+ * same-CPU re-entry as *recursion* and lets the interrupt straight into
+ * the critical section, so a keystroke IRQ could corrupt inbuf/cursor
+ * while a task was editing.  Driver side (keyboard.c) now takes the
+ * editor state through console_input_char(), which itself uses the
+ * irqsave form below; these two helpers are the public protocol for any
+ * other caller that must hold the input lock across several editor
+ * operations.  Always pair them.
+ */
+void console_input_lock_irqsave(unsigned long *flags);
+void console_input_unlock_irqrestore(unsigned long flags);
 
 /* FIXED (v4.5.1): P1-CONSOLE-WAKE — a blocked console reader registers
  * itself here; when a line becomes ready the wake callback fires so the

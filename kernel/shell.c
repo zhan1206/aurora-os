@@ -37,18 +37,40 @@
 #include "module.h"
 #include "rtc.h"
 #include "syscall.h"
+#include "elf.h"
+#include "user.h"
 #include <string.h>
 #include <stddef.h>
+
+/* Static-ELF loader exported by kernel/elfloader.c (disk-fs).
+ * FIXED (v4.6.0): RPT-S14.4 - the kernel shell needs argv-capable spawn for
+ * statically linked programs; exec_elf() only takes a path.  This symbol is
+ * the loader's public argv entry point; the shell declares it here because
+ * it is not yet in a public header (requested from the disk-fs owner). */
+extern void *elf_load_pie(const char *path, char *const argv[],
+                          char *const envp[], uint64_t *pml4_out,
+                          uint64_t *stack_out);
 
 #define PROMPT_USER  "guest"
 #define PROMPT_HOST  "aurora"
 #define PROMPT_PATH  "~"
 
+/* Pipeline parser limits (shared by shell_run_program()/run_pipeline()). */
+#define SH_MAX_SEGMENTS 4
+#define SH_MAX_ARGS     12
+
+/* Utility helpers defined below; history_add() needs the integer printer. */
+static void print_int(int x);
+static int  atoi_simple(const char *s);
+
 /* ================================================================
  * Command history (ring buffer)
  * ================================================================ */
 #define HISTORY_MAX  32
-#define HISTORY_LEN  128
+/* FIXED (v4.6.0): RPT-S14.4 - HISTORY_LEN was 128 while the line editor
+ * accepts 255 characters, so every longer command was silently truncated in
+ * the history ring (and autotest then replayed a different command). */
+#define HISTORY_LEN  256
 static char history[HISTORY_MAX][HISTORY_LEN];
 static int  history_count = 0;
 static int  history_pos   = 0;  /* current position for up/down navigation */
@@ -66,6 +88,14 @@ static void history_add(const char *cmd) {
     for (i = 0; i < HISTORY_LEN - 1 && cmd[i]; i++)
         history[history_idx][i] = cmd[i];
     history[history_idx][i] = '\0';
+    /* FIXED (v4.6.0): RPT-S14.4 - do not truncate silently. */
+    if (cmd[i] != '\0') {
+        console_write_ansi(CLR_MUTED);
+        console_write("  [history: command truncated to ");
+        print_int(HISTORY_LEN - 1);
+        console_write(" characters]\n");
+        console_write_ansi(SGR_RESET);
+    }
     history_idx = (history_idx + 1) % HISTORY_MAX;
     if (history_count < HISTORY_MAX) history_count++;
     history_pos = history_count;  /* reset navigation position */
@@ -135,9 +165,8 @@ static int  atoi_simple(const char *s);
 
 /* Forward declarations for command functions */
 typedef void (*cmd_func_t)(const char *args);
-/* FIXED (v4.5.0): P0-22 — Forward declaration: cmd_find() is used by
- * do_autotest_cmd()/run_pipeline() before its definition further down. */
-static cmd_func_t cmd_find(const char *name, const char **args);
+/* do_autotest_cmd() replays history through the pipeline engine. */
+static int run_pipeline(const char *line);
 static void do_help_cmd(const char *args);
 static void do_about_cmd(const char *args);
 static void do_sysinfo_cmd(const char *args);
@@ -232,6 +261,357 @@ static const struct cmd_entry cmd_table[] = {
 };
 
 #define CMD_COUNT (sizeof(cmd_table) / sizeof(cmd_table[0]))
+
+/* ================================================================
+ * Shell path / fd helpers
+ *
+ * FIXED (v4.6.0): RPT-S14.4 - the kernel shell used to consult the VFS root
+ * dentry for `ls`/Tab and to reject/accepted `cd` targets without ever
+ * resolving them.  These helpers give every command the same cwd-relative,
+ * `.`/`..`-aware path semantics, and a single fd-1/0 redirection layer used
+ * by the pipeline engine below.
+ * ================================================================ */
+static const char *sh_cwd(void) {
+    if (current && current->cwd[0] == '/') return current->cwd;
+    return "/";
+}
+
+/* Canonicalise `in` (absolute or cwd-relative) into an absolute path.
+ * Components "." are dropped and ".." pops the previous component. */
+static int sh_abs_path(const char *in, char *out, size_t outlen) {
+    if (!in || !out || outlen < 2) return -1;
+    if (!*in) in = "/";
+
+    out[0] = '/';
+    out[1] = '\0';
+    size_t olen = 1;
+
+    /* Process the cwd first for relative inputs, then the input itself. */
+    for (int pass = 0; pass < 2; pass++) {
+        const char *p;
+        if (pass == 0) {
+            if (in[0] == '/') continue;
+            p = sh_cwd();
+        } else {
+            p = in;
+        }
+        while (*p) {
+            while (*p == '/') p++;
+            if (!*p) break;
+            const char *start = p;
+            while (*p && *p != '/') p++;
+            size_t clen = (size_t)(p - start);
+
+            if (clen == 1 && start[0] == '.') continue;
+            if (clen == 2 && start[0] == '.' && start[1] == '.') {
+                if (olen > 1) {
+                    while (olen > 1 && out[olen - 1] != '/') olen--;
+                    if (olen > 1) olen--;
+                    out[olen] = '\0';
+                }
+                continue;
+            }
+            if (olen + clen + 2 > outlen) return -1;
+            if (olen > 1) out[olen++] = '/';
+            for (size_t i = 0; i < clen; i++) out[olen++] = start[i];
+            out[olen] = '\0';
+        }
+    }
+    return 0;
+}
+
+/* Split an absolute path into parent directory + final component. */
+static int sh_split_parent(const char *path, char *parent, size_t pcap,
+                           const char **name) {
+    if (!path || path[0] != '/' || !parent || !name) return -1;
+    const char *slash = NULL;
+    for (const char *p = path; *p; p++)
+        if (*p == '/') slash = p;
+    if (!slash || slash[1] == '\0') return -1;
+    size_t plen = (size_t)(slash - path);
+    if (plen == 0) plen = 1;
+    if (plen >= pcap) return -1;
+    memcpy(parent, path, plen);
+    parent[plen] = '\0';
+    if (plen == 1) parent[0] = '/';
+    *name = slash + 1;
+    return 0;
+}
+
+/*
+ * Open an output file for `> path` / `>> path`, creating it through the VFS
+ * (parent directory aware) and truncating or seeking to EOF as requested.
+ * FIXED (v4.6.0): RPT-S14.4 - the old code called ramfs_add_file() which
+ * only ever attached the basename at the root, returned -1 for an existing
+ * name (so `>>` lost everything) and never truncated (`>` left the old
+ * tail).  This uses real VFS create/open + inode->ops->truncate.
+ */
+static struct file *sh_open_output(const char *path, int append) {
+    if (!path || path[0] != '/') return NULL;
+    struct file *f = vfs_open(path, O_WRONLY);
+    if (!f) {
+        char parent[256];
+        const char *name = NULL;
+        if (sh_split_parent(path, parent, sizeof(parent), &name) != 0)
+            return NULL;
+        struct inode *dir = vfs_lookup_ref(parent);
+        if (!dir) return NULL;
+        int ok = dir->is_dir && dir->ops && dir->ops->create;
+        if (ok)
+            ok = (dir->ops->create(dir, name, O_WRONLY | O_CREAT) >= 0);
+        vfs_iput(dir);
+        if (!ok) return NULL;
+        f = vfs_open(path, O_WRONLY);
+        if (!f) return NULL;
+    }
+    if (f->inode && f->inode->is_dir) {
+        vfs_close(f);
+        return NULL;   /* cannot redirect stdout into a directory */
+    }
+    if (f->inode && !f->inode->is_dir) {
+        if (append) {
+            f->offset = (off_t)f->inode->size;
+        } else {
+            if (f->inode->ops && f->inode->ops->truncate)
+                (void)f->inode->ops->truncate(f->inode);
+            f->offset = 0;
+        }
+    }
+    return f;
+}
+
+/* Create `abs` if it does not exist, without truncating an existing file
+ * (touch semantics). */
+static int sh_touch_path(const char *abs) {
+    struct file *f = vfs_open(abs, O_WRONLY);
+    if (f) { vfs_close(f); return 0; }
+    char parent[256];
+    const char *name = NULL;
+    if (sh_split_parent(abs, parent, sizeof(parent), &name) != 0) return -1;
+    struct inode *dir = vfs_lookup_ref(parent);
+    if (!dir) return -1;
+    int ok = dir->is_dir && dir->ops && dir->ops->create;
+    if (ok) ok = (dir->ops->create(dir, name, O_WRONLY | O_CREAT) >= 0);
+    vfs_iput(dir);
+    return ok ? 0 : -1;
+}
+
+/* Dentries of an absolute directory path (root dentry for "/"). */
+static struct dentry *sh_dir_dentry(const char *abs) {
+    if (!abs) return NULL;
+    if (abs[0] == '/' && abs[1] == '\0') {
+        struct super_block *sb = vfs_get_root_sb();
+        return sb ? sb->root_dentry : NULL;
+    }
+    struct inode *ino = vfs_lookup(abs);
+    if (!ino || !ino->is_dir) return NULL;
+    return ino->dentry;
+}
+
+/* Write a KERNEL buffer to fd, dispatching files vs the console. */
+static long sh_fd_write(int fd, const void *buf, size_t count) {
+    if (!current || !buf || count == 0) return 0;
+    struct file *f = (struct file *)fd_get(current, fd);
+    if (f) return vfs_write(f, buf, count);
+    if (fd >= 0 && fd <= 2) {
+        const char *p = (const char *)buf;
+        for (size_t i = 0; i < count; i++) console_putc(p[i]);
+        return (long)count;
+    }
+    return -1;
+}
+
+static long sh_fd_read(int fd, void *buf, size_t count) {
+    if (!current || !buf || count == 0) return 0;
+    struct file *f = (struct file *)fd_get(current, fd);
+    if (f) return vfs_read(f, buf, count);
+    if (fd == 0) return console_getline(buf, count);
+    return -1;
+}
+
+/* Read a command's input: file if @f, otherwise the (possibly redirected)
+ * standard input. */
+static long sh_input_read(struct file *f, void *buf, size_t count) {
+    if (f) return vfs_read(f, buf, count);
+    return sh_fd_read(0, buf, count);
+}
+
+/* Install @f at @target (0/1/2) in the current task's fd table.
+ * ALWAYS consumes @f (closing it on failure), so callers must not close it
+ * after this call. */
+static int sh_redirect_current(int target, struct file *f) {
+    if (!f) return -1;
+    int tmpfd = fd_file_install(current, f);
+    if (tmpfd < 0) {
+        vfs_close(f);
+        return -1;
+    }
+    if (fd_dup2(current, tmpfd, target) < 0) {
+        fd_close(current, tmpfd);
+        return -1;
+    }
+    fd_close(current, tmpfd);
+    return 0;
+}
+
+static int sh_save_fd(int fd) {
+    return fd_dup(current, fd);
+}
+
+static void sh_restore_fd(int fd, int saved) {
+    if (saved >= 0) {
+        fd_dup2(current, saved, fd);
+        fd_close(current, saved);
+    }
+}
+
+/* Captured output of a builtin when stdout is redirected (64 KiB, the
+ * console capture buffer's documented limit). */
+static char g_sh_capture[65536];
+
+/*
+ * External program spawn with argv and fd redirection.
+ *
+ * FIXED (v4.6.0): RPT-S14.4/S14.3 - the kernel shell used to fork() user
+ * children, which cannot work from a kernel task (current_tf == NULL => the
+ * child's trapframe stays zero and sysretq returns to RIP 0).  The shell now
+ * loads the program and creates one user task directly, then installs the
+ * redirected descriptors into that task before it is allowed to run
+ * (preemption is disabled across create+install).  No sys_fork is used.
+ */
+static int sh_has_interp(const char *path) {
+    struct file *f = vfs_open(path, 0);
+    if (!f) return -1;
+    Elf64_Ehdr eh;
+    f->offset = 0;
+    ssize_t r = vfs_read(f, &eh, sizeof(eh));
+    if (r != (ssize_t)sizeof(eh) ||
+        eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' ||
+        eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
+        eh.e_phnum == 0 || eh.e_phnum > 128 ||
+        eh.e_phentsize != sizeof(Elf64_Phdr)) {
+        vfs_close(f);
+        return -1;
+    }
+    Elf64_Phdr *ph = (Elf64_Phdr *)kmalloc((size_t)eh.e_phnum * sizeof(*ph));
+    if (!ph) { vfs_close(f); return -1; }
+    f->offset = eh.e_phoff;
+    r = vfs_read(f, ph, (size_t)eh.e_phnum * sizeof(*ph));
+    int found = -1;
+    if (r == (ssize_t)((size_t)eh.e_phnum * sizeof(*ph))) {
+        found = 0;
+        for (int i = 0; i < eh.e_phnum; i++)
+            if (ph[i].p_type == PT_INTERP) { found = 1; break; }
+    }
+    kfree(ph);
+    vfs_close(f);
+    return found;
+}
+
+static const char *sh_basename(const char *path) {
+    const char *base = path;
+    for (const char *p = path; p && *p; p++)
+        if (*p == '/') base = p + 1;
+    return (*base) ? base : "user";
+}
+
+static int sh_spawn(const char *path, char *const argv[],
+                    const char *in_path, const char *out_path, int append,
+                    int background, int *pid_out) {
+    struct file *fin = NULL;
+    struct file *fout = NULL;
+
+    if (in_path) {
+        fin = vfs_open(in_path, 0);
+        if (!fin) {
+            console_error_with_hint("cannot open input file", in_path);
+            return -1;
+        }
+    }
+    if (out_path) {
+        fout = sh_open_output(out_path, append);
+        if (!fout) {
+            if (fin) vfs_close(fin);
+            console_error_with_hint("cannot create output file", out_path);
+            return -1;
+        }
+    }
+
+    int interp = sh_has_interp(path);
+    if (interp < 0) {
+        if (fin) vfs_close(fin);
+        if (fout) vfs_close(fout);
+        console_error_with_hint("exec: not a loadable ELF", path);
+        return -1;
+    }
+
+    int pid = -1;
+    preempt_disable();
+    if (interp) {
+        /* Dynamic ELF: exec_elf() runs the kernel's PT_INTERP half and
+         * creates the user task.  Its public signature carries no argv, so
+         * PATH-style arguments cannot be forwarded on this path; the
+         * static-load branch below passes the full argv. */
+        pid = exec_elf(path);
+    } else {
+        uint64_t pml4 = 0, stack = 0;
+        void *entry = elf_load_pie(path, argv, NULL, &pml4, &stack);
+        if (entry)
+            pid = create_user_task_from_entry((void (*)(void))entry,
+                                              pml4, stack);
+    }
+
+    if (pid >= 0) {
+        struct task_struct *child = task_get_by_pid(pid);
+        if (child) {
+            if (fin) {
+                int fd = fd_file_install(child, fin);
+                if (fd >= 0) {
+                    fd_dup2(child, fd, 0);
+                    fd_close(child, fd);
+                    fin = NULL;   /* ownership moved to the child */
+                }
+            }
+            if (fout) {
+                int fd = fd_file_install(child, fout);
+                if (fd >= 0) {
+                    fd_dup2(child, fd, 1);
+                    fd_close(child, fd);
+                    fout = NULL;
+                }
+            }
+            const char *base = sh_basename(path);
+            size_t n = 0;
+            for (; base[n] && n < sizeof(child->name) - 1; n++)
+                child->name[n] = base[n];
+            child->name[n] = '\0';
+            task_put(child);
+        }
+    }
+    preempt_enable();
+
+    if (fin) vfs_close(fin);
+    if (fout) vfs_close(fout);
+    if (pid < 0) {
+        console_error_with_hint("exec failed", path);
+        return -1;
+    }
+
+    if (pid_out) *pid_out = pid;
+    if (background) {
+        console_write_ansi(CLR_MUTED);
+        console_write("[");
+        print_int(pid);
+        console_write("] ");
+        console_write(path);
+        console_write_ansi(SGR_RESET);
+        console_putc('\n');
+        return 0;
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return 0;
+}
 
 /* ================================================================
  * Tab completion
@@ -372,21 +752,57 @@ static void tab_complete(void) {
             cmd_show_matches(prefix, plen);
         }
     } else {
-        /* Complete filename (argument) */
-        const char *prefix = line + word_start;
+        /* Complete a filename in the CURRENT working directory.
+         * FIXED (v4.6.0): RPT-S14.4 - the old code only ever scanned the
+         * VFS root dentry, so Tab ignored `cd` completely; it also stopped
+         * silently after 64 names.  Resolve the typed directory part
+         * against current->cwd, list up to 128 entries and say so when the
+         * list is longer. */
+        const char *word = line + word_start;
         size_t plen = linelen - word_start;
 
-        /* Get list of files from VFS */
-        struct super_block *sb = vfs_get_root_sb();
-        if (!sb || !sb->root_dentry) return;
+        const char *last_slash = NULL;
+        for (size_t i = 0; i < plen; i++)
+            if (word[i] == '/') last_slash = word + i;
 
-        /* Collect matching filenames */
-        const char *fnames[64];
+        char absdir[256];
+        const char *base = word;
+        size_t blen = plen;
+        if (last_slash) {
+            size_t dlen = (size_t)(last_slash - word) + 1;
+            char typed_dir[192];
+            if (dlen >= sizeof(typed_dir)) return;
+            for (size_t i = 0; i < dlen; i++) typed_dir[i] = word[i];
+            typed_dir[dlen] = '\0';
+            char joined[256];
+            if (typed_dir[0] == '/') {
+                memcpy(joined, typed_dir, dlen + 1);
+            } else {
+                int n = snprintf(joined, sizeof(joined), "%s/%s",
+                                 sh_cwd(), typed_dir);
+                if (n <= 0 || (size_t)n >= sizeof(joined)) return;
+            }
+            if (sh_abs_path(joined, absdir, sizeof(absdir)) != 0) return;
+            base = last_slash + 1;
+            blen = plen - dlen;
+        } else {
+            if (sh_abs_path(sh_cwd(), absdir, sizeof(absdir)) != 0) return;
+        }
+
+        struct dentry *dir = sh_dir_dentry(absdir);
+        if (!dir) return;
+
+        const struct dentry *fdents[128];
         int fcount = 0;
-        struct dentry *d = sb->root_dentry->child;
-        while (d && fcount < 64) {
-            if (d->name && strncmp(d->name, prefix, plen) == 0) {
-                fnames[fcount++] = d->name;
+        int truncated = 0;
+        struct dentry *d = dir->child;
+        while (d) {
+            if (d->name && d->inode &&
+                strncmp(d->name, base, blen) == 0) {
+                if (fcount < (int)(sizeof(fdents) / sizeof(fdents[0])))
+                    fdents[fcount++] = d;
+                else
+                    truncated = 1;
             }
             d = d->next;
         }
@@ -394,11 +810,21 @@ static void tab_complete(void) {
         if (fcount == 0) return;
         if (fcount == 1) {
             char completed[256];
-            size_t j;
-            for (j = 0; j < word_start && j < 255; j++)
+            size_t j = 0;
+            for (; j < word_start && j < sizeof(completed) - 1; j++)
                 completed[j] = line[j];
-            for (size_t k = 0; fnames[0][k] && j < 255; k++, j++)
-                completed[j] = fnames[0][k];
+            /* Keep the directory part exactly as typed. */
+            for (size_t k = 0; k < plen - blen && j < sizeof(completed) - 1;
+                 k++, j++)
+                completed[j] = word[k];
+            for (size_t k = 0; fdents[0]->name[k] &&
+                               j < sizeof(completed) - 1; k++, j++)
+                completed[j] = fdents[0]->name[k];
+            if (fdents[0]->inode->is_dir) {
+                if (j < sizeof(completed) - 1) completed[j++] = '/';
+            } else {
+                if (j < sizeof(completed) - 1) completed[j++] = ' ';
+            }
             completed[j] = '\0';
             console_replace_line(completed);
             return;
@@ -409,11 +835,16 @@ static void tab_complete(void) {
         for (int i = 0; i < fcount; i++) {
             console_write_ansi(SHELL_FILE_COLOR);
             console_write("  ");
-            console_write(fnames[i]);
+            console_write(fdents[i]->name);
             console_write_ansi(SGR_RESET);
             console_write("  ");
         }
         console_putc('\n');
+        if (truncated) {
+            console_write_ansi(CLR_MUTED);
+            console_write("  (more than 128 matches; refine the prefix)\n");
+            console_write_ansi(SGR_RESET);
+        }
     }
 }
 
@@ -483,7 +914,7 @@ static void print_prompt(void) {
     console_write(PROMPT_HOST);
     console_write_ansi(SHELL_PROMPT_PATH);
     console_write(":");
-    console_write(PROMPT_PATH);
+    console_write(sh_cwd());
     console_write_ansi(SHELL_PROMPT_DOLLAR);
     console_write("$ ");
     console_write_ansi(SGR_RESET);
@@ -619,22 +1050,36 @@ static void do_echo(const char *args) {
     if (args && *args) { console_write(args); console_putc('\n'); }
 }
 
-static void do_ls(void) {
-    struct super_block *sb = vfs_get_root_sb();
-    if (!sb || !sb->root_dentry) {
-        console_error_with_hint("No filesystem mounted", "Ensure VFS is initialized");
+static void do_ls(const char *args) {
+    while (args && *args == ' ') args++;
+
+    char path[256];
+    if (args && *args) {
+        if (sh_abs_path(args, path, sizeof(path)) != 0) {
+            console_error_with_hint("ls: path too long", args);
+            return;
+        }
+    } else if (sh_abs_path(sh_cwd(), path, sizeof(path)) != 0) {
+        console_error_with_hint("ls: cannot resolve cwd", sh_cwd());
+        return;
+    }
+
+    struct dentry *dir = sh_dir_dentry(path);
+    if (!dir) {
+        console_error_with_hint("ls: not a directory", path);
         return;
     }
 
     /* Count entries first for the header */
     int count = 0;
-    struct dentry *d = sb->root_dentry->child;
+    struct dentry *d = dir->child;
     while (d) { if (d->name && d->inode) count++; d = d->next; }
 
     console_write_ansi(CLR_MUTED);
     console_write("  ");
     print_int(count);
-    console_write(" entries");
+    console_write(" entries in ");
+    console_write(path);
     console_write_ansi(SGR_RESET);
     console_putc('\n');
 
@@ -643,7 +1088,7 @@ static void do_ls(void) {
     console_write_ansi(SGR_RESET);
     console_draw_hr(SEP_DOT);
 
-    d = sb->root_dentry->child;
+    d = dir->child;
     while (d) {
         if (d->name && d->inode) {
             console_write("  ");
@@ -691,10 +1136,23 @@ static void do_ls(void) {
 }
 
 static void do_cat(const char *path) {
+    /* FIXED (v4.6.0): RPT-S14.4 - resolve the operand against the cwd and,
+     * with no operand, read fd 0 (this is what makes `cat /f | ...` and
+     * `cat < file` meaningful for the built-in). */
     if (!path || !*path) {
-        console_error_with_hint("cat: missing path", "Usage: cat <filename>");
+        char sbuf[128];
+        long n;
+        while ((n = sh_fd_read(0, sbuf, sizeof(sbuf))) > 0) {
+            if (sh_fd_write(1, sbuf, (size_t)n) < 0) break;
+        }
         return;
     }
+    char rpath[256];
+    if (sh_abs_path(path, rpath, sizeof(rpath)) != 0) {
+        console_error_with_hint("cat: path too long", path);
+        return;
+    }
+    path = rpath;
 
     /* Handle /proc/cpuinfo */
     if (strcmp(path, "/proc/cpuinfo") == 0) {
@@ -797,11 +1255,101 @@ static void do_cat(const char *path) {
     vfs_close(f);
 }
 
-static void do_exec(const char *path) {
-    if (!path || !*path) {
-        console_error_with_hint("exec: missing path", "Usage: exec <program>");
-        return;
+/* ================================================================
+ * Program execution helpers
+ * ================================================================ */
+
+/*
+ * FIXED (v4.5.2): R-03 — resolve a user-typed program path against the
+ * shell's current working directory.
+ *
+ * vfs_lookup() only accepts ABSOLUTE paths (it returns NULL for anything
+ * whose first byte is not '/'), so the documented `exec hello` form could
+ * never find /hello: exec_elf() bailed out with -1 and the shell printed
+ * the useless "exec failed / Unknown error" (t_errno is 0 on that path),
+ * even though the very same binary auto-execs fine at boot from fs.c
+ * using the absolute path "/hello".
+ *
+ * Accepts absolute paths unchanged, prefixes the cwd for relative ones
+ * ("/binary" when cwd is "/").  Returns `out`, or NULL when unusable.
+ */
+static const char *shell_resolve_path(const char *in, char *out, size_t outlen) {
+    if (!in || !out || outlen < 2) return NULL;
+    while (*in == ' ') in++;                 /* tolerate stray leading blanks */
+    if (!*in) return NULL;
+
+    size_t n = 0;
+    if (in[0] != '/') {                      /* relative: prefix the cwd */
+        const char *cwd = (current && current->cwd[0]) ? current->cwd : "/";
+        if (cwd[0] != '/') {                 /* defensive: cwd is absolute */
+            if (n < outlen - 1) out[n++] = '/';
+        }
+        for (size_t i = 0; cwd[i] && n < outlen - 1; i++) out[n++] = cwd[i];
+        if (n > 0 && out[n - 1] != '/' && n < outlen - 1) out[n++] = '/';
     }
+    for (size_t i = 0; in[i] && n < outlen - 1; i++) out[n++] = in[i];
+    while (n > 0 && out[n - 1] == ' ') n--;  /* `exec hello ` — trailing blank */
+    out[n] = '\0';
+    return (n > 0) ? out : NULL;
+}
+
+/*
+ * Does `path` exist and open for reading?  Uses vfs_open/vfs_close rather
+ * than vfs_lookup() because vfs_lookup() hands back a REFERENCED inode
+ * that the caller must release with vfs_iput(); open/close keeps the inode
+ * refcount balanced for what is only a probe.
+ */
+static int shell_program_exists(const char *path) {
+    struct file *f = vfs_open(path, 0);
+    if (!f) return 0;
+    vfs_close(f);
+    return 1;
+}
+
+/*
+ * FIXED (v4.5.2): R-03 — run an ELF program from the kernel shell.
+ *
+ * `what` is the path as typed by the user (absolute or relative); it is
+ * resolved against the cwd and the child is waited for (foreground job
+ * semantics, see v4.5.1 P0-USHELL).  Returns 0 when the program was
+ * started, -1 otherwise.  Failures are diagnosed accurately instead of
+ * always blaming t_errno (which is 0 here and printed "Unknown error").
+ */
+static int shell_run_program(const char *what) {
+    if (!what || !*what) return -1;
+
+    /* FIXED (v4.6.0): RPT-S14.4/S14.3 - the old code treated the entire
+     * argument string as a file name (`exec hello world` looked for a file
+     * called "hello world") and then called exec_elf(), which only carries
+     * argv[0] anyway.  Parse a real argument vector and use the argv-capable
+     * spawn path (static ELFs get the full argv; dynamically linked ones
+     * still use the kernel's PT_INTERP path, whose public API carries no
+     * argv - see FIX-userspace.md). */
+    char work[256];
+    snprintf(work, sizeof(work), "%s", what);
+    char *argv[SH_MAX_ARGS + 1];
+    int argc = 0;
+    char *p = work;
+    while (*p && argc < SH_MAX_ARGS) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) *p++ = '\0';
+    }
+    argv[argc] = NULL;
+    if (argc == 0) {
+        console_error_with_hint("exec: invalid path", "Usage: exec <program>");
+        return -1;
+    }
+
+    char path[256];
+    if (!shell_resolve_path(argv[0], path, sizeof(path))) {
+        console_error_with_hint("exec: invalid path", "Usage: exec <program>");
+        return -1;
+    }
+    argv[0] = path;
+
     console_write_ansi(CLR_MUTED);
     console_write("Loading ");
     console_write(path);
@@ -809,31 +1357,29 @@ static void do_exec(const char *path) {
     console_write_ansi(SGR_RESET);
     console_putc('\n');
 
-    int pid = exec_elf(path);
-    if (pid < 0) {
-        console_error_with_hint("exec failed",
-            explain_errno(current->t_errno));
-    } else {
-        /* FIXED (v4.5.1): P0-USHELL — foreground job semantics: block
-         * the kernel shell until the launched program exits.  This is
-         * real job control (the launched program becomes the foreground
-         * stdin consumer) and makes scripted/interactive use of the
-         * userspace shell deterministic. */
-        console_write_ansi(SHELL_CMD_OK);
-        console_write("Started PID ");
-        print_int(pid);
-        console_write(" (foreground)\n");
-        console_write_ansi(SGR_RESET);
-        int status = 0;
-        waitpid(pid, &status, 0);
-        console_write_ansi(SHELL_CMD_OK);
-        console_write("Program PID ");
-        print_int(pid);
-        console_write(" exited with code ");
-        print_int(status);
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
+    if (!shell_program_exists(path)) {
+        console_error_with_hint("exec: no such program",
+            "Type 'ls /' to list the embedded programs (hello, shell, ...)");
+        return -1;
     }
+
+    int pid = -1;
+    if (sh_spawn(path, argv, NULL, NULL, 0, 0, &pid) != 0)
+        return -1;
+    console_write_ansi(SHELL_CMD_OK);
+    console_write("Program PID ");
+    print_int(pid);
+    console_write(" exited (foreground)\n");
+    console_write_ansi(SGR_RESET);
+    return 0;
+}
+
+static void do_exec(const char *path) {
+    if (!path || !*path) {
+        console_error_with_hint("exec: missing path", "Usage: exec <program>");
+        return;
+    }
+    shell_run_program(path);
 }
 
 static void do_ps(void) {
@@ -869,8 +1415,19 @@ static void do_ps(void) {
         while (sn[si] && si < 11) { state_str[si] = sn[si]; si++; }
         state_str[si] = '\0';
 
+        /* FIXED (v4.5.2): R-03 — real process names.  create_task()
+         * zero-fills task->name and the boot path only names the idle and
+         * init tasks, so every task launched or created afterwards used to
+         * render as "-".  Tasks now get names where they are created
+         * (shell_main() names the shell, exec_elf() names the program);
+         * for any task still unnamed, report its real class instead of a
+         * bare "-": kernel tasks created by create_task() run on the kernel
+         * page tables, user tasks created from an ELF image do not. */
+        const char *nm = t->name;
+        if (!nm[0]) nm = (t->cr3 == get_kernel_cr3()) ? "kthread" : "user";
+
         const char *mark = (t == current) ? "*" : " ";
-        const char *vals[] = {mark, pid_str, state_str, t->name[0] ? t->name : "-"};
+        const char *vals[] = {mark, pid_str, state_str, nm};
         const char *cols[] = {PS_CURRENT_MARK, NULL, sc, NULL};
         console_draw_table_row(vals, cols, widths, 4);
         t = t->next;
@@ -899,17 +1456,57 @@ static void do_wait(void) {
     }
 }
 
+/* Strict positive decimal parser for command arguments. */
+static int sh_parse_uint(const char *s, int *out) {
+    while (*s == ' ') s++;
+    if (*s < '0' || *s > '9') return -1;
+    unsigned long v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (unsigned long)(*s - '0');
+        if (v > 0x7FFFFFFFUL) return -1;
+        s++;
+    }
+    while (*s == ' ') s++;
+    if (*s != '\0') return -1;
+    *out = (int)v;
+    return 0;
+}
+
 static void do_kill(const char *args) {
     if (!args || !*args) {
         console_error_with_hint("kill: missing arguments", "Usage: kill <pid> [signal]");
         return;
     }
-    int pid = atoi_simple(args);
-    while (*args >= '0' && *args <= '9') args++;
-    while (*args == ' ') args++;
-    int sig = SIGKILL;
-    if (*args) sig = atoi_simple(args);
-    if (sig < 1 || sig >= NSIG) sig = SIGKILL;
+    /* FIXED (v4.6.0): RPT-S14.4 - atoi() turned `kill abc` into kill(0,...),
+     * which signals the whole process group (and can hit the idle task).
+     * Require a positive numeric pid and a numeric signal; never send to
+     * pid <= 0. */
+    int pid = 0;
+    const char *p = args;
+    while (*p == ' ') p++;
+    const char *end = p;
+    while (*end >= '0' && *end <= '9') end++;
+    char pidbuf[16];
+    size_t plen = (size_t)(end - p);
+    if (plen == 0 || plen >= sizeof(pidbuf)) {
+        console_error_with_hint("kill: invalid pid", "Usage: kill <pid> [signal]");
+        return;
+    }
+    for (size_t i = 0; i < plen; i++) pidbuf[i] = p[i];
+    pidbuf[plen] = '\0';
+    if (sh_parse_uint(pidbuf, &pid) != 0 || pid <= 0) {
+        console_error_with_hint("kill: invalid pid", "PID must be a positive decimal number");
+        return;
+    }
+
+    int sig = SIGTERM;
+    while (*end == ' ') end++;
+    if (*end) {
+        if (sh_parse_uint(end, &sig) != 0 || sig < 1 || sig >= NSIG) {
+            console_error_with_hint("kill: invalid signal", "Signal must be 1..NSIG-1");
+            return;
+        }
+    }
 
     if (do_sys_kill(pid, sig) < 0) {
         console_write_ansi(SHELL_CMD_ERROR);
@@ -969,6 +1566,7 @@ static void do_mem(void) {
 }
 
 static void do_perf(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     if (args && strcmp(args, "reset") == 0) {
         perf_reset();
@@ -1055,6 +1653,7 @@ static void do_clear(void) {
  * Theme switching command (§6 Theme System)
  * ================================================================ */
 static void do_theme(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
 
     if (!args || !*args) {
@@ -1093,6 +1692,7 @@ static void do_theme(const char *args) {
  * Accessibility: reduced motion toggle
  * ================================================================ */
 static void do_a11y(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
 
     if (!args || !*args) {
@@ -1161,6 +1761,7 @@ static void do_lock(void) {
  * Module management command (§Mod)
  * ================================================================ */
 static void do_mod(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
 
     if (!args || !*args) {
@@ -1218,6 +1819,7 @@ static void do_mod(const char *args) {
  * Enhanced Exit with Confirmation (§5.6)
  * ================================================================ */
 static void do_exit_cmd(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     int code = (*args) ? atoi_simple(args) : 0;
 
@@ -1380,138 +1982,124 @@ static void do_date_cmd(const char *args) {
 }
 
 static void do_touch_cmd(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     if (!*args) {
         console_error_with_hint("touch", "Usage: touch <filename>");
         return;
     }
-    /* Use ramfs_add_file to create an empty file */
-    extern int ramfs_add_file(const char *name, const char *content);
-    if (ramfs_add_file(args, "") == 0) {
-        console_write_ansi(SHELL_CMD_OK);
-        console_write("Created: ");
-        console_write(args);
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
-    } else {
-        console_write_ansi(SHELL_CMD_ERROR);
-        console_write("touch: cannot create '");
-        console_write(args);
-        console_write("'");
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
+    /* FIXED (v4.6.0): RPT-S14.4 - ramfs_add_file() only attaches the
+     * basename at the root and fails on an existing name.  Resolve the path
+     * and create it through the VFS (touch must not truncate). */
+    char abs[256];
+    if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
+        sh_touch_path(abs) != 0) {
+        console_error_with_hint("touch: cannot create", args);
+        return;
     }
+    console_write_ansi(SHELL_CMD_OK);
+    console_write("Created: ");
+    console_write(abs);
+    console_write_ansi(SGR_RESET);
+    console_putc('\n');
 }
 
 static void do_rm_cmd(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     if (!*args) {
         console_error_with_hint("rm", "Usage: rm <filename>");
         return;
     }
-    if (vfs_unlink(args) == 0) {
-        console_write_ansi(SHELL_CMD_OK);
-        console_write("Removed: ");
-        console_write(args);
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
-    } else {
-        console_write_ansi(SHELL_CMD_ERROR);
-        console_write("rm: cannot remove '");
-        console_write(args);
-        console_write("': No such file or directory");
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
+    char abs[256];
+    if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
+        vfs_unlink(abs) != 0) {
+        console_error_with_hint("rm: cannot remove", args);
+        return;
     }
+    console_write_ansi(SHELL_CMD_OK);
+    console_write("Removed: ");
+    console_write(abs);
+    console_write_ansi(SGR_RESET);
+    console_putc('\n');
+}
+
+/* Fetch one whitespace-delimited token from *pp into out[]. */
+static int sh_next_token(const char **pp, char *out, size_t cap) {
+    const char *p = *pp;
+    while (*p == ' ') p++;
+    if (!*p) return -1;
+    size_t n = 0;
+    while (*p && *p != ' ' && n < cap - 1) out[n++] = *p++;
+    out[n] = '\0';
+    if (*p && *p != ' ') return -1;   /* token would be truncated */
+    while (*p && *p != ' ') p++;
+    *pp = p;
+    return 0;
 }
 
 static void do_cp_cmd(const char *args) {
-    /* Parse source and destination paths */
-    while (*args == ' ') args++;
-    if (!*args) {
+    char src[256], dst[256];
+    const char *p = args;
+    if (sh_next_token(&p, src, sizeof(src)) != 0 ||
+        sh_next_token(&p, dst, sizeof(dst)) != 0) {
         console_error_with_hint("cp", "Usage: cp <source> <dest>");
         return;
     }
-    const char *src = args;
-    while (*args && *args != ' ') args++;
-    if (!*args) {
-        console_error_with_hint("cp", "Usage: cp <source> <dest>");
-        return;
-    }
-    size_t src_len = (size_t)(args - src);
-    while (*args == ' ') args++;
-    const char *dst = args;
-    if (!*dst) {
-        console_error_with_hint("cp", "Missing destination path");
+
+    char asrc[256], adst[256];
+    if (sh_abs_path(src, asrc, sizeof(asrc)) != 0 ||
+        sh_abs_path(dst, adst, sizeof(adst)) != 0) {
+        console_error_with_hint("cp: path too long", src);
         return;
     }
 
-    /* Copy source path to a null-terminated buffer (src is not null-terminated
-     * because it points into the middle of the original command line) */
-    /* FIXED (v4.3.7): BUG-2D — Increased buffer from 256 to 1024 to handle
-     * longer paths without truncation. */
-    char src_buf[1024];
-    size_t copy_len = src_len < sizeof(src_buf) - 1 ? src_len : sizeof(src_buf) - 1;
-    memcpy(src_buf, src, copy_len);
-    src_buf[copy_len] = '\0';
-
-    /* Read source file and write to destination in streaming mode.
-     * Use a 4KB buffer to avoid loading the entire file into memory,
-     * which would silently truncate files > 4095 bytes. */
-    struct file *fsrc = vfs_open(src_buf, 0);
+    struct file *fsrc = vfs_open(asrc, 0);
     if (!fsrc) {
-        console_error_with_hint("cp: source not found", src_buf);
+        console_error_with_hint("cp: source not found", asrc);
+        return;
+    }
+    /* FIXED (v4.6.0): RPT-S14.4 - the old code opened the destination
+     * read-only and never truncated an existing file, and created missing
+     * files with ramfs_add_file() (basename-only). */
+    struct file *fdst = sh_open_output(adst, 0);
+    if (!fdst) {
+        vfs_close(fsrc);
+        console_error_with_hint("cp: cannot create destination", adst);
         return;
     }
 
-    /* Create/open destination file for writing */
-    struct file *fdst = vfs_open(dst, 0);
-    if (!fdst) {
-        /* Create new file if destination doesn't exist.
-         * First create zero-length file, then open and stream-write
-         * to avoid truncation for files > 4KB. */
-        extern int ramfs_add_file(const char *name, const char *content);
-        if (ramfs_add_file(dst, "") != 0) {
-            vfs_close(fsrc);
-            console_error_with_hint("cp: cannot create destination", dst);
-            return;
-        }
-        fdst = vfs_open(dst, 0);
-        if (!fdst) {
-            vfs_close(fsrc);
-            console_error_with_hint("cp: cannot open created destination", dst);
-            return;
-        }
-    }
-
-    /* Streaming copy: read chunk, write chunk, repeat until EOF.
-     * This handles files of any size without truncation. */
-    char buf[4096];
+    char buf[1024];
     ssize_t total_copied = 0;
     ssize_t r;
     while ((r = vfs_read(fsrc, buf, sizeof(buf))) > 0) {
-        ssize_t w = vfs_write(fdst, buf, (size_t)r);
-        if (w < 0) {
-            console_error_with_hint("cp: write failed", dst);
-            vfs_close(fsrc);
-            vfs_close(fdst);
-            return;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = vfs_write(fdst, buf + off, (size_t)(r - off));
+            if (w <= 0) {
+                console_error_with_hint("cp: write failed", adst);
+                vfs_close(fsrc);
+                vfs_close(fdst);
+                return;
+            }
+            off += w;
+            total_copied += w;
         }
-        total_copied += w;
     }
+    int read_err = (r < 0);
     vfs_close(fsrc);
     vfs_close(fdst);
 
-    if (r < 0) {
-        console_error_with_hint("cp: read error", src_buf);
+    if (read_err) {
+        console_error_with_hint("cp: read error", asrc);
         return;
     }
 
     console_write_ansi(SHELL_CMD_OK);
     console_write("Copied ");
-    console_write_itoa((int)total_copied);
+    print_uint64((uint64_t)total_copied);
     console_write(" bytes to ");
-    console_write(dst);
+    console_write(adst);
     console_write_ansi(SGR_RESET);
     console_putc('\n');
 }
@@ -1526,16 +2114,58 @@ static void do_welcome_cmd(const char *args) {
  * ================================================================ */
 
 static void do_uname(const char *args) {
-    console_write_ansi(CLR_INFO);
-    console_write("AuroraOS ");
-    console_write_ansi(SGR_RESET);
-    /* Check for -a flag */
-    while (*args == ' ') args++;
-    if (*args && strcmp(args, "-a") == 0) {
-        console_write("AuroraOS aurora 4.2.8 #1 SMP 2026-06-20 x86_64\n");
-    } else {
-        console_write("AuroraOS\n");
+    /*
+     * FIXED (v4.5.2): R-03 — this command printed the literal "AuroraOS "
+     * and then, without the -a flag, another "AuroraOS": the malformed
+     * "AuroraOS AuroraOS" with no version.  It now reports the same
+     * fields as the SYS_UNAME syscall (kernel/syscall.c sys_uname()) from
+     * the single version.h source of truth.
+     *
+     *   uname        -> AuroraOS 4.5.1 x86_64
+     *   uname -a     -> AuroraOS aurora 4.5.1 #1 SMP <build date> x86_64
+     *   uname -r/-m/-n/-s -> the single requested field
+     */
+    int show_all = 0, show_release = 0, show_machine = 0, show_nodename = 0;
+
+    for (const char *p = args; p && *p; p++) {
+        if (*p != '-') continue;
+        for (p++; *p && *p != ' '; p++) {
+            switch (*p) {
+                case 'a': show_all      = 1; break;
+                case 'r': show_release  = 1; break;
+                case 'm': show_machine  = 1; break;
+                case 'n': show_nodename = 1; break;
+                case 's': break;              /* sysname — printed by default */
+                default:  break;
+            }
+        }
+        if (!*p) break;
     }
+
+    char release[24];
+    snprintf(release, sizeof(release), "%d.%d.%d",
+             AURORAOS_MAJOR, AURORAOS_MINOR, AURORAOS_PATCH);
+
+    console_write_ansi(CLR_INFO);
+    if (show_all) {
+        console_write("AuroraOS aurora ");
+        console_write(release);
+        console_write(" #1 SMP " BUILD_DATE " x86_64");
+    } else if (show_release) {
+        console_write(release);
+    } else if (show_machine) {
+        console_write("x86_64");
+    } else if (show_nodename) {
+        console_write("aurora");
+    } else {
+        /* Default: well-formed and versioned (POSIX prints the sysname
+         * only, but the audit rightly flagged a version-less string). */
+        console_write("AuroraOS ");
+        console_write(release);
+        console_write(" x86_64");
+    }
+    console_write_ansi(SGR_RESET);
+    console_putc('\n');
 }
 
 static void do_free(const char *args) {
@@ -1677,6 +2307,7 @@ static void do_env(const char *args) {
 }
 
 static void do_which(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     if (!args || !*args) {
         console_error_with_hint("which: missing argument", "Usage: which <command>");
@@ -1728,61 +2359,36 @@ static void do_pwd(const char *args) {
  * cd: Change current working directory
  * ================================================================ */
 static void do_cd(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
-    if (!args || !*args) {
-        /* cd with no args goes to root */
-        if (current) {
-            current->cwd[0] = '/';
-            current->cwd[1] = '\0';
-        }
-        return;
-    }
-
     if (!current) return;
 
-    /* Simple path handling */
-    if (strcmp(args, "/") == 0) {
-        current->cwd[0] = '/';
-        current->cwd[1] = '\0';
-    } else if (strcmp(args, "..") == 0) {
-        /* Go up one directory */
-        int len = 0;
-        while (current->cwd[len]) len++;
-        if (len > 1) {
-            /* Find last '/' */
-            int last = len - 1;
-            while (last > 0 && current->cwd[last] != '/') last--;
-            if (last == 0) {
-                current->cwd[0] = '/';
-                current->cwd[1] = '\0';
-            } else {
-                current->cwd[last] = '\0';
-            }
-        }
-    } else if (args[0] == '/') {
-        /* Absolute path */
-        size_t i;
-        for (i = 0; args[i] && i < sizeof(current->cwd) - 1; i++)
-            current->cwd[i] = args[i];
-        current->cwd[i] = '\0';
-    } else {
-        /* Relative path: append to current cwd */
-        int len = 0;
-        while (current->cwd[len]) len++;
-        if (len > 0 && current->cwd[len - 1] != '/') {
-            if ((size_t)len < sizeof(current->cwd) - 1) current->cwd[len++] = '/';
-        }
-        size_t i;
-        for (i = 0; args[i] && (size_t)len + i < sizeof(current->cwd) - 1; i++)
-            current->cwd[len + i] = args[i];
-        current->cwd[len + i] = '\0';
+    /* FIXED (v4.6.0): RPT-S14.4 - cd used to accept ANY string (nonexistent
+     * directories, non-directories, ".", "./..", "a/../b") and merely
+     * concatenated it onto the cwd.  Canonicalise the path (`.`/`..`
+     * included), require a resolvable directory, and only then commit. */
+    const char *target = (*args) ? args : "/";
+    char abs[256];
+    if (sh_abs_path(target, abs, sizeof(abs)) != 0) {
+        console_error_with_hint("cd: path too long", target);
+        return;
     }
+    struct inode *ino = vfs_lookup(abs);
+    if (!ino || !ino->is_dir) {
+        console_error_with_hint("cd: no such directory", abs);
+        return;
+    }
+    size_t n = 0;
+    for (; abs[n] && n < sizeof(current->cwd) - 1; n++)
+        current->cwd[n] = abs[n];
+    current->cwd[n] = '\0';
 }
 
 /* ================================================================
  * mkdir: Create a directory
  * ================================================================ */
 static void do_mkdir(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     if (!args || !*args) {
         console_error_with_hint("mkdir: missing operand", "Usage: mkdir <directory>");
@@ -1792,21 +2398,19 @@ static void do_mkdir(const char *args) {
     /* FIXED (v4.3.7): BUG-2F — Use vfs_mkdir() instead of manually creating
      * dentries and inodes.  The previous code bypassed the VFS layer entirely,
      * creating orphaned dentries that weren't registered in the inode cache
-     * or LRU list, and weren't visible to the filesystem's lookup operations. */
-    if (vfs_mkdir(args) == 0) {
-        console_write_ansi(SHELL_CMD_OK);
-        console_write("Created directory: ");
-        console_write(args);
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
-    } else {
-        console_write_ansi(SHELL_CMD_ERROR);
-        console_write("mkdir: cannot create directory '");
-        console_write(args);
-        console_write("'");
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
+     * or LRU list, and weren't visible to the filesystem's lookup operations.
+     * FIXED (v4.6.0): RPT-S14.4 - resolve relative paths against the cwd. */
+    char abs[256];
+    if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
+        vfs_mkdir(abs) != 0) {
+        console_error_with_hint("mkdir: cannot create", args);
+        return;
     }
+    console_write_ansi(SHELL_CMD_OK);
+    console_write("Created directory: ");
+    console_write(abs);
+    console_write_ansi(SGR_RESET);
+    console_putc('\n');
 }
 
 /* ================================================================
@@ -1842,16 +2446,22 @@ static void do_df(const char *args) {
  * wc: Count lines, words, and characters in a file
  * ================================================================ */
 static void do_wc(const char *args) {
-    while (*args == ' ') args++;
-    if (!args || !*args) {
-        console_error_with_hint("wc: missing file", "Usage: wc <filename>");
-        return;
-    }
+    while (args && *args == ' ') args++;
 
-    struct file *f = vfs_open(args, 0);
-    if (!f) {
-        console_error_with_hint("wc: cannot open", args);
-        return;
+    char abs[256];
+    const char *label = "<stdin>";
+    struct file *f = NULL;
+    if (args && *args) {
+        if (sh_abs_path(args, abs, sizeof(abs)) != 0) {
+            console_error_with_hint("wc: path too long", args);
+            return;
+        }
+        f = vfs_open(abs, 0);
+        if (!f) {
+            console_error_with_hint("wc: cannot open", abs);
+            return;
+        }
+        label = abs;
     }
 
     char buf[256];
@@ -1859,7 +2469,7 @@ static void do_wc(const char *args) {
     int lines = 0, words = 0, chars = 0;
     int in_word = 0;
 
-    while ((r = vfs_read(f, buf, sizeof(buf))) > 0) {
+    while ((r = sh_input_read(f, buf, sizeof(buf))) > 0) {
         chars += (int)r;
         for (ssize_t i = 0; i < r; i++) {
             if (buf[i] == '\n') lines++;
@@ -1871,7 +2481,7 @@ static void do_wc(const char *args) {
             }
         }
     }
-    vfs_close(f);
+    if (f) vfs_close(f);
 
     console_write_ansi(CLR_INFO);
     console_write("  ");
@@ -1881,7 +2491,7 @@ static void do_wc(const char *args) {
     console_write("  ");
     print_int(chars);
     console_write("  ");
-    console_write(args);
+    console_write(label);
     console_write_ansi(SGR_RESET);
     console_putc('\n');
 }
@@ -1891,10 +2501,6 @@ static void do_wc(const char *args) {
  * ================================================================ */
 static void do_head(const char *args) {
     while (*args == ' ') args++;
-    if (!args || !*args) {
-        console_error_with_hint("head: missing file", "Usage: head [-n N] <filename>");
-        return;
-    }
 
     int nlines = 10;  /* default: 10 lines */
     const char *filename = args;
@@ -1908,28 +2514,32 @@ static void do_head(const char *args) {
         while (*args == ' ') args++;
         filename = args;
     }
+    if (nlines <= 0) nlines = 10;
 
-    if (!filename || !*filename) {
-        console_error_with_hint("head: missing file", "Usage: head [-n N] <filename>");
-        return;
-    }
-
-    struct file *f = vfs_open(filename, 0);
-    if (!f) {
-        console_error_with_hint("head: cannot open", filename);
-        return;
+    char abs[256];
+    struct file *f = NULL;
+    if (filename && *filename) {
+        if (sh_abs_path(filename, abs, sizeof(abs)) != 0) {
+            console_error_with_hint("head: path too long", filename);
+            return;
+        }
+        f = vfs_open(abs, 0);
+        if (!f) {
+            console_error_with_hint("head: cannot open", abs);
+            return;
+        }
     }
 
     char buf;
     ssize_t r;
     int lines = 0;
     console_write_ansi(CLR_INFO);
-    while ((r = vfs_read(f, &buf, 1)) > 0 && lines < nlines) {
+    while ((r = sh_input_read(f, &buf, 1)) > 0 && lines < nlines) {
         console_putc(buf);
         if (buf == '\n') lines++;
     }
     console_write_ansi(SGR_RESET);
-    vfs_close(f);
+    if (f) vfs_close(f);
 }
 
 /* ================================================================
@@ -1937,10 +2547,6 @@ static void do_head(const char *args) {
  * ================================================================ */
 static void do_tail(const char *args) {
     while (*args == ' ') args++;
-    if (!args || !*args) {
-        console_error_with_hint("tail: missing file", "Usage: tail [-n N] <filename>");
-        return;
-    }
 
     int nlines = 10;  /* default: 10 lines */
     const char *filename = args;
@@ -1954,27 +2560,32 @@ static void do_tail(const char *args) {
         while (*args == ' ') args++;
         filename = args;
     }
+    if (nlines <= 0) nlines = 10;
 
-    if (!filename || !*filename) {
-        console_error_with_hint("tail: missing file", "Usage: tail [-n N] <filename>");
-        return;
+    char abs[256];
+    struct file *f = NULL;
+    if (filename && *filename) {
+        if (sh_abs_path(filename, abs, sizeof(abs)) != 0) {
+            console_error_with_hint("tail: path too long", filename);
+            return;
+        }
+        f = vfs_open(abs, 0);
+        if (!f) {
+            console_error_with_hint("tail: cannot open", abs);
+            return;
+        }
     }
 
-    struct file *f = vfs_open(filename, 0);
-    if (!f) {
-        console_error_with_hint("tail: cannot open", filename);
-        return;
-    }
-
-    /* Read entire file into memory (simple approach) */
+    /* Read the whole input (capped at 4 KiB) into memory. */
     char fbuf[4096];
     ssize_t total = 0;
     while (total < (ssize_t)sizeof(fbuf) - 1) {
-        ssize_t r = vfs_read(f, fbuf + total, 1);
+        ssize_t r = sh_input_read(f, fbuf + total,
+                                  (size_t)((ssize_t)sizeof(fbuf) - 1 - total));
         if (r <= 0) break;
-        total++;
+        total += r;
     }
-    vfs_close(f);
+    if (f) vfs_close(f);
     fbuf[total] = '\0';
 
     /* Count total lines */
@@ -2010,7 +2621,7 @@ static void do_lock_cmd(const char *args)    { (void)args; do_lock(); }
 static void do_ps_cmd(const char *args)      { (void)args; do_ps(); }
 static void do_wait_cmd(const char *args)    { (void)args; do_wait(); }
 static void do_mem_cmd(const char *args)     { (void)args; do_mem(); }
-static void do_ls_cmd(const char *args)      { (void)args; do_ls(); }
+static void do_ls_cmd(const char *args)      { do_ls(args); }
 static void do_history_cmd(const char *args) { (void)args; do_history(); }
 static void do_perf_cmd(const char *args)    { do_perf(args); }
 static void do_uname_cmd(const char *args)   { do_uname(args); }
@@ -2024,25 +2635,24 @@ static void do_mkdir_cmd(const char *args)   { do_mkdir(args); }
 
 /* FIXED (v4.3.7): BUG-2H/3H — rmdir command using vfs_rmdir */
 static void do_rmdir_cmd(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     if (!args || !*args) {
         console_error_with_hint("rmdir", "Usage: rmdir <directory>");
         return;
     }
-    if (vfs_rmdir(args) == 0) {
-        console_write_ansi(SHELL_CMD_OK);
-        console_write("Removed directory: ");
-        console_write(args);
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
-    } else {
-        console_write_ansi(SHELL_CMD_ERROR);
-        console_write("rmdir: failed to remove '");
-        console_write(args);
-        console_write("' (directory not empty or does not exist)");
-        console_write_ansi(SGR_RESET);
-        console_putc('\n');
+    char abs[256];
+    if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
+        vfs_rmdir(abs) != 0) {
+        console_error_with_hint("rmdir: failed",
+                                "directory not empty, missing, or relative path escaped");
+        return;
     }
+    console_write_ansi(SHELL_CMD_OK);
+    console_write("Removed directory: ");
+    console_write(abs);
+    console_write_ansi(SGR_RESET);
+    console_putc('\n');
 }
 
 /* FIXED (v4.5.1): P2-PING — real ICMP echo request with reply detection.
@@ -2050,30 +2660,30 @@ static void do_rmdir_cmd(const char *args) {
  * echo request, polls the network for up to ~2 s, and reports the
  * reply or a timeout. */
 static int shell_parse_ipv4(const char *s, uint8_t ip[4]) {
-    int parts[4] = {0, 0, 0, 0};
-    int n = 0;
-    const char *p = s;
-    while (*p) {
-        if (*p < '0' || *p > '9') {
-            if (*p != '.') return -1;
-            p++;
-            if (n >= 3) return -1;
-            n++;
-            continue;
+    /* FIXED (v4.6.0): RPT-S14.4 - the old scanner accepted malformed
+     * addresses ("1..2.3.4", "1.2.3.4." and empty octets) because it only
+     * counted dots.  Require exactly four 1-3 digit octets in 0..255 with
+     * no empty components and no trailing garbage. */
+    if (!s || !ip) return -1;
+    for (int i = 0; i < 4; i++) {
+        int v = 0, nd = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10 + (*s - '0');
+            if (++nd > 3 || v > 255) return -1;
+            s++;
         }
-        parts[n] = parts[n] * 10 + (*p - '0');
-        if (parts[n] > 255) return -1;
-        p++;
+        if (nd == 0) return -1;
+        ip[i] = (uint8_t)v;
+        if (i < 3) {
+            if (*s != '.') return -1;
+            s++;
+        }
     }
-    if (n != 3) return -1;
-    ip[0] = (uint8_t)parts[0];
-    ip[1] = (uint8_t)parts[1];
-    ip[2] = (uint8_t)parts[2];
-    ip[3] = (uint8_t)parts[3];
-    return 0;
+    return (*s == '\0') ? 0 : -1;
 }
 
 static void do_ping_cmd(const char *args) {
+    if (!args) args = "";
     while (*args == ' ') args++;
     if (!args || !*args) {
         console_error_with_hint("ping", "Usage: ping <host>");
@@ -2199,48 +2809,77 @@ static void do_gui_cmd(const char *args) {
 }
 
 /* FIXED (v4.3.7): BUG-3G — autotest: replay command history */
+static int sh_first_word_eq(const char *cmd, const char *word) {
+    while (*cmd == ' ') cmd++;
+    size_t n = strlen(word);
+    if (strncmp(cmd, word, n) != 0) return 0;
+    return (cmd[n] == '\0' || cmd[n] == ' ');
+}
+
 static void do_autotest_cmd(const char *args) {
     (void)args;
-    if (history_count == 0) {
-        console_write_ansi(SHELL_CMD_ERROR);
-        console_write("autotest: no commands in history\n");
-        console_write_ansi(SGR_RESET);
+
+    /* FIXED (v4.6.0): RPT-S14.4 - replaying the history that contains the
+     * `autotest` command itself recursed without bound until the 16 KiB
+     * kernel stack overflowed (kernel panic).  Three independent guards:
+     * a re-entrancy flag, a snapshot of the history length, and skipping
+     * every command that would recurse or terminate/wait for input. */
+    static int in_autotest = 0;
+    if (in_autotest) {
+        console_error_with_hint("autotest: already running", NULL);
         return;
     }
+    if (console_redirect_active()) {
+        console_error_with_hint("autotest: output is redirected",
+                                "Run autotest without > / >>");
+        return;
+    }
+    if (history_count == 0) {
+        console_error_with_hint("autotest: no commands in history", NULL);
+        return;
+    }
+
+    int count = history_count;   /* snapshot: history must not grow during replay */
+
     console_write_ansi(CLR_INFO);
     console_write("autotest: replaying ");
-    console_write_itoa(history_count);
+    print_int(count);
     console_write(" history entries\n");
     console_write_ansi(SGR_RESET);
 
+    in_autotest = 1;
     /* Replay from oldest to newest */
-    for (int i = history_count - 1; i >= 0; i--) {
+    for (int i = count - 1; i >= 0; i--) {
         const char *cmd = history_get(i);
-        if (cmd && cmd[0]) {
-            console_write_ansi(CLR_MUTED);
-            console_write("  [");
-            console_write_itoa(history_count - i);
-            console_write("/");
-            console_write_itoa(history_count);
-            console_write("] ");
-            console_write(cmd);
-            console_write_ansi(SGR_RESET);
-            console_putc('\n');
+        if (!cmd || !cmd[0]) continue;
 
-            /* Execute the command */
-            const char *cmd_args = NULL;
-            cmd_func_t func = cmd_find(cmd, &cmd_args);
-            if (func) {
-                func(cmd_args ? cmd_args : "");
-            } else {
-                console_write_ansi(SHELL_CMD_ERROR);
-                console_write("  autotest: unknown command '");
-                console_write(cmd);
-                console_write("'\n");
-                console_write_ansi(SGR_RESET);
-            }
+        if (sh_first_word_eq(cmd, "autotest") ||
+            sh_first_word_eq(cmd, "exit") ||
+            sh_first_word_eq(cmd, "lock")) {
+            console_write_ansi(CLR_MUTED);
+            console_write("  [skip] ");
+            console_write(cmd);
+            console_write(" (would recurse/terminate)\n");
+            console_write_ansi(SGR_RESET);
+            continue;
         }
+
+        console_write_ansi(CLR_MUTED);
+        console_write("  [");
+        print_int(count - i);
+        console_write("/");
+        print_int(count);
+        console_write("] ");
+        console_write(cmd);
+        console_write_ansi(SGR_RESET);
+        console_putc('\n');
+
+        /* Execute through the real pipeline engine so redirection and
+         * external programs are replayed faithfully. */
+        run_pipeline(cmd);
     }
+    in_autotest = 0;
+
     console_write_ansi(CLR_SUCCESS);
     console_write("autotest: complete\n");
     console_write_ansi(SGR_RESET);
@@ -2249,28 +2888,6 @@ static void do_df_cmd(const char *args)      { do_df(args); }
 static void do_wc_cmd(const char *args)      { do_wc(args); }
 static void do_head_cmd(const char *args)    { do_head(args); }
 static void do_tail_cmd(const char *args)    { do_tail(args); }
-
-/* Find command by name using binary search */
-static cmd_func_t cmd_find(const char *name, const char **args) {
-    /* Find the space separator if any */
-    const char *sp = name;
-    while (*sp && *sp != ' ') sp++;
-    size_t namelen = (size_t)(sp - name);
-
-    int lo = 0, hi = CMD_COUNT - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        int cmp = strncmp(name, cmd_table[mid].name, namelen);
-        if (cmp == 0 && cmd_table[mid].name[namelen] == '\0') {
-            /* Found: return args (skip space) */
-            if (args) *args = (*sp == ' ') ? sp + 1 : sp;
-            return cmd_table[mid].func;
-        }
-        if (cmp < 0) hi = mid - 1;
-        else lo = mid + 1;
-    }
-    return NULL;
-}
 
 /* ================================================================
  * Pipeline & Redirection support
@@ -2367,326 +2984,298 @@ static int parse_segment(const char *segment, char *cmd_out, size_t cmd_size,
     return (int)cmd_len;
 }
 
-/* Execute a pipeline of commands connected by pipes.
- * Handles redirection and background execution.
- * Returns 0 on success, -1 on error. */
-static int run_pipeline(const char *line) {
-    if (!line || !line[0]) return 0;
+/* ================================================================
+ * Sequential pipeline engine
+ *
+ * FIXED (v4.6.0): RPT-S14.4 - the previous implementation forked a user
+ * task for every pipeline segment.  The kernel shell is a kernel task
+ * (current->current_tf == NULL), so sys_fork() skipped the trapframe copy:
+ * the child resumed through sysretq with RCX=0, faulted in user mode and the
+ * parent blocked in waitpid forever.  Redirection for built-ins was also
+ * fake (console capture written back through ramfs_add_file, which refuses
+ * duplicate names) and external `>` was ignored.
+ *
+ * The engine below uses the sequential design recommended by the audit:
+ * each segment runs to completion with fd 0/1 redirected, and intermediate
+ * bytes travel through a temporary ramfs file (the "pipe").  Built-ins are
+ * captured through console_redirect and written to fd 1, so their output
+ * really goes through the VFS descriptor; external programs get fd 0/1
+ * installed in their task before it is scheduled.  No sys_fork is used.
+ * ================================================================ */
+struct sh_seg {
+    char  cmd[192];                 /* command text without redirections */
+    char *argv[SH_MAX_ARGS + 1];
+    int   argc;
+    char  args[192];                /* argv[1..] joined by single spaces */
+    char  infile[128];              /* absolute input path or "" */
+    char  outfile[128];             /* absolute output path or "" */
+    int   append;
+    int   background;
+};
 
-    /* Check if the line contains any shell operators */
-    int has_pipe = 0, has_redirect = 0, has_bg = 0;
-    for (const char *p = line; *p; p++) {
-        if (*p == '|') has_pipe = 1;
-        if (*p == '>' || *p == '<') has_redirect = 1;
-        if (*p == '&' && (p[1] == '\0' || p[1] == ' ')) has_bg = 1;
+static const struct cmd_entry *sh_cmd_entry(const char *name) {
+    if (!name) return NULL;
+    for (size_t i = 0; i < CMD_COUNT; i++) {
+        if (strcmp(cmd_table[i].name, name) == 0) return &cmd_table[i];
     }
+    return NULL;
+}
 
-    /* If no operators, use the simple command dispatch */
-    if (!has_pipe && !has_redirect && !has_bg) {
-        const char *args = NULL;
-        cmd_func_t cmd = cmd_find(line, &args);
-        if (cmd) {
-            cmd(args);
-            return 0;
-        } else {
-            console_error_with_hint("Command not found", line);
-            console_write("  Type 'help' for available commands\n");
-            return -1;
+/* Parse a raw segment into command + argv + absolute redirection paths. */
+static int sh_prepare_seg(const char *text, struct sh_seg *sg) {
+    memset(sg, 0, sizeof(*sg));
+    char raw_in[128], raw_out[128];
+    int append = 0, background = 0;
+    int n = parse_segment(text, sg->cmd, sizeof(sg->cmd),
+                          raw_out, sizeof(raw_out),
+                          raw_in, sizeof(raw_in),
+                          &append, &background);
+    if (n <= 0) return -1;
+    /* parse_segment() caps its output; a returned length at the limit means
+     * the segment may have been cut, which must be reported instead of
+     * silently running a different command. */
+    if ((size_t)n >= sizeof(sg->cmd) - 1) return -1;
+    if (strlen(raw_in)  >= sizeof(raw_in)  - 1) return -1;
+    if (strlen(raw_out) >= sizeof(raw_out) - 1) return -1;
+    sg->append = append;
+    sg->background = background;
+
+    if (raw_in[0] && sh_abs_path(raw_in, sg->infile, sizeof(sg->infile)) != 0)
+        return -1;
+    if (raw_out[0] &&
+        sh_abs_path(raw_out, sg->outfile, sizeof(sg->outfile)) != 0)
+        return -1;
+
+    char *p = sg->cmd;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (sg->argc >= SH_MAX_ARGS) return -1;
+        sg->argv[sg->argc++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) *p++ = '\0';
+    }
+    if (sg->argc == 0) return -1;
+    sg->argv[sg->argc] = NULL;
+
+    size_t pos = 0;
+    for (int i = 1; i < sg->argc; i++) {
+        size_t l = strlen(sg->argv[i]);
+        if (i > 1) {
+            if (pos + 1 >= sizeof(sg->args)) return -1;
+            sg->args[pos++] = ' ';
         }
+        if (pos + l >= sizeof(sg->args)) return -1;
+        memcpy(sg->args + pos, sg->argv[i], l);
+        pos += l;
     }
+    sg->args[pos] = '\0';
+    return 0;
+}
 
-    /* For pipelines and redirections, we need to handle them specially.
-     * Since built-in commands write directly to the console, we can only
-     * pipe external commands (exec'd programs). For simplicity, we handle
-     * redirection for built-in commands by temporarily redirecting the
-     * console output, and handle pipes by forking external commands.
-     *
-     * Pipeline segments are separated by '|'.
-     * Redirections are within each segment.
-     */
+/*
+ * Run a built-in with fd 0/1 redirection.  Built-ins print through
+ * console_write()/console_putc(); when stdout is redirected the output is
+ * captured (bounded by the console layer's 64 KiB capture buffer) and then
+ * written to fd 1, which is the VFS file installed by the redirection.
+ */
+static int sh_run_builtin_seg(const struct cmd_entry *ce, struct sh_seg *sg,
+                              const char *in_path, const char *out_path,
+                              int append) {
+    int saved_in = -1, saved_out = -1;
+    int redirected_out = (out_path != NULL);
 
-    /* Count pipeline segments */
-    int num_segments = 1;
-    for (const char *p = line; *p; p++) {
-        if (*p == '|') num_segments++;
-    }
-
-    if (num_segments > 4) {
-        console_error_with_hint("Too many pipeline segments", "Maximum 4 segments supported");
+    if (in_path) saved_in = sh_save_fd(0);
+    if (redirected_out) saved_out = sh_save_fd(1);
+    if ((in_path && saved_in < 0) || (redirected_out && saved_out < 0)) {
+        console_error_with_hint("fd table full for redirection", NULL);
+        if (saved_in >= 0) sh_restore_fd(0, saved_in);
+        if (saved_out >= 0) sh_restore_fd(1, saved_out);
         return -1;
     }
 
-    /* Parse each segment */
-    char segments[4][256];
-    char outfiles[4][128];
-    char infiles[4][128];
-    int append_flags[4];
-    int bg_flags[4];
-    int seg_count = 0;
-
-    const char *p = line;
-    while (*p && seg_count < num_segments) {
-        /* Find the end of this segment (| or end of line) */
-        const char *start = p;
-        while (*p && *p != '|') p++;
-
-        size_t seg_len = (size_t)(p - start);
-        if (seg_len >= sizeof(segments[0])) seg_len = sizeof(segments[0]) - 1;
-
-        char seg_buf[256];
-        memcpy(seg_buf, start, seg_len);
-        seg_buf[seg_len] = '\0';
-
-        (void)parse_segment(seg_buf, segments[seg_count],
-            sizeof(segments[seg_count]), outfiles[seg_count],
-            sizeof(outfiles[seg_count]), infiles[seg_count],
-            sizeof(infiles[seg_count]), &append_flags[seg_count],
-            &bg_flags[seg_count]);
-
-        seg_count++;
-        if (*p == '|') p++;
-        while (*p == ' ') p++;
-    }
-
-    /* Handle redirection for built-in commands (single segment case) */
-    if (seg_count == 1 && !has_pipe) {
-        char *outfile = outfiles[0][0] ? outfiles[0] : NULL;
-        char *infile  = infiles[0][0]  ? infiles[0]  : NULL;
-        int background = bg_flags[0];
-
-        /* Handle input redirection for built-in commands */
-        if (infile) {
-            int fd = fd_open_path(current, infile);
-            if (fd < 0) {
-                console_error_with_hint("Cannot open input file", infile);
-                return -1;
-            }
-            fd_dup2(current, fd, 0);  /* redirect stdin */
-            fd_close(current, fd);
-        }
-
-        /* Handle output redirection for built-in commands via console capture */
-        if (outfile) {
-            console_redirect_begin();
-        }
-
-        /* Execute the built-in command */
-        const char *args = NULL;
-        cmd_func_t cmd = cmd_find(segments[0], &args);
-        if (cmd) {
-            cmd(args);
-
-            /* If output was redirected, write captured output to file */
-            if (outfile && console_redirect_active()) {
-                size_t captured_len = 0;
-                char cap_buf[4096];
-                console_redirect_end(cap_buf, sizeof(cap_buf), &captured_len);
-
-                /* Open/create the output file */
-                struct file *f = vfs_open(outfile, 0);
-                if (!f) {
-                    /* Create new file */
-                    extern int ramfs_add_file(const char *name, const char *content);
-                    ramfs_add_file(outfile, "");
-                    f = vfs_open(outfile, 0);
-                }
-                if (f) {
-                    if (append_flags[0]) {
-                        /* For append mode, seek to end of file before writing */
-                        /* Read the file to find current size, then write at offset */
-                        /* For simplicity, we read existing content, append, and rewrite */
-                        char existing[4096];
-                        ssize_t existing_len = 0;
-                        while (existing_len < (ssize_t)sizeof(existing) - 1) {
-                            ssize_t r = vfs_read(f, existing + existing_len, 1);
-                            if (r <= 0) break;
-                            existing_len++;
-                        }
-                        existing[existing_len] = '\0';
-                        /* Re-open for writing */
-                        vfs_close(f);
-                        extern int ramfs_add_file(const char *name, const char *content);
-                        /* Combine existing + new content */
-                        char combined[8192];
-                        size_t comb_len = 0;
-                        for (ssize_t i = 0; i < existing_len && comb_len < sizeof(combined) - 1; i++)
-                            combined[comb_len++] = existing[i];
-                        for (size_t i = 0; i < captured_len && comb_len < sizeof(combined) - 1; i++)
-                            combined[comb_len++] = cap_buf[i];
-                        combined[comb_len] = '\0';
-                        ramfs_add_file(outfile, combined);
-                    } else {
-                        /* Truncate mode: write captured output directly */
-                        vfs_write(f, cap_buf, captured_len);
-                        vfs_close(f);
-                    }
-                }
-            }
-        } else {
-            /* If redirection was started but command not found, end it */
-            if (outfile && console_redirect_active()) {
-                size_t ignored;
-                console_redirect_end(NULL, 0, &ignored);
-            }
-
-            /* Try as an external command */
-            console_write_ansi(CLR_MUTED);
-            console_write("Loading ");
-            console_write(segments[0]);
-            console_write("...");
-            console_write_ansi(SGR_RESET);
-            console_putc('\n');
-            int pid = exec_elf(segments[0]);
-            if (pid < 0) {
-                console_error_with_hint("Command not found", segments[0]);
-                return -1;
-            }
-            if (!background) {
-                int status = 0;
-                waitpid(pid, &status, 0);
-            }
-        }
-
-        return 0;
-    }
-
-    /* Multi-segment pipeline: fork and connect via pipes */
-    int prev_pipe_read = -1;
-    int pids[4] = {-1, -1, -1, -1};
-
-    for (int i = 0; i < seg_count; i++) {
-        int pipe_fds[2] = {-1, -1};
-
-        /* Create pipe if this is not the last segment */
-        if (i < seg_count - 1) {
-            if (sys_pipe(pipe_fds) < 0) {
-                console_error_with_hint("pipe creation failed", NULL);
-                /* Close all previous pipes */
-                if (prev_pipe_read >= 0) fd_close(current, prev_pipe_read);
-                return -1;
-            }
-        }
-
-        /* Fork a child process */
-        int pid = sys_fork(0);
-        if (pid < 0) {
-            console_error_with_hint("fork failed", NULL);
-            if (pipe_fds[0] >= 0) fd_close(current, pipe_fds[0]);
-            if (pipe_fds[1] >= 0) fd_close(current, pipe_fds[1]);
-            if (prev_pipe_read >= 0) fd_close(current, prev_pipe_read);
+    if (in_path) {
+        struct file *fi = vfs_open(in_path, 0);
+        if (!fi || sh_redirect_current(0, fi) != 0) {
+            console_error_with_hint("cannot open input", in_path);
+            if (saved_in >= 0) sh_restore_fd(0, saved_in);
+            if (saved_out >= 0) sh_restore_fd(1, saved_out);
             return -1;
         }
+    }
 
-        if (pid == 0) {
-            /* === CHILD PROCESS === */
-
-            /* Connect stdin from previous pipe */
-            if (prev_pipe_read >= 0) {
-                fd_dup2(current, prev_pipe_read, 0);
-                fd_close(current, prev_pipe_read);
-            }
-
-            /* Connect stdout to next pipe */
-            if (i < seg_count - 1) {
-                fd_dup2(current, pipe_fds[1], 1);
-                fd_close(current, pipe_fds[0]);
-                fd_close(current, pipe_fds[1]);
-            }
-
-            /* Handle redirection for this segment */
-            if (outfiles[i][0]) {
-                struct file *f = vfs_open(outfiles[i], 0);
-                if (!f) {
-                    extern int ramfs_add_file(const char *name, const char *content);
-                    ramfs_add_file(outfiles[i], "");
-                    f = vfs_open(outfiles[i], 0);
-                }
-                if (f) {
-                    int fd = fd_alloc(current, f);
-                    if (fd >= 0) {
-                        fd_dup2(current, fd, 1);
-                        fd_close(current, fd);
-                    } else {
-                        vfs_close(f);
-                    }
-                }
-            }
-            if (infiles[i][0]) {
-                int fd = fd_open_path(current, infiles[i]);
-                if (fd >= 0) {
-                    fd_dup2(current, fd, 0);
-                    fd_close(current, fd);
-                }
-            }
-
-            /* Try as built-in command first, then as external */
-            const char *args = NULL;
-            cmd_func_t cmd = cmd_find(segments[i], &args);
-            if (cmd) {
-                cmd(args);
-                do_exit_current(0);
-            } else {
-                /* Execute external program */
-                int ret = exec_elf(segments[i]);
-                if (ret < 0) {
-                    console_error_with_hint("exec failed", segments[i]);
-                }
-                do_exit_current(ret < 0 ? 1 : 0);
-            }
-        } else {
-            /* === PARENT PROCESS === */
-            pids[i] = pid;
-
-            /* Close the write end of the current pipe (child uses it) */
-            if (i < seg_count - 1) {
-                fd_close(current, pipe_fds[1]);
-            }
-
-            /* Close the previous pipe's read end */
-            if (prev_pipe_read >= 0) {
-                fd_close(current, prev_pipe_read);
-            }
-
-            /* Save the read end for the next iteration */
-            prev_pipe_read = (i < seg_count - 1) ? pipe_fds[0] : -1;
+    if (redirected_out) {
+        struct file *fo = sh_open_output(out_path, append);
+        if (!fo || sh_redirect_current(1, fo) != 0) {
+            console_error_with_hint("cannot create output", out_path);
+            if (saved_in >= 0) sh_restore_fd(0, saved_in);
+            if (saved_out >= 0) sh_restore_fd(1, saved_out);
+            return -1;
+        }
+        console_redirect_begin();
+        if (!console_redirect_active()) {
+            console_error_with_hint("out of memory for output capture", NULL);
+            sh_restore_fd(1, saved_out);
+            if (saved_in >= 0) sh_restore_fd(0, saved_in);
+            return -1;
         }
     }
 
-    /* Wait for all children (unless background) */
-    int any_background = 0;
-    for (int i = 0; i < seg_count; i++) {
-        if (bg_flags[i]) any_background = 1;
-    }
+    ce->func(sg->args);
 
-    if (!any_background) {
-        for (int i = 0; i < seg_count; i++) {
-            if (pids[i] >= 0) {
-                int status = 0;
-                waitpid(pids[i], &status, 0);
-            }
+    if (redirected_out) {
+        size_t len = 0;
+        console_redirect_end(g_sh_capture, sizeof(g_sh_capture), &len);
+        if (len >= sizeof(g_sh_capture)) {
+            console_error_with_hint("built-in output truncated",
+                                    "64 KiB capture limit");
+            len = sizeof(g_sh_capture) - 1;
         }
-    } else {
-        console_write_ansi(CLR_MUTED);
-        for (int i = 0; i < seg_count; i++) {
-            if (pids[i] >= 0) {
-                console_write("[");
-                print_int(i + 1);
-                console_write("] ");
-                print_int(pids[i]);
-                console_putc('\n');
-            }
-        }
-        console_write_ansi(SGR_RESET);
+        if (len > 0 && sh_fd_write(1, g_sh_capture, len) < 0)
+            console_error_with_hint("write failed", out_path);
+        sh_restore_fd(1, saved_out);
     }
-
+    if (in_path) sh_restore_fd(0, saved_in);
     return 0;
 }
+
+/* Execute one prepared segment.  *pid_out is -1 for a built-in. */
+static int sh_exec_segment(struct sh_seg *sg, const char *in_path,
+                           const char *out_path, int append, int background,
+                           int *pid_out) {
+    if (pid_out) *pid_out = -1;
+    const struct cmd_entry *ce = sh_cmd_entry(sg->argv[0]);
+    if (ce) {
+        if (background) {
+            console_write_ansi(CLR_MUTED);
+            console_write("  (built-in: running in the foreground)\n");
+            console_write_ansi(SGR_RESET);
+        }
+        return sh_run_builtin_seg(ce, sg, in_path, out_path, append);
+    }
+
+    char path[256];
+    if (sh_abs_path(sg->argv[0], path, sizeof(path)) != 0) {
+        console_error_with_hint("exec: path too long", sg->argv[0]);
+        return -1;
+    }
+    if (!shell_program_exists(path)) {
+        console_error_with_hint("Command not found", sg->argv[0]);
+        console_write("  Type 'help' for available commands\n");
+        return -1;
+    }
+
+    int pid = -1;
+    if (sh_spawn(path, sg->argv, in_path, out_path, append, background,
+                 &pid) != 0)
+        return -1;
+    if (pid_out) *pid_out = pid;
+    return 0;
+}
+
+/* Execute one command line (pipeline + redirection + background). */
+static int run_pipeline(const char *line) {
+    if (!line || !line[0]) return 0;
+
+    char work[256];
+    size_t ll = strlen(line);
+    if (ll >= sizeof(work)) {
+        console_error_with_hint("command too long", "Maximum 255 characters");
+        return -1;
+    }
+    memcpy(work, line, ll + 1);
+
+    /* Split on '|' (at most 4 segments). */
+    char *segtext[SH_MAX_SEGMENTS];
+    int nseg = 0;
+    char *p = work;
+    for (;;) {
+        if (nseg >= SH_MAX_SEGMENTS) {
+            console_error_with_hint("Too many pipeline segments",
+                                    "Maximum 4 supported");
+            return -1;
+        }
+        segtext[nseg++] = p;
+        while (*p && *p != '|') p++;
+        if (*p != '|') break;
+        *p++ = '\0';
+    }
+
+    struct sh_seg segs[SH_MAX_SEGMENTS];
+    for (int i = 0; i < nseg; i++) {
+        if (sh_prepare_seg(segtext[i], &segs[i]) != 0) {
+            console_error_with_hint("Syntax error in pipeline segment",
+                                    segtext[i]);
+            return -1;
+        }
+    }
+
+    char prev[128];
+    prev[0] = '\0';
+
+    for (int i = 0; i < nseg; i++) {
+        struct sh_seg *sg = &segs[i];
+
+        const char *inp = sg->infile[0]
+                            ? sg->infile
+                            : ((i > 0 && prev[0]) ? prev : NULL);
+
+        char tmp[128];
+        tmp[0] = '\0';
+        const char *outp = NULL;
+        int append = 0;
+        if (sg->outfile[0]) {
+            outp = sg->outfile;
+            append = sg->append;
+        } else if (i < nseg - 1) {
+            int n = snprintf(tmp, sizeof(tmp), "/.shpipe%d_%d",
+                             current ? current->pid : 0, i);
+            if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
+            outp = tmp;
+        }
+
+        int bg = sg->background;
+        int pid = -1;
+        if (sh_exec_segment(sg, inp, outp, append, bg, &pid) != 0) {
+            if (prev[0]) vfs_unlink(prev);
+            if (tmp[0]) vfs_unlink(tmp);
+            return -1;
+        }
+        if (pid >= 0 && !bg) {
+            int status = 0;
+            waitpid(pid, &status, 0);
+        }
+
+        /* The previous stage's temporary file is fully consumed. */
+        if (prev[0]) {
+            vfs_unlink(prev);
+            prev[0] = '\0';
+        }
+        if (tmp[0]) {
+            size_t n = strlen(tmp);
+            if (n >= sizeof(prev)) n = sizeof(prev) - 1;
+            memcpy(prev, tmp, n + 1);
+        }
+    }
+    if (prev[0]) vfs_unlink(prev);
+    return 0;
+}
+
 
 /* ================================================================
  * Main loop
  * ================================================================ */
 void shell_main(void) {
     char line[256];
+
+    /* FIXED (v4.5.2): R-03 — create_task() zero-fills task->name, so the
+     * interactive shell task showed up as "-" in `ps` (and in
+     * /proc/self/cmdline).  Name it here, only when unset so an explicit
+     * name supplied by the boot path wins. */
+    if (current && current->name[0] == '\0') {
+        strncpy(current->name, "shell", sizeof(current->name) - 1);
+        current->name[sizeof(current->name) - 1] = '\0';
+    }
 
     /* Register history navigation callback for line editing */
     console_set_history_callback(history_navigate);

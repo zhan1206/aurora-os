@@ -20,6 +20,24 @@
  * ================================================================ */
 static struct nvme_controller *nvme_ctrl_list = NULL;
 
+/*
+ * FIXED (v4.5.2): R-02 — real init outcome for the boot log.
+ *
+ * The boot log printed "driver: NVMe OK" unconditionally, even on a machine
+ * with no NVMe controller (the driver's own log line right above it said
+ * "nvme: 0 controller(s) initialized").  The driver now records what it
+ * actually found so the caller can distinguish absent hardware from a
+ * failed subsystem.  Values are stable ABI for main.c's DRIVER_INIT:
+ *   0 = absent (no matching PCI device), 1 = ready, -1 = failed.
+ */
+#define NVME_DRV_ABSENT   0
+#define NVME_DRV_READY    1
+#define NVME_DRV_FAILED  (-1)
+
+static int g_nvme_status = NVME_DRV_ABSENT;
+
+int nvme_get_status(void) { return g_nvme_status; }
+
 /* ================================================================
  * MMIO Access Helpers
  * ================================================================ */
@@ -97,12 +115,186 @@ static void nvme_queue_free(struct nvme_queue *q) {
     if (q->cq) { kfree(q->cq); q->cq = NULL; }
 }
 
+/* ================================================================
+ * Command identifiers
+ *
+ * FIXED (v4.2.5): BUG-NVME-CID — atomic CID allocation.  Moved up so the
+ * admin path can allocate a CID too: every command is now matched to its
+ * completion by CID (RPT-§11.1) instead of "first completion wins".
+ * ================================================================ */
+static uint16_t nvme_cid_counter = 1;
+
+static uint16_t nvme_alloc_cid(void) {
+    /* FIXED (v4.2.5): BUG-NVME-CID — atomic CID allocation.
+     * On SMP systems, nvme_cid_counter++ is not atomic (read-modify-write
+     * race).  Use __sync_fetch_and_add to guarantee unique CIDs. */
+    uint16_t cid = (uint16_t)__sync_fetch_and_add(&nvme_cid_counter, 1);
+    /* Skip CID 0 (reserved) on wrap */
+    if (cid == 0) {
+        /* cid == 0 means the counter was already 0 before the increment,
+         * or it wrapped to 0 after increment.  Allocate CID 1 instead
+         * and atomically advance the counter past 0 if needed. */
+        if (__sync_bool_compare_and_swap(&nvme_cid_counter, 0, 1)) {
+            /* Counter was 0, now set to 1 — use CID 1 */
+            cid = 1;
+        } else {
+            /* Another thread already moved past 0, retry */
+            cid = (uint16_t)__sync_fetch_and_add(&nvme_cid_counter, 1);
+        }
+    }
+    return cid;
+}
+
+/* ================================================================
+ * Wall-clock bounded command timeouts
+ *
+ * FIXED (v4.6.0): RPT-§4.19 — every command wait used a bare spin count
+ * ("1000000 iterations"), which is not a time bound: at PAUSE/loop speed
+ * that ranges from milliseconds to minutes.  Waits are now bounded by the
+ * invariant TSC, which advances at a fixed real-time rate independent of
+ * the CPU's execution speed.  The cycle budget assumes a TSC of at most
+ * 4 GHz: a cycle count of timeout_ms * 4e6 therefore corresponds to at
+ * least timeout_ms/4 of real time even on a 1 GHz TSC, and still only a
+ * fraction below the nominal timeout on the fastest current parts.
+ * CAP.TO (in 500 ms units) selects the bound where the controller
+ * advertises one, falling back to 5 s.  A large last-resort iteration cap
+ * keeps even a broken TSC from hanging the kernel forever.
+ * ================================================================ */
+#define NVME_DEFAULT_TIMEOUT_MS   5000U
+#define NVME_MAX_TIMEOUT_MS      30000U
+#define NVME_SPIN_MAX_ITER   200000000U
+#define NVME_TSC_CYCLES_PER_MS  4000000ULL  /* upper bound on TSC frequency */
+
+static inline uint64_t nvme_rdtsc(void) {
+    uint32_t lo, hi;
+    asm volatile ("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static uint32_t nvme_timeout_ms(struct nvme_controller *ctrl) {
+    uint32_t ms = ctrl ? (ctrl->cap_to * 500U) : 0U;
+    if (ms == 0U || ms > NVME_MAX_TIMEOUT_MS) ms = NVME_DEFAULT_TIMEOUT_MS;
+    return ms;
+}
+
+/* `start_tsc` is an nvme_rdtsc() sample. */
+static int nvme_deadline_expired(uint64_t start_tsc, uint32_t timeout_ms) {
+    uint64_t budget = (uint64_t)timeout_ms * NVME_TSC_CYCLES_PER_MS;
+    if (budget == 0U) budget = NVME_TSC_CYCLES_PER_MS;
+    return (nvme_rdtsc() - start_tsc) >= budget;
+}
+
+/* ================================================================
+ * PRP chain construction
+ *
+ * FIXED (v4.6.0): RPT-§4.18 — the old builder aligned the second page
+ * and then added another 0x1000, so the device DMAed one page past every
+ * buffer of >= 3 pages (kernel-heap corruption on reads, disk leak of
+ * kernel memory on writes), and it silently ignored transfers that
+ * needed more PRP-list entries than fit in one list page.  The builder
+ * below covers any length exactly:
+ *   - PRP1 is the buffer address including its in-page offset and covers
+ *     the remainder of that first page;
+ *   - one remaining page is passed directly in PRP2;
+ *   - two or more remaining pages are described by a (chained) PRP list,
+ *     each entry page-aligned, in ascending physical order, with the last
+ *     entry of a non-final list page linking (bit 0) to the next list;
+ *   - the number of list pages is bounded and over-long transfers are
+ *     rejected instead of being silently truncated.
+ * ================================================================ */
+#define NVME_MAX_PRP_LIST_PAGES  32U
+
+struct nvme_prp_chain {
+    uint64_t prp1;
+    uint64_t prp2;                              /* 0 unless PRP2 is used */
+    void    *list_pages[NVME_MAX_PRP_LIST_PAGES];
+    uint32_t n_list_pages;
+    int      used_list;
+};
+
+static void nvme_prp_chain_free(struct nvme_prp_chain *chain) {
+    if (!chain) return;
+    for (uint32_t i = 0; i < chain->n_list_pages; i++) {
+        if (chain->list_pages[i]) {
+            free_page(chain->list_pages[i]);
+            chain->list_pages[i] = NULL;
+        }
+    }
+    chain->n_list_pages = 0;
+}
+
+/* Returns 0, -EINVAL (bad size) or -ENOMEM.  Does not free on failure. */
+static int nvme_prp_chain_build(uint64_t buf_phys, uint64_t total_bytes,
+                                struct nvme_prp_chain *chain) {
+    memset(chain, 0, sizeof(*chain));
+    if (total_bytes == 0) return -EINVAL;
+
+    chain->prp1 = buf_phys;
+
+    uint64_t page_mask = PAGE_SIZE - 1ULL;
+    uint64_t page_off  = buf_phys & page_mask;
+    uint64_t first_len = PAGE_SIZE - page_off;   /* bytes covered by PRP1 */
+
+    if (total_bytes <= first_len) return 0;      /* PRP1 alone suffices */
+
+    uint64_t remaining = total_bytes - first_len;
+    uint64_t next_page = (buf_phys + first_len) & ~page_mask;
+    uint64_t pages = (remaining + page_mask) / PAGE_SIZE;
+
+    if (pages == 1) {
+        chain->prp2 = next_page;                 /* single page: direct PRP2 */
+        return 0;
+    }
+
+    /*
+     * Capacity of n list pages: every list page holds NVME_PRP_ENTRIES
+     * page addresses, except that a list page which is not the last one
+     * gives its final slot to the link to the next list page.  So n list
+     * pages describe at most (n-1)*511 + 512 pages.
+     */
+    uint64_t capacity = (uint64_t)(NVME_PRP_ENTRIES - 1) *
+                        (uint64_t)(NVME_MAX_PRP_LIST_PAGES - 1)
+                        + (uint64_t)NVME_PRP_ENTRIES;
+    if (pages > capacity) return -EINVAL;
+
+    void *prev = NULL;
+    while (pages > 0) {
+        if (chain->n_list_pages >= NVME_MAX_PRP_LIST_PAGES) {
+            return -EINVAL;   /* caller frees what was built so far */
+        }
+        struct nvme_prp_list *list = (struct nvme_prp_list *)alloc_page();
+        if (!list) return -ENOMEM;
+        memset(list, 0, PAGE_SIZE);
+
+        uint64_t list_phys = (uint64_t)(uintptr_t)list & ~page_mask;
+        if (prev) {
+            struct nvme_prp_list *pl = (struct nvme_prp_list *)prev;
+            pl->entries[NVME_PRP_ENTRIES - 1] = list_phys | 1ULL;
+        } else {
+            chain->prp2 = list_phys;
+        }
+        chain->list_pages[chain->n_list_pages++] = list;
+
+        uint32_t fill = (pages > NVME_PRP_ENTRIES)
+                            ? (uint32_t)(NVME_PRP_ENTRIES - 1)
+                            : (uint32_t)pages;
+        for (uint32_t i = 0; i < fill; i++) {
+            list->entries[i] = next_page;
+            next_page += PAGE_SIZE;
+        }
+        pages -= fill;
+        prev = list;
+    }
+    chain->used_list = 1;
+    return 0;
+}
+
 static int nvme_submit_cmd(struct nvme_controller *ctrl,
                             struct nvme_queue *sq, struct nvme_queue *cq,
                             struct nvme_sqe *cmd) {
     /* cq: completion queue parameter kept for the API; submission
      * only touches the SQ doorbell (completions are polled by
-     * nvme_poll_completions on the controller's queue pair). */
+     * nvme_wait_completion on the controller's queue pair). */
     (void)cq;
     uint32_t stride = ctrl->doorbell_stride;
 
@@ -111,7 +303,7 @@ static int nvme_submit_cmd(struct nvme_controller *ctrl,
     memcpy(&sq->sq[tail], cmd, sizeof(struct nvme_sqe));
 
     /* Advance tail */
-    sq->sq_tail = (tail + 1) % sq->num_entries;
+    sq->sq_tail = (uint16_t)((tail + 1) % sq->num_entries);
 
     /* Ring the doorbell */
     volatile uint32_t *doorbell =
@@ -124,61 +316,164 @@ static int nvme_submit_cmd(struct nvme_controller *ctrl,
     return 0;
 }
 
-static int nvme_wait_completion(struct nvme_controller *ctrl,
-                                 struct nvme_queue *cq,
-                                 struct nvme_cqe *result) {
-    int timeout = 1000000;
-
-    while (timeout > 0) {
-        uint16_t head = cq->cq_head;
-        struct nvme_cqe *entry = &cq->cq[head];
-
-        /* Check phase tag to determine if entry is new */
-        uint8_t phase = (uint8_t)(entry->status & 0x0001);
-        if (phase == cq->phase) {
-            /* Copy completion */
-            if (result) {
-                memcpy(result, entry, sizeof(struct nvme_cqe));
-            }
-
-            /* Advance head */
-            cq->cq_head = (head + 1) % cq->num_entries;
-            if (cq->cq_head == 0) {
-                cq->phase ^= 1;  /* Toggle phase on wrap */
-            }
-
-            /* Ring completion queue head doorbell */
-            uint32_t stride = ctrl->doorbell_stride;
-            volatile uint32_t *doorbell =
-                (volatile uint32_t *)((uintptr_t)ctrl->bar_addr +
-                                      NVME_CQ_HDBL(cq->qid, stride));
-            /* FIXED (v4.2.5): BUG-NVME-BARRIER */
-            __sync_synchronize();
-            nvme_write32(doorbell, cq->cq_head);
-
-            return 0;
-        }
-
-        timeout--;
-        asm volatile ("pause" ::: "memory");
-    }
-
-    log_printf(LOG_LEVEL_WARN, "nvme: command timeout on queue %d\n", cq->qid);
-    return -1;
+/* Pair a completion queue with its submission queue (same qid). */
+static struct nvme_queue *nvme_sq_for_cq(struct nvme_controller *ctrl,
+                                          struct nvme_queue *cq) {
+    if (cq == &ctrl->admin_cq) return &ctrl->admin_sq;
+    if (cq == &ctrl->io_cq)    return &ctrl->io_sq;
+    return NULL;
 }
 
+/*
+ * Consume one completion if the CQ phase tag marks it valid.
+ * Returns 1 if an entry was consumed, 0 when nothing is ready.
+ */
+static int nvme_reap_one(struct nvme_controller *ctrl,
+                         struct nvme_queue *cq, struct nvme_cqe *out) {
+    if (!cq || !cq->cq || cq->num_entries == 0) return 0;
+
+    uint16_t head = cq->cq_head;
+    struct nvme_cqe *entry = &cq->cq[head];
+
+    /* Phase tag is bit 0 of the status word. */
+    uint8_t phase = (uint8_t)(entry->status & 0x0001);
+    if (phase != cq->phase) return 0;
+
+    if (out) memcpy(out, entry, sizeof(struct nvme_cqe));
+
+    /*
+     * FIXED (v4.6.0): RPT-§4.19 — recover SQHD from the completion.  The
+     * controller-owned head pointer is the only authoritative source for
+     * the SQ head; the old code never updated sq_head at all, so after
+     * num_entries submissions the "queue full" path spun ~10^12 times and
+     * wedged the block device (and the CPU) permanently.
+     */
+    struct nvme_queue *sq = nvme_sq_for_cq(ctrl, cq);
+    if (sq && sq->num_entries) {
+        sq->sq_head = (uint16_t)(entry->sq_head % sq->num_entries);
+    }
+
+    cq->cq_head = (uint16_t)((head + 1) % cq->num_entries);
+    if (cq->cq_head == 0) cq->phase ^= 1;   /* toggle phase on wrap */
+
+    /* Ring the CQ head doorbell to hand the slot back to the controller. */
+    uint32_t stride = ctrl->doorbell_stride;
+    volatile uint32_t *doorbell =
+        (volatile uint32_t *)((uintptr_t)ctrl->bar_addr +
+                              NVME_CQ_HDBL(cq->qid, stride));
+    __sync_synchronize();
+    nvme_write32(doorbell, cq->cq_head);
+    return 1;
+}
+
+/*
+ * Wait for the completion that belongs to `expect_cid`.
+ *
+ * FIXED (v4.6.0): RPT-§11.1 — completions are matched by CID.  A stale
+ * completion (for a command whose waiter already gave up, or a duplicate)
+ * is consumed and discarded so the ring keeps moving, but it is never
+ * reported as the result of the current command.  The wait is bounded by
+ * a real wall clock (see nvme_timeout_ms).
+ */
+static int nvme_wait_completion(struct nvme_controller *ctrl,
+                                 struct nvme_queue *cq,
+                                 uint16_t expect_cid,
+                                 struct nvme_cqe *result) {
+    uint32_t timeout_ms = nvme_timeout_ms(ctrl);
+    uint64_t start_tsc = nvme_rdtsc();
+    uint64_t spins = 0;
+    struct nvme_cqe cqe;
+
+    for (;;) {
+        if (nvme_reap_one(ctrl, cq, &cqe)) {
+            if (cqe.cid == expect_cid) {
+                if (result) memcpy(result, &cqe, sizeof(cqe));
+                return 0;
+            }
+            log_printf(LOG_LEVEL_DEBUG,
+                       "nvme: discarding stale completion (cid=%u, waiting for %u)\n",
+                       (unsigned)cqe.cid, (unsigned)expect_cid);
+            continue;
+        }
+        if (nvme_deadline_expired(start_tsc, timeout_ms)) {
+            log_printf(LOG_LEVEL_WARN,
+                       "nvme: command timeout on queue %u after %u ms (cid=%u)\n",
+                       (unsigned)cq->qid, (unsigned)timeout_ms,
+                       (unsigned)expect_cid);
+            return -ETIMEDOUT;
+        }
+        if (++spins > NVME_SPIN_MAX_ITER) {
+            log_printf(LOG_LEVEL_WARN,
+                       "nvme: command wait hard bound hit on queue %u\n",
+                       (unsigned)cq->qid);
+            return -ETIMEDOUT;
+        }
+        asm volatile ("pause" ::: "memory");
+    }
+}
+
+/* ================================================================
+ * Admin command path
+ * ================================================================ */
 static int nvme_admin_cmd(struct nvme_controller *ctrl,
                            struct nvme_sqe *cmd,
                            struct nvme_cqe *result) {
-    int ret = nvme_submit_cmd(ctrl, &ctrl->admin_sq, &ctrl->admin_cq, cmd);
-    if (ret < 0) return ret;
+    if (!ctrl || !cmd) return -EINVAL;
+    if (ctrl->dead) return -EIO;
 
-    return nvme_wait_completion(ctrl, &ctrl->admin_cq, result);
+    cmd->cid = nvme_alloc_cid();
+    uint16_t cid = cmd->cid;
+
+    uint64_t flags = spin_lock_irqsave_ex(&ctrl->cmd_lock);
+    int ret;
+    if (ctrl->dead) {           /* re-check under the lock */
+        ret = -EIO;
+        goto out;
+    }
+    ret = nvme_submit_cmd(ctrl, &ctrl->admin_sq, &ctrl->admin_cq, cmd);
+    if (ret == 0) {
+        ret = nvme_wait_completion(ctrl, &ctrl->admin_cq, cid, result);
+    }
+out:
+    if (ret == -ETIMEDOUT) {
+        /*
+         * FIXED (v4.6.0): RPT-§11.1 — on a timeout the controller may
+         * still read/write the SQ/CQ and PRP memory.  Mark the controller
+         * dead and never free those buffers (the caller leaks the data
+         * buffer on this path too); a UAF DMA is worse than a leak.
+         */
+        ctrl->dead = 1;
+        log_printf(LOG_LEVEL_ERR,
+                   "nvme: admin command timed out, controller marked dead\n");
+    }
+    spin_unlock_irqrestore_ex(&ctrl->cmd_lock, flags);
+    return ret;
 }
 
 /* ================================================================
  * Controller Initialization
  * ================================================================ */
+
+/*
+ * Wait until (CSTS & mask) == want.
+ * FIXED (v4.6.0): RPT-§4.19 — bounded by the PIT wall clock (CAP.TO where
+ * available) instead of a CPU-speed-dependent spin count.
+ */
+static int nvme_wait_csts(struct nvme_controller *ctrl,
+                          uint32_t mask, uint32_t want) {
+    uint32_t timeout_ms = nvme_timeout_ms(ctrl);
+    uint64_t start_tsc = nvme_rdtsc();
+    uint64_t spins = 0;
+    volatile uint32_t *bar = ctrl->bar_addr;
+
+    for (;;) {
+        uint32_t csts = nvme_read32(&bar[NVME_REG_CSTS / 4]);
+        if ((csts & mask) == want) return 0;
+        if (nvme_deadline_expired(start_tsc, timeout_ms)) return -ETIMEDOUT;
+        if (++spins > NVME_SPIN_MAX_ITER) return -ETIMEDOUT;
+        asm volatile ("pause" ::: "memory");
+    }
+}
 
 static int nvme_controller_init(struct nvme_controller *ctrl) {
     if (!ctrl || !ctrl->pci_device || !ctrl->bar_addr) return -1;
@@ -195,14 +490,7 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
     /* Wait for CSTS.RDY to clear */
     /* FIXED (v4.2.5): BUG-NVME-BARRIER */
     __sync_synchronize();
-    int timeout = 500000;
-    while (timeout > 0) {
-        uint32_t csts = nvme_read32(&bar[NVME_REG_CSTS / 4]);
-        if (!(csts & NVME_CSTS_RDY)) break;
-        timeout--;
-        asm volatile ("pause" ::: "memory");
-    }
-    if (timeout <= 0) {
+    if (nvme_wait_csts(ctrl, NVME_CSTS_RDY, 0) != 0) {
         log_printf(LOG_LEVEL_WARN, "nvme: controller disable timeout\n");
         return -1;
     }
@@ -212,14 +500,7 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
      * a fatal state.  Return error instead of proceeding.  (BUG-DRV-M2) */
     /* FIXED (v4.2.5): BUG-NVME-BARRIER */
     __sync_synchronize();
-    timeout = 500000;
-    while (timeout > 0) {
-        uint32_t csts = nvme_read32(&bar[NVME_REG_CSTS / 4]);
-        if (!(csts & NVME_CSTS_CFS)) break;
-        timeout--;
-        asm volatile ("pause" ::: "memory");
-    }
-    if (timeout <= 0) {
+    if (nvme_wait_csts(ctrl, NVME_CSTS_CFS, 0) != 0) {
         log_printf(LOG_LEVEL_WARN, "nvme: controller fatal status (CFS) set\n");
         return -1;
     }
@@ -231,22 +512,40 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
     uint16_t mqes = (uint16_t)(cap & NVME_CAP_MQES_MASK);
     uint32_t dstrd = (uint32_t)((cap & NVME_CAP_DSTRD_MASK) >> NVME_CAP_DSTRD_SHIFT);
     ctrl->doorbell_stride = (4U << dstrd);
+    ctrl->mqes = mqes;
+    /* CAP.TO is in 500 ms units (bits 31:24). */
+    ctrl->cap_to = (uint32_t)((cap & NVME_CAP_TO) >> 16);
 
-    log_printf(LOG_LEVEL_INFO, "nvme: MQES=%u, doorbell_stride=%u\n",
-               (unsigned)mqes, (unsigned)ctrl->doorbell_stride);
+    log_printf(LOG_LEVEL_INFO, "nvme: MQES=%u, doorbell_stride=%u, timeout=%u ms\n",
+               (unsigned)mqes, (unsigned)ctrl->doorbell_stride,
+               (unsigned)nvme_timeout_ms(ctrl));
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.1 — CAP.MQES is a 0-based count, so a
+     * controller supports MQES+1 entries, not MQES.  Sizing the queues
+     * from the raw field under-sized them by one entry and could also
+     * produce a zero-entry queue for a degenerate (MQES=0) controller.
+     */
+    uint32_t max_entries = (uint32_t)mqes + 1U;
+    if (max_entries < 2U) {
+        log_printf(LOG_LEVEL_WARN, "nvme: controller advertises too few queue entries\n");
+        return -1;
+    }
+    uint32_t admin_size = (max_entries < (uint32_t)NVME_ADMIN_QUEUE_SIZE)
+                              ? max_entries
+                              : (uint32_t)NVME_ADMIN_QUEUE_SIZE;
 
     /* Step 3: Configure Admin Queues */
     /* Set Admin Queue Attributes (AQA) */
-    uint16_t admin_size = (NVME_ADMIN_QUEUE_SIZE > mqes) ? mqes : NVME_ADMIN_QUEUE_SIZE;
-    uint32_t aqa = ((uint32_t)(admin_size - 1) << NVME_AQA_ASQS_SHIFT) |
-                   ((uint32_t)(admin_size - 1) << NVME_AQA_ACQS_SHIFT);
+    uint32_t aqa = (((uint32_t)admin_size - 1U) << NVME_AQA_ASQS_SHIFT) |
+                   (((uint32_t)admin_size - 1U) << NVME_AQA_ACQS_SHIFT);
     nvme_write32(&bar[NVME_REG_AQA / 4], aqa);
     /* FIXED (v4.2.5): BUG-NVME-BARRIER */
     __sync_synchronize();
 
     /* Initialize admin queues */
-    nvme_queue_init(&ctrl->admin_sq, NVME_QUEUE_ID, admin_size);
-    nvme_queue_init(&ctrl->admin_cq, NVME_QUEUE_ID, admin_size);
+    nvme_queue_init(&ctrl->admin_sq, NVME_QUEUE_ID, (uint16_t)admin_size);
+    nvme_queue_init(&ctrl->admin_cq, NVME_QUEUE_ID, (uint16_t)admin_size);
 
     if (!ctrl->admin_sq.sq || !ctrl->admin_cq.cq) {
         /* FIXED (v4.2.5): BUG-NVME-LEAK — free partially allocated queues */
@@ -282,14 +581,7 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
     /* Step 5: Wait for CSTS.RDY to become 1 */
     /* FIXED (v4.2.5): BUG-NVME-BARRIER */
     __sync_synchronize();
-    timeout = 500000;
-    while (timeout > 0) {
-        uint32_t csts = nvme_read32(&bar[NVME_REG_CSTS / 4]);
-        if (csts & NVME_CSTS_RDY) break;
-        timeout--;
-        asm volatile ("pause" ::: "memory");
-    }
-    if (timeout <= 0) {
+    if (nvme_wait_csts(ctrl, NVME_CSTS_RDY, NVME_CSTS_RDY) != 0) {
         log_printf(LOG_LEVEL_WARN, "nvme: controller enable timeout\n");
         /* FIXED (v4.2.1): Free admin queues on failure.  (BUG-DRV-H4) */
         nvme_queue_free(&ctrl->admin_sq);
@@ -311,50 +603,85 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
 static int nvme_identify(struct nvme_controller *ctrl) {
     if (!ctrl) return -1;
 
-    /* Identify Controller */
-    struct nvme_identify_ctrl *id_ctrl =
-        (struct nvme_identify_ctrl *)kmalloc(sizeof(*id_ctrl));
-    if (!id_ctrl) return -1;
-    memset(id_ctrl, 0, sizeof(*id_ctrl));
+    /*
+     * FIXED (v4.6.0): RPT-§11.1 — Identify payloads are exactly one 4 KiB
+     * page (the controller DMAs 4096 bytes).  The old code DMAed 4096
+     * bytes into a kmalloc'ed struct that was 2728 (controller) / 4208
+     * (namespace) bytes and relied on the slab size class happening to be
+     * page-sized.  Both payloads now use a page-aligned alloc_page()
+     * buffer and are validated as one full page.
+     */
+    void *id_buf = alloc_page();
+    if (!id_buf) return -ENOMEM;
+    memset(id_buf, 0, PAGE_SIZE);
+    struct nvme_identify_ctrl *id_ctrl = (struct nvme_identify_ctrl *)id_buf;
 
     struct nvme_sqe cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADMIN_IDENTIFY;
     cmd.nsid = 0;
-    cmd.prp1 = (uint64_t)(uintptr_t)id_ctrl;
+    cmd.prp1 = (uint64_t)(uintptr_t)id_buf;
     cmd.cdw10 = NVME_IDENTIFY_CTRL;
 
     struct nvme_cqe result;
+    memset(&result, 0, sizeof(result));
     int ret = nvme_admin_cmd(ctrl, &cmd, &result);
+    if (ret == -ETIMEDOUT) {
+        /* The controller may still be writing this page: leak it. */
+        log_printf(LOG_LEVEL_ERR,
+                   "nvme: identify controller timed out (buffer leaked)\n");
+        return -ETIMEDOUT;
+    }
     if (ret < 0 || (result.status & NVME_STATUS_SC_MASK) != NVME_STATUS_SC_SUCCESS) {
         log_printf(LOG_LEVEL_WARN, "nvme: identify controller failed (status=0x%04x)\n",
                    result.status);
-        kfree(id_ctrl);
+        free_page(id_buf);
         return -1;
     }
 
-    log_printf(LOG_LEVEL_INFO, "nvme: controller VID=0x%04x, model=%.40s, fw=%.8s\n",
-               id_ctrl->vid, id_ctrl->mn, id_ctrl->fr);
+    /* MDTS: max transfer = 2^mdts * MPSMIN-sized pages; 0 = unlimited. */
+    ctrl->mdts = id_ctrl->mdts;
 
-    kfree(id_ctrl);
+    /*
+     * FIXED (v4.5.2): R-02 — the kernel formatter (log_vprintf) supports the
+     * '0' flag and width but NOT "%.Ns" precision.  "%.40s"/"%.8s" were
+     * printed literally and, consuming no arguments, shifted the following
+     * values.  Print NUL-terminated copies of the fixed-width ID fields.
+     */
+    char model[41], fw[9];
+    memcpy(model, id_ctrl->mn, 40);
+    model[40] = '\0';
+    memcpy(fw, id_ctrl->fr, 8);
+    fw[8] = '\0';
+    log_printf(LOG_LEVEL_INFO, "nvme: controller VID=0x%04x, model=%s, fw=%s\n",
+               id_ctrl->vid, model, fw);
+
+    free_page(id_buf);
+    id_buf = NULL;
 
     /* Identify Namespace 1 */
-    struct nvme_identify_ns *id_ns =
-        (struct nvme_identify_ns *)kmalloc(sizeof(*id_ns));
-    if (!id_ns) return -1;
-    memset(id_ns, 0, sizeof(*id_ns));
+    id_buf = alloc_page();
+    if (!id_buf) return -ENOMEM;
+    memset(id_buf, 0, PAGE_SIZE);
+    struct nvme_identify_ns *id_ns = (struct nvme_identify_ns *)id_buf;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADMIN_IDENTIFY;
     cmd.nsid = 1;
-    cmd.prp1 = (uint64_t)(uintptr_t)id_ns;
+    cmd.prp1 = (uint64_t)(uintptr_t)id_buf;
     cmd.cdw10 = NVME_IDENTIFY_NS;
 
+    memset(&result, 0, sizeof(result));
     ret = nvme_admin_cmd(ctrl, &cmd, &result);
+    if (ret == -ETIMEDOUT) {
+        log_printf(LOG_LEVEL_ERR,
+                   "nvme: identify namespace timed out (buffer leaked)\n");
+        return -ETIMEDOUT;
+    }
     if (ret < 0 || (result.status & NVME_STATUS_SC_MASK) != NVME_STATUS_SC_SUCCESS) {
         log_printf(LOG_LEVEL_WARN, "nvme: identify namespace 1 failed (status=0x%04x)\n",
                    result.status);
-        kfree(id_ns);
+        free_page(id_buf);
         return -1;
     }
 
@@ -365,12 +692,38 @@ static int nvme_identify(struct nvme_controller *ctrl) {
         ns->nsid = 1;
         ns->block_count = id_ns->nsze;
 
-        /* Determine block size from active LBA format */
-        uint8_t flbas = id_ns->flbas & 0x0F;
-        if (flbas <= id_ns->nlbaf) {
-            ns->block_size = (uint32_t)(1U << id_ns->lbaf[flbas].ds);
+        /*
+         * FIXED (v4.6.0): RPT-§11.1 — LBAF entries are 4 bytes (MS 15:0,
+         * LBADS 23:16, RP 31:24); FLBAS bits 3:0 select one of NLBAF+1
+         * formats.  Validate the index and the advertised LBADS instead of
+         * shifting by an arbitrary byte out of a mis-laid-out struct.
+         */
+        uint8_t nlbaf  = id_ns->nlbaf;        /* highest supported index */
+        uint8_t flbas  = id_ns->flbas & 0x0F; /* bits 3:0: LBA format index */
+        uint32_t block_size = 512;
+        if (flbas > nlbaf) {
+            log_printf(LOG_LEVEL_WARN,
+                       "nvme: FLBAS index %u out of range (NLBAF=%u), using 512-byte sectors\n",
+                       (unsigned)flbas, (unsigned)nlbaf);
         } else {
-            ns->block_size = 512;  /* Default */
+            uint8_t lbads = id_ns->lbaf[flbas].ds;
+            if (lbads >= 9 && lbads <= 12) {   /* 512 .. 4096 bytes */
+                block_size = 1U << lbads;
+            } else {
+                log_printf(LOG_LEVEL_WARN,
+                           "nvme: implausible LBA data size 2^%u, using 512-byte sectors\n",
+                           (unsigned)lbads);
+            }
+            if (id_ns->lbaf[flbas].ms != 0) {
+                log_printf(LOG_LEVEL_WARN,
+                           "nvme: LBA format %u uses %u metadata bytes (not supported, ignored)\n",
+                           (unsigned)flbas, (unsigned)id_ns->lbaf[flbas].ms);
+            }
+        }
+        ns->block_size = block_size;
+
+        if (ns->block_count == 0) {
+            log_printf(LOG_LEVEL_WARN, "nvme: namespace 1 reports size 0\n");
         }
 
         ns->next = ctrl->namespaces;
@@ -383,7 +736,7 @@ static int nvme_identify(struct nvme_controller *ctrl) {
                    (unsigned)ns->block_size);
     }
 
-    kfree(id_ns);
+    free_page(id_buf);
     return 0;
 }
 
@@ -394,7 +747,20 @@ static int nvme_identify(struct nvme_controller *ctrl) {
 static int nvme_create_io_queues(struct nvme_controller *ctrl) {
     if (!ctrl) return -1;
 
-    uint16_t io_qsize = NVME_IO_QUEUE_SIZE;
+    /*
+     * FIXED (v4.6.0): RPT-§11.1 — the I/O queue size must respect CAP.MQES
+     * (0-based) as well.  The old code always asked for 256 entries even
+     * when the controller supported fewer, which made Create I/O CQ/SQ an
+     * invalid command on such hardware.
+     */
+    uint32_t max_entries = (uint32_t)ctrl->mqes + 1U;
+    uint16_t io_qsize;
+    if (max_entries < 2U) return -1;
+    if (max_entries < (uint32_t)NVME_IO_QUEUE_SIZE) {
+        io_qsize = (uint16_t)max_entries;
+    } else {
+        io_qsize = (uint16_t)NVME_IO_QUEUE_SIZE;
+    }
     uint16_t io_qid = NVME_IO_QUEUE_ID;
 
     /* Initialize I/O Completion Queue */
@@ -457,43 +823,49 @@ static int nvme_create_io_queues(struct nvme_controller *ctrl) {
 }
 
 /* ================================================================
- * I/O Command Submission (using PRP lists)
+ * I/O Command Submission (PRP chains)
  * ================================================================ */
-
-static uint16_t nvme_cid_counter = 1;  /* FIXED (v4.2.5): BUG-NVME-CID — use atomic ops below */
-
-static uint16_t nvme_alloc_cid(void) {
-    /* FIXED (v4.2.5): BUG-NVME-CID — atomic CID allocation.
-     * On SMP systems, nvme_cid_counter++ is not atomic (read-modify-write
-     * race).  Use __sync_fetch_and_add to guarantee unique CIDs. */
-    uint16_t cid = (uint16_t)__sync_fetch_and_add(&nvme_cid_counter, 1);
-    /* Skip CID 0 (reserved) on wrap */
-    if (cid == 0) {
-        /* cid == 0 means the counter was already 0 before the increment,
-         * or it wrapped to 0 after increment.  Allocate CID 1 instead
-         * and atomically advance the counter past 0 if needed. */
-        if (__sync_bool_compare_and_swap(&nvme_cid_counter, 0, 1)) {
-            /* Counter was 0, now set to 1 — use CID 1 */
-            cid = 1;
-        } else {
-            /* Another thread already moved past 0, retry */
-            cid = (uint16_t)__sync_fetch_and_add(&nvme_cid_counter, 1);
-        }
-    }
-    return cid;
-}
 
 static int nvme_io_submit(struct nvme_controller *ctrl,
                            uint8_t opcode, uint32_t nsid,
                            uint64_t lba, uint32_t num_blocks,
                            void *buf) {
-    if (!ctrl || !buf || num_blocks == 0) return -1;
+    if (!ctrl || !buf || num_blocks == 0) return -EINVAL;
+    if (ctrl->dead) return -EIO;
 
     struct nvme_namespace *ns = ctrl->namespaces;
-    if (!ns) return -1;
+    if (!ns || ns->block_size == 0) return -EIO;
 
     uint32_t block_size = ns->block_size;
-    uint64_t total_bytes = (uint64_t)num_blocks * block_size;
+
+    /* NLB in cdw12 is a 16-bit, 0-based block count. */
+    if (num_blocks > 65536U) return -EINVAL;
+    if (ns->block_count != 0) {
+        if (lba >= ns->block_count ||
+            (uint64_t)num_blocks > ns->block_count - lba) {
+            log_printf(LOG_LEVEL_ERR,
+                       "nvme: I/O outside namespace (lba=%llu, count=%u, size=%llu)\n",
+                       (unsigned long long)lba, (unsigned)num_blocks,
+                       (unsigned long long)ns->block_count);
+            return -EINVAL;
+        }
+    }
+
+    uint64_t total_bytes = (uint64_t)num_blocks * (uint64_t)block_size;
+    if (total_bytes == 0) return -EINVAL;
+
+    /* MDTS: the controller accepts at most 2^MDTS * MPSMIN bytes per IO. */
+    if (ctrl->mdts != 0) {
+        uint64_t max_xfer = 1ULL << (12U + (uint32_t)ctrl->mdts);
+        if (total_bytes > max_xfer) {
+            log_printf(LOG_LEVEL_ERR,
+                       "nvme: transfer of %llu bytes exceeds MDTS limit %llu\n",
+                       (unsigned long long)total_bytes,
+                       (unsigned long long)max_xfer);
+            return -EINVAL;
+        }
+    }
+
     uint64_t buf_phys = (uint64_t)(uintptr_t)buf;
 
     /*
@@ -505,118 +877,127 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
     if (buf_phys & 0x3ULL) {
         log_printf(LOG_LEVEL_ERR, "nvme: PRP1 not aligned (0x%llx)\n",
                    (unsigned long long)buf_phys);
-        return -1;
+        return -EINVAL;
     }
 
-    /* Build PRP list if needed */
     struct nvme_sqe cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = opcode;
     cmd.cid = nvme_alloc_cid();
     cmd.nsid = nsid;
-    cmd.prp1 = buf_phys;
-    cmd.prp2 = 0;
-    cmd.cdw10 = (uint32_t)(lba & 0xFFFFFFFF);
+    cmd.cdw10 = (uint32_t)(lba & 0xFFFFFFFFULL);
     cmd.cdw11 = (uint32_t)(lba >> 32);
-    cmd.cdw12 = (uint16_t)(num_blocks - 1);  /* 0-based */
+    cmd.cdw12 = (uint32_t)(num_blocks - 1U);   /* NLB is 16 bits, 0-based */
 
-    /* If data spans more than one page, set up PRP2 */
-    uint64_t offset_in_page = buf_phys & 0xFFFULL;
-    uint64_t first_page_data = 0x1000ULL - offset_in_page;
-
-    if (total_bytes > first_page_data) {
-        uint64_t remaining = total_bytes - first_page_data;
-        uint64_t remaining_pages = (remaining + 0xFFFULL) / 0x1000ULL;
-
-        if (remaining_pages == 1) {
-            /* Only one more page: PRP2 points directly to it */
-            cmd.prp2 = (buf_phys + 0x1000ULL) & ~0xFFFULL;
-        } else {
-            /* Need a PRP list.
-             * FIXED (v4.2.1): PRP list must be page-aligned per NVMe spec.
-             * Use alloc_page() instead of kmalloc() to guarantee page
-             * alignment.  kmalloc() returns slab-allocated memory which
-             * may not be page-aligned.  (BUG-DRV-H1) */
-            struct nvme_prp_list *prp_list =
-                (struct nvme_prp_list *)alloc_page();
-            if (!prp_list) return -ENOMEM;
-            memset(prp_list, 0, PAGE_SIZE);
-
-            uint64_t data_addr = (buf_phys + 0x1000ULL) & ~0xFFFULL;
-            /* Skip the first page (already in PRP1) */
-            data_addr += 0x1000ULL;
-
-            for (uint64_t i = 0; i < remaining_pages && i < NVME_PRP_ENTRIES; i++) {
-                prp_list->entries[i] = data_addr;
-                data_addr += 0x1000ULL;
-            }
-
-            cmd.prp2 = (uint64_t)(uintptr_t)prp_list;
-        }
-    }
-
-    /* Submit to I/O Submission Queue */
     struct nvme_queue *sq = &ctrl->io_sq;
+    uint16_t cid = cmd.cid;
+    int ret = 0;
+
     /*
-     * FIXED (v4.2.1): Check if queue is full before submitting.
-     * Queue is full when (tail + 1) % num_entries == head.
-     * For synchronous I/O, we busy-wait until a slot opens.
-     * (BUG-DRV-H2)
+     * FIXED (v4.6.0): RPT-§11.1 — serialize the whole submit/wait/free
+     * sequence against other CPUs.  Without this two CPUs could take the
+     * same SQ slot, interleave doorbell writes, and reap each other's
+     * completions.
      */
-    uint16_t tail = sq->sq_tail;
-    uint16_t next_tail = (tail + 1) % sq->num_entries;
-    int wait_count = 0;
-    while (next_tail == sq->sq_head) {
-        /* Queue is full — poll for completion to advance head */
-        if (++wait_count > 1000000) {
-            log_printf(LOG_LEVEL_ERR, "nvme: I/O submission queue stuck\n");
-            return -EIO;
-        }
-        asm volatile ("pause" ::: "memory");
-        /* Check if a completion freed up a slot */
-        struct nvme_cqe poll_cqe;
-        if (nvme_wait_completion(ctrl, &ctrl->io_cq, &poll_cqe) >= 0) {
-            /* sq_head was advanced by the controller */
-        }
-    }
-    memcpy(&sq->sq[tail], &cmd, sizeof(struct nvme_sqe));
-    sq->sq_tail = next_tail;
+    uint64_t flags = spin_lock_irqsave_ex(&ctrl->cmd_lock);
 
-    /* Ring doorbell */
-    uint32_t stride = ctrl->doorbell_stride;
-    volatile uint32_t *doorbell =
-        (volatile uint32_t *)((uintptr_t)ctrl->bar_addr +
-                              NVME_SQ_TDBL(sq->qid, stride));
-    /* FIXED (v4.2.5): BUG-NVME-BARRIER */
-    __sync_synchronize();
-    nvme_write32(doorbell, sq->sq_tail);
+    struct nvme_prp_chain prp;
+    memset(&prp, 0, sizeof(prp));
 
-    /* Wait for completion */
-    struct nvme_cqe cqe;
-    int ret = nvme_wait_completion(ctrl, &ctrl->io_cq, &cqe);
+    if (ctrl->dead) { ret = -EIO; goto done; }
+    if (!sq->sq || sq->num_entries == 0) { ret = -EIO; goto done; }
 
-    /* Free PRP list if one was allocated.
-     * FIXED (v4.2.1): Use free_page() instead of kfree() since
-     * the PRP list is now allocated with alloc_page().  (BUG-DRV-H1) */
-    if (cmd.prp2 && total_bytes > first_page_data) {
-        uint64_t remaining = total_bytes - first_page_data;
-        uint64_t remaining_pages = (remaining + 0xFFFULL) / 0x1000ULL;
-        if (remaining_pages > 1) {
-            free_page((void *)(uintptr_t)cmd.prp2);
-        }
-    }
-
+    /*
+     * FIXED (v4.6.0): RPT-§4.18 — build a PRP chain that covers exactly
+     * total_bytes (PRP1 + optional PRP2 + a correctly chained PRP list).
+     */
+    ret = nvme_prp_chain_build(buf_phys, total_bytes, &prp);
     if (ret < 0) {
-        return -1;
+        log_printf(LOG_LEVEL_ERR,
+                   "nvme: cannot build PRP chain for %llu bytes (ret=%d)\n",
+                   (unsigned long long)total_bytes, ret);
+        goto done;
     }
+    cmd.prp1 = prp.prp1;
+    cmd.prp2 = prp.prp2;
+
+    /*
+     * Wait for a free submission slot.  The controller's SQHD (now reaped
+     * from completions, RPT-§4.19) is the only thing that frees slots, so
+     * reap completions while polling.  Bounded by the wall clock.
+     */
+    {
+        uint32_t timeout_ms = nvme_timeout_ms(ctrl);
+        uint64_t start_tsc = nvme_rdtsc();
+        uint64_t spins = 0;
+        for (;;) {
+            uint16_t tail = sq->sq_tail;
+            uint16_t next_tail = (uint16_t)((tail + 1U) % sq->num_entries);
+            if (next_tail != sq->sq_head) {
+                memcpy(&sq->sq[tail], &cmd, sizeof(struct nvme_sqe));
+                sq->sq_tail = next_tail;
+                break;
+            }
+            struct nvme_cqe discard;
+            (void)nvme_reap_one(ctrl, &ctrl->io_cq, &discard);
+            if (nvme_deadline_expired(start_tsc, timeout_ms) ||
+                ++spins > NVME_SPIN_MAX_ITER) {
+                log_printf(LOG_LEVEL_ERR,
+                           "nvme: submission queue full (head=%u tail=%u)\n",
+                           (unsigned)sq->sq_head, (unsigned)sq->sq_tail);
+                /* The controller stopped consuming submissions. */
+                ctrl->dead = 1;
+                ret = -ETIMEDOUT;
+                goto done;   /* command was never submitted: chain is safe */
+            }
+            asm volatile ("pause" ::: "memory");
+        }
+    }
+
+    /* Ring the SQ tail doorbell. */
+    {
+        uint32_t stride = ctrl->doorbell_stride;
+        volatile uint32_t *doorbell =
+            (volatile uint32_t *)((uintptr_t)ctrl->bar_addr +
+                                  NVME_SQ_TDBL(sq->qid, stride));
+        __sync_synchronize();
+        nvme_write32(doorbell, sq->sq_tail);
+    }
+    __sync_synchronize();
+
+    /* Wait for this command's completion (CID-matched). */
+    struct nvme_cqe cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    ret = nvme_wait_completion(ctrl, &ctrl->io_cq, cid, &cqe);
+    if (ret == -ETIMEDOUT) {
+        /*
+         * FIXED (v4.6.0): RPT-§11.1 — the command is already in the
+         * controller's hands and may still DMA the PRP chain.  Never free
+         * it on this path: leak the chain, take the controller out of
+         * service, and report the timeout.  A UAF DMA into freed pages
+         * would corrupt unrelated kernel memory.
+         */
+        ctrl->dead = 1;
+        log_printf(LOG_LEVEL_ERR,
+                   "nvme: I/O timeout opcode=%u; PRP chain leaked, controller dead\n",
+                   (unsigned)opcode);
+        spin_unlock_irqrestore_ex(&ctrl->cmd_lock, flags);
+        return -ETIMEDOUT;
+    }
+    if (ret < 0) goto done;
 
     if ((cqe.status & NVME_STATUS_SC_MASK) != NVME_STATUS_SC_SUCCESS) {
         log_printf(LOG_LEVEL_WARN, "nvme: I/O error opcode=%u status=0x%04x\n",
                    opcode, cqe.status);
-        return -1;
+        ret = -EIO;
+        goto done;
     }
+    ret = 0;
 
-    return 0;
+done:
+    nvme_prp_chain_free(&prp);
+    spin_unlock_irqrestore_ex(&ctrl->cmd_lock, flags);
+    return ret;
 }
 
 /* ================================================================
@@ -625,7 +1006,7 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
 
 static int nvme_read(struct block_device *bdev, void *buf, uint64_t sector, int count) {
     struct nvme_controller *ctrl = (struct nvme_controller *)bdev->priv;
-    if (!ctrl || !ctrl->namespaces) return -1;
+    if (!ctrl || !ctrl->namespaces || !buf || count <= 0) return -EINVAL;
 
     uint32_t nsid = ctrl->namespaces->nsid;
     return nvme_io_submit(ctrl, NVME_NVM_READ, nsid,
@@ -634,7 +1015,7 @@ static int nvme_read(struct block_device *bdev, void *buf, uint64_t sector, int 
 
 static int nvme_write(struct block_device *bdev, const void *buf, uint64_t sector, int count) {
     struct nvme_controller *ctrl = (struct nvme_controller *)bdev->priv;
-    if (!ctrl || !ctrl->namespaces) return -1;
+    if (!ctrl || !ctrl->namespaces || !buf || count <= 0) return -EINVAL;
 
     uint32_t nsid = ctrl->namespaces->nsid;
     return nvme_io_submit(ctrl, NVME_NVM_WRITE, nsid,
@@ -645,12 +1026,50 @@ static int nvme_write(struct block_device *bdev, const void *buf, uint64_t secto
  * Device Probing and Registration
  * ================================================================ */
 
+static void nvme_free_namespaces(struct nvme_controller *ctrl) {
+    struct nvme_namespace *ns = ctrl->namespaces;
+    while (ns) {
+        struct nvme_namespace *next = ns->next;
+        kfree(ns);
+        ns = next;
+    }
+    ctrl->namespaces = NULL;
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§11.1 — probe/teardown used to kfree() the controller
+ * while its admin (and possibly I/O) queues stayed allocated.  This helper
+ * releases every driver-owned DMA buffer.  When the controller was marked
+ * dead it may still be reading those rings, so they are deliberately leaked
+ * instead of being freed under the device.
+ */
+static void nvme_release_controller(struct nvme_controller *ctrl) {
+    if (!ctrl) return;
+    nvme_free_namespaces(ctrl);
+    if (ctrl->dead) {
+        log_printf(LOG_LEVEL_WARN,
+                   "nvme: controller is dead; DMA queue memory intentionally leaked\n");
+        return;
+    }
+    nvme_queue_free(&ctrl->admin_sq);
+    nvme_queue_free(&ctrl->admin_cq);
+    nvme_queue_free(&ctrl->io_sq);
+    nvme_queue_free(&ctrl->io_cq);
+}
+
+static void nvme_discard_controller(struct nvme_controller *ctrl) {
+    if (!ctrl) return;
+    nvme_release_controller(ctrl);
+    if (!ctrl->dead) kfree(ctrl);
+}
+
 static int nvme_probe_device(struct pci_device *pci) {
     struct nvme_controller *ctrl =
         (struct nvme_controller *)kmalloc(sizeof(*ctrl));
     if (!ctrl) return -1;
 
     memset(ctrl, 0, sizeof(*ctrl));
+    spin_init(&ctrl->cmd_lock);
     ctrl->pci_device = pci;
 
     /* Enable bus mastering and memory space access */
@@ -685,21 +1104,21 @@ static int nvme_probe_device(struct pci_device *pci) {
     /* Initialize controller */
     if (nvme_controller_init(ctrl) != 0) {
         log_printf(LOG_LEVEL_WARN, "nvme: controller init failed\n");
-        kfree(ctrl);
+        nvme_discard_controller(ctrl);
         return -1;
     }
 
     /* Identify controller and namespaces */
     if (nvme_identify(ctrl) != 0) {
         log_printf(LOG_LEVEL_WARN, "nvme: identify failed\n");
-        kfree(ctrl);
+        nvme_discard_controller(ctrl);
         return -1;
     }
 
     /* Create I/O queues */
     if (nvme_create_io_queues(ctrl) != 0) {
         log_printf(LOG_LEVEL_WARN, "nvme: I/O queue creation failed\n");
-        kfree(ctrl);
+        nvme_discard_controller(ctrl);
         return -1;
     }
 
@@ -744,6 +1163,7 @@ void nvme_init(void) {
 
     struct pci_device *pci = pci_get_device_list();
     int found = 0;
+    int matched = 0;   /* R-02: matching PCI devices, regardless of outcome */
 
     while (pci) {
         if (pci->class_code == NVME_PCI_CLASS &&
@@ -754,11 +1174,26 @@ void nvme_init(void) {
                        pci->bus, pci->device, pci->function,
                        pci->vendor_id, pci->device_id);
 
+            matched++;
             if (nvme_probe_device(pci) == 0) {
                 found++;
             }
         }
         pci = pci->next;
+    }
+
+    /* FIXED (v4.5.2): R-02 — record the real outcome (see g_nvme_status). */
+    if (matched == 0) {
+        g_nvme_status = NVME_DRV_ABSENT;
+        log_printf(LOG_LEVEL_INFO,
+                   "nvme: no NVMe controller present on the PCI bus\n");
+    } else if (found == 0) {
+        g_nvme_status = NVME_DRV_FAILED;
+        log_printf(LOG_LEVEL_WARN,
+                   "nvme: %d controller(s) found, none initialized (driver failure)\n",
+                   matched);
+    } else {
+        g_nvme_status = NVME_DRV_READY;
     }
 
     log_printf(LOG_LEVEL_INFO, "nvme: %d controller(s) initialized\n", found);
@@ -779,31 +1214,49 @@ void nvme_verify_test(void) {
 
     /* Use the first controller to verify I/O */
     struct nvme_controller *ctrl = nvme_ctrl_list;
+    if (ctrl->dead) {
+        log_printf(LOG_LEVEL_WARN, "nvme: controller is dead, verification skipped\n");
+        return;
+    }
 
-    /* Read identity data via the existing nvme_identify path */
-    struct nvme_identify_ctrl *id_ctrl =
-        (struct nvme_identify_ctrl *)kmalloc(sizeof(*id_ctrl));
-    if (!id_ctrl) {
+    /*
+     * FIXED (v4.6.0): RPT-§11.1 — the controller DMAs 4096 bytes, so the
+     * Identify buffer must be a full page; a kmalloc'ed 2728-byte struct
+     * only worked by slab-size luck.
+     */
+    void *id_buf = alloc_page();
+    if (!id_buf) {
         log_printf(LOG_LEVEL_WARN, "nvme: verify test: allocation failed\n");
         return;
     }
-    memset(id_ctrl, 0, sizeof(*id_ctrl));
+    memset(id_buf, 0, PAGE_SIZE);
+    struct nvme_identify_ctrl *id_ctrl = (struct nvme_identify_ctrl *)id_buf;
 
     struct nvme_sqe cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.opcode = NVME_ADMIN_IDENTIFY;
     cmd.nsid = 0;
-    cmd.prp1 = (uint64_t)(uintptr_t)id_ctrl;
+    cmd.prp1 = (uint64_t)(uintptr_t)id_buf;
     cmd.cdw10 = NVME_IDENTIFY_CTRL;
 
     struct nvme_cqe result;
+    memset(&result, 0, sizeof(result));
     int ret = nvme_admin_cmd(ctrl, &cmd, &result);
+    if (ret == -ETIMEDOUT) {
+        /* Device may still be writing this page: leak it on purpose. */
+        log_printf(LOG_LEVEL_ERR, "nvme: identity read timed out\n");
+        return;
+    }
     if (ret == 0 && (result.status & NVME_STATUS_SC_MASK) == NVME_STATUS_SC_SUCCESS) {
-        log_printf(LOG_LEVEL_INFO, "nvme: identity read OK, model=%.40s\n", id_ctrl->mn);
+        /* FIXED (v4.5.2): R-02 — no "%.Ns" precision in the formatter. */
+        char model[41];
+        memcpy(model, id_ctrl->mn, 40);
+        model[40] = '\0';
+        log_printf(LOG_LEVEL_INFO, "nvme: identity read OK, model=%s\n", model);
     } else {
         log_printf(LOG_LEVEL_WARN, "nvme: identity read failed (status=0x%04x)\n",
                    result.status);
     }
 
-    kfree(id_ctrl);
+    free_page(id_buf);
 }

@@ -1096,16 +1096,11 @@ int module_sign_vector_test(void) {
 }
 
 /* ================================================================
- * Constant-time memory comparison
+ * FIXED (v4.6.0): RPT-§9.5 — constant_time_memcmp() lived here only to
+ * compare the output of the removed, unverifiable keystream MAC.  The
+ * ECDSA verifier compares scalars arithmetically and needs no byte-wise
+ * constant-time compare, so the helper is gone with its only caller.
  * ================================================================ */
-
-static int constant_time_memcmp(const uint8_t *a, const uint8_t *b, size_t len) {
-    uint8_t result = 0;
-    for (size_t i = 0; i < len; i++) {
-        result |= a[i] ^ b[i];
-    }
-    return result;
-}
 
 /* ================================================================
  * Module signature header (appended to .ko file)
@@ -1312,76 +1307,20 @@ int module_sign_verify(const uint8_t *module_data, size_t module_size) {
 }
 
 /* ================================================================
- * FIXED (v4.3.3): MODSIG-001 — Replace XOR hash with HMAC-ChaCha20.
+ * FIXED (v4.6.0): RPT-§9.5 — the legacy "symmetric module MAC" was
+ * removed.  It was broken by construction: module_sign_compute() derived
+ * its keystream from a FRESH ChaCha20 CSPRNG draw on every call, so a tag
+ * produced at signing time could never be reproduced at verification
+ * time (verify always failed), and the "key" was a hardcoded constant in
+ * the kernel image.  The function pair had no caller; keeping it would
+ * mislead a future integrator into wiring up an unverifiable MAC.
  *
- * Previously used XOR hash with hardcoded key, which is trivially bypassed.
- * Now uses ChaCha20 block cipher in HMAC-like construction for symmetric
- * module signing.  This is NOT standard HMAC-SHA256 (which would require
- * SHA-256 implementation), but is cryptographically stronger than XOR.
- * For production use, replace with proper Ed25519 or RSA signature.
- *
- * NOTE: The ChaCha20 CSPRNG API (chacha20_random_bytes) is used instead
- * of the raw ChaCha20 block cipher API (chacha20_ctx/chacha20_init/
- * chacha20_encrypt) because the latter are private to aslr.c.  The CSPRNG
- * is seeded from hardware entropy (TSC + RDRAND) and provides a
- * cryptographically secure keystream suitable for MAC construction.
+ * Module authentication is done exclusively by the ECDSA P-256 path
+ * above (module_sign_verify + module_sign_init), which fails closed and
+ * is checked on every module_load().  There is deliberately no symmetric
+ * MAC API here: a real one would need a provisioned secret key, which
+ * this kernel does not have.
  * ================================================================ */
-
-#define MODULE_SIGN_KEY_SIZE 32
-static const uint8_t g_module_sign_key[MODULE_SIGN_KEY_SIZE] = {
-    0x8A, 0x3F, 0x71, 0xE2, 0x9B, 0x4C, 0xD6, 0x05,
-    0xF1, 0x7A, 0x2E, 0x83, 0x5D, 0x9C, 0x0B, 0x46,
-    0xC3, 0xE8, 0x1F, 0x6A, 0x94, 0x7B, 0xD2, 0x38,
-    0xAF, 0x55, 0x0C, 0x69, 0xDE, 0x41, 0x97, 0xB3
-};
-
-/*
- * FIXED (v4.3.3): MODSIG-001 — Compute module signature using
- * ChaCha20-based MAC.
- *
- * Generates a 64-byte keystream from the CSPRNG, then XORs it with
- * the module data and the module signing key to produce a 32-byte
- * authentication tag.  This is a symmetric MAC suitable for
- * development use; production should use asymmetric signatures.
- *
- * Returns 0 on success, -1 on failure.
- */
-int module_sign_compute(const uint8_t *data, size_t data_len, uint8_t *sig_out) {
-    if (!data || !sig_out || data_len == 0) return -1;
-
-    /* FIXED (v4.3.3): MODSIG-001 — Use ChaCha20 CSPRNG to generate
-     * keystream.  The CSPRNG is seeded from hardware entropy and
-     * provides a cryptographically secure keystream. */
-    uint8_t keystream[64];
-    if (chacha20_random_bytes(keystream, sizeof(keystream)) != 0) {
-        return -1;
-    }
-
-    /* FIXED (v4.3.3): MODSIG-001 — XOR keystream with data and key
-     * to produce a 32-byte MAC.  This is stronger than simple XOR
-     * because the keystream is derived from a CSPRNG rather than
-     * a static key.  For production, replace with RSA/Ed25519. */
-    memset(sig_out, 0, 32);
-    for (size_t i = 0; i < 32 && i < data_len; i++) {
-        sig_out[i] = data[i] ^ keystream[i] ^ g_module_sign_key[i];
-    }
-    return 0;
-}
-
-/*
- * FIXED (v4.3.3): MODSIG-001 — Verify module signature using
- * ChaCha20-based MAC.
- *
- * Computes the expected MAC from the data and compares it against
- * the provided signature using constant-time comparison.
- * Returns 0 on success, -1 on failure.
- */
-int module_sign_verify_simple(const uint8_t *data, size_t data_len,
-                               const uint8_t *sig) {
-    uint8_t expected[32];
-    if (module_sign_compute(data, data_len, expected) != 0) return -1;
-    return (constant_time_memcmp(expected, sig, 32) == 0) ? 0 : -1;
-}
 
 /*
  * module_sign_is_enabled: Check if module signature verification is enabled.

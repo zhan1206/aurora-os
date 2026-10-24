@@ -33,7 +33,16 @@
 /* Descriptor attribute bits (lower attributes) */
 #define DESC_ATTR_NS            (1ULL << 5)   /* Non-secure */
 #define DESC_ATTR_AP_USER       (1ULL << 6)   /* AP[1]: EL0 accessible */
-#define DESC_ATTR_AP_RW         (1ULL << 7)   /* AP[2]: Read-Write */
+/*
+ * FIXED (v4.6.0): RPT-§13.1 — AP[2] is 1 for READ-ONLY, not read-write.
+ * The old name/value pair (DESC_ATTR_AP_RW = 1 << 7) inverted the
+ * permission of every block descriptor built by arch_init.c.  AP[2]=0,
+ * AP[1]=0 is EL1 read/write, EL0 no access (what a kernel mapping wants).
+ */
+#define DESC_ATTR_AP_RO         (1ULL << 7)   /* AP[2]: read-only when set */
+#define DESC_ATTR_AP_EL1_RW     (0ULL)        /* AP[2:1] = 00: EL1 RW only  */
+/* Attribute index (MAIR slot) in descriptor bits [4:2] */
+#define DESC_ATTR_IDX(n)        ((uint64_t)(n) << 2)
 #define DESC_ATTR_SH_NONCACHE   (0ULL << 8)   /* Non-cacheable */
 #define DESC_ATTR_SH_OUTER      (2ULL << 8)   /* Outer shareable */
 #define DESC_ATTR_SH_INNER      (3ULL << 8)   /* Inner shareable */

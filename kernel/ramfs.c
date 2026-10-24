@@ -5,12 +5,26 @@
  * operations (lookup, create, mkdir, unlink, write).  Without locking,
  * concurrent SMP access to the children linked list would cause
  * corruption.  (BUG 3.11)
+ *
+ * FIXED (v4.6.0): RPT-§4.9 / RPT-§10.2 — inode references are real now:
+ *   - every node/inode is created with refcount == 1 (the directory-tree
+ *     reference owned by ramfs) and a real (dev,ino) identity, mode
+ *     0644/0755 and a non-zero permission mode;
+ *   - unlink/rmdir drop the tree reference but never free a node that is
+ *     still referenced by a dentry binding or an open file (POSIX
+ *     unlink-while-open: data stays readable until the last close);
+ *   - the last reference triggers ramfs_release_inode(), called by
+ *     vfs_iput() through ops->release_inode, which frees data/name/node.
  */
 #include "fs.h"
+#include "vfs.h"
 #include "include/log.h"
 #include "mem.h"
 #include "smp.h"
 #include <string.h>
+
+/* Device id for in-memory ramfs instances (diagnostics / *at paths). */
+#define RAMFS_DEV_ID   0x00000100u
 
 struct ramfs_node {
     struct inode      inode;
@@ -24,9 +38,53 @@ static struct ramfs_node *ramfs_root = NULL;
 /* Protect all ramfs linked list operations (SMP safety) */
 static spinlock_t ramfs_lock = {0};
 
+/* Unique inode numbers within RAMFS_DEV_ID */
+static uint32_t ramfs_next_ino = 1;
+
 /* Forward declarations for file_ops tables (referenced before definition) */
 static struct file_ops ramfs_file_ops;
 static struct file_ops ramfs_dir_ops;
+
+/* ================================================================
+ * Inode initialization / release (v4.6.0 inode reference protocol)
+ * ================================================================ */
+
+/* Fill a fresh node's inode.  The caller owns the creation reference. */
+static void ramfs_inode_init(struct ramfs_node *n, const char *name,
+                             int is_dir) {
+    n->inode.name     = name;
+    n->inode.priv     = n;
+    n->inode.ops      = is_dir ? &ramfs_dir_ops : &ramfs_file_ops;
+    n->inode.is_dir   = is_dir;
+    n->inode.mode     = is_dir ? 0755 : 0644;
+    n->inode.nlink    = is_dir ? 2 : 1;
+    n->inode.refcount = 1;               /* creation / directory-tree ref */
+    n->inode.dev      = RAMFS_DEV_ID;
+    n->inode.ino      = ramfs_next_ino++;
+}
+
+/* Release the whole node (called by vfs_iput through release_inode). */
+static void ramfs_release_inode(struct inode *inode) {
+    if (!inode) return;
+    struct ramfs_node *n = (struct ramfs_node *)inode->priv;
+    if (!n) n = (struct ramfs_node *)inode;   /* inode is the first member */
+
+    spin_lock(&ramfs_lock);
+    const char *name = inode->name;
+    char *data       = n->data;
+    char *target     = inode->symlink_target;
+    n->data = NULL;
+    inode->name = NULL;
+    inode->symlink_target = NULL;
+    spin_unlock(&ramfs_lock);
+
+    /* The root inode's name is a static "" literal; every other name was
+     * kmalloc'd by ramfs. */
+    if (name && name[0] != '\0') kfree((void *)name);
+    if (target) kfree(target);
+    if (data) kfree(data);
+    kfree(n);
+}
 
 /* ================================================================
  * File operations
@@ -38,7 +96,7 @@ static int ramfs_open(struct inode *inode, struct file *filp) {
 
 static ssize_t ramfs_read(struct file *filp, void *buf, size_t count,
                           off_t *offset) {
-    struct ramfs_node *n = (struct ramfs_node *)filp->inode;
+    struct ramfs_node *n = (struct ramfs_node *)filp->inode->priv;
     if (!n || !buf) return -1;
     /*
      * FIXED (v4.2.0): Acquire the ramfs lock to prevent concurrent
@@ -47,13 +105,16 @@ static ssize_t ramfs_read(struct file *filp, void *buf, size_t count,
      * replace n->data, causing a use-after-free.  (BUG-FS-H5)
      */
     spin_lock(&ramfs_lock);
-    if (*offset >= (off_t)n->inode.size) { spin_unlock(&ramfs_lock); return 0; }
+    if (*offset < 0 || *offset >= (off_t)n->inode.size) {
+        spin_unlock(&ramfs_lock);
+        return 0;
+    }
     size_t toread = count;
     if ((size_t)(*offset) + toread > n->inode.size) toread = n->inode.size - (*offset);
-    memcpy(buf, n->data + (*offset), toread);
-    *offset += toread;
+    if (toread > 0) memcpy(buf, n->data + (*offset), toread);
+    *offset += (off_t)toread;
     spin_unlock(&ramfs_lock);
-    return toread;
+    return (ssize_t)toread;
 }
 
 static int ramfs_close(struct inode *inode, struct file *filp) {
@@ -65,7 +126,8 @@ static int ramfs_close(struct inode *inode, struct file *filp) {
  * Searches the linked list for a matching name.
  */
 static int ramfs_lookup(struct inode *dir, struct dentry *dentry) {
-    struct ramfs_node *head = (struct ramfs_node *)dir;
+    struct ramfs_node *head = (struct ramfs_node *)dir->priv;
+    if (!head || !dentry) return -1;
     spin_lock(&ramfs_lock);
     struct ramfs_node *n = head->children;  /* first child */
 
@@ -93,7 +155,7 @@ static int ramfs_lookup(struct inode *dir, struct dentry *dentry) {
  */
 static int ramfs_create_file(struct inode *dir, const char *name, int flags) {
     (void)flags;
-    struct ramfs_node *head = (struct ramfs_node *)dir;
+    struct ramfs_node *head = (struct ramfs_node *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
 
     spin_lock(&ramfs_lock);
@@ -112,16 +174,12 @@ static int ramfs_create_file(struct inode *dir, const char *name, int flags) {
     if (!n) { spin_unlock(&ramfs_lock); return -1; }
     memset(n, 0, sizeof(*n));
 
-    n->inode.name = (const char *)kmalloc(strlen(name) + 1);
-    if (!n->inode.name) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
-    strcpy((char *)n->inode.name, name);
+    char *name_copy = (char *)kmalloc(strlen(name) + 1);
+    if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
+    strcpy(name_copy, name);
 
-    n->inode.size   = 0;
+    ramfs_inode_init(n, name_copy, 0);
     n->data         = NULL;
-    n->inode.ops    = &ramfs_file_ops;
-    n->inode.is_dir = 0;
-    n->inode.priv   = NULL;
-    n->inode.nlink  = 1;   /* P1-NLINK: no hard links in this kernel */
 
     /* Insert at head of directory children list */
     n->next = head->children;
@@ -137,7 +195,7 @@ static int ramfs_create_file(struct inode *dir, const char *name, int flags) {
  */
 static ssize_t ramfs_write(struct file *filp, const void *buf, size_t count,
                            off_t *offset) {
-    struct ramfs_node *n = (struct ramfs_node *)filp->inode;
+    struct ramfs_node *n = (struct ramfs_node *)filp->inode->priv;
     if (!n || !buf || !offset) return -1;
 
     /* Guard against negative offset */
@@ -174,7 +232,7 @@ static ssize_t ramfs_write(struct file *filp, const void *buf, size_t count,
  * ramfs_mkdir: Create a directory.
  */
 static int ramfs_mkdir(struct inode *dir, const char *name) {
-    struct ramfs_node *head = (struct ramfs_node *)dir;
+    struct ramfs_node *head = (struct ramfs_node *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
 
     spin_lock(&ramfs_lock);
@@ -193,15 +251,11 @@ static int ramfs_mkdir(struct inode *dir, const char *name) {
     if (!n) { spin_unlock(&ramfs_lock); return -1; }
     memset(n, 0, sizeof(*n));
 
-    n->inode.name = (const char *)kmalloc(strlen(name) + 1);
-    if (!n->inode.name) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
-    strcpy((char *)n->inode.name, name);
+    char *name_copy = (char *)kmalloc(strlen(name) + 1);
+    if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
+    strcpy(name_copy, name);
 
-    n->inode.size   = 0;
-    n->data         = NULL;
-    n->inode.ops    = &ramfs_dir_ops;
-    n->inode.is_dir = 1;
-    n->inode.priv   = NULL;
+    ramfs_inode_init(n, name_copy, 1);
     n->children     = NULL;
 
     /* Insert at head of directory children list */
@@ -212,7 +266,6 @@ static int ramfs_mkdir(struct inode *dir, const char *name) {
      * size++ misuse: the new empty directory starts at 2 (its own
      * name in the parent + its "." entry) and the parent gains one link
      * from the child's ".." entry. */
-    n->inode.nlink  = 2;
     head->inode.nlink++;
 
     spin_unlock(&ramfs_lock);
@@ -221,10 +274,17 @@ static int ramfs_mkdir(struct inode *dir, const char *name) {
 
 /*
  * ramfs_unlink: Remove a file (not a directory).
+ *
+ * FIXED (v4.6.0): RPT-§10.2 — the old code kfree'd the node immediately,
+ * so open()→unlink()→read() read freed heap.  The node is now unlinked from
+ * the directory and its tree reference dropped; the last reference (dentry
+ * binding / open file) destroys it in ramfs_release_inode().
  */
 static int ramfs_unlink(struct inode *dir, const char *name) {
-    struct ramfs_node *head = (struct ramfs_node *)dir;
+    struct ramfs_node *head = (struct ramfs_node *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+
+    struct ramfs_node *victim = NULL;
 
     spin_lock(&ramfs_lock);
 
@@ -237,25 +297,37 @@ static int ramfs_unlink(struct inode *dir, const char *name) {
                 prev->next = cur->next;
             else
                 head->children = cur->next;
-            if (cur->inode.name) kfree((void *)cur->inode.name);
-            if (cur->data) kfree(cur->data);
-            kfree(cur);
-            spin_unlock(&ramfs_lock);
-            return 0;
+            cur->next = NULL;
+            cur->inode.nlink = 0;
+            victim = cur;
+            break;
         }
         prev = cur;
         cur = cur->next;
     }
     spin_unlock(&ramfs_lock);
-    return -1;  /* not found */
+
+    if (!victim) return -1;
+
+    /* Drop the directory-tree reference through the generic VFS helper:
+     * that serializes with every other reference change (vfs_lock) and
+     * destroys the node only when no dentry/open-file reference is left. */
+    vfs_iput(&victim->inode);
+    return 0;
 }
 
 /*
  * ramfs_rmdir: Remove an empty directory.
+ *
+ * FIXED (v4.6.0): RPT-§10.2 — same deferred-destroy rule as unlink (a
+ * directory can be the cwd/dirfd of a process, so references may outlive
+ * the removal).
  */
 static int ramfs_rmdir(struct inode *dir, const char *name) {
-    struct ramfs_node *head = (struct ramfs_node *)dir;
+    struct ramfs_node *head = (struct ramfs_node *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+
+    struct ramfs_node *victim = NULL;
 
     spin_lock(&ramfs_lock);
 
@@ -269,19 +341,23 @@ static int ramfs_rmdir(struct inode *dir, const char *name) {
                 prev->next = cur->next;
             else
                 head->children = cur->next;
+            cur->next = NULL;
             /* P1-NLINK: the removed child's ".." entry no longer links
              * back to this directory. */
             head->inode.nlink--;
-            if (cur->inode.name) kfree((void *)cur->inode.name);
-            kfree(cur);
-            spin_unlock(&ramfs_lock);
-            return 0;
+            cur->inode.nlink = 0;
+            victim = cur;
+            break;
         }
         prev = cur;
         cur = cur->next;
     }
     spin_unlock(&ramfs_lock);
-    return -1;  /* not found */
+
+    if (!victim) return -1;
+
+    vfs_iput(&victim->inode);   /* deferred destroy (see unlink) */
+    return 0;
 }
 
 /*
@@ -292,6 +368,12 @@ static int ramfs_rmdir(struct inode *dir, const char *name) {
  * converts to linux_dirent64): ".", "..", then every child.  The
  * offset is a byte position in this virtual stream, so repeated reads
  * (large directories) resume where the previous read ended.
+ *
+ * FIXED (v4.6.0): RPT-§10.2 — the old helper advanced the stream position
+ * before checking whether the entry fit, so an entry that did not fit in
+ * the caller's buffer was consumed and lost forever.  The position now
+ * advances only for entries that are actually returned (or were already
+ * returned in an earlier call).
  */
 static int ramfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
                              off_t *stream_pos, off_t offset,
@@ -299,9 +381,11 @@ static int ramfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
                              uint8_t file_type) {
     size_t rec_len = (8 + name_len + 3) & ~3UL;  /* 4-byte aligned */
     off_t start = *stream_pos;
-    *stream_pos = start + (off_t)rec_len;
-    if (start < offset) return 0;          /* already consumed */
-    if (*used + rec_len > count) return 1; /* no room — caller stops */
+    if (start < offset) {                       /* already consumed */
+        *stream_pos = start + (off_t)rec_len;
+        return 0;
+    }
+    if (*used + rec_len > count) return 1;      /* no room — do not consume */
 
     uint8_t *p = out + *used;
     p[0] = p[1] = p[2] = p[3] = 0;         /* d_ino (synthetic: 0) */
@@ -311,12 +395,13 @@ static int ramfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
     p[7] = file_type;                      /* EXT2_FT_* */
     memcpy(p + 8, name, name_len);
     *used += rec_len;
+    *stream_pos = start + (off_t)rec_len;
     return 0;
 }
 
 static ssize_t ramfs_dir_read(struct file *filp, void *buf, size_t count,
                               off_t *offset) {
-    struct ramfs_node *dir = (struct ramfs_node *)filp->inode;
+    struct ramfs_node *dir = (struct ramfs_node *)filp->inode->priv;
     if (!dir || !dir->inode.is_dir || !buf || !offset) return -1;
     if (count < 16) return 0;
 
@@ -352,7 +437,7 @@ static ssize_t ramfs_dir_read(struct file *filp, void *buf, size_t count,
 
 /* P2-TRUNC: truncate a ramfs file to zero length (O_TRUNC). */
 static int ramfs_truncate(struct inode *inode) {
-    struct ramfs_node *n = (struct ramfs_node *)inode;
+    struct ramfs_node *n = (struct ramfs_node *)inode->priv;
     if (!n || n->inode.is_dir) return -1;
     spin_lock(&ramfs_lock);
     if (n->data) {
@@ -371,6 +456,7 @@ static struct file_ops ramfs_file_ops = {
     .close  = ramfs_close,
     .truncate = ramfs_truncate,
     .lookup = NULL,
+    .release_inode = ramfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };
 
 static struct file_ops ramfs_dir_ops = {
@@ -383,6 +469,7 @@ static struct file_ops ramfs_dir_ops = {
     .mkdir  = ramfs_mkdir,
     .unlink = ramfs_unlink,
     .rmdir  = ramfs_rmdir,
+    .release_inode = ramfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };
 
 /* ================================================================
@@ -393,15 +480,15 @@ struct super_block *ramfs_create(void) {
     struct ramfs_node *head = (struct ramfs_node *)kmalloc(sizeof(*head));
     if (!head) return NULL;
     memset(head, 0, sizeof(*head));
-    head->inode.name  = "";
-    head->inode.ops   = &ramfs_dir_ops;  /* root is a directory */
-    head->inode.is_dir = 1;
-    head->inode.priv  = NULL;
+    ramfs_inode_init(head, "", 1);   /* root: static name, tree reference */
     head->inode.nlink = 2;  /* P1-NLINK: "." self-link (+ ".." counted on parent) */
     head->next = NULL;
 
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
-    if (!sb) { kfree(head); return NULL; }
+    if (!sb) {
+        kfree(head);
+        return NULL;
+    }
     memset(sb, 0, sizeof(*sb));
     sb->fs_name = "ramfs";
     sb->root    = &head->inode;
@@ -409,6 +496,14 @@ struct super_block *ramfs_create(void) {
     ramfs_root  = head;
     return sb;
 }
+
+/*
+ * FIXED (v4.6.0): RPT-§10.2 — ramfs_add_file()/ramfs_add_file_data() are
+ * boot-time helpers (they always create nodes in the ramfs root), but they
+ * are now serialized by ramfs_lock and create fully initialised inodes
+ * (refcount, mode, dev/ino) like every other path.  The shell also calls
+ * ramfs_add_file() at runtime, so the lock is not merely documentary.
+ */
 
 int ramfs_add_file(const char *name, const char *content) {
     if (!ramfs_root) return -1;
@@ -427,10 +522,13 @@ int ramfs_add_file(const char *name, const char *content) {
     }
     if (*basename == '\0') return -1;  /* path ends with '/', no filename */
 
+    spin_lock(&ramfs_lock);
+
     /* Check for duplicate file names */
     struct ramfs_node *existing = ramfs_root->children;
     while (existing) {
         if (existing->inode.name && strcmp(existing->inode.name, basename) == 0) {
+            spin_unlock(&ramfs_lock);
             log_printf(LOG_LEVEL_WARN, "ramfs: duplicate file '%s' ignored\n", basename);
             return -1;
         }
@@ -438,27 +536,30 @@ int ramfs_add_file(const char *name, const char *content) {
     }
 
     struct ramfs_node *n = (struct ramfs_node *)kmalloc(sizeof(*n));
-    if (!n) return -1;
+    if (!n) { spin_unlock(&ramfs_lock); return -1; }
     memset(n, 0, sizeof(*n));
 
-    n->inode.name   = kmalloc(strlen(basename) + 1);
-    if (!n->inode.name) { kfree(n); return -1; }
-    strcpy((char *)n->inode.name, basename);
+    char *name_copy = (char *)kmalloc(strlen(basename) + 1);
+    if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
+    strcpy(name_copy, basename);
 
+    ramfs_inode_init(n, name_copy, 0);
     n->inode.size = strlen(content);
     n->data = (char *)kmalloc(n->inode.size + 1);
-    if (!n->data) { kfree((void *)n->inode.name); kfree(n); return -1; }
+    if (!n->data) {
+        kfree(name_copy);
+        kfree(n);
+        spin_unlock(&ramfs_lock);
+        return -1;
+    }
     memcpy(n->data, content, n->inode.size);
     n->data[n->inode.size] = '\0';
-
-    n->inode.ops    = &ramfs_file_ops;
-    n->inode.is_dir = 0;
-    n->inode.priv   = NULL;
-    n->inode.nlink  = 1;   /* P1-NLINK */
 
     /* Insert at head of directory children list */
     n->next = ramfs_root->children;
     ramfs_root->children = n;
+
+    spin_unlock(&ramfs_lock);
     return 0;
 }
 
@@ -473,10 +574,13 @@ int ramfs_add_file_data(const char *name, const void *data, size_t size) {
     }
     if (*basename == '\0') return -1;
 
+    spin_lock(&ramfs_lock);
+
     /* Check for duplicate file names */
     struct ramfs_node *existing = ramfs_root->children;
     while (existing) {
         if (existing->inode.name && strcmp(existing->inode.name, basename) == 0) {
+            spin_unlock(&ramfs_lock);
             log_printf(LOG_LEVEL_WARN, "ramfs: duplicate file '%s' ignored\n", basename);
             return -1;
         }
@@ -484,24 +588,27 @@ int ramfs_add_file_data(const char *name, const void *data, size_t size) {
     }
 
     struct ramfs_node *n = (struct ramfs_node *)kmalloc(sizeof(*n));
-    if (!n) return -1;
+    if (!n) { spin_unlock(&ramfs_lock); return -1; }
     memset(n, 0, sizeof(*n));
 
-    n->inode.name = kmalloc(strlen(basename) + 1);
-    if (!n->inode.name) { kfree(n); return -1; }
-    strcpy((char *)n->inode.name, basename);
+    char *name_copy = (char *)kmalloc(strlen(basename) + 1);
+    if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
+    strcpy(name_copy, basename);
 
+    ramfs_inode_init(n, name_copy, 0);
     n->inode.size = size;
     n->data = (char *)kmalloc(size);
-    if (!n->data) { kfree((void *)n->inode.name); kfree(n); return -1; }
+    if (!n->data) {
+        kfree(name_copy);
+        kfree(n);
+        spin_unlock(&ramfs_lock);
+        return -1;
+    }
     memcpy(n->data, data, size);
-
-    n->inode.ops    = &ramfs_file_ops;
-    n->inode.is_dir = 0;
-    n->inode.priv   = NULL;
-    n->inode.nlink  = 1;   /* P1-NLINK */
 
     n->next = ramfs_root->children;
     ramfs_root->children = n;
+
+    spin_unlock(&ramfs_lock);
     return 0;
 }

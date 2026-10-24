@@ -39,14 +39,35 @@ int get_cpu_count(void);
 void smp_send_ipi(int cpu_id, int vector);
 
 /*
+ * FIXED (v4.6.0): RPT-§6.1 — true SMP flag shared by the scheduler tick
+ * path and smp.c (previously only a file-local symbol in smp.c, so other
+ * translation units could not test it).
+ */
+extern int smp_ap_sched_enabled;
+
+/*
  * smp_tlb_shootdown: Invalidate a TLB entry on all other CPUs.
- * Sends IPI_TLB_VECTOR to every online CPU except self.
+ *
+ * FIXED (v4.6.0): RPT-§4.4 — the target virtual address is now really
+ * delivered to the remote CPUs (per-CPU mailbox + IPI) and the sender
+ * waits for every online target to acknowledge it.  Signature frozen:
+ * mem-core has 14+ call sites.
  */
 void smp_tlb_shootdown(uint64_t vaddr);
 
-/* FIXED (v4.3.9): BUILD-06 — Add declarations for smp_get_cpu_id and smp_tlb_shootdown_all */
-int smp_get_cpu_id(void);
+/* Invalidate the whole TLB on every online CPU (ACK-barriered). */
 void smp_tlb_shootdown_all(void);
+
+/*
+ * smp_tlb_handle_ipi: Remote side of the TLB-shootdown protocol, called
+ * from the IPI_TLB_VECTOR handler in irq.c.  Performs only invlpg / CR3
+ * reload + ACK publish; it must never take a lock (the sender may be
+ * spinning while holding one).
+ */
+void smp_tlb_handle_ipi(void);
+
+/* FIXED (v4.3.9): BUILD-06 — Add declarations for smp_get_cpu_id */
+int smp_get_cpu_id(void);
 
 /* ================================================================
  * Unified Lock Abstraction (v4.0.9)

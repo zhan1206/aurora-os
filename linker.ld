@@ -16,6 +16,21 @@ SECTIONS
     .rodata : {
         __rodata_start = .;
         *(.rodata .rodata.*)
+        /*
+         * FIXED (v4.6.0): RPT-§8.4 (Low) — .eh_frame used to be an orphan
+         * section whose placement was left to the linker's heuristic (it
+         * landed after .text, merged into whichever output section came
+         * next).  The kernel does not unwind through it, but an orphan
+         * section silently changes the image layout whenever the compiler
+         * flags change, which makes boot-time sizing and W^X work
+         * unpredictable.  Pin it into .rodata (read-only data, no
+         * execution) and export bounds for future unwinder use.
+         */
+        . = ALIGN(8);
+        __eh_frame_start = .;
+        KEEP(*(.eh_frame))
+        KEEP(*(.eh_frame.*))
+        __eh_frame_end = .;
         __rodata_end = .;
     }
 
@@ -54,7 +69,15 @@ SECTIONS
     . += 4096;   /* unmapped guard page (4KB) */
     .stack : {
         __stack_bottom = .;
-        . += 65536;  /* 64KB kernel stack */
+        /* FIXED (v4.6.0): RPT-§6.1/§15 — the bootstrap stack was 64KB.  The
+         * v4.6.0 exec path (VFS path walk + ELF loader + user-stack setup)
+         * plus the in-kernel selftest body (many PAGE_SIZE scratch buffers,
+         * now including the 8 new regression tests) reaches deeper than
+         * that: a timer interrupt taken at maximum depth overflowed into the
+         * guard page, double-faulted inside the exception logger and killed
+         * the boot.  256KB gives a >3x margin and keeps the 4KB guard page
+         * effective (a real overflow still faults cleanly at the guard). */
+        . += 262144;  /* 256KB bootstrap kernel stack */
         __stack_top = .;
         PROVIDE(stack_top = __stack_top);  /* FIXED (v4.3.7): BUG-05 */
     }

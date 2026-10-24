@@ -1,40 +1,80 @@
-/* FIXED (v4.3.8): USER-001 — User-mode ls program
- * Lists files in the current directory using getdents syscall. */
-#include "../userspace/libc.c"
+/*
+ * user/ls.c - user-mode ls program.
+ *
+ * FIXED (v4.6.0): RPT-S14.3 - the old program called getdents() on fd 0
+ * (the console) and read only 1024 bytes without looping, so it never
+ * listed anything.  It now opens the directory (the cwd by default), loops
+ * over getdents64 until EOF and parses the real linux_dirent64 records.
+ * Also no longer includes ../userspace/libc.c.
+ */
+#include "../userspace/libc.h"
 
-int main(int argc, char *argv[]) {
-    (void)argc; (void)argv;
-
-    /* Use getdents syscall (SYS_GETDENTS64 = 217) */
-    char buf[4096];
-    long n = sys_call(217, 0, (long)buf, (long)sizeof(buf));
-
-    if (n <= 0) {
-        puts("ls: no entries or error");
+static int list_dir(const char *dir) {
+    int fd = open(dir, O_RDONLY);
+    if (fd < 0) {
+        printf("ls: cannot open '%s' (errno %d)\n", dir, errno);
         return 1;
     }
 
-    /* Parse linux_dirent64 entries */
-    char *ptr = buf;
-    long remaining = n;
-    while (remaining > 0) {
-        /* d_ino (8 bytes) + d_off (8 bytes) + d_reclen (2 bytes) + d_type (1 byte) + d_name */
-        unsigned short reclen = *(unsigned short *)(ptr + 16);
-        if (reclen == 0 || reclen > (unsigned short)remaining) break;
+    char buf[1024];
+    int count = 0;
+    for (;;) {
+        ssize_t n = getdents((unsigned int)fd, buf, sizeof(buf));
+        if (n < 0) {
+            printf("ls: getdents failed (errno %d)\n", errno);
+            close(fd);
+            return 1;
+        }
+        if (n == 0) break;
 
-        char *name = ptr + 19;  /* Skip d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) */
-        unsigned char type = *(unsigned char *)(ptr + 18);
-
-        if (name[0] == '\0') break;
-
-        /* Print name with type indicator */
-        write(1, name, strlen(name));
-        if (type == 4) write(1, "/", 1);  /* DT_DIR */
-        write(1, "  ", 2);
-
-        ptr += reclen;
-        remaining -= reclen;
+        long pos = 0;
+        while (pos < n) {
+            struct dirent64 *d = (struct dirent64 *)(buf + pos);
+            if (d->d_reclen < 19 || pos + d->d_reclen > n) break;
+            const char *name = d->d_name;
+            if (name[0] && !(name[0] == '.' && name[1] == '\0') &&
+                !(name[0] == '.' && name[1] == '.' && name[2] == '\0')) {
+                write(1, name, strlen(name));
+                if (d->d_type == DT_DIR) write(1, "/", 1);
+                write(1, "  ", 2);
+                count++;
+            }
+            pos += d->d_reclen;
+        }
     }
-    write(1, "\n", 1);
+    close(fd);
+    if (count > 0) write(1, "\n", 1);
     return 0;
+}
+
+int main(int argc, char **argv) {
+    char path[256];
+    const char *dir;
+
+    if (argc > 1) {
+        dir = argv[1];
+        if (dir[0] == '/') {
+            unsigned long i = 0;
+            for (; dir[i] && i < sizeof(path) - 1; i++) path[i] = dir[i];
+            path[i] = '\0';
+        } else {
+            if (getcwd(path, sizeof(path)) < 0) {
+                path[0] = '/';
+                path[1] = '\0';
+            }
+            unsigned long len = strlen(path);
+            if (len > 0 && path[len - 1] != '/') path[len++] = '/';
+            unsigned long i = 0;
+            for (; dir[i] && len + i < sizeof(path) - 1; i++)
+                path[len + i] = dir[i];
+            path[len + i] = '\0';
+        }
+    } else {
+        if (getcwd(path, sizeof(path)) < 0) {
+            path[0] = '/';
+            path[1] = '\0';
+        }
+    }
+
+    return list_dir(path);
 }

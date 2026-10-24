@@ -16,4 +16,5 @@ Write-Output "Installing Ubuntu (may open Microsoft Store or use web download)..
 wsl --install -d Ubuntu
 
 Write-Output "If the previous command fails, please install Ubuntu from the Microsoft Store manually.
-After Ubuntu is installed, open the Ubuntu terminal and run: /mnt/d/自制操作系统/scripts/wsl-setup.sh"
+After Ubuntu is installed, open the Ubuntu terminal, cd to this repository and run:
+  ./scripts/wsl-setup.sh"

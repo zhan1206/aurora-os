@@ -2,8 +2,12 @@
 set -euo pipefail
 
 # Install prerequisites (requires sudo)
+# FIXED (v4.6.0): RPT-§16.2 — mtools (grub-mkrescue) and python3-yaml were
+# missing, so the ISO build could fail on a freshly provisioned machine.
 sudo apt update
-sudo apt install -y build-essential binutils make gcc g++ nasm grub-pc-bin xorriso qemu-system-x86 python3
+sudo apt install -y build-essential binutils make gcc g++ nasm grub-pc-bin \
+    grub-efi-amd64-bin \
+    xorriso mtools qemu-system-x86 qemu-utils python3 python3-yaml
 
 # FIXED (v4.5.1): P2-17 — derive the repository path from the script
 # location instead of hardcoding /mnt/d/自制操作系统.
@@ -22,7 +26,10 @@ cd "$PROJECT_DIR"
 # Run QEMU with serial attached
 if [ -f os.iso ]; then
   echo "Starting QEMU (serial -> this terminal). Press Ctrl-A X to quit qemu-nox or use Ctrl-C."
-  qemu-system-x86_64 -m 512 -cdrom os.iso -serial stdio -display none
+  # FIXED (v4.6.0): RPT-§16.2 — match the Makefile `run` target (-cpu max,
+  # -no-reboot, 256M) so the debug run exercises the same CPU features.
+  qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso -serial stdio \
+    -display none -no-reboot
 else
   echo "os.iso not found after build"
   exit 1

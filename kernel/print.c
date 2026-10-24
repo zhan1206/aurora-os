@@ -38,9 +38,60 @@ static void serial_putc(char c) {
 }
 
 /* FIXED (v4.5.1): P0-SERIAL-MIRROR — public mirror entry used by
- * console_putc() to echo console output to COM1. */
+ * console_putc() to echo console output to COM1.
+ *
+ * FIXED (v4.6.0): RPT-§15.2 — the mirror path had no bus guard, so two
+ * CPUs (or a task and an IRQ) echoing characters could interleave bytes
+ * mid-character on the wire.  A bounded test-and-set guard serialises
+ * each character; when it cannot be taken the byte is still written —
+ * garbled output is better than a lost console under a stuck guard. */
+static volatile int serial_echo_busy = 0;
+
 void serial_echo(char c) {
+    int got = 0;
+    for (int spin = 0; spin < 100000; spin++) {
+        if (__sync_bool_compare_and_swap(&serial_echo_busy, 0, 1)) {
+            got = 1;
+            break;
+        }
+        asm volatile ("pause" ::: "memory");
+    }
     serial_putc(c);
+    if (got) __sync_lock_release(&serial_echo_busy);
+}
+
+/* serial_trace: raw COM1 output that takes no MCS/console lock and
+ * touches no global console state.
+ *
+ * printk() routes through console_putc() once the console is ready, and
+ * console_putc() takes console_out_lock.  Any diagnostic that may run
+ * while a lock is held — in particular a spinlock's own panic handler —
+ * therefore cannot use printk(): the interrupted frame still owns
+ * console_out_lock, so the diagnostic deadlocks trying to report the
+ * very problem it was called to describe.  This path writes straight to
+ * the UART instead.
+ *
+ * Concurrency: with more than one CPU, two traces can interleave byte by
+ * byte and produce unreadable output (audit finding V-08: lines like
+ * "apic: step4c iteration=1 d1 cr3=0xe").  A tiny test-and-set guard
+ * serialises whole messages.  It is deliberately NOT an MCS spinlock:
+ * this function is called from lock-panic paths, so it must not depend on
+ * per-CPU lock bookkeeping.  If the guard cannot be taken quickly we
+ * write anyway — a slightly interleaved message beats a lost one. */
+static volatile int serial_trace_busy = 0;
+
+void serial_trace(const char *s) {
+    if (!s) return;
+    int got = 0;
+    for (int spin = 0; spin < 200000; spin++) {
+        if (__sync_bool_compare_and_swap(&serial_trace_busy, 0, 1)) { got = 1; break; }
+        asm volatile ("pause" ::: "memory");
+    }
+    for (int i = 0; s[i]; ++i) {
+        if (s[i] == '\n') serial_putc('\r');
+        serial_putc(s[i]);
+    }
+    if (got) __sync_lock_release(&serial_trace_busy);
 }
 
 /* Flag: set to 1 after console_init() is called */
@@ -64,6 +115,10 @@ void printk(const char *s) {
              * on — do not emit the byte twice. */
             console_putc(s[i]);
         } else {
+            /* FIXED (v4.6.0): RPT-§15.2 — raw serial output before the
+             * console exists needs CRLF; a bare LF left the cursor at
+             * the start of the next line only on Unix-style terminals. */
+            if (s[i] == '\n') serial_putc('\r');
             serial_putc(s[i]);
         }
     }

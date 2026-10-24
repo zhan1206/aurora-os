@@ -86,16 +86,30 @@ void *module_lookup_symbol(const char *name) {
         if (strcmp(s->name, name) == 0) return s->addr;
     }
 
-    /* Search module-local symbol tables */
+    /* Search module-local symbol tables.
+     * FIXED (v4.6.0): RPT-§9.4 — m->syms is a linked list (one kmalloc'd
+     * node per exported symbol, with the name appended after the node);
+     * the old `m->syms[i]` indexing walked past the first node into
+     * adjacent heap memory and then strcmp'd a wild pointer.  Traverse
+     * the list instead. */
     for (struct kernel_module *m = module_head; m; m = m->next) {
         if (m->state != MODULE_LIVE) continue;
-        for (int i = 0; i < m->num_syms; i++) {
-            if (strcmp(m->syms[i].name, name) == 0)
-                return m->syms[i].addr;
+        for (struct module_symbol *s = m->syms; s; s = s->next) {
+            if (strcmp(s->name, name) == 0) return s->addr;
         }
     }
 
     return NULL;
+}
+
+/* FIXED (v4.6.0): RPT-§9.4 — release a module export list (one allocation
+ * per node: the name is embedded right after the struct). */
+static void module_free_symbol_list(struct module_symbol *syms) {
+    while (syms) {
+        struct module_symbol *next = syms->next;
+        kfree(syms);
+        syms = next;
+    }
 }
 
 /* ================================================================
@@ -174,6 +188,10 @@ struct section_info {
     uint64_t file_offset;
     uint64_t align;
     uint32_t type;
+    uint32_t shndx;      /* FIXED (v4.6.0): RPT-§9.4 — original section
+                          * index, so RELA/symbol lookups map a section
+                          * index to the loaded copy unambiguously instead
+                          * of matching on (size, file_offset). */
     int      alloc;      /* SHF_ALLOC */
 };
 
@@ -181,23 +199,72 @@ struct section_info {
  * module_load: Load a relocatable ELF from VFS
  * ================================================================ */
 
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§4.10/§9.4 — the whole module image is read into
+ * kernel memory ONCE, signature-verified there, and then every ELF
+ * structure is parsed from that immutable copy.  The old loader verified
+ * one read of the file and then re-read the ELF header, section headers
+ * and every section through vfs_read(), so a concurrent writer could
+ * replace the file contents between verification and parsing (TOCTOU),
+ * and each read raced with the file offset.  All bounds checks below are
+ * against the in-memory image size.
+ * ================================================================ */
+
+#define MODULE_MAX_IMAGE_SIZE  (4u * 1024u * 1024u)
+
+/* Bounded strlen for untrusted string tables (no NUL => returns max). */
+static size_t module_strnlen(const char *s, size_t max) {
+    size_t n = 0;
+    while (n < max && s[n] != '\0') n++;
+    return n;
+}
+
+/* Copy @size bytes at @off out of the module image.  0 on success. */
+static int module_image_read(const uint8_t *image, size_t image_size,
+                             uint64_t off, size_t size, void *dst) {
+    if (off > image_size) return -1;
+    if (size > image_size - (size_t)off) return -1;
+    memcpy(dst, image + (size_t)off, size);
+    return 0;
+}
+
+/* Section name with a guaranteed NUL inside the string table, or NULL. */
+static const char *module_section_name(const char *shstrtab,
+                                       size_t shstrtab_size,
+                                       uint32_t name_off) {
+    if (!shstrtab || name_off >= shstrtab_size) return NULL;
+    size_t avail = shstrtab_size - name_off;
+    if (module_strnlen(shstrtab + name_off, avail) >= avail) return NULL;
+    return shstrtab + name_off;
+}
+
+/* Symbol name with a guaranteed NUL inside the string table, or NULL. */
+static const char *module_symbol_name(const char *strtab, size_t strtab_size,
+                                      uint32_t name_off) {
+    if (!strtab || name_off >= strtab_size) return NULL;
+    size_t avail = strtab_size - name_off;
+    if (module_strnlen(strtab + name_off, avail) >= avail) return NULL;
+    return strtab + name_off;
+}
+
 /* FIXED (v4.5.1): P1-MOD-DEPS/META — read a named section into a heap
- * buffer (NUL-terminated).  Returns NULL when the section is absent. */
-static char *module_read_section(struct file *f, Elf64_Shdr *shdrs,
-                                 uint16_t shnum, const char *shstrtab,
-                                 size_t shstrtab_size, const char *want,
-                                 size_t *out_len) {
+ * buffer (NUL-terminated).  Returns NULL when the section is absent or
+ * out of bounds. */
+static char *module_read_section(const uint8_t *image, size_t image_size,
+                                 const Elf64_Shdr *shdrs, uint16_t shnum,
+                                 const char *shstrtab, size_t shstrtab_size,
+                                 const char *want, size_t *out_len) {
     for (uint16_t i = 0; i < shnum; i++) {
-        if (shdrs[i].sh_name >= shstrtab_size) continue;
-        const char *sname = shstrtab + shdrs[i].sh_name;
-        if (strcmp(sname, want) != 0) continue;
+        const char *sname = module_section_name(shstrtab, shstrtab_size,
+                                                shdrs[i].sh_name);
+        if (!sname || strcmp(sname, want) != 0) continue;
         if (shdrs[i].sh_size == 0 || shdrs[i].sh_size > 4096) return NULL;
+        if (shdrs[i].sh_offset > image_size ||
+            shdrs[i].sh_size > image_size - (size_t)shdrs[i].sh_offset)
+            return NULL;
         char *buf = (char *)kmalloc(shdrs[i].sh_size + 1);
         if (!buf) return NULL;
-        f->offset = shdrs[i].sh_offset;
-        if (vfs_read(f, buf, shdrs[i].sh_size) != (ssize_t)shdrs[i].sh_size) {
-            memset(buf, 0, shdrs[i].sh_size + 1);
-        }
+        memcpy(buf, image + shdrs[i].sh_offset, shdrs[i].sh_size);
         buf[shdrs[i].sh_size] = '\0';
         if (out_len) *out_len = shdrs[i].sh_size;
         return buf;
@@ -220,11 +287,42 @@ int module_load(const char *path) {
     struct module_symbol *export_list = NULL;   /* temp: exported globals */
     int    num_exports = 0;
 
+    /* ================================================================
+     * FIXED (v4.6.0): RPT-§4.10 — read the module image ONCE into kernel
+     * memory, verify that copy, then parse ELF from the same copy.
+     * Previously the signature check read the file, freed the buffer, and
+     * the loader re-read every ELF structure through vfs_read(), leaving a
+     * TOCTOU window in which a concurrent writer could swap the file
+     * between verification and loading.
+     * ================================================================ */
     struct file *f = vfs_open(path, 0);
     if (!f) {
         log_printf(LOG_LEVEL_ERR, "module_load: cannot open %s\n", path);
         return -1;
     }
+
+    size_t image_size = (f->inode ? f->inode->size : 0);
+    if (image_size == 0 || image_size > MODULE_MAX_IMAGE_SIZE) {
+        log_printf(LOG_LEVEL_ERR, "module_load: %s bad size %zu\n", path, image_size);
+        vfs_close(f);
+        return -1;
+    }
+
+    uint8_t *image = (uint8_t *)kmalloc(image_size);
+    if (!image) {
+        log_printf(LOG_LEVEL_ERR, "module_load: OOM reading %s\n", path);
+        vfs_close(f);
+        return -1;
+    }
+    f->offset = 0;
+    if (vfs_read(f, image, image_size) != (ssize_t)image_size) {
+        log_printf(LOG_LEVEL_ERR, "module_load: read failed for %s\n", path);
+        kfree(image);
+        vfs_close(f);
+        return -1;
+    }
+    vfs_close(f);
+    f = NULL;
 
     /* ================================================================
      * FIXED (v4.2.8, v4.5.0): SEC-MODULE — Module signature verification.
@@ -236,151 +334,109 @@ int module_load(const char *path) {
      * FAILS CLOSED: with the unprovisioned development key every module
      * without a valid signature is rejected.  Provision a real key pair
      * with `make gen-key` (injects build/pubkey.h via -include).
-     * MODULE_DEV_MODE (default 0) re-enables the legacy XOR path for
-     * development builds only.
      * ================================================================ */
 #if MODULE_DEV_MODE
     /* FIXED (v4.3.3): MOD-003 — Dev mode: skip signature check */
     log_printf(LOG_LEVEL_WARN, "mod: DEV MODE — skipping signature verification\n");
 #else
     if (module_sign_is_enabled()) {
-        size_t file_size = f->inode->size;
-        if (file_size < MODULE_SIGN_HEADER_MIN_SIZE) {
+        if (image_size < MODULE_SIGN_HEADER_MIN_SIZE) {
             log_printf(LOG_LEVEL_ERR,
                 "module_load: %s too small for signature (%zu bytes)\n",
-                path, file_size);
-            vfs_close(f);
+                path, image_size);
+            kfree(image);
             return -1;
         }
-
-        uint8_t *mod_buf = (uint8_t *)kmalloc(file_size);
-        if (!mod_buf) {
-            log_printf(LOG_LEVEL_ERR, "module_load: OOM reading %s\n", path);
-            vfs_close(f);
-            return -1;
-        }
-
-        f->offset = 0;
-        if (vfs_read(f, mod_buf, file_size) != (ssize_t)file_size) {
-            log_printf(LOG_LEVEL_ERR, "module_load: read failed for %s\n", path);
-            kfree(mod_buf);
-            vfs_close(f);
-            return -1;
-        }
-
-        int sign_result = module_sign_verify(mod_buf, file_size);
-        kfree(mod_buf);
-
-        if (sign_result != 0) {
+        if (module_sign_verify(image, image_size) != 0) {
             log_printf(LOG_LEVEL_ERR,
                 "module_load: %s signature verification failed\n", path);
-            vfs_close(f);
+            kfree(image);
             return -1;
         }
-
         log_printf(LOG_LEVEL_INFO, "module_load: %s signature verified\n", path);
-        /* Reset file offset for subsequent ELF parsing */
-        f->offset = 0;
     }
 #endif /* FIXED (v4.3.3): MOD-003 */
 
-    /* Read ELF header */
+    /* Read ELF header from the verified image */
     Elf64_Ehdr ehdr;
-    f->offset = 0;
-    if (vfs_read(f, &ehdr, sizeof(ehdr)) != (ssize_t)sizeof(ehdr)) {
+    if (module_image_read(image, image_size, 0, sizeof(ehdr), &ehdr) != 0) {
         log_printf(LOG_LEVEL_ERR, "module_load: read ehdr failed\n");
-        vfs_close(f);
+        kfree(image);
         return -1;
     }
 
     if (ehdr.e_ident[0] != 0x7f || ehdr.e_ident[1] != 'E' ||
         ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F') {
         log_printf(LOG_LEVEL_ERR, "module_load: bad ELF magic\n");
-        vfs_close(f);
+        kfree(image);
         return -1;
     }
 
     if (ehdr.e_machine != 0x3E) {
         log_printf(LOG_LEVEL_ERR, "module_load: not x86-64\n");
-        vfs_close(f);
+        kfree(image);
         return -1;
     }
 
     /* Must be a relocatable object (ET_REL = 1) */
     if (ehdr.e_type != 1) {
         log_printf(LOG_LEVEL_ERR, "module_load: not a relocatable object (type=%d)\n", ehdr.e_type);
-        vfs_close(f);
+        kfree(image);
         return -1;
     }
 
-    if (ehdr.e_shnum == 0 || ehdr.e_shoff == 0) {
-        log_printf(LOG_LEVEL_ERR, "module_load: no section headers\n");
-        vfs_close(f);
+    if (ehdr.e_shnum == 0 || ehdr.e_shoff == 0 || ehdr.e_shnum > 512) {
+        log_printf(LOG_LEVEL_ERR, "module_load: no/bad section headers\n");
+        kfree(image);
         return -1;
     }
 
-    /* Read section headers */
+    /* Read section headers (bounds checked against the image) */
     uint16_t shnum = ehdr.e_shnum;
     Elf64_Shdr *shdrs = (Elf64_Shdr *)kmalloc(shnum * sizeof(Elf64_Shdr));
-    if (!shdrs) { vfs_close(f); return -1; }
+    if (!shdrs) { kfree(image); return -1; }
 
-    f->offset = ehdr.e_shoff;
-    if (vfs_read(f, shdrs, shnum * sizeof(Elf64_Shdr)) !=
-        (ssize_t)(shnum * sizeof(Elf64_Shdr))) {
+    if (module_image_read(image, image_size, ehdr.e_shoff,
+                          (size_t)shnum * sizeof(Elf64_Shdr), shdrs) != 0) {
         log_printf(LOG_LEVEL_ERR, "module_load: read shdrs failed\n");
         kfree(shdrs);
-        vfs_close(f);
+        kfree(image);
         return -1;
     }
 
-    /* Read section header string table */
-
-    /* Bug #8 fix: validate e_shstrndx bounds before using as array index.
-     * A malicious ELF could set e_shstrndx to 0xFFFF, causing an out-of-bounds
-     * read from shdrs[]. */
+    /* Read section header string table.
+     * Bug #8 fix: validate e_shstrndx bounds before using as array index. */
     if (ehdr.e_shstrndx >= shnum) {
         log_printf(LOG_LEVEL_ERR, "module_load: invalid e_shstrndx (%u >= %u)\n",
                    ehdr.e_shstrndx, shnum);
         kfree(shdrs);
-        vfs_close(f);
+        kfree(image);
         return -1;
     }
 
     Elf64_Shdr *shstrtab_hdr = &shdrs[ehdr.e_shstrndx];
 
-    /* Bug #9 fix: validate sh_size and sh_offset against file size.
-     * A malicious ELF can specify huge sizes causing kmalloc to fail or overflow,
-     * or sh_offset + sh_size could exceed the file boundaries. */
+    /* Bug #9 fix: validate sh_size and sh_offset against the image size. */
     size_t shstrtab_size = shstrtab_hdr->sh_size;
-    if (shstrtab_size > 65536) {  /* cap at 64KB, reasonable for a string table */
-        log_printf(LOG_LEVEL_ERR, "module_load: shstrtab size too large (%zu)\n",
+    if (shstrtab_size == 0 || shstrtab_size > 65536) {
+        log_printf(LOG_LEVEL_ERR, "module_load: shstrtab size invalid (%zu)\n",
                    shstrtab_size);
         kfree(shdrs);
-        vfs_close(f);
+        kfree(image);
         return -1;
     }
 
-    /* Validate that sh_offset + sh_size doesn't exceed file size, and
-     * also check for integer overflow in the addition. */
-    {
-        size_t file_sz = f->inode->size;
-        if (shstrtab_hdr->sh_offset + shstrtab_size > file_sz ||
-            shstrtab_hdr->sh_offset + shstrtab_size < shstrtab_hdr->sh_offset) {
-            log_printf(LOG_LEVEL_ERR, "module_load: shstrtab offset/size out of file bounds\n");
-            kfree(shdrs);
-            vfs_close(f);
-            return -1;
-        }
+    if (shstrtab_hdr->sh_offset > image_size ||
+        shstrtab_size > image_size - (size_t)shstrtab_hdr->sh_offset) {
+        log_printf(LOG_LEVEL_ERR, "module_load: shstrtab offset/size out of file bounds\n");
+        kfree(shdrs);
+        kfree(image);
+        return -1;
     }
 
     char *shstrtab = (char *)kmalloc(shstrtab_size);
-    if (!shstrtab) { kfree(shdrs); vfs_close(f); return -1; }
-    f->offset = shstrtab_hdr->sh_offset;
-    if (vfs_read(f, shstrtab, shstrtab_size) != (ssize_t)shstrtab_size) {
-        log_printf(LOG_LEVEL_WARN, "module_load: read shstrtab failed\n");
-        /* Continue with empty string table - section names will be unavailable */
-        memset(shstrtab, 0, shstrtab_size);
-    }
+    if (!shstrtab) { kfree(shdrs); kfree(image); return -1; }
+    memcpy(shstrtab, image + shstrtab_hdr->sh_offset, shstrtab_size);
 
     /* FIXED (v4.5.1): P1-MOD-DEPS/META — parse the module metadata and
      * dependency declarations.  The .modinfo.* sections are declared by
@@ -388,7 +444,7 @@ int module_load(const char *path) {
      * .aurora_deps carries a comma-separated list of module names. */
     {
         size_t mlen = 0;
-        char *vsec = module_read_section(f, shdrs, shnum, shstrtab,
+        char *vsec = module_read_section(image, image_size, shdrs, shnum, shstrtab,
                                          shstrtab_size, ".modinfo.version", &mlen);
         if (vsec) {
             if (mlen >= sizeof(struct module_version)) {
@@ -396,14 +452,14 @@ int module_load(const char *path) {
             }
             kfree(vsec);
         }
-        meta_author  = module_read_section(f, shdrs, shnum, shstrtab,
+        meta_author  = module_read_section(image, image_size, shdrs, shnum, shstrtab,
                                            shstrtab_size, ".modinfo.author", NULL);
-        meta_desc    = module_read_section(f, shdrs, shnum, shstrtab,
+        meta_desc    = module_read_section(image, image_size, shdrs, shnum, shstrtab,
                                            shstrtab_size, ".modinfo.desc", NULL);
-        meta_license = module_read_section(f, shdrs, shnum, shstrtab,
+        meta_license = module_read_section(image, image_size, shdrs, shnum, shstrtab,
                                            shstrtab_size, ".modinfo.license", NULL);
 
-        char *dsec = module_read_section(f, shdrs, shnum, shstrtab,
+        char *dsec = module_read_section(image, image_size, shdrs, shnum, shstrtab,
                                          shstrtab_size, ".aurora_deps", NULL);
         if (dsec) {
             /* Count comma/newline-separated tokens */
@@ -421,7 +477,7 @@ int module_load(const char *path) {
                 if (!dep_names) {
                     kfree(dsec);
                     kfree(meta_author); kfree(meta_desc); kfree(meta_license);
-                    kfree(shstrtab); kfree(shdrs); vfs_close(f);
+                    kfree(shstrtab); kfree(shdrs); kfree(image);
                     return -1;
                 }
                 int idx = 0;
@@ -445,27 +501,44 @@ int module_load(const char *path) {
         }
     }
 
-    /* --- First pass: collect allocatable sections and compute total size --- */
+    /* --- First pass: collect allocatable sections and compute total size ---
+     * FIXED (v4.6.0): RPT-§4.10 — total_size was NEVER accumulated: the
+     * old loop only aligned it before each section, so kmalloc(0) was
+     * called below (returns NULL) and every module_load() failed with
+     * "kmalloc failed" - the whole module subsystem, including the ECDSA
+     * signature gate, was dead code at run time.  Each allocatable
+     * section now contributes its sh_size, with 64-bit overflow checks
+     * and an image-bounds check for its payload. */
     #define MAX_SECTIONS 64
     struct section_info secs[MAX_SECTIONS];
     int nsecs = 0;
     size_t total_size = 0;
+    size_t max_align = 1;
 
-    /* Also locate symtab and strtab for later */
+    /* Also locate symtab and strtab for later.  FIXED (v4.6.0): RPT-§9.4
+     * — this scan is independent of the alloc-section cap: previously the
+     * loop condition stopped scanning once MAX_SECTIONS allocatable
+     * sections had been collected, so a module with many sections lost
+     * its symbol table (init/exit were then silently not called). */
     Elf64_Shdr *symtab_hdr = NULL;
     Elf64_Shdr *strtab_hdr = NULL;
+    int alloc_sections = 0;
+    for (int i = 0; i < shnum; i++) {
+        if (shdrs[i].sh_type == SHT_SYMTAB && !symtab_hdr) symtab_hdr = &shdrs[i];
+        if (shdrs[i].sh_type == SHT_STRTAB && i != ehdr.e_shstrndx && !strtab_hdr)
+            strtab_hdr = &shdrs[i];
+        if ((shdrs[i].sh_flags & 0x2) && shdrs[i].sh_size != 0) alloc_sections++;
+    }
+    if (alloc_sections > MAX_SECTIONS) {
+        log_printf(LOG_LEVEL_ERR, "module_load: too many allocatable sections (%d > %d)\n",
+                   alloc_sections, MAX_SECTIONS);
+        kfree(shstrtab); kfree(shdrs); kfree(image);
+        return -1;
+    }
 
     for (int i = 0; i < shnum && nsecs < MAX_SECTIONS; i++) {
         uint64_t sh_flags = shdrs[i].sh_flags;
         int is_alloc = (sh_flags & 0x2) != 0;  /* SHF_ALLOC */
-
-        if (shdrs[i].sh_type == SHT_SYMTAB) {
-            symtab_hdr = &shdrs[i];
-        }
-        if (shdrs[i].sh_type == SHT_STRTAB && i != ehdr.e_shstrndx) {
-            /* The first non-shstrtab STRTAB is the main string table */
-            if (!strtab_hdr) strtab_hdr = &shdrs[i];
-        }
 
         if (!is_alloc || shdrs[i].sh_size == 0) continue;
 
@@ -476,24 +549,41 @@ int module_load(const char *path) {
         if (align == 0 || (align & (align - 1)) != 0 || align > 4096) {
             log_printf(LOG_LEVEL_ERR, "module_load: invalid sh_addralign %llu\n",
                        (unsigned long long)align);
-            kfree(shstrtab);
-            kfree(shdrs);
-            vfs_close(f);
+            kfree(shstrtab); kfree(shdrs); kfree(image);
             return -1;
         }
         if (align < 16) align = 16;
+        if ((size_t)align > max_align) max_align = (size_t)align;
 
-        /* Bug #10 fix: check for integer overflow in align_up.
-         * total_size could overflow and wrap to a small value, causing
-         * kmalloc to allocate a tiny buffer for a large module. */
+        /* The payload must lie inside the verified image (NOBITS has no
+         * file bytes).  Reading sections via vfs_read() re-read the file
+         * and raced with writers; this check makes the copy safe. */
+        if (shdrs[i].sh_type != SHT_NOBITS) {
+            if (shdrs[i].sh_offset > image_size ||
+                shdrs[i].sh_size > image_size - (size_t)shdrs[i].sh_offset) {
+                log_printf(LOG_LEVEL_ERR, "module_load: section %d out of bounds\n", i);
+                kfree(shstrtab); kfree(shdrs); kfree(image);
+                return -1;
+            }
+        }
+
+        /* Bug #10 fix: integer-overflow-safe accumulation. */
         size_t old_total = total_size;
-        total_size = align_up(total_size, align);
+        total_size = align_up(total_size, (size_t)align);
         if (total_size < old_total) {
-            /* Integer overflow detected */
             log_printf(LOG_LEVEL_ERR, "module_load: total_size overflow\n");
-            kfree(shstrtab);
-            kfree(shdrs);
-            vfs_close(f);
+            kfree(shstrtab); kfree(shdrs); kfree(image);
+            return -1;
+        }
+        if ((size_t)shdrs[i].sh_size > SIZE_MAX - total_size) {
+            log_printf(LOG_LEVEL_ERR, "module_load: total_size overflow\n");
+            kfree(shstrtab); kfree(shdrs); kfree(image);
+            return -1;
+        }
+        total_size += (size_t)shdrs[i].sh_size;
+        if (total_size > MODULE_MAX_IMAGE_SIZE) {
+            log_printf(LOG_LEVEL_ERR, "module_load: module too large (%zu)\n", total_size);
+            kfree(shstrtab); kfree(shdrs); kfree(image);
             return -1;
         }
 
@@ -502,43 +592,59 @@ int module_load(const char *path) {
         secs[nsecs].file_offset = shdrs[i].sh_offset;
         secs[nsecs].align       = align;
         secs[nsecs].type        = shdrs[i].sh_type;
+        secs[nsecs].shndx       = (uint32_t)i;
         secs[nsecs].alloc       = 1;
         nsecs++;
     }
 
-    if (nsecs == 0) {
+    if (nsecs == 0 || total_size == 0) {
         log_printf(LOG_LEVEL_ERR, "module_load: no allocatable sections\n");
-        kfree(shstrtab); kfree(shdrs); vfs_close(f);
+        kfree(shstrtab); kfree(shdrs); kfree(image);
         return -1;
     }
 
-    /* Allocate module memory.
-     * FIXED (v4.1.9): Apply KASLR slide to module base address.
-     * Randomizes the load address of kernel modules to mitigate
-     * ROP gadget prediction.  (H-30: KASLR) */
-    void *mod_base = kmalloc(total_size);
-    if (!mod_base) {
+    /* Allocate module memory.  FIXED (v4.6.0): RPT-§4.10 — allocate
+     * total_size (+ alignment slack) and align the base so sections with
+     * sh_addralign > 16 are actually aligned; the unaligned original
+     * allocation pointer is kept for kfree(). */
+    size_t alloc_size = total_size;
+    if (max_align > 1) {
+        if (alloc_size > SIZE_MAX - max_align) {
+            kfree(shstrtab); kfree(shdrs); kfree(image);
+            return -1;
+        }
+        alloc_size += max_align;
+    }
+    void *alloc_base = kmalloc(alloc_size);
+    if (!alloc_base) {
         log_printf(LOG_LEVEL_ERR, "module_load: kmalloc failed\n");
-        kfree(shstrtab); kfree(shdrs); vfs_close(f);
+        kfree(shstrtab); kfree(shdrs); kfree(image);
+        return -1;
+    }
+    void *mod_base = (void *)(uintptr_t)align_up((size_t)(uintptr_t)alloc_base,
+                                                 max_align);
+    if ((uintptr_t)mod_base + total_size >
+        (uintptr_t)alloc_base + alloc_size) {
+        log_printf(LOG_LEVEL_ERR, "module_load: module base alignment overflow\n");
+        kfree(alloc_base); kfree(shstrtab); kfree(shdrs); kfree(image);
         return -1;
     }
     memset(mod_base, 0, total_size);
 
-    /* --- Second pass: assign addresses and copy section data --- */
+    /* --- Second pass: assign addresses and copy section data from the
+     * verified image (no more file reads, no TOCTOU). --- */
     size_t current_offset = 0;
     for (int i = 0; i < nsecs; i++) {
         current_offset = align_up(current_offset, secs[i].align);
         secs[i].addr = (uint64_t)(uintptr_t)mod_base + current_offset;
 
-        if (secs[i].type == SHT_NOBITS) {
-            /* BSS: already zeroed by memset */
-        } else {
-            /* Copy from file */
-            f->offset = secs[i].file_offset;
-            ssize_t rd = vfs_read(f, (void *)(uintptr_t)secs[i].addr, secs[i].size);
-            if (rd != (ssize_t)secs[i].size) {
-                log_printf(LOG_LEVEL_WARN, "module_load: read section %d failed (got %d/%llu)\n",
-                           i, (int)rd, (unsigned long long)secs[i].size);
+        if (secs[i].type != SHT_NOBITS) {
+            if (module_image_read(image, image_size, secs[i].file_offset,
+                                  (size_t)secs[i].size,
+                                  (void *)(uintptr_t)secs[i].addr) != 0) {
+                log_printf(LOG_LEVEL_ERR, "module_load: copy section %d failed\n", i);
+                kfree(alloc_base); kfree(shstrtab); kfree(shdrs); kfree(image);
+                return -1;
             }
         }
         current_offset += secs[i].size;
@@ -546,39 +652,48 @@ int module_load(const char *path) {
 
     /* --- Resolve symbols and apply relocations --- */
     char *strtab_data = NULL;
+    size_t strtab_size = 0;
     if (strtab_hdr && strtab_hdr->sh_size > 0) {
-        /* Bug #11 fix: validate strtab size before kmalloc.
-         * An attacker-controlled ELF could specify a huge sh_size causing
-         * kmalloc to fail or wrap. Cap at a reasonable maximum (1MB). */
-        if (strtab_hdr->sh_size > 1048576) {  /* 1MB cap */
+        /* Bug #11 fix: validate strtab size before kmalloc (1MB cap) and
+         * against the verified image. */
+        if (strtab_hdr->sh_size > 1048576) {
             log_printf(LOG_LEVEL_ERR, "module_load: strtab size too large (%llu)\n",
                        (unsigned long long)strtab_hdr->sh_size);
-            kfree(shstrtab);
-            kfree(shdrs);
-            kfree(mod_base);
-            vfs_close(f);
+            kfree(alloc_base); kfree(shstrtab); kfree(shdrs); kfree(image);
+            return -1;
+        }
+        if (strtab_hdr->sh_offset > image_size ||
+            strtab_hdr->sh_size > image_size - (size_t)strtab_hdr->sh_offset) {
+            log_printf(LOG_LEVEL_ERR, "module_load: strtab out of bounds\n");
+            kfree(alloc_base); kfree(shstrtab); kfree(shdrs); kfree(image);
             return -1;
         }
         strtab_data = (char *)kmalloc(strtab_hdr->sh_size);
         if (strtab_data) {
-            f->offset = strtab_hdr->sh_offset;
-            if (vfs_read(f, strtab_data, strtab_hdr->sh_size) != (ssize_t)strtab_hdr->sh_size) {
-                log_printf(LOG_LEVEL_WARN, "module_load: read strtab failed\n");
-                memset(strtab_data, 0, strtab_hdr->sh_size);
-            }
+            memcpy(strtab_data, image + strtab_hdr->sh_offset, strtab_hdr->sh_size);
+            strtab_size = (size_t)strtab_hdr->sh_size;
         }
     }
 
     Elf64_Sym *symtab_data = NULL;
     uint32_t symtab_count = 0;
     if (symtab_hdr && symtab_hdr->sh_size >= sizeof(Elf64_Sym)) {
+        if (symtab_hdr->sh_size > 1048576) {
+            log_printf(LOG_LEVEL_ERR, "module_load: symtab size too large\n");
+            kfree(strtab_data); kfree(alloc_base); kfree(shstrtab);
+            kfree(shdrs); kfree(image);
+            return -1;
+        }
+        if (symtab_hdr->sh_offset > image_size ||
+            symtab_hdr->sh_size > image_size - (size_t)symtab_hdr->sh_offset) {
+            log_printf(LOG_LEVEL_ERR, "module_load: symtab out of bounds\n");
+            kfree(strtab_data); kfree(alloc_base); kfree(shstrtab);
+            kfree(shdrs); kfree(image);
+            return -1;
+        }
         symtab_data = (Elf64_Sym *)kmalloc(symtab_hdr->sh_size);
         if (symtab_data) {
-            f->offset = symtab_hdr->sh_offset;
-            if (vfs_read(f, symtab_data, symtab_hdr->sh_size) != (ssize_t)symtab_hdr->sh_size) {
-                log_printf(LOG_LEVEL_WARN, "module_load: read symtab failed\n");
-                memset(symtab_data, 0, symtab_hdr->sh_size);
-            }
+            memcpy(symtab_data, image + symtab_hdr->sh_offset, symtab_hdr->sh_size);
             symtab_count = symtab_hdr->sh_size / sizeof(Elf64_Sym);
         }
     }
@@ -597,19 +712,19 @@ int module_load(const char *path) {
                                  * bounds check can use the section size. */
 
         /* Compute the base address of the target section.
-         * Find which sec_info entry corresponds to this section index
-         * by matching size and file_offset. */
-        /* Bug #12 fix: validate target_sec is a valid section index and
-         * that the target section type is one we can relocate (SHT_PROGBITS
-         * or SHT_NOBITS). sh_info is attacker-controlled in a malicious ELF. */
+         * FIXED (v4.6.0): RPT-§9.4 — map the section INDEX to the loaded
+         * copy.  The old code matched on (size, file_offset) tuples,
+         * which two different sections can share, so a relocation could
+         * be applied to the wrong section.
+         * Bug #12 fix: validate target_sec is a valid section index and
+         * that the target section type is one we can relocate. */
         if (target_sec < shnum &&
             (shdrs[target_sec].sh_flags & 0x2) &&
             (shdrs[target_sec].sh_type == SHT_PROGBITS ||
              shdrs[target_sec].sh_type == SHT_NOBITS)) {
             tgt_size = shdrs[target_sec].sh_size;
-            uint64_t tgt_off  = shdrs[target_sec].sh_offset;
             for (int j = 0; j < nsecs; j++) {
-                if (secs[j].size == tgt_size && secs[j].file_offset == tgt_off) {
+                if (secs[j].shndx == target_sec) {
                     target_base = secs[j].addr;
                     break;
                 }
@@ -632,9 +747,11 @@ int module_load(const char *path) {
         }
         Elf64_Rela *relas = (Elf64_Rela *)kmalloc(shdrs[i].sh_size);
         if (!relas) continue;
-        f->offset = shdrs[i].sh_offset;
-        if (vfs_read(f, relas, shdrs[i].sh_size) != (ssize_t)shdrs[i].sh_size) {
-            log_printf(LOG_LEVEL_WARN, "module_load: read RELA section %d failed\n", i);
+        if (shdrs[i].sh_offset > image_size ||
+            shdrs[i].sh_size > image_size - (size_t)shdrs[i].sh_offset ||
+            module_image_read(image, image_size, shdrs[i].sh_offset,
+                              (size_t)shdrs[i].sh_size, relas) != 0) {
+            log_printf(LOG_LEVEL_WARN, "module_load: RELA section %d out of bounds\n", i);
             kfree(relas);
             continue;
         }
@@ -671,12 +788,17 @@ int module_load(const char *path) {
             const char *sym_name = NULL;
 
             if (r_sym > 0 && r_sym < symtab_count && symtab_data && strtab_data) {
-                if (symtab_data[r_sym].st_name >= strtab_hdr->sh_size) {
-                    log_printf(LOG_LEVEL_WARN, "module_load: symbol st_name out of bounds\n");
+                /* FIXED (v4.6.0): RPT-§9.4 — symbol names are validated
+                 * as NUL-terminated strings inside the (copied) string
+                 * table; a name that runs to the end of the table used to
+                 * make module_lookup_symbol()'s strcmp() read past it. */
+                sym_name = module_symbol_name(strtab_data, strtab_size,
+                                              symtab_data[r_sym].st_name);
+                if (!sym_name) {
+                    log_printf(LOG_LEVEL_WARN, "module_load: bad symbol st_name\n");
                     relocate_errors++;
                     continue;
                 }
-                sym_name = strtab_data + symtab_data[r_sym].st_name;
 
                 if (ELF64_ST_BIND(symtab_data[r_sym].st_info) == STB_GLOBAL ||
                     ELF64_ST_BIND(symtab_data[r_sym].st_info) == STB_WEAK) {
@@ -701,6 +823,21 @@ int module_load(const char *path) {
 
                 case R_X86_64_PC32: {
                     /* S + A - P (32-bit PC-relative) */
+                    uint64_t P = target_base + r_offset;
+                    int64_t val = (int64_t)(S + (uint64_t)r_addend - P);
+                    int32_t *p32 = (int32_t *)(uintptr_t)patch_addr;
+                    *p32 = (int32_t)val;
+                    break;
+                }
+
+                case R_X86_64_PLT32: {
+                    /* FIXED (v4.6.0): RPT-§9.4 follow-up — x86-64 GCC emits
+                     * R_X86_64_PLT32 (4) for `call symbol` in -fno-pic code.
+                     * Kernel modules have no PLT, so it relaxes to the same
+                     * S + A - P computation as PC32.  Without this case every
+                     * module calling an exported kernel symbol (console_write,
+                     * log_printf, ...) failed to load with "unknown relocation
+                     * type 4". */
                     uint64_t P = target_base + r_offset;
                     int64_t val = (int64_t)(S + (uint64_t)r_addend - P);
                     int32_t *p32 = (int32_t *)(uintptr_t)patch_addr;
@@ -737,29 +874,56 @@ int module_load(const char *path) {
     /* --- Look up module's init/exit symbols BEFORE freeing symtab/strtab ---
      * BUGFIX: The original code freed symtab_data and strtab_data first,
      * then tried to look up init/exit symbols from the freed memory (UAF).
-     * The lookup must happen while the data is still valid.
      * FIXED (v4.5.1): P1-MOD-DEPS/META — also collect every DEFINED global
      * symbol into the module's export table so other modules can import
-     * cross-module symbols (module_lookup_symbol searches mod->syms). */
+     * cross-module symbols (module_lookup_symbol searches mod->syms).
+     * FIXED (v4.6.0): RPT-§9.4 — init/exit addresses are now bounds
+     * checked: the symbol's section must be one of the sections actually
+     * loaded and st_value must lie inside it (st_value is ELF-controlled,
+     * so previously an unsigned/malicious module could store ANY 64-bit
+     * value there and get the kernel to jump to it from module_load()).
+     * A bad init/exit symbol rejects the whole module. */
     void (*module_init_fn)(void) = NULL;
     void (*module_exit_fn)(void) = NULL;
+    int    bad_entry_symbol = 0;
     if (symtab_data && strtab_data && symtab_count > 0) {
         for (uint32_t s = 0; s < symtab_count; s++) {
             if (ELF64_ST_BIND(symtab_data[s].st_info) != STB_GLOBAL) continue;
-            if (symtab_data[s].st_name >= strtab_hdr->sh_size) continue;
-            const char *sn = strtab_data + symtab_data[s].st_name;
+            const char *sn = module_symbol_name(strtab_data, strtab_size,
+                                                symtab_data[s].st_name);
+            if (!sn) continue;
 
-            /* Find the section this symbol is in */
+            /* Find the loaded copy of the section this symbol lives in.
+             * FIXED (v4.6.0): map by section INDEX (shndx) instead of the
+             * ambiguous (file_offset, size) tuple. */
             uint16_t sndx = symtab_data[s].st_shndx;
-            if (sndx < shnum && sndx != 0 /* SHN_UNDEF */) {
-                /* Find the corresponding section in our allocated layout */
-                uint64_t sec_addr = 0;
+            uint64_t sec_addr = 0;
+            uint64_t sec_size = 0;
+            int      sec_found = 0;
+            if (sndx != 0 /* SHN_UNDEF */ && sndx < shnum) {
                 for (int j = 0; j < nsecs; j++) {
-                    if (secs[j].file_offset == shdrs[sndx].sh_offset &&
-                        secs[j].size == shdrs[sndx].sh_size) {
-                        sec_addr = secs[j].addr;
+                    if (secs[j].shndx == (uint32_t)sndx) {
+                        sec_addr  = secs[j].addr;
+                        sec_size  = secs[j].size;
+                        sec_found = 1;
                         break;
                     }
+                }
+            }
+
+            /* Every DEFINED global symbol must resolve inside loaded
+             * section data; entry points additionally must satisfy
+             * st_value < section size. */
+            if (sec_found) {
+                if (symtab_data[s].st_value > sec_size ||
+                    (symtab_data[s].st_size > 0 &&
+                     symtab_data[s].st_value + symtab_data[s].st_size > sec_size)) {
+                    if (strcmp(sn, "init") == 0 || strcmp(sn, "exit") == 0) {
+                        log_printf(LOG_LEVEL_ERR,
+                            "module_load: entry symbol '%s' outside its section\n", sn);
+                        bad_entry_symbol = 1;
+                    }
+                    continue;
                 }
                 uint64_t sym_addr = sec_addr + symtab_data[s].st_value;
 
@@ -770,7 +934,7 @@ int module_load(const char *path) {
                 }
 
                 /* FIXED (v4.5.1): P1-MOD-DEPS/META — export the symbol
-                 * (name is strdup'd; strtab is freed below). */
+                 * (name is copied out; strtab is freed below). */
                 if (strcmp(sn, "init") != 0 && strcmp(sn, "exit") != 0) {
                     size_t nlen = strlen(sn);
                     struct module_symbol *es =
@@ -785,6 +949,11 @@ int module_load(const char *path) {
                         num_exports++;
                     }
                 }
+            } else if (strcmp(sn, "init") == 0 || strcmp(sn, "exit") == 0) {
+                /* Entry point not in any loaded section: never jump to it. */
+                log_printf(LOG_LEVEL_ERR,
+                    "module_load: entry symbol '%s' not in a loaded section\n", sn);
+                bad_entry_symbol = 1;
             }
         }
     }
@@ -793,17 +962,24 @@ int module_load(const char *path) {
     if (symtab_data) kfree(symtab_data);
     kfree(shstrtab);
     kfree(shdrs);
-    vfs_close(f);
+    kfree(image);
+    image = NULL;
 
-    if (relocate_errors > 0) {
-        log_printf(LOG_LEVEL_ERR, "module_load: %d relocation errors\n", relocate_errors);
-        kfree(mod_base);
+    if (relocate_errors > 0 || bad_entry_symbol) {
+        log_printf(LOG_LEVEL_ERR, "module_load: %d relocation errors, entry-ok=%d\n",
+                   relocate_errors, bad_entry_symbol ? 0 : 1);
+        module_free_symbol_list(export_list);
+        kfree(alloc_base);
         return -1;
     }
 
     /* --- Allocate module descriptor --- */
     struct kernel_module *mod = (struct kernel_module *)kmalloc(sizeof(*mod));
-    if (!mod) { kfree(mod_base); return -1; }
+    if (!mod) {
+        module_free_symbol_list(export_list);
+        kfree(alloc_base);
+        return -1;
+    }
     memset(mod, 0, sizeof(*mod));
 
     /* Extract module name from path (last component, strip extension) */
@@ -819,6 +995,7 @@ int module_load(const char *path) {
     }
 
     mod->base  = mod_base;
+    mod->alloc_base = alloc_base;   /* FIXED (v4.6.0): RPT-§4.10 */
     mod->size  = total_size;
     mod->state = MODULE_LOADING;
     mod->deps  = NULL;
@@ -849,8 +1026,9 @@ int module_load(const char *path) {
             log_printf(LOG_LEVEL_ERR, "module_load: OOM resolving deps of %s\n",
                        mod->name);
             module_head = mod->next;
+            module_free_symbol_list(mod->syms);
             kfree(mod);
-            kfree(mod_base);
+            kfree(alloc_base);
             for (int i = 0; i < num_deps; i++) kfree(dep_names[i]);
             kfree(dep_names);
             kfree(meta_author); kfree(meta_desc); kfree(meta_license);
@@ -878,8 +1056,9 @@ int module_load(const char *path) {
                     mod->name, dep_names[i]);
                 module_head = mod->next;
                 kfree(mod->deps);
+                module_free_symbol_list(mod->syms);
                 kfree(mod);
-                kfree(mod_base);
+                kfree(alloc_base);
                 for (int j = 0; j < num_deps; j++) kfree(dep_names[j]);
                 kfree(dep_names);
                 kfree(meta_author); kfree(meta_desc); kfree(meta_license);
@@ -891,8 +1070,9 @@ int module_load(const char *path) {
                        mod->name);
             module_head = mod->next;
             kfree(mod->deps);
+            module_free_symbol_list(mod->syms);
             kfree(mod);
-            kfree(mod_base);
+            kfree(alloc_base);
             for (int j = 0; j < num_deps; j++) kfree(dep_names[j]);
             kfree(dep_names);
             kfree(meta_author); kfree(meta_desc); kfree(meta_license);
@@ -907,8 +1087,9 @@ int module_load(const char *path) {
                    mod->name);
         module_head = mod->next;
         if (mod->deps) kfree(mod->deps);
+        module_free_symbol_list(mod->syms);
         kfree(mod);
-        kfree(mod_base);
+        kfree(alloc_base);
         kfree(meta_author); kfree(meta_desc); kfree(meta_license);
         return -1;
     }
@@ -983,9 +1164,15 @@ int module_unload(const char *name) {
         mod->exit();
     }
 
-    /* Free module-local symbol table */
+    /* Free module-local symbol table.
+     * FIXED (v4.6.0): RPT-§9.4 — exports are a LINKED LIST, one node per
+     * symbol (names embedded after each node).  The old kfree(mod->syms)
+     * released only the first node: every other export leaked AND the next
+     * module_lookup_symbol() walked freed memory (UAF). */
     if (mod->syms) {
-        kfree(mod->syms);
+        module_free_symbol_list(mod->syms);
+        mod->syms = NULL;
+        mod->num_syms = 0;
     }
 
     /* Free dependency array */
@@ -1029,8 +1216,12 @@ int module_unload(const char *name) {
         }
     }
 
-    /* Free module memory */
-    if (mod->base) {
+    /* Free module memory.
+     * FIXED (v4.6.0): RPT-§4.10 — `base` may be an aligned pointer past
+     * the actual allocation; kfree() must receive alloc_base. */
+    if (mod->alloc_base) {
+        kfree(mod->alloc_base);
+    } else if (mod->base) {
         kfree(mod->base);
     }
 

@@ -12,12 +12,24 @@
 #include "console.h"
 #include "include/kstdio.h"
 #include "include/log.h"
+#include "include/portio.h"
 #include "mem.h"           /* FIXED (v4.5.0): P0-22 — kmalloc/kfree() */
 #include <stdint.h>
 #include <string.h>
 
+/* KGDB (v4.6.0): non-blocking serial RX (print.c) for the IRQ-disabled
+ * polled input path below. */
+extern int serial_getc(void);
+
 /* KGDB (v4.2.6) - Global debugger state */
 static struct kgdb_state g_kgdb;
+
+/* FIXED (v4.6.0): RPT-§15.5 — the exception frame of the stopped task.
+ * The GDB RSP 'g'/'G'/'s' commands used to read/write the *stub's own*
+ * registers (or nothing at all); they now operate on this frozen frame
+ * while the debugger owns the CPU.  NULL when no exception context is
+ * active (e.g. a software breakpoint request from the shell). */
+static struct kgdb_exc_frame *g_active_frame = NULL;
 
 /* KGDB (v4.2.6) - Symbol table (simple static array) */
 #define KGDB_MAX_SYMBOLS 256
@@ -52,7 +64,7 @@ void kgdb_init(void) {
     g_stack_bottom = rsp_val & ~0xFFFULL;        /* page-align down */
     g_stack_top = g_stack_bottom + 0x8000;        /* 32 KiB stack */
 
-    console_write("\n[KGDB v4.2.6] Kernel debugger initialized\n");
+    console_write("\n[KGDB] Kernel debugger initialized\n");
 }
 
 int kgdb_is_initialized(void) {
@@ -372,30 +384,77 @@ static void kgdb_backtrace(struct kgdb_exc_frame *frame) {
  * After input is received, cli() is called to return to the debugger's
  * interrupt-disabled context.
  * ================================================================ */
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§15.5 — IRQ-disabled debugger input.
+ *
+ * The old kgdb_readline() executed `sti` and spun until the keyboard IRQ
+ * had delivered a line.  When the breakpoint was hit inside a critical
+ * section (or the fault path), enabling interrupts let every IRQ handler
+ * run against locks the stopped frame still owns — an immediate
+ * deadlock, i.e. the debugger made the crash unrecoverable.  Input is now
+ * polled directly (16550 RX register + 8042 output buffer) with
+ * interrupts disabled, which is the only safe thing to do in a stopped
+ * exception context.  Shift is not tracked: the command grammar and hex
+ * addresses are lowercase.
+ * ================================================================ */
+static int kgdb_scancode_to_ascii(uint8_t sc) {
+    static const char row1[] = "1234567890-=\b";   /* 0x02..0x0E */
+    static const char row2[] = "qwertyuiop[]\n";   /* 0x10..0x1C */
+    static const char row3[] = "asdfghjkl;'`";     /* 0x1E..0x29 */
+    static const char row4[] = "\\zxcvbnm,./";     /* 0x2B..0x35 */
+
+    if (sc >= 0x02 && sc <= 0x0E) return (unsigned char)row1[sc - 0x02];
+    if (sc >= 0x10 && sc <= 0x1C) return (unsigned char)row2[sc - 0x10];
+    if (sc >= 0x1E && sc <= 0x29) return (unsigned char)row3[sc - 0x1E];
+    if (sc >= 0x2B && sc <= 0x35) return (unsigned char)row4[sc - 0x2B];
+    if (sc == 0x39) return ' ';
+    return -2;   /* consumed, no printable character */
+}
+
+static int kgdb_poll_char(void) {
+    int c = serial_getc();
+    if (c >= 0) return c;
+    if (inb(0x64) & 0x01) {           /* 8042 output buffer full */
+        uint8_t sc = inb(0x60);
+        if (sc & 0x80) return -2;     /* break code */
+        return kgdb_scancode_to_ascii(sc);
+    }
+    return -1;                        /* no input pending */
+}
+
 static int kgdb_readline(char *buf, size_t bufsz) {
-    /* Print prompt */
+    if (!buf || bufsz == 0) return 0;
     console_write("\nkgdb> ");
 
-    /* FIXED (v4.2.7): BUG-KGDB-CLI-INPUT - Enable interrupts during
-     * polling so the keyboard IRQ handler can fire and buffer input.
-     * Previously cli() was called before console_getline(), which
-     * prevented the keyboard interrupt from delivering keystrokes.
-     * Now we sti() first, poll, and only cli() after input is received
-     * to return to the debugger's interrupt-disabled context. */
-    asm volatile ("sti");
+    size_t len = 0;
+    for (;;) {
+        /* A line already assembled by the console editor (fed by the
+         * idle loop before the exception happened) wins. */
+        int got = console_getline(buf, bufsz);
+        if (got > 0) return got;
 
-    /* Poll for input */
-    while (1) {
-        int len = console_getline(buf, bufsz);
-
-        if (len > 0) {
-            /* Disable interrupts again for debugger operations */
-            asm volatile ("cli");
-            return len;
+        int c = kgdb_poll_char();
+        if (c >= 0) {
+            if (c == '\r') c = '\n';
+            if (c == '\n') {
+                buf[len] = '\0';
+                console_putc('\n');
+                return (int)len;
+            }
+            if (c == '\b' || c == 127) {
+                if (len > 0) {
+                    len--;
+                    console_putc('\b');
+                    console_putc(' ');
+                    console_putc('\b');
+                }
+            } else if (c >= 32 && c < 127 && len + 1 < bufsz) {
+                buf[len++] = (char)c;
+                console_putc((char)c);
+            }
         }
-
-        /* Small delay to let keyboard IRQs fire and buffer input */
-        for (volatile int i = 0; i < 50000; i++) {
+        /* Bounded delay: nothing else to do while interrupts are off. */
+        for (volatile int i = 0; i < 20000; i++) {
             asm volatile ("" ::: "memory");
         }
     }
@@ -579,7 +638,16 @@ static void kgdb_command_loop(struct kgdb_exc_frame *frame) {
  * so the actual breakpoint address is frame->rip - 1.
  * ================================================================ */
 void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
-    if (!g_kgdb.initialized) return;
+    if (!g_kgdb.initialized || !frame) return;
+
+    /* FIXED (v4.6.0): RPT-§8.2 — a same-privilege interrupt does not push
+     * RSP/SS, so those frame slots hold stale stack data.  Normalise them
+     * the same way exception.c's generic path does (display/debugger only;
+     * the return path ignores these slots for ring-0 frames). */
+    if ((frame->cs & 3) != 3) {
+        frame->rsp = (uint64_t)(uintptr_t)&frame->rsp;
+        frame->ss  = 0x10;
+    }
 
     /* Re-entrancy guard */
     if (g_kgdb.in_handler) {
@@ -587,42 +655,47 @@ void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
         return;
     }
     g_kgdb.in_handler = 1;
+    g_active_frame = frame;
 
-    /* KGDB (v4.2.6) - The CPU pushes RIP pointing AFTER the INT3 byte.
-     * Adjust RIP back to the breakpoint address. */
-    uint64_t bp_addr = frame->rip - 1;
-    frame->rip = bp_addr;
-
-    /* Check if this is one of our breakpoints */
-    int bp_idx = kgdb_find_bp(bp_addr);
+    /* FIXED (v4.6.0): RPT-§15.5 — the CPU pushes RIP pointing AFTER the
+     * INT3 byte (0xCC).  The old code ALWAYS rolled RIP back by one, so
+     * resuming from a manual INT3 re-executed the 0xCC and trapped in an
+     * endless debugger loop.  Only a breakpoint we own is rolled back
+     * (we restore the original byte and re-execute it under TF); a manual
+     * INT3 keeps the CPU's RIP so "continue" makes progress. */
+    uint64_t int3_addr = frame->rip - 1;
+    int bp_idx = kgdb_find_bp(int3_addr);
 
     if (bp_idx >= 0) {
         /* KGDB (v4.2.6) - Our breakpoint: restore original byte,
          * single-step over it, then re-insert 0xCC. */
-        uint8_t *ptr = (uint8_t *)bp_addr;
+        uint8_t *ptr = (uint8_t *)int3_addr;
         *ptr = g_kgdb.bps[bp_idx].saved_byte;
 
-        /* Set TF for single-step */
+        /* Re-execute the original instruction, then #DB fires. */
+        frame->rip = int3_addr;
         kgdb_set_tf(frame);
         g_kgdb.single_step = 1;
-        g_kgdb.step_bp_addr = bp_addr;
+        g_kgdb.step_bp_addr = int3_addr;
 
+        g_active_frame = NULL;
         g_kgdb.in_handler = 0;
         return;  /* iretq will execute the original instruction, then #DB fires */
     }
 
     /* KGDB (v4.2.6) - Not our breakpoint (manual INT3 or INT3 instruction).
-     * Enter command loop directly. */
+     * Enter command loop directly; frame->rip already points past the
+     * 0xCC, which is where execution must resume. */
     console_write("\n");
     console_write("--- KGDB Breakpoint Hit ---\n");
     {
         char buf[32];
-        const char *hex = uitoa_hex(bp_addr, buf, sizeof(buf));
+        const char *hex = uitoa_hex(int3_addr, buf, sizeof(buf));
         console_write("  Address: 0x");
         console_write(hex);
-        console_write("\n");
+        console_write(" (manual INT3)\n");
         uint64_t offset;
-        const char *sym = kgdb_lookup_symbol(bp_addr, &offset);
+        const char *sym = kgdb_lookup_symbol(int3_addr, &offset);
         if (sym) {
             console_write("  Symbol:  ");
             console_write(sym);
@@ -633,11 +706,12 @@ void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
         }
     }
     kgdb_print_regs(frame);
-    kgdb_print_code(bp_addr);
+    kgdb_print_code(int3_addr);
     kgdb_backtrace(frame);
 
     kgdb_command_loop(frame);
 
+    g_active_frame = NULL;
     g_kgdb.in_handler = 0;
 }
 
@@ -649,12 +723,23 @@ void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
  * After single-stepping over a breakpoint, re-insert 0xCC.
  * ================================================================ */
 void kgdb_handle_debug(struct kgdb_exc_frame *frame) {
-    if (!g_kgdb.initialized) return;
+    if (!g_kgdb.initialized || !frame) return;
+
+    /* FIXED (v4.6.0): RPT-§8.2 — ring-0 #DB frames have no CPU-pushed
+     * RSP/SS slots; normalise for the debugger's register view. */
+    if ((frame->cs & 3) != 3) {
+        frame->rsp = (uint64_t)(uintptr_t)&frame->rsp;
+        frame->ss  = 0x10;
+    }
 
     /* KGDB (v4.2.6) - If not in single-step mode, ignore */
     if (!g_kgdb.single_step) {
         return;
     }
+
+    /* FIXED (v4.6.0): RPT-§15.5 — publish the stopped frame so the GDB
+     * RSP register commands operate on it. */
+    g_active_frame = frame;
 
     /* KGDB (v4.2.6) - Re-insert 0xCC at the breakpoint we stepped over */
     if (g_kgdb.step_bp_addr != 0) {
@@ -683,6 +768,7 @@ void kgdb_handle_debug(struct kgdb_exc_frame *frame) {
     kgdb_print_code(frame->rip);
 
     kgdb_command_loop(frame);
+    g_active_frame = NULL;
 }
 
 /* ================================================================
@@ -772,70 +858,69 @@ static void kgdb_rsp_send_error(uint8_t err) {
     kgdb_rsp_send(buf);
 }
 
-/* KGDB_RSP (v4.2.7) - Read registers and format as hex string */
+/* KGDB_RSP (v4.2.7) - Read registers and format as hex string.
+ *
+ * FIXED (v4.6.0): RPT-§15.5 — when a breakpoint/single-step handler is
+ * active the packet must describe the STOPPED TASK's frame, not the
+ * stub's own registers.  The old implementation always sampled the
+ * latter, so `info registers` in GDB showed debugger internals. */
 static void kgdb_rsp_read_regs(char *out, int out_sz) {
-    struct kgdb_exc_frame frame;
-    /* Read current register values from the CPU.
-     * FIXED (v4.5.0): BUILD-KGDB — the old version used 16 "=r" outputs,
-     * which exceeds the allocatable GPRs on x86-64 and fails codegen with
-     * "asm operand has impossible constraints" at -O2 (real WSL build).
-     * Memory outputs need no registers. */
-    asm volatile (
-        "mov %%rax, %0\n"
-        "mov %%rbx, %1\n"
-        "mov %%rcx, %2\n"
-        "mov %%rdx, %3\n"
-        "mov %%rsi, %4\n"
-        "mov %%rdi, %5\n"
-        "mov %%rbp, %6\n"
-        "mov %%rsp, %7\n"
-        "mov %%r8,  %8\n"
-        "mov %%r9,  %9\n"
-        "mov %%r10, %10\n"
-        "mov %%r11, %11\n"
-        "mov %%r12, %12\n"
-        "mov %%r13, %13\n"
-        "mov %%r14, %14\n"
-        "mov %%r15, %15\n"
-        : "=m"(frame.rax), "=m"(frame.rbx), "=m"(frame.rcx), "=m"(frame.rdx),
-          "=m"(frame.rsi), "=m"(frame.rdi), "=m"(frame.rbp), "=m"(frame.rsp),
-          "=m"(frame.r8),  "=m"(frame.r9),  "=m"(frame.r10), "=m"(frame.r11),
-          "=m"(frame.r12), "=m"(frame.r13), "=m"(frame.r14), "=m"(frame.r15)
-        :
-        : "memory"
-    );
+    struct kgdb_exc_frame live;
+    const struct kgdb_exc_frame *f = g_active_frame;
 
-    /* FIXED (v4.3.9): BUILD-07 — Fix RIP read: use lea with rip-relative addressing */
-    asm volatile ("lea (%%rip), %0" : "=r"(frame.rip));
-
-    /* Read RFLAGS */
-    asm volatile (
-        "pushfq\n"
-        "pop %0\n"
-        : "=r"(frame.rflags)
-        :
-        : "memory"
-    );
-
-    uint64_t *regs = (uint64_t *)&frame;
-    int pos = 0;
+    if (!f) {
+        /* No frozen frame (software request): sample the stub's own
+         * registers so the reply is still a well-formed register packet.
+         * Memory outputs need no allocatable GPRs. */
+        memset(&live, 0, sizeof(live));
+        asm volatile (
+            "mov %%rax, %0\n"
+            "mov %%rbx, %1\n"
+            "mov %%rcx, %2\n"
+            "mov %%rdx, %3\n"
+            "mov %%rsi, %4\n"
+            "mov %%rdi, %5\n"
+            "mov %%rbp, %6\n"
+            "mov %%rsp, %7\n"
+            "mov %%r8,  %8\n"
+            "mov %%r9,  %9\n"
+            "mov %%r10, %10\n"
+            "mov %%r11, %11\n"
+            "mov %%r12, %12\n"
+            "mov %%r13, %13\n"
+            "mov %%r14, %14\n"
+            "mov %%r15, %15\n"
+            : "=m"(live.rax), "=m"(live.rbx), "=m"(live.rcx), "=m"(live.rdx),
+              "=m"(live.rsi), "=m"(live.rdi), "=m"(live.rbp), "=m"(live.rsp),
+              "=m"(live.r8),  "=m"(live.r9),  "=m"(live.r10), "=m"(live.r11),
+              "=m"(live.r12), "=m"(live.r13), "=m"(live.r14), "=m"(live.r15)
+            :
+            : "memory"
+        );
+        asm volatile ("lea (%%rip), %0" : "=r"(live.rip));
+        asm volatile ("pushfq\n\tpop %0" : "=r"(live.rflags) :: "memory");
+        live.cs = 0x08;
+        live.ss = 0x10;
+        f = &live;
+    }
 
     /* GDB expects registers in order: RAX, RBX, RCX, RDX, RSI, RDI,
      * RBP, RSP, R8-R15, RIP, EFLAGS, CS, SS, DS, ES, FS, GS */
     uint64_t reg_order[] = {
-        frame.rax, frame.rbx, frame.rcx, frame.rdx,
-        frame.rsi, frame.rdi, frame.rbp, frame.rsp,
-        frame.r8,  frame.r9,  frame.r10, frame.r11,
-        frame.r12, frame.r13, frame.r14, frame.r15,
-        frame.rip, frame.rflags,
-        0x08,  /* CS = 0x08 (kernel code segment) */
-        0x10,  /* SS = 0x10 (kernel data segment) */
+        f->rax, f->rbx, f->rcx, f->rdx,
+        f->rsi, f->rdi, f->rbp, f->rsp,
+        f->r8,  f->r9,  f->r10, f->r11,
+        f->r12, f->r13, f->r14, f->r15,
+        f->rip, f->rflags,
+        f->cs ? f->cs : 0x08,   /* CS */
+        f->ss ? f->ss : 0x10,   /* SS */
         0x10,  /* DS */
         0x10,  /* ES */
         0x10,  /* FS */
         0x10   /* GS */
     };
 
+    int pos = 0;
     int num_regs = (int)(sizeof(reg_order) / sizeof(reg_order[0]));
     for (int i = 0; i < num_regs && pos < out_sz - 20; i++) {
         uint64_t val = reg_order[i];
@@ -848,15 +933,43 @@ static void kgdb_rsp_read_regs(char *out, int out_sz) {
         }
     }
     out[pos] = '\0';
-    (void)regs; /* suppress unused warning */
 }
 
-/* KGDB_RSP (v4.2.7) - Write registers from hex string */
-static void kgdb_rsp_write_regs(const char *hex) {
-    /* Minimal implementation: accept the data but don't modify registers
-     * in the running kernel context.  A full implementation would
-     * modify the saved register frame on the stack. */
-    (void)hex;
+/* KGDB_RSP - write registers from a GDB hex packet into the stopped frame.
+ *
+ * FIXED (v4.6.0): RPT-§15.5 — this used to be a no-op that still
+ * answered "OK", so `set $rip=...` / `set $rax=...` from GDB silently did
+ * nothing while claiming success.  The 25-register g packet is now
+ * decoded and applied to the frozen frame (packets shorter than the GPR
+ * set + RIP are rejected).
+ */
+static int kgdb_rsp_write_regs(const char *hex) {
+    if (!g_active_frame || !hex) return -1;
+
+    uint64_t vals[25];
+    int n = 0;
+    while (n < 25 && *hex != '\0') {
+        uint64_t v = 0;
+        for (int i = 0; i < 16; i++) {
+            int nib = kgdb_hex_to_nibble(hex[i]);
+            if (nib < 0) return -1;
+            v = (v << 4) | (uint64_t)nib;
+        }
+        vals[n++] = v;
+        hex += 16;
+    }
+    if (n < 17) return -1;   /* GPR set + RIP required */
+
+    struct kgdb_exc_frame *f = g_active_frame;
+    f->rax = vals[0];  f->rbx = vals[1];  f->rcx = vals[2];  f->rdx = vals[3];
+    f->rsi = vals[4];  f->rdi = vals[5];  f->rbp = vals[6];  f->rsp = vals[7];
+    f->r8  = vals[8];  f->r9  = vals[9];  f->r10 = vals[10]; f->r11 = vals[11];
+    f->r12 = vals[12]; f->r13 = vals[13]; f->r14 = vals[14]; f->r15 = vals[15];
+    f->rip = vals[16];
+    if (n > 17) f->rflags = vals[17];
+    if (n > 18) f->cs     = vals[18];
+    if (n > 19) f->ss     = vals[19];
+    return 0;
 }
 
 /* KGDB_RSP (v4.2.7) - Read memory and format as hex */
@@ -919,9 +1032,14 @@ static void kgdb_rsp_process_command(const char *cmd) {
     }
 
     case 'G': {
-        /* Write all registers */
-        kgdb_rsp_write_regs(cmd + 1);
-        kgdb_rsp_send_ok();
+        /* Write all registers.
+         * FIXED (v4.6.0): RPT-§15.5 — errors are reported instead of
+         * blindly answering OK (the old code was a no-op). */
+        if (kgdb_rsp_write_regs(cmd + 1) == 0) {
+            kgdb_rsp_send_ok();
+        } else {
+            kgdb_rsp_send_error(0x16);   /* EINVAL */
+        }
         break;
     }
 
@@ -965,13 +1083,25 @@ static void kgdb_rsp_process_command(const char *cmd) {
     }
 
     case 's': {
-        /* Single step — enable TF and resume */
-        /* The caller checks return value to resume execution */
+        /* Single step — enable TF on the STOPPED frame and resume.
+         * The caller resumes execution for 's'.  Without an exception
+         * frame there is nothing to single-step; report unsupported
+         * instead of silently doing nothing (old behaviour). */
+        if (!g_active_frame) {
+            kgdb_rsp_send_error(0x22);
+            break;
+        }
+        g_active_frame->rflags |= (1ULL << 8);   /* TF */
+        g_kgdb.single_step = 1;
+        g_kgdb.step_bp_addr = 0;
         break;
     }
 
     case 'c': {
-        /* Continue — resume execution */
+        /* Continue — resume execution.  Drop any pending single-step
+         * state first so a stale TF cannot re-enter the debugger. */
+        g_kgdb.single_step = 0;
+        g_kgdb.step_bp_addr = 0;
         break;
     }
 

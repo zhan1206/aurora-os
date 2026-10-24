@@ -204,17 +204,34 @@ fi
 # ================================================================
 log_info "Phase 4/4: Verifying build..."
 if [ -f "${PROJECT_DIR}/os.iso" ]; then
-    make checksum 2>/dev/null || true
-    log_ok "Build verified: os.iso ($(du -h os.iso 2>/dev/null | cut -f1))"
+    # FIXED (v4.6.0): RPT-§16.2 — `make checksum` does not exist in this
+    # tree, so the old command silently verified nothing.  Compute the
+    # checksum directly with sha256sum instead.
+    if command -v sha256sum >/dev/null 2>&1; then
+        ( cd "$PROJECT_DIR" && sha256sum os.iso > os.iso.sha256 )
+        log_ok "Build verified: os.iso ($(du -h os.iso 2>/dev/null | cut -f1), sha256 $(cut -d' ' -f1 os.iso.sha256))"
+    else
+        log_error "sha256sum not found; cannot verify the ISO checksum"
+        exit 1
+    fi
 else
     log_error "Verification failed: os.iso not found"
     exit 1
 fi
 
+# FIXED (v4.6.0): RPT-§16.2 — `make version` does not exist either; the
+# old fallback printed a hardcoded, long-stale "AuroraOS v3.3.0".  Read
+# the single source of truth in kernel/include/version.h.
+VERSION_STRING=$(sed -n 's/^#define[[:space:]]\{1,\}AURORAOS_VERSION[[:space:]]\{1,\}"\(.*\)".*/\1/p' \
+    "${PROJECT_DIR}/kernel/include/version.h" 2>/dev/null | head -1)
+if [ -z "$VERSION_STRING" ]; then
+    VERSION_STRING="unknown (kernel/include/version.h not readable)"
+fi
+
 echo ""
 log_ok "============================================"
 log_ok "  Update complete!"
-log_ok "  Version: $(make version 2>/dev/null || echo 'AuroraOS v3.3.0')"
+log_ok "  Version: ${VERSION_STRING}"
 log_ok "  Backup:  ${BACKUP_NAME}"
 log_ok "  Run:     make run"
 log_ok ""

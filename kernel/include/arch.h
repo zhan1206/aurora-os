@@ -2,11 +2,20 @@
  * arch.h - Architecture abstraction layer
  *
  * Provides architecture-independent macros and inline functions.
- * x86_64 is the primary build target; multi-architecture code for
- * riscv64, aarch64, and loongarch64 is prepared.
+ * x86_64 is the only architecture with a real port (kernel_main, memory
+ * management, scheduler, drivers).  riscv64 / aarch64 / loongarch64 are
+ * bootstrap skeletons: they have an entry stub and early init, but no
+ * scheduler integration and no runnable kernel (see .review/FIX-boot-arch.md
+ * and LIMITATIONS.md).  Do not advertise them as usable.
  *
- * The ARCH_* macros are set by the build system (-D flag).  When no
- * architecture is specified, x86_64 is assumed as the default.
+ * FIXED (v4.6.0): RPT-§13.1 — architecture selection is now explicit.
+ * The build system passes exactly one -DARCH_xxx (kernel/Makefile:
+ * `-DARCH_$(ARCH)`); when no -D is given the compiler's own target macros
+ * select the architecture instead of an unconditional `#define ARCH_X86_64`
+ * fallback, which used to make a riscv64 cross compiler build x86-64 asm.
+ * An explicit -D that disagrees with the compiler target is a hard error,
+ * so a mismatched build fails at the first translation unit instead of at
+ * the first inline-asm statement.
  */
 #ifndef KERNEL_ARCH_H
 #define KERNEL_ARCH_H
@@ -16,9 +25,54 @@
 /* ================================================================
  * Architecture selection
  * ================================================================ */
+#if (defined(ARCH_X86_64) ? 1 : 0) + (defined(ARCH_RISCV64) ? 1 : 0) + \
+    (defined(ARCH_AARCH64) ? 1 : 0) + (defined(ARCH_LOONGARCH64) ? 1 : 0) > 1
+#error "more than one ARCH_* macro is defined; select exactly one architecture"
+#endif
+
 #if !defined(ARCH_X86_64) && !defined(ARCH_RISCV64) && \
     !defined(ARCH_AARCH64) && !defined(ARCH_LOONGARCH64)
-#define ARCH_X86_64
+#  if defined(__x86_64__) || defined(_M_X64)
+#    define ARCH_X86_64 1
+#  elif defined(__riscv) && (__riscv_xlen == 64)
+#    define ARCH_RISCV64 1
+#  elif defined(__aarch64__)
+#    define ARCH_AARCH64 1
+#  elif defined(__loongarch64) || defined(__loongarch_lp64) || \
+        defined(__loongarch_lp64__) || defined(__loongarch64__)
+#    define ARCH_LOONGARCH64 1
+#  else
+#    error "no architecture selected: pass -DARCH_X86_64, -DARCH_RISCV64, -DARCH_AARCH64 or -DARCH_LOONGARCH64"
+#  endif
+#endif
+
+/* Consistency: an explicit -DARCH_* must match the compiler target. */
+#if defined(ARCH_X86_64) && !(defined(__x86_64__) || defined(_M_X64))
+#error "ARCH_X86_64 selected but the compiler does not target x86-64"
+#endif
+#if defined(ARCH_RISCV64) && !(defined(__riscv) && (__riscv_xlen == 64))
+#error "ARCH_RISCV64 selected but the compiler does not target RV64"
+#endif
+#if defined(ARCH_AARCH64) && !defined(__aarch64__)
+#error "ARCH_AARCH64 selected but the compiler does not target AArch64"
+#endif
+#if defined(ARCH_LOONGARCH64) && \
+    !(defined(__loongarch64) || defined(__loongarch_lp64) || \
+      defined(__loongarch_lp64__) || defined(__loongarch64__))
+#error "ARCH_LOONGARCH64 selected but the compiler does not target LoongArch64"
+#endif
+
+/* Human-readable architecture name (ARCH_NAME was previously undefined for
+ * every architecture; arch/riscv64/arch_init.c used it and could not
+ * compile — RPT-§13.1). */
+#if defined(ARCH_X86_64)
+#  define ARCH_NAME "x86_64"
+#elif defined(ARCH_RISCV64)
+#  define ARCH_NAME "riscv64"
+#elif defined(ARCH_AARCH64)
+#  define ARCH_NAME "aarch64"
+#elif defined(ARCH_LOONGARCH64)
+#  define ARCH_NAME "loongarch64"
 #endif
 
 /* ================================================================

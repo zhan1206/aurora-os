@@ -64,9 +64,12 @@ QEMU_ARGS=( "$QEMU" -m "$MEM" -smp "$SMP" -cpu max )
 if [[ $NET -eq 1 ]]; then
   QEMU_ARGS+=(
     -device virtio-net-pci,netdev=n0
-    -netdev user,id=n0,hostfwd=tcp::5555-:7,hostfwd=udp::5556-:7
+    # FIXED (v4.6.0): RPT-§16.2 — bind the forwarded echo-test ports to
+    # loopback; the old `tcp::5555` exposed the guest echo service to the
+    # whole LAN.
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:5555-:7,hostfwd=udp:127.0.0.1:5556-:7
   )
-  echo "==> 网络: virtio-net + user netdev (tcp::5555->guest:7, udp::5556->guest:7)"
+  echo "==> 网络: virtio-net + user netdev (127.0.0.1 tcp:5555->guest:7, udp:5556->guest:7)"
 fi
 
 # NVMe

@@ -2,14 +2,17 @@
 
 [![CI Build](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml/badge.svg)](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-<!-- FIXED (v4.3.0): DOC-README-COUNT -->
-[![Lines of Code](https://img.shields.io/badge/code-~62,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-196-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.5.1-blue)](CHANGELOG.md)
+<!-- FIXED (v4.6.0): RPT-§16.4 — line/test/version badges were stale.  The
+     line count is the handwritten C/H/S total excluding the generated
+     kernel/embedded_files.c and kernel/ext2_image.c; the test badge is the
+     baseline assertion count, and the boot banner's executed/recorded
+     numbers are authoritative. -->
+[![Lines of Code](https://img.shields.io/badge/code-~88,000%20lines-blue)](kernel/)
+[![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
+[![Version](https://img.shields.io/badge/version-v4.6.0-blue)](CHANGELOG.md)
 
-**独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范  /* FIXED (v4.2.8): DOC-100% SELF-DEVELOPED */
+**独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
-> <!-- FIXED (v4.3.6): DOC-HONEST — 模块签名已升级为ECDSA P-256，SMP/TCP不再是骨架 -->
 > **注意**: 本项目为 hobby OS，用于学习/研究。部分子系统为简化实现。完整限制列表见 [LIMITATIONS.md](LIMITATIONS.md)。
 
 一个从零编写的 x86_64 hobby 操作系统，涵盖引导、分页、进程管理、系统调用、VFS、信号、管道、动态链接等核心子系统。
@@ -21,19 +24,21 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot 引导 + UEFI 桥接入口；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、ASLR）；VRFair 公平调度（红黑树 vruntime）+ 五状态进程模型 + fork/waitpid；SYSCALL 系统调用机制（182 个 Linux ABI 编号全覆盖，含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块签名（自研 ECDSA P-256）；内核自检（196 项）+ 用户态 syscall_test（39 断言）；swap 换页子系统
-- [ ] 待完善：TCP 端到端数据通路验证；SMP 多核实测；GUI 图形界面；USB 外设（键盘/鼠标之外）
-- [ ] 未实现：完整 UEFI 引导链（运行期服务）；网络 socket 到真实网卡的端到端数据通路验证
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；SYSCALL 系统调用机制（182 个 Linux ABI 编号全覆盖，含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（39 断言）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
+- [ ] 待完善：**SMP 多核任务调度**（AP 已上线并响应中断，但**不执行任务**：任务放置固定在 BSP，per-CPU 运行队列协议未完成，任务窃取未启用）；GUI 图形界面；USB 外设（键盘/鼠标之外）；真实物理网卡端到端
+- [ ] 未实现：UEFI 运行期服务；由自研 EFI loader（`boot/efi_main.c`）承担的系统启动——它现在可用 `make uefi` 构建为 PE32+ EFI 应用，但从未在固件下启动过，不属于已验证启动路径（已验证的 UEFI 启动是 GRUB→multiboot2→kernel）；KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
 
 **已知限制**：
-- 当前仅在 x86_64 上完整可用，QEMU 实测；riscv64/aarch64/loongarch64 为 bootstrap-only 端口（构建诚实报错、运行明确停机）
+- 仅 x86_64 可用，QEMU 实测；aarch64/riscv64/loongarch64 为**占位骨架**（有少量启动/上下文/页表头文件，但没有可构建、可运行的移植，`ARCH=` 也不是受支持的构建入口）<!-- TODO(Lead): boot-arch 模块将给出多架构最终口径，若与本行不同请以 boot-arch 结论覆盖 -->
 - 根文件系统为 RamFS（内存文件系统），重启后数据不持久
-- TCP 栈为动态连接池、固定缓冲的简化实现；端到端数据通路依赖 QEMU 网络后端，尚未实测
+- TCP 栈为动态连接池、固定缓冲的简化实现；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM 与 TCG 均通过），真实物理网卡未验证
+- SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行，但任务只由 BSP 执行——AP 不参与任务调度（多核任务调度尚未启用）
+- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；`make uefi` 产出的自研 EFI loader 是独立实验组件，未在固件下启动过
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
 **自研声明**：
-本项目内核代码（引导、内存管理、进程调度、文件系统、驱动程序、libc、Shell、动态链接器）均为独立编写，未直接复制 Linux/FreeBSD/Minix/xv6 等开源操作系统的源代码实现（血统审计见 docs/self_development_audit.md）。硬件初始化参考了 Intel SDM / AMD64 APM 等公开规范；构建使用外部工具链（GCC/LD/GRUB2/QEMU），工具链不属于项目代码。
+本项目内核代码（引导、内存管理、进程调度、文件系统、驱动程序、libc、Shell、动态链接器）均为独立编写，未直接复制 Linux/FreeBSD/Minix/xv6 等开源操作系统的源代码实现。血统审计见 [docs/self_development_audit.md](docs/self_development_audit.md)：该审计是 **2026-07 的历史快照**，覆盖审计时存在约 120+ 个源文件；此后加入的网络栈、UEFI loader、xHCI 等文件的审计日期与范围以该文档开头的声明为准，不能当作"当前全部源文件已审计"的证明。硬件初始化参考了 Intel SDM / AMD64 APM 等公开规范；构建使用外部工具链（GCC/LD/GRUB2/QEMU），工具链不属于项目代码。
 
 ---
 
@@ -60,7 +65,7 @@
 
 ```bash
 # 1. 安装依赖
-sudo apt install -y build-essential xorriso grub-pc-bin mtools qemu-system-x86
+sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools qemu-system-x86 python3
 
 # 2. 构建并运行
 git clone https://github.com/zhan1206/aurora-os.git
@@ -77,27 +82,29 @@ make run
 
 | 环境 | 状态 | 说明 |
 |------|------|------|
-| **Ubuntu 22.04+** | 推荐 | 原生运行，全功能支持 |
-| **Debian 12+** | 支持 | 与 Ubuntu 类似 |
-| **WSL2 (Windows)** | 支持 | 通过 WSL Ubuntu 运行 |
-| **macOS** | 支持 | 需要安装交叉编译器和 QEMU |
-| **Arch Linux** | 支持 | 通过 pacman 安装依赖 |
+| **Ubuntu 22.04+** | 推荐（已验证） | 原生运行，CI 使用 ubuntu-latest |
+| **Debian 12+** | 未在 CI 验证 | 与 Ubuntu 类似，依赖包名相同 |
+| **WSL2 (Windows)** | 已验证 | 通过 WSL Ubuntu 运行（见下方 WSL2 小节） |
+| **macOS** | **未验证/不受支持** | 交叉工具链与 grub-mkrescue 在本仓库没有验证路径；原 macOS CI 作业因结构性不可用已删除 |
+| **Arch Linux** | 未验证 | 可用 pacman 安装依赖，但未纳入 CI |
 
 ### 编译工具链
 
 | 工具 | 最低版本 | 用途 |
 |------|----------|------|
-| `x86_64-elf-gcc` | 12.0+ | 交叉编译器（推荐） |
+| `x86_64-elf-gcc` | 12.0+ | 交叉编译器（推荐；缺失时 Makefile 回退到系统 `gcc`） |
 | 或 `gcc` | 12.0+ | 系统编译器（需 x86_64 架构） |
 | `x86_64-elf-ld` 或 `ld` | 2.38+ | 链接器 |
 | **GNU Make** | 4.0+ | 构建系统 |
+| `python3` | 3.8+ | 生成 embedded_files.c / elf2efi.py（必需） |
 
 ### 运行依赖
 
 | 工具 | 最低版本 | 用途 |
 |------|----------|------|
 | `qemu-system-x86_64` | 6.0+ | 虚拟机运行 |
-| `grub-mkrescue` | 2.06+ | 创建 ISO 镜像 |
+| `grub-mkrescue` | 2.06+ | 创建 ISO 镜像（需 `grub-pc-bin`） |
+| `xorriso` / `mtools` | — | `grub-mkrescue` 的 ISO/FAT 工具链 |
 
 ### 可选依赖
 
@@ -115,7 +122,7 @@ make run
 ```bash
 # 安装依赖
 sudo apt update
-sudo apt install -y build-essential xorriso grub-pc-bin mtools qemu-system-x86 python3
+sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools qemu-system-x86 python3
 
 # 安装交叉编译器（推荐）
 # 方法 1: 从 apt 安装
@@ -138,13 +145,13 @@ make iso    # 生成 ISO 镜像
 
 ```bash
 # 1. 在 Windows 上安装 WSL2
-#    wsl --install -d Ubuntu-22.04
+#    wsl --install -d Ubuntu-24.04
 
 # 2. 进入 WSL 终端
 wsl
 
-# 3. 运行快速安装脚本
-cd /mnt/d/自制操作系统
+# 3. 进入仓库目录（路径按你的实际克隆位置替换）
+cd /path/to/aurora-os
 chmod +x scripts/wsl-setup.sh
 ./scripts/wsl-setup.sh
 
@@ -154,29 +161,34 @@ make iso
 
 ### macOS
 
-```bash
-# 安装 Homebrew（如未安装）
-# /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-
-# 安装依赖
-brew install x86_64-elf-gcc x86_64-elf-binutils qemu xorriso mtools make
-
-# 构建项目
-git clone https://github.com/zhan1206/aurora-os.git
-cd aurora-os
-make iso
-```
+**未验证。** 交叉工具链（`x86_64-elf-gcc`）与 GNU `grub-mkrescue` 在 macOS 上没有
+本仓库验证过的安装路径，历史 CI 的 `build-macos` 作业因结构性不可用已删除。若你仍想
+尝试，可参考 `brew install x86_64-elf-gcc x86_64-elf-binutils qemu xorriso mtools make`，
+但本仓库不为该路径提供支持。
 
 ### 构建目标
 
 ```bash
-make          # Release 构建（-O2 优化）
-make debug    # Debug 构建（-g -O0，含调试符号）
-make iso      # 构建 + 生成 bootable ISO
-make run      # 构建 ISO + 在 QEMU 中运行
-make clean    # 清理所有构建产物
-make help     # 显示帮助信息
+make               # Release 构建（-O2，产物 build/kernel.elf）
+make debug         # Debug 构建（-g -O0 -DDEBUG，产物 build/debug/kernel.elf）
+make BUILD_TYPE=debug iso   # 用 debug 内核生成 ISO（只跑 make debug 不会改 ISO）
+make iso           # 构建 + 生成 bootable ISO（os.iso）
+make run           # 构建 ISO + 在 QEMU 中运行（-cpu max、hostfwd 仅绑定 127.0.0.1）
+make uefi          # 构建自研 UEFI loader（实验）：build/BOOTX64.EFI（PE32+ EFI 应用）
+make modules       # 构建示例内核模块：build/modules/mod_hello.ko
+make userspace     # 只构建用户态程序（hello/shell/syscall_test/dynhello/libdyn.so/ld.so）
+make embed         # 生成 kernel/embedded_files.c（把用户态程序嵌入 ramfs）
+make clean         # 清理 build/、build/debug/、os.iso、iso/ 暂存树、用户态二进制、embedded_files.c
+make distclean     # clean + 删除 iso/ 与全部生成物
 ```
+
+> `make uefi` 与前几个目标相互独立：已验证的启动路径始终是 `make iso`
+> （BIOS 或 UEFI 固件下都由 GRUB 加载 multiboot2 内核）。`make uefi` 只构建
+> `boot/efi_main.c` 这个实验性 loader，见 [UEFI 应用（实验）](#uefi-应用实验)。
+>
+> Debug 与 Release 使用独立的中间目录（`build/debug` 与 `build`），所以 `make` 与
+> `make debug` 不会互相复用不匹配的目标文件；但生成 ISO 时必须显式传
+> `BUILD_TYPE=debug`，否则 `make iso` 用的是 release 内核。
 
 ### Docker Build（可复现构建环境）
 
@@ -184,10 +196,15 @@ make help     # 显示帮助信息
 
 ```bash
 # 构建 Docker 镜像
+# 需要逐字节可复现时，用 build-arg 固定基础镜像 digest 与 apt 快照日期：
+#   docker build --build-arg UBUNTU_IMAGE=ubuntu:24.04@sha256:<digest> \
+#                --build-arg UBUNTU_SNAPSHOT=20241010T000000Z -t aurora-os .
 docker build -t aurora-os .
 
-# 运行构建（将当前目录挂载为容器工作区，ISO 产物输出到 ./iso/）
-docker run --rm -v $(pwd):/aurora-os aurora-os
+# 运行构建：容器在 /aurora-os 里编译，然后把 os.iso 拷到挂载点 /output，
+# 因此宿主机当前目录下会出现 os.iso（不加 -v 时产物留在容器的 /output 里，
+# 可用 docker cp <container>:/output/os.iso . 取出）
+docker run --rm -v "$(pwd)":/output aurora-os
 ```
 
 ---
@@ -200,8 +217,8 @@ docker run --rm -v $(pwd):/aurora-os aurora-os
 # 一键构建并运行
 make run
 
-# 或手动运行
-qemu-system-x86_64 -m 256M -cdrom os.iso
+# 或手动运行（-cpu max 暴露 SMEP/SMAP/RDRAND 等内核探测的特性）
+qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso
 ```
 
 ### QEMU 参数说明
@@ -215,16 +232,71 @@ qemu-system-x86_64 -m 256M -cdrom os.iso
 | `-d int,cpu_reset` | 调试中断和 CPU 复位 |
 | `-s -S` | 启动 GDB 调试服务器（端口 1234） |
 
+### UEFI 应用（实验）
+
+> **状态：不是已验证的启动路径。** ISO 的 UEFI 启动由 GRUB（multiboot2）完成，
+> 已在 OVMF 下实测通过。本节构建的是项目自研的 EFI loader `boot/efi_main.c`：
+> 它能被构建成结构合法、可重定位的 PE32+ EFI 应用（`make uefi` 会在产物不合法时
+> 直接失败），但**从未在固件下启动过**，仅作为独立的实验组件提供构建入口。
+>
+> **构建/镜像验证（已做）**：`make uefi` 实测通过，产物经 `file`/`objdump` 确认为
+> PE32+ EFI application（entry RVA 0x10d0、4 个段、`.reloc` 非空），项目侧校验器
+> 也确认 header/入口/段/重定位结构合法。**固件加载验证（未通过/未完成）**：一次 OVMF
+> 实验中 EDK2 在打开 ESP 文件系统阶段就失败（`Cannot open filesystem`，未到达
+> `efi_main`，无法区分是 ESP 几何还是镜像加载问题），因此 loader 的运行时路径仍未验证。
+
+构建：
+
+```bash
+make uefi        # 产物: build/BOOTX64.EFI
+```
+
+构建链只用标准工具，不依赖 binutils 的 EFI BFD 目标（`objcopy -O efi-app-x86_64`
+在很多发行版里不可用或有问题，而且不会生成 PE 基址重定位）：
+
+1. `gcc -fpic -fshort-wchar -mno-red-zone -mno-sse ...` 把 `boot/efi_main.c`
+   编译成位置无关目标文件；
+2. `ld -shared -Bsymbolic -z defs --emit-relocs -T boot/uefi.lds` 链接成 ELF 镜像；
+3. `python3 scripts/elf2efi.py` 生成 PE32+ 头部与 `.reloc` 基址重定位段，写出
+   `build/BOOTX64.EFI`。该脚本会自校验 PE 头（MZ/PE/PE32+、machine、subsystem=10）、
+   入口点位于可执行段内、`.reloc` 非空且结构合法；任何一项不满足都会让
+   `make uefi` 失败退出，不会“成功”产出固件无法加载的镜像。
+
+在 OVMF 下手动启动（需要 `ovmf`、`mtools`、`qemu-system-x86`）：
+
+```bash
+# 1) 准备一个 FAT EFI System Partition 镜像（16 MiB）
+mformat -i build/esp.img -C -h 32 -s 32 -t 32 ::
+mmd -i build/esp.img ::/EFI
+mmd -i build/esp.img ::/EFI/BOOT
+mmd -i build/esp.img ::/boot
+mcopy -i build/esp.img build/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i build/esp.img build/kernel.elf  ::/boot/kernel.elf
+
+# 2) 用 OVMF 固件 + 该 ESP 启动
+cp /usr/share/OVMF/OVMF_VARS_4M.fd build/ovmf_vars.fd
+qemu-system-x86_64 -m 256M \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive if=pflash,format=raw,file=build/ovmf_vars.fd \
+  -drive format=raw,file=build/esp.img \
+  -nographic -no-reboot
+```
+
+`efi_main.c` 会从同一卷的 `\boot\kernel.elf` 加载内核、解析 ELF 符号表中的
+`uefi_kernel_entry`（ms_abi 桥接）并跳入内核。该运行时握手尚未在固件下验证过；
+若启动失败，请附上完整的 QEMU 串口日志开 issue。
+
 ### 调试模式
 
 ```bash
-# 启动带调试符号的 QEMU
-make debug
-make iso
-qemu-system-x86_64 -m 256M -cdrom os.iso -s -S
+# 构建 debug 内核并用它生成 ISO
+make BUILD_TYPE=debug iso
 
-# 在另一个终端连接 GDB
-x86_64-elf-gdb build/kernel.elf \
+# 启动带调试符号的 QEMU
+qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso -s -S
+
+# 在另一个终端连接 GDB（debug 内核在 build/debug/kernel.elf）
+x86_64-elf-gdb build/debug/kernel.elf \
   -ex "target remote localhost:1234" \
   -ex "break kmain" \
   -ex "continue"
@@ -236,11 +308,11 @@ x86_64-elf-gdb build/kernel.elf \
 
 ```
 AuroraOS
-├── kernel/           # 内核源码（81 个 C 文件，76 个头文件，2 个汇编）
+├── kernel/           # 内核源码（81 个 C 文件，77 个头文件，2 个汇编）
 │   ├── entry.S       # Multiboot1 入口 + 32→64 位模式自切换
 │   ├── mem.c/h       # 伙伴系统物理页分配器 + Slab 内核堆
 │   ├── pagetable.c/h # x86_64 四级页表 + COW 写时复制
-│   ├── sched.c/h     # VRFair 调度器（CFS/EEVDF 启发式）+ 进程树 + 五状态机
+│   ├── sched.c/h     # vruntime 公平调度器（红黑树就绪队列）+ 进程树 + 五状态机
 │   ├── syscall.c/h   # 182 个 Linux ABI 系统调用 + 6 参数 ABI
 │   ├── sysv_ipc.c/h  # System V IPC（共享内存/信号量/消息队列）
 │   ├── swap.c/h      # swap 换页子系统
@@ -248,23 +320,23 @@ AuroraOS
 │   ├── vfs.c/h       # VFS 层 + dentry 缓存 + LRU 驱逐
 │   ├── console.c/h   # VGA 文本模式 + ANSI + 行编辑
 │   ├── keyboard.c    # PS/2 键盘驱动 + E0 键处理
-│   ├── selftest.c    # 内核自测试（196 项）
+│   ├── selftest.c    # 内核自测试（基线 206 项断言，以启动横幅为准）
 │   ├── acpi.c/h      # ACPI 表解析 + DSDT _S5 关机支持（v4.2.7）
 │   ├── kgdb.c/h      # KGDB 内核调试器 + GDB RSP 协议（v4.2.7）
 │   ├── usb/          # USB 子系统（xHCI 驱动 + USB 核心 + HID）（v4.2.7）
 │   └── include/      # 公共头文件（user_access.h 等）
-├── arch/              # 多架构支持
+├── arch/              # 架构相关代码（仅 x86_64 参与构建）
 │   ├── x86_64/        # x86_64 架构汇编（10 个文件）
-│   ├── riscv64/       # RISC-V 64 架构（Sv39 页表 + SBI + 上下文切换）
-│   ├── aarch64/       # ARM64 架构（TTBR 页表 + GIC + 上下文切换）
-│   └── loongarch64/   # LoongArch（CSR + TLB + 上下文切换）
+│   ├── riscv64/       # RISC-V 64 占位骨架（不可构建/不可运行）
+│   ├── aarch64/       # ARM64 占位骨架（不可构建/不可运行）
+│   └── loongarch64/   # LoongArch 占位骨架（不可构建/不可运行）
 ├── userspace/        # 用户态程序
 ├── user/             # 静态测试程序
-├── modules/          # 可加载内核模块
-├── tools/            # 辅助工具
-├── boot/             # UEFI 引导（efi_main.c）
-├── build/            # 构建产物目录
-├── iso/              # ISO 输出目录
+├── modules/          # 可加载内核模块（modules/mod_hello.c）
+├── tools/            # 辅助工具（模块签名等）
+├── boot/             # 自研 UEFI loader（efi_main.c/uefi.h/uefi.lds，实验性：make uefi，未在固件下启动过）
+├── build/            # 构建产物目录（debug 在 build/debug）
+├── iso/              # ISO 暂存目录（make clean 会清理）
 ├── docs/             # 设计文档 + API 文档 + 调试报告
 ├── scripts/          # 构建辅助脚本
 └── Makefile          # 构建系统
@@ -289,7 +361,7 @@ AuroraOS
 - **进程树**: 父子进程链表 + init 收养孤儿
 - **阻塞 waitpid**: 真正阻塞等待，子进程退出时唤醒父进程
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
-- **SMP 支持**: 多核 CPU 支持，per-CPU 运行队列，AP 核参与调度 + 任务窃取负载均衡 /* FIXED (v4.3.6): DOC-SMP — AP cores now participate in scheduling via ap_idle_loop + smp_steal_task (v4.3.4) */
+- **SMP 支持**: 多核启动与 AP 上线（2/8 核实测：所有 CPU 上线、响应中断，内核自检在多核下全量执行）；**AP 目前不执行任务**——任务放置固定在 BSP、per-CPU 运行队列协议未完成、任务窃取负载均衡未启用，即“多核启动可用、多核任务调度未启用”（v4.5.2 诚实修订，见 docs/completion_status.md #6）
 
 ### 系统调用（182 个 Linux ABI 编号全覆盖）
 
@@ -340,7 +412,7 @@ AuroraOS
 - **管道**: 匿名管道，环形缓冲区（4096 字节）
 
 ### 网络栈
-- **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + SACK + NewReno 拥塞控制；TCP 为动态连接池、固定缓冲的简化实现（端到端未实测，见 LIMITATIONS.md）
+- **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + SACK + NewReno 拥塞控制；TCP 为动态连接池、固定缓冲的简化实现；DHCP（DISCOVER→OFFER→REQUEST→ACK）与 TCP/UDP echo（guest 端口 7）已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM/TCG），真实物理网卡未验证
   - ARP（地址解析协议）
   - IPv4（互联网协议）
   - ICMP（互联网控制消息协议，含 ping 支持）
@@ -354,13 +426,13 @@ AuroraOS
 - **用户态 handler**: sigframe 压栈 + 跳板代码 + sigreturn 恢复
 - **默认动作**: 终止/忽略
 
-### 安全机制 <!-- FIXED (v4.3.1): DOC-HONEST — 均为真实实现（见条目注释） -->
-- **ASLR**: 栈随机化 + mmap 基址随机化（均已接入 sys_exec/sys_mmap 真实调用路径，ChaCha20 CSPRNG） /* FIXED (v4.5.1): DOC-MMAP-ASLR — 旧注"未接入 sys_mmap"已过期 */
+### 安全机制
+- **ASLR（用户态）**: 栈顶 + mmap 基址 + PIE 装载基址随机化（ChaCha20 CSPRNG，已接入 sys_exec/sys_mmap/PIE 路径）。**KASLR 未实现**：内核为非 PIE、固定物理地址镜像，`kaslr_offset` 恒为 0，启动日志打印 `KASLR: not applied`（v4.6.0 起不再虚报）
 - **Stack Protector**: 栈溢出保护（canary 检查）
-- **SMAP/SMEP**: 内核访问/执行用户空间内存保护（已启用，CR4.SMEP/CR4.SMAP 已设置，STAC/CLAC 已集成，user_access.h 集中化管理 v4.2.7）
-- **seccomp**: 系统调用过滤（经典 BPF 解释器 + prctl(PR_SET_SECCOMP) 安装路径，v4.5.0 起真实生效） /* FIXED (v4.5.0): DOC-SECCOMP */
-- **Capability**: 权限检查（kill/setuid/setgid/chown 已按 uid/能力位强制，v4.5.0） /* FIXED (v4.5.0): DOC-CAP */
-- **内核模块签名**: ECDSA P-256 (secp256r1) 公钥签名验证，默认开启（MODULE_DEV_MODE=0；公钥经 -DMODULE_PUBKEY_QX0..QY3 注入；未配置开发密钥时 fail-closed） /* FIXED (v4.5.0): DOC-MODSIG */
+- **SMAP/SMEP**: 按 CPUID 能力启用（CR4.SMEP/SMAP，STAC/CLAC 经 user_access.h 集中管理）；QEMU 需 `-cpu max` 才能暴露这些特性，否则按能力降级（不会假装启用）
+- **seccomp**: 经典 BPF 解释器 + `prctl(PR_SET_SECCOMP)` 安装路径；位图 384 位 + BPF 两级强制，边界比较已改为 64 位（v4.6.0，修复 32 位回绕）；仅对已安装过滤器的任务生效，无 TSYNC/多线程继承模型
+- **Capability**: 满能力仅 init 进程持有；其余进程从 0 能力起步，fork/exec 不继承。`kill/setuid/setgid/chown` 按 uid 与能力位强制；fd 表用六类标签（FILE/CAP/CONSOLE/UNIX/UDP/TCP）区分，禁止把标签当指针解引用（v4.6.0）
+- **内核模块签名**: ECDSA P-256 (secp256r1) 验证路径真实（自研大数/椭圆曲线 + RFC 6979 向量），`-DMODULE_SIGN_CHECK` 默认编译进内核。**默认构建使用未开通的开发公钥**（0xDEADBEEF...），因此 `mod load` 默认 fail-closed：未签名或用其他密钥签名的模块都会被拒绝；生产需通过 `-DMODULE_PUBKEY_QX0..QY3`（`build/pubkey.h`，可用 `tools/module_sign.py --emit-header` 生成）注入真实公钥并重新构建
 - **整数溢出保护**: 关键内存分配路径溢出检查
 - **NULL 指针保护**: 系统调用关键路径 NULL 检查
 
@@ -370,14 +442,14 @@ AuroraOS
 - **TSC 校准**: 基于 PIT 的高精度时间戳计数器校准
 - **内核日志环形缓冲**: 持久化日志存储，支持 /proc/kmsg 导出
 
-### 内核模块系统 <!-- FIXED (v4.3.6): DOC-MODULE — 签名已升级为ECDSA P-256 (v4.2.0), 加载/卸载/构建已完善 (v4.3.3) -->
-- **ELF 可重定位模块加载**: 支持 .ko 文件动态加载
+### 内核模块系统
+- **ELF 可重定位模块加载**: 支持 `.ko` 文件动态加载
 - **符号解析**: 内核符号表 + 模块间符号引用
 - **x86_64 重定位**: R_X86_64_64/PC32/32/32S/RELATIVE
-- **模块签名**: ECDSA P-256 (secp256r1) 公钥签名验证，编译时 `-DMODULE_SIGN_CHECK` 启用
+- **模块签名**: ECDSA P-256 验证路径（`module_sign.c`），编译时 `-DMODULE_SIGN_CHECK` 启用；默认开发公钥未开通 → `mod load` fail-closed，注入真实公钥后才接受签名模块
 - **模块卸载**: 基于引用计数的安全卸载（`mod unload`）
 - **模块导出**: 内核符号导出与查找（`module_register_symbol` / `module_lookup_symbol`）
-- **示例模块**: `mod_sample.c`（已接入构建系统，生成 `mod_sample.ko`）
+- **示例模块**: `modules/mod_hello.c`，由 `make modules` 构建为 `build/modules/mod_hello.ko`（未签名；要加载需先用 `tools/module_sign.py --sign` 签名，并用同一密钥对应的公钥重建内核）
 
 ### USB 子系统（v4.2.7 新增）
 - **xHCI 驱动**: USB 3.x 主机控制器初始化、设备槽位管理、端点配置
@@ -410,7 +482,12 @@ AuroraOS
 
 ## Shell 命令参考
 
-> **注意**: 以下 38+ 命令是**内核 Shell**（`kernel/shell.c`）中实现的。用户空间 Shell（`userspace/shell.c`，v4.5.1 重写）是一个独立的用户态程序（经 `exec` 启动），全部基于 libc 包装的系统调用实现：`help`, `echo`, `exec`, `hello`, `fork`, `ps`, `getpid`, `exit`, `clear`, `ls`, `cat`, `pwd`, `cd`, `mkdir`, `rmdir`, `rm`, `touch`, `uname`, `date`, `mem`, `sysinfo`, `kill`, `head`, `wc` 等。
+> **注意**: 内核 Shell（`kernel/shell.c`）的 `cmd_table` 内置 **42 个命令条目**
+> （含 `la`/`ll` 两个 `ls` 别名，实际唯一命令 40 个）。用户空间 Shell
+> （`userspace/shell.c`，v4.5.1 重写）是独立的用户态程序（经 `exec` 启动），
+> 全部基于 libc 包装的系统调用实现：`help`, `echo`, `exec`, `hello`, `fork`,
+> `ps`, `getpid`, `exit`, `clear`, `ls`, `cat`, `pwd`, `cd`, `mkdir`, `rmdir`,
+> `rm`, `touch`, `uname`, `date`, `mem`, `sysinfo`, `kill`, `head`, `wc` 等。
 
 | 类别 | 命令 | 功能 |
 |------|------|------|
@@ -459,7 +536,7 @@ AuroraOS
 A: 需要安装交叉编译器。运行 `which x86_64-elf-gcc` 检查。如果未安装，参考[环境要求](#环境要求)中的安装方法。
 
 ### Q: macOS 上 `grub-mkrescue` 失败
-A: macOS 上的 GRUB 工具可能不完整。建议使用 `brew install xorriso mtools` 并确保 `grub-mkrescue` 在 PATH 中。
+A: macOS **不是受支持的构建环境**（未验证；原 macOS CI 作业已删除）。请在 Ubuntu 或 WSL2 中构建与验证。
 
 ### Q: QEMU 启动后显示黑屏
 A: 检查 QEMU 版本（`qemu-system-x86_64 --version`），确保 >= 6.0。尝试添加 `-vga std` 参数。
@@ -469,19 +546,21 @@ A: 将 `os.iso` 写入 U 盘：
 ```bash
 sudo dd if=os.iso of=/dev/sdX bs=4M status=progress
 ```
-**注意**: 支持传统 BIOS 和 UEFI 两种启动方式。UEFI 启动使用 `make uefi` 编译。
-/* FIXED (v4.5.0): DOC-UEFI — efi_main.c 已改为从 ELF 符号表解析
- * uefi_kernel_entry（ms_abi 桥接），并从 \boot\kernel.elf 加载内核；
- * 该路径已在 v4.5.0 修复但尚未在实体 UEFI 固件上实测。 */
+**注意**: `os.iso` 支持传统 BIOS 和 UEFI 固件启动，两种方式都由 GRUB 加载
+multiboot2 内核；UEFI 路径已在 OVMF 下实测通过（内核自检通过并进入 Shell）。
+项目另有一个**实验性**的自研 UEFI loader（`boot/efi_main.c`，产物
+`build/BOOTX64.EFI`，`make uefi` 构建）：它能被构建成合法的 PE32+ EFI 应用，
+但从未在固件下启动过，**不属于**已验证的启动方式；构建与 OVMF 手动测试方法见
+[UEFI 应用（实验）](#uefi-应用实验)。
 
 ### Q: 如何添加新的系统调用？
-A: 1) 在 `kernel/syscall.h` 中添加编号；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
+A: 1) 在 `kernel/include/syscall_numbers.h` 中添加编号（182 个 `SYS_*` 全部集中在这里，`kernel/syscall.h` 只是分发接口）；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
 
 ### Q: 如何添加新的文件系统？
 A: 实现 `struct super_block_operations` 和 `struct inode_operations` 接口，在 `kernel/fs.c` 中注册。
 
 ### Q: 如何查看调试日志？
-A: 构建 Debug 版本：`make debug && make iso`。日志级别可通过 `log_set_level(LOG_LEVEL_*)` 控制。
+A: 用 `make BUILD_TYPE=debug iso` 构建 debug ISO（只跑 `make debug` 不会更新 `os.iso`）。日志级别可通过 `log_set_level(LOG_LEVEL_*)` 控制。
 
 ---
 
@@ -495,46 +574,50 @@ AuroraOS/
 │   ├── usb/             # USB 子系统（xhci.c, usb.c, hid.c, xhci_dma.h）
 │   ├── *.c, *.h         # 核心模块（81 个 C 文件 + 76 个头文件）
 │   └── *.S              # 汇编文件（entry.S, irq_handler.S）
-├── arch/                 # 多架构支持
+├── arch/                 # 架构相关（仅 x86_64 参与构建；其余为占位骨架）
 │   ├── x86_64/           # x86_64 架构汇编（10 个文件）
 │   ├── riscv64/           # RISC-V 64 架构（boot.S, context.S, pagetable.h, sbi.h）
-│   ├── aarch64/           # ARM64 架构（boot.S, context.S, pagetable.h, gic.h）
-│   └── loongarch64/       # LoongArch 64 架构（boot.S, context.S, csr.h）
+│   ├── aarch64/           # ARM64 占位骨架（不可构建/不可运行）
+│   └── loongarch64/       # LoongArch 占位骨架（不可构建/不可运行）
 ├── userspace/            # 用户态程序
 │   ├── libc.c            # 自研 libc
 │   ├── shell.c           # 用户态 Shell
 │   ├── hello.c           # 测试程序
-│   ├── mod_sample.c      # 模块示例
 │   ├── ld-so/            # 用户态动态链接器
 │   └── Makefile          # 用户态构建
 ├── user/                  # 静态测试程序
-├── modules/               # 可加载内核模块
-├── tools/                 # 辅助工具
-├── boot/                  # UEFI 引导
-├── build/                 # 构建产物
-├── iso/                   # ISO 输出
+├── modules/               # 可加载内核模块（mod_hello.c + Makefile.template）
+├── tools/                 # 辅助工具（module_sign.py 离线签名/验签）
+├── boot/                  # 自研 UEFI loader（实验性，make uefi）
+├── build/                 # 构建产物（debug 在 build/debug）
+├── iso/                   # ISO 暂存（make clean 清理）
 ├── docs/                 # 文档
 │   ├── architecture.md   # 系统架构设计文档
 │   ├── api.md            # 系统调用 API 文档
+│   ├── configuration.md  # 构建/模块/测试配置手册
+│   ├── developer_guide.md # 开发者指南
 │   ├── modules.md        # 模块功能说明
 │   ├── user_manual.md    # 用户手册
-│   ├── demo-guide.md     # 演示指南
+│   ├── demo-guide.md     # 演示指南（历史快照，v3.9 时代）
 │   ├── first-contributions.md # 新手贡献指南
-│   ├── architecture-visual.md  # 架构可视化
-│   ├── DESIGN.md         # 设计说明
-│   ├── compliance_report.md    # 合规报告
-│   ├── self_development_audit.md # 自研审计报告
-│   ├── tech_research.md  # 技术调研
+│   ├── architecture-visual.md  # 架构可视化（历史快照）
+│   ├── DESIGN.md         # 设计决策说明
+│   ├── compliance_report.md    # 合规报告（历史快照）
+│   ├── self_development_audit.md # 自研审计报告（2026-07 历史快照）
+│   ├── tech_research.md  # 技术调研（历史快照）
 │   ├── test_report.md    # 测试报告
-│   ├── debug_report.md   # 调试报告
-│   └── release-notes/    # 版本说明
+│   ├── debug_report.md   # 调试报告（历史快照）
+│   ├── ROADMAP.md        # 后续路线图
+│   ├── FIX_REPORT-v4.6.0.md # v4.6.0 深度审查修复记录
+│   └── release-notes/    # 历史版本说明
 ├── scripts/              # 构建辅助脚本
 │   ├── wsl-setup.sh      # WSL 环境安装
 │   ├── embed_binary.py   # 二进制文件嵌入
+│   ├── clean_generated.sh # 清理本地产物（拒绝删除 tracked 文件）
+│   ├── audit_changelog.sh # 版本/CHANGELOG 一致性门禁
 │   └── run_qemu_test.py  # QEMU 自动化测试
-├── .github/workflows/    # CI/CD
-│   └── build.yml         # GitHub Actions 构建
-├── Dockerfile            # 可复现构建环境
+├── .github/workflows/    # CI/CD（build/release/daily-build + checkstyle.sh）
+├── Dockerfile            # 可复现构建环境（基础镜像/包快照可用 ARG 固定）
 ├── Makefile              # 构建系统
 ├── linker.ld             # 链接脚本
 ├── README.md             # 本文件
@@ -550,7 +633,9 @@ AuroraOS/
 
 ### 内核自测试
 
-项目内置 196 项自测试，在启动时自动运行：
+内核内置自测试框架（`kernel/selftest.c`），在启动时自动运行。**断言数量以内核自己
+打印的收尾行为准**，下面的 206 是最近一次参考运行的基线值（当前自检函数 62 个；
+缓存容量 256，记录不完整时内核不会打印 "All Tests Passed"）：
 
 ```
 ======== Kernel Self-Test ========
@@ -576,16 +661,24 @@ AuroraOS/
 --- Pipe Tests ---
   [PASS] sys_pipe create
   [PASS] pipe write + read roundtrip
-======== All Tests Passed ========
+======== All Tests Passed (206 executed, 206 recorded, 0 failed) ========
 ```
 
-### CI 自动化测试
+多核运行（`-smp 2/8`）时自检同样全量执行，`executed` 数字可能不同，以该次启动
+日志为准；但 AP **不执行任务**（见上文 SMP 限制）。
 
-GitHub Actions 在每次 push 和 PR 时自动执行：
-- 安装依赖（交叉编译器 + GRUB + QEMU）
-- Release + Debug 双构建验证
-- QEMU 启动测试 + 自检验证
-- 上传 ISO 构建产物
+### CI 自动化
+
+GitHub Actions 在每次 push 和 PR 时执行**真实门禁**（不是表演式通过）：
+
+- 代码风格门禁（制表符/混排/头文件守卫为硬失败，行长与命名只报告不失败）
+- 汇编逐文件真实汇编、cppcheck 错误数真实判定、自检函数数量下限
+- Release + Debug 双构建（各自独立对象目录），`WERROR=1` 零告警构建
+- 字节级可复现构建校验；QEMU 启动并等待内核自己的
+  `All Tests Passed (N executed, M recorded, 0 failed)` 收尾行；由串口日志生成
+  JUnit 报告并校验 0 failure
+- 安全公告：CI 已修复为真实门禁，但**不宣称当前全绿**；最近一次本地验证的构建与
+  自检结果见 [docs/test_report.md](docs/test_report.md)，以该文档与启动横幅为准
 
 ---
 
@@ -601,17 +694,18 @@ GitHub Actions 在每次 push 和 PR 时自动执行：
 
 ## 版本历史
 
-详见 [CHANGELOG.md](CHANGELOG.md)。
+详见 [CHANGELOG.md](CHANGELOG.md)。v4.6.0 的逐条修复记录见
+[docs/FIX_REPORT-v4.6.0.md](docs/FIX_REPORT-v4.6.0.md)。
 
 ---
 
 ## 设计原则
 
-1. **独立编写**: 所有代码从零编写，不包含 Linux/BSD/xv6 等任何第三方内核代码；设计理念参考公开教材与规范（详见 docs/self_development_audit.md）  /* FIXED (v4.2.8): DOC-100% SELF-DEVELOPED */
+1. **独立编写**: 代码从零编写，不包含 Linux/BSD/xv6 等任何第三方内核代码；设计理念参考公开教材与规范。血统审计是 [docs/self_development_audit.md](docs/self_development_audit.md) 的 **2026-07 历史快照**，覆盖范围以该文档开头的审计日期/文件清单为准，不代表其后新增文件（网络栈/UEFI/xHCI）也被该次审计覆盖
 2. **无外部依赖**: 仅依赖 GCC/LD 交叉编译器 + GRUB2 引导器（行业标准）
 3. **模块化**: 清晰的模块边界，头文件接口明确
-4. **可测试**: 内置自测试框架，CI 自动化验证
-5. **可移植**: 支持 Linux/WSL/macOS 多平台开发
+4. **可测试**: 内置自测试框架，CI 会真实执行构建、自检与 QEMU 启动判定（失败即失败）
+5. **可移植性**: 已验证 Linux/Ubuntu 与 WSL2；macOS 未经本仓库验证，不作为受支持平台
 
 ---
 

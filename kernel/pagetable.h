@@ -79,12 +79,29 @@ uint64_t get_kernel_cr3(void);
  * clone_current_pml4: COW-aware deep clone of user-space page tables.
  * Allocates new intermediate tables (PDPT/PD/PT) and marks leaf pages
  * read-only with incremented ref_count in both parent and child.
- * Returns: physical address of new PML4.
+ * Handles 2MB huge pages (read-only: shared; writable: private copy for
+ * the child) and swapped-out pages (swap slot duplicated for the child).
+ * Returns: physical address of new PML4, or 0 on failure.
  */
 uint64_t clone_current_pml4(void);
+
+/*
+ * clone_kernel_pml4: create a fresh address space for exec().
+ * Copies the kernel-half PML4 entries and installs a process-private
+ * PDPT0 whose entry [0] is the shared kernel identity subtree (0-1GiB)
+ * and whose entries [1..511] are empty.
+ * FIXED (v4.6.0): RPT-§4.3 — exec used to share the entire kernel PDPT0
+ * (cross-process heap corruption, kernel page tables freed on exit).
+ * FIXED (v4.6.0): RPT-§5.2 — returns 0 on OOM (never kernel_cr3).
+ */
 uint64_t clone_kernel_pml4(void);
 
-/* Map a single page. Intermediate tables are always kernel-only. */
+/* Map a single page. Intermediate tables are always kernel-only.
+ *
+ * FIXED (v4.6.0): RPT-§4.5 — map_page() does NOT take a reference on the
+ * new page (the caller owns the allocation reference); it drops the mapping
+ * reference of a PTE it replaces.  FIXED (v4.6.0): RPT-§4.1 — user mappings
+ * below 1GiB are rejected for user address spaces (kernel identity region). */
 int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags);
 
 /*
@@ -103,8 +120,42 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
 /* Convenience: map a user-accessible page. */
 int map_user_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags);
 
-/* Unmap a single page without freeing the physical page. */
+/*
+ * Unmap the mapping that covers @vaddr, without freeing the physical page.
+ *
+ * FIXED (v4.6.0): RPT-§5.2 — huge-page semantics:
+ *  - user 2MB page (vaddr >= 1GiB, process-private order-9 mapping): the PDE
+ *    is dropped; the caller must page_ref_dec() the address it read from the
+ *    PDE (that frees the block when the last mapping is gone);
+ *  - kernel identity 2MB page (vaddr < 1GiB, shared direct map): the PDE is
+ *    SPLIT into 4KB identity entries and only @vaddr's page is removed; the
+ *    shared kernel page tables are never released.  (Clearing the PDE would
+ *    unmap 2MB of the kernel's own memory — observed as a boot-time triple
+ *    fault from scheduler_init()'s kernel-stack guard.)
+ *  - 4KB mappings: PTE cleared + TLB shootdown; empty process-private tables
+ *    are released, shared kernel tables never are.
+ */
 void unmap_page(uint64_t pml4_phys, uint64_t vaddr);
+
+/*
+ * FIXED (v4.6.0): RPT-§5.3 — lock-protected leaf PTE access for the swap
+ * subsystem.  Both must be used together: pagetable_get_pte() inspects the
+ * PTE under pt_lock, pagetable_replace_pte() commits the change only if the
+ * PTE still equals the inspected value (so a racing fork/unmap/COW makes the
+ * update fail cleanly instead of writing through a stale table pointer).
+ * pagetable_get_pte() returns 0 for addresses not backed by a 4KB page table
+ * (holes and 2MB huge pages); a swap entry is returned unchanged.
+ */
+uint64_t pagetable_get_pte(uint64_t pml4_phys, uint64_t vaddr);
+int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
+                          uint64_t expected, uint64_t new_pte);
+
+/*
+ * FIXED (v4.6.0): RPT-§5.3 — swap-out scanner support: find the next mapped
+ * user 4KB page at or after @start_va (page-aligned) in the current address
+ * space.  Returns 1 with *out_va set, 0 if none.  The walk is locked.
+ */
+int pagetable_next_user_page(uint64_t start_va, uint64_t *out_va);
 
 /* Map a contiguous range. */
 int map_range(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t size, uint64_t flags);

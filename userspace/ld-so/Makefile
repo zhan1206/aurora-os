@@ -22,10 +22,13 @@ ifeq ($(shell which $(STRIP) 2>/dev/null),)
   STRIP := strip
 endif
 
-# Build flags: position-independent, freestanding, optimized
+# Build flags: position-independent, freestanding, optimized.
+# FIXED (v4.6.0): RPT-S14.2 - keep these identical to userspace/Makefile's
+# LDSO_CFLAGS so the kernel's -mno-sse/-mno-red-zone user-entry contract is
+# never violated by one of the two build entry points.
 CFLAGS  := -fPIC -ffreestanding -nostdlib -fno-stack-protector \
-           -mno-sse -mgeneral-regs-only -mno-red-zone -O2 -std=gnu17 \
-           -I. -Wall -Wextra
+           -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only -mno-red-zone \
+           -O2 -std=gnu17 -I. -Wall -Wextra
 LDFLAGS := -nostdlib -shared -Bsymbolic
 
 TARGET  := ld.so

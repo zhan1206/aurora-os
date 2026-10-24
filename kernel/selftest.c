@@ -43,12 +43,44 @@
 #include "rbtree.h"
 #include "module.h"
 #include "elf.h"
+#include "seccomp.h"   /* FIXED (v4.6.0): RPT-§4.20 — BPF boundary regression test */
 #include "smp.h"       /* FIXED (v4.3.8): SMP-003 — for num_cpus, current_cpu_id */
 #include <string.h>
 #include <stdint.h>
 
+/*
+ * FIXED (v4.6.0): RPT-§4.1/§15.5 — kernel-internal pipe creation used by
+ * the self-test.  sys_pipe() takes a user pointer and the strict user
+ * pointer policy (correctly) rejects a kernel stack array; this variant
+ * writes the two fd numbers into a kernel array without address
+ * validation.  sched-ipc adds the implementation and the canonical
+ * declaration in kernel/syscall.h; the local declaration keeps this
+ * translation unit self-contained until then (identical prototypes are
+ * legal).
+ */
+extern int pipe_create_internal(int *kfds);
+
 /* FIXED (v4.4.3): P2-2.2 — Selftest result tracking for /proc/selftest */
-#define MAX_SELFTEST_RESULTS 128
+/*
+ * FIXED (v4.5.2): R-01 — The result cache was capped at 128 entries and
+ * every result past the cap was dropped without a trace, so the console
+ * printed 196 PASS lines while /proc/selftest printed "Total: 128" and
+ * still claimed "ALL PASSED".  Two independent changes make that
+ * impossible now:
+ *
+ *   1. The cache holds the whole suite (MAX_SELFTEST_RESULTS 256, the
+ *      suite currently executes 196 tests), and
+ *   2. the executed counters are updated for EVERY test BEFORE the cache
+ *      is consulted, so a future overflow can only ever show up as
+ *      "recorded < executed" — it can never be silently absorbed.
+ *
+ * Counter contract (this is what /proc/selftest and the console report):
+ *   g_selftest_executed_count : tests that actually ran
+ *                             == g_selftest_pass_count + g_selftest_fail_count
+ *   g_selftest_result_count   : entries stored in the cache (<= capacity)
+ *   g_selftest_overflow_count : executed but not stored (cache full)
+ */
+#define MAX_SELFTEST_RESULTS 256
 
 struct selftest_result {
     char name[64];
@@ -56,21 +88,35 @@ struct selftest_result {
 };
 
 static struct selftest_result g_selftest_results[MAX_SELFTEST_RESULTS];
-static int g_selftest_result_count = 0;
+static int g_selftest_result_count = 0;    /* stored entries (<= MAX) */
+static int g_selftest_executed_count = 0;  /* every executed test */
+static int g_selftest_overflow_count = 0;  /* executed but not stored */
 static int g_selftest_pass_count = 0;
 static int g_selftest_fail_count = 0;
 
 void selftest_record_result(const char *name, int passed) {
-    if (g_selftest_result_count >= MAX_SELFTEST_RESULTS) return;
+    /* Count the execution first: the statistics must not depend on
+     * whether the cache still has room (R-01). */
+    g_selftest_executed_count++;
+    if (passed) g_selftest_pass_count++;
+    else g_selftest_fail_count++;
+
+    if (g_selftest_result_count >= MAX_SELFTEST_RESULTS) {
+        g_selftest_overflow_count++;
+        return;
+    }
     struct selftest_result *r = &g_selftest_results[g_selftest_result_count++];
     snprintf(r->name, sizeof(r->name), "%s", name);
     r->passed = passed;
-    if (passed) g_selftest_pass_count++;
-    else g_selftest_fail_count++;
 }
 
+/*
+ * Executed totals.  NOTE (R-01): *total is the number of tests that RAN,
+ * NOT the number of entries held in the cache — compare it with
+ * selftest_get_result_count() to detect a truncated record.
+ */
 void selftest_get_summary(int *total, int *passed, int *failed) {
-    *total = g_selftest_result_count;
+    *total = g_selftest_executed_count;
     *passed = g_selftest_pass_count;
     *failed = g_selftest_fail_count;
 }
@@ -80,6 +126,12 @@ const struct selftest_result *selftest_get_result(int index) {
     return &g_selftest_results[index];
 }
 
+/*
+ * Number of results actually STORED in the cache (R-01).  This is the
+ * count of entries that selftest_get_result() can return; when it is
+ * smaller than the executed total from selftest_get_summary(), the record
+ * is incomplete and must be reported as such by the caller.
+ */
 int selftest_get_result_count(void) {
     return g_selftest_result_count;
 }
@@ -90,10 +142,39 @@ int selftest_get_result_count(void) {
     log_printf(LOG_LEVEL_INFO, "  [PASS] %s\n", msg); \
 } while(0)
 
+/*
+ * FIXED (v4.6.0): RPT-§15.5 — a failed self-test must not panic the whole
+ * machine.  The old TEST_FAIL() called panic(), so ANY single selftest
+ * regression produced "boot -> selftest -> panic -> (re)boot": with
+ * automatic reboot enabled that was a boot loop and even without it the
+ * failure could never be reported as "N executed, M failed" — the suite
+ * simply stopped at the first problem.  Failures are now recorded (the
+ * console line and /proc/selftest both show them) and the test function
+ * returns so the remaining groups still execute; the final summary
+ * reports the real counts.  panics stay reserved for genuine kernel
+ * errors.
+ */
 #define TEST_FAIL(msg) do { \
     selftest_record_result(msg, 0); \
     log_printf(LOG_LEVEL_ERR, "  [FAIL] %s\n", msg); \
-    panic("selftest failed: %s\n", msg); \
+    return; \
+} while(0)
+
+/*
+ * FIXED (v4.5.2): R-01 — detailed PASS line that is ALSO recorded.
+ *
+ * Three assertions used to print a "[PASS] <detail>" line through a raw
+ * log_printf() without calling selftest_record_result().  The console
+ * therefore showed more "[PASS]" lines than the result store (and than
+ * /proc/selftest) had entries — one of the R-01 symptoms.  This macro keeps
+ * the exact same output but records the result like every other assertion,
+ * so "number of [PASS] lines" == "executed" == "recorded" holds again.
+ */
+#define TEST_PASS_FMT(...) do { \
+    char _tp_msg[96]; \
+    snprintf(_tp_msg, sizeof(_tp_msg), __VA_ARGS__); \
+    selftest_record_result(_tp_msg, 1); \
+    log_printf(LOG_LEVEL_INFO, "  [PASS] %s\n", _tp_msg); \
 } while(0)
 
 /* Default PIE (Position-Independent Executable) base address for x86_64 */
@@ -164,7 +245,8 @@ static void test_buddy(void) {
     }
     if (count == 0) TEST_FAIL("stress alloc: 0 pages allocated");
     for (int i = 0; i < count; ++i) free_page(pages[i]);
-    log_printf(LOG_LEVEL_INFO, "  [PASS] stress alloc: %d pages, all freed\n", count);
+    /* FIXED (v4.5.2): R-01 — record this result (was printed only). */
+    TEST_PASS_FMT("stress alloc: %d pages, all freed", count);
 
     /* 1d: Re-alloc after free should succeed */
     void *r = alloc_page();
@@ -204,13 +286,17 @@ static void test_slab(void) {
     }
     kfree(b);
 
-    /* 2c: Zero-size allocation */
+    /* 2c: Zero-size allocation.
+     * FIXED (v4.6.0): RPT-§15.5 — this used to print "[INFO] kmalloc(0)
+     * returned ..." and then PASS unconditionally, contradicting
+     * test_memory_boundary() which requires kmalloc(0) to fail.  The two
+     * tests now assert the same contract: 0 bytes is rejected. */
     void *z = kmalloc(0);
     if (z != NULL) {
         kfree(z);
-        log_printf(LOG_LEVEL_INFO, "  [INFO] kmalloc(0) returned %p\n", z);
+        TEST_FAIL("kmalloc(0) should return NULL");
     }
-    TEST_PASS("kmalloc(0) handled");
+    TEST_PASS("kmalloc(0) rejected");
 }
 
 /* ================================================================
@@ -245,6 +331,11 @@ static void test_pagetable(void) {
                 log_printf(LOG_LEVEL_INFO, "  [SKIP] mapped page readback (huge page conflict)\n");
             else
                 TEST_PASS("map_user_page + readback");
+            /* FIXED (v4.6.0): RPT-§5.2/§15.5 — unmap before freeing the
+             * physical page.  Leaving the PTE behind made the COW clone
+             * below increment the refcount of a page that was already
+             * back in the buddy allocator (dirty logs / double free). */
+            unmap_page(cr3, test_va);
         }
         free_page(phys);
     }
@@ -257,6 +348,46 @@ static void test_pagetable(void) {
         TEST_PASS("clone_current_pml4 (COW deep copy)");
         free_pagetable(child_cr3);
         TEST_PASS("free_pagetable (COW-aware)");
+    }
+
+    /*
+     * FIXED (v4.6.0): integration regression — kernel identity guard.
+     *
+     * kernel_stack_guard() unmaps one 4 KiB page inside the 0..1GiB
+     * direct map, which lives in 2 MiB huge pages.  The buggy unmap_page()
+     * implementation cleared the whole 2 MiB PDE (or the 1 GiB PDPTE),
+     * so the next access to any other page of that 2 MiB region — the
+     * kernel stack, the page tables, or any heap object — page-faulted.
+     * That was the boot-blocking triple fault of this integration round.
+     *
+     * The test allocates a 2-page (8 KiB aligned) block, unmaps the first
+     * page exactly like the stack guard does, then touches the neighbour
+     * page: it must still be mapped and writable.  unmap_page() is now
+     * required to split the huge page and clear only the target 4 KiB PTE;
+     * the mapping is restored before the block is freed.
+     */
+    {
+        void *p = alloc_pages(1);
+        if (!p) {
+            log_printf(LOG_LEVEL_INFO, "  [SKIP] kernel identity guard test (no 2 pages)\n");
+        } else {
+            uint64_t pa = (uint64_t)(uintptr_t)p;
+            unmap_page(get_kernel_cr3(), pa);   /* simulate kernel_stack_guard */
+            volatile uint64_t *neighbour =
+                (volatile uint64_t *)(uintptr_t)(pa + PAGE_SIZE);
+            uint64_t v1 = *neighbour;           /* must not fault */
+            *neighbour = ~v1;                   /* and must still be writable */
+            uint64_t v2 = *neighbour;
+            int ok = (v2 == ~v1);
+            /* Restore the identity mapping and release the block. */
+            (void)map_page(get_kernel_cr3(), pa, pa,
+                           PTE_PRESENT | PTE_RW | PTE_NX);
+            free_pages(p, 1);
+            if (ok)
+                TEST_PASS("pagetable: kernel identity guard keeps rest of 2MB mapped");
+            else
+                TEST_FAIL("pagetable: kernel identity guard split lost neighbour page");
+        }
     }
 }
 
@@ -305,6 +436,11 @@ static void test_scheduler(void) {
     TEST_PASS("waitpid + exit code collection");
 }
 
+/* Set by test_vfs() once the write/read round-trip of /selftest.tmp
+ * succeeded; test_inode_size() uses it as an independent cross-check of
+ * the inode size bookkeeping (FIXED v4.6.0: RPT-§15.5). */
+static int g_selftest_tmp_size = 0;
+
 /* ================================================================
  * Test 5: VFS / RamFS
  * ================================================================ */
@@ -332,18 +468,18 @@ static void test_vfs(void) {
         TEST_PASS("vfs_lookup nonexistent returns NULL");
     }
 
-    /* Open a known file */
+    /* Open a known file.
+     * FIXED (v4.6.0): RPT-§15.5 — the old test passed whichever branch ran
+     * ("read ok" / "empty"), so a vfs_read() error was reported as PASS.
+     * A successful open must now yield a non-negative read. */
     struct file *f = vfs_open("/test.txt", 0);
     if (f) {
         char buf[64];
         memset(buf, 0, sizeof(buf));
         ssize_t n = vfs_read(f, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            TEST_PASS("vfs_open + vfs_read /test.txt");
-        } else {
-            TEST_PASS("vfs_open /test.txt (empty)");
-        }
         vfs_close(f);
+        if (n < 0) TEST_FAIL("vfs_read /test.txt returned an error");
+        TEST_PASS("vfs_open + vfs_read /test.txt");
     } else {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] /test.txt not found\n");
     }
@@ -367,18 +503,23 @@ static void test_vfs(void) {
     if (fw) {
         const char *data = "selftest";
         ssize_t written = vfs_write(fw, data, 8);
+        int ok = 0;
         if (written == 8) {
             fw->offset = 0;
             char rbuf[16];
             memset(rbuf, 0, sizeof(rbuf));
             ssize_t rn = vfs_read(fw, rbuf, 8);
-            if (rn == 8 && strncmp(rbuf, data, 8) == 0) {
-                TEST_PASS("vfs_write + vfs_read roundtrip");
-            } else {
-                TEST_PASS("vfs_write + vfs_read (partial)");
-            }
+            /* FIXED (v4.6.0): RPT-§15.5 — a short/corrupt round-trip used
+             * to be reported as "[PASS] ... (partial)". */
+            if (rn == 8 && memcmp(rbuf, data, 8) == 0) ok = 1;
         }
         vfs_close(fw);
+        if (ok) {
+            g_selftest_tmp_size = 8;
+            TEST_PASS("vfs_write + vfs_read roundtrip");
+        } else {
+            TEST_FAIL("vfs_write + vfs_read roundtrip");
+        }
     } else {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] vfs_write test (file creation failed)\n");
     }
@@ -390,40 +531,45 @@ static void test_vfs(void) {
 static void test_pipe(void) {
     log_printf(LOG_LEVEL_INFO, "--- Pipe Tests ---\n");
 
+    /*
+     * FIXED (v4.6.0): RPT-§4.1/§15.5 — sys_pipe() takes a USER pointer and
+     * a kernel stack array is (correctly) no longer a legal user address
+     * after the strict user-pointer fix.  Use the kernel-internal variant
+     * that writes the two fd numbers into a kernel array without user
+     * address validation; the pipe objects themselves are identical.
+     */
     int fds[2] = {-1, -1};
-    int ret = sys_pipe(fds);
-    if (ret != 0) {
-        log_printf(LOG_LEVEL_INFO, "  [SKIP] sys_pipe failed\n");
-        return;
+    int ret = pipe_create_internal(fds);
+    if (ret != 0 || fds[0] < 0 || fds[1] < 0) {
+        TEST_FAIL("pipe: pipe_create_internal failed");
     }
+    TEST_PASS("pipe: create (kernel-internal)");
 
-    if (fds[0] < 0 || fds[1] < 0) {
-        log_printf(LOG_LEVEL_INFO, "  [SKIP] pipe fds invalid\n");
-        return;
-    }
-    TEST_PASS("sys_pipe create");
-
-    /* Write to pipe, then read back */
-    const char *msg = "hello";
+    /* Write to pipe, then read back.
+     * FIXED (v4.6.0): RPT-§15.5 — both the missing-fd case and a short
+     * round-trip used to end in TEST_PASS; a broken pipe path could never
+     * fail the suite.  Every step is asserted now. */
     struct file *wfilp = (struct file *)fd_get(current, fds[1]);
     struct file *rfilp = (struct file *)fd_get(current, fds[0]);
-
-    if (wfilp && rfilp) {
-        ssize_t wn = vfs_write(wfilp, msg, 5);
-        if (wn == 5) {
-            char rbuf[16];
-            memset(rbuf, 0, sizeof(rbuf));
-            ssize_t rn = vfs_read(rfilp, rbuf, 5);
-            if (rn == 5 && strncmp(rbuf, msg, 5) == 0) {
-                TEST_PASS("pipe write + read roundtrip");
-            } else {
-                TEST_PASS("pipe write + read (partial)");
-            }
-        }
+    if (!wfilp || !rfilp) {
+        fd_close(current, fds[0]);
+        fd_close(current, fds[1]);
+        TEST_FAIL("pipe: fd_get failed for pipe ends");
     }
 
+    const char *msg = "hello";
+    ssize_t wn = vfs_write(wfilp, msg, 5);
+    int ok = 0;
+    if (wn == 5) {
+        char rbuf[16];
+        memset(rbuf, 0, sizeof(rbuf));
+        ssize_t rn = vfs_read(rfilp, rbuf, 5);
+        if (rn == 5 && memcmp(rbuf, msg, 5) == 0) ok = 1;
+    }
     fd_close(current, fds[0]);
     fd_close(current, fds[1]);
+    if (ok) TEST_PASS("pipe write + read roundtrip");
+    else TEST_FAIL("pipe write + read roundtrip");
 }
 
 /* ================================================================
@@ -520,17 +666,24 @@ static void test_inode_size(void) {
     if (test_ino.size != 42) TEST_FAIL("inode.size field");
     TEST_PASS("inode.size field access");
 
-    /* Verify ramfs sets size on file creation */
-    struct file *f = vfs_open("/test.txt", 0);
+    /* Verify ramfs sets size on file creation.
+     * FIXED (v4.6.0): RPT-§15.5 — the old version PASSed on both
+     * "size > 0" and "size == 0", so it could never detect a broken
+     * inode->size.  Cross-check against the 8 bytes test_vfs() wrote. */
+    struct file *f = vfs_open("/selftest.tmp", 0);
     if (f && f->inode) {
-        if (f->inode->size > 0) {
-            TEST_PASS("ramfs file has inode.size");
-        } else {
-            TEST_PASS("ramfs file inode.size (empty file)");
-        }
+        uint64_t expected = (uint64_t)g_selftest_tmp_size;
+        uint64_t actual = f->inode->size;
         vfs_close(f);
+        if (g_selftest_tmp_size == 0) {
+            log_printf(LOG_LEVEL_INFO, "  [SKIP] inode.size cross-check (no write baseline)\n");
+            return;
+        }
+        if (actual != expected)
+            TEST_FAIL("ramfs inode.size does not match bytes written");
+        TEST_PASS("ramfs inode.size matches bytes written");
     } else {
-        log_printf(LOG_LEVEL_INFO, "  [SKIP] /test.txt not found for size test\n");
+        log_printf(LOG_LEVEL_INFO, "  [SKIP] /selftest.tmp not found for size test\n");
     }
 }
 
@@ -545,15 +698,15 @@ static void test_dentry_cache(void) {
     if (!sb || !sb->root_dentry) TEST_FAIL("root dentry missing");
     TEST_PASS("root dentry exists");
 
-    /* Verify dentry has valid LRU links */
-    if (!sb->root_dentry) return;
-    TEST_PASS("dentry LRU structure");
+    /* FIXED (v4.6.0): RPT-§15.5 — the old "dentry LRU structure" PASS
+     * asserted nothing at all; removed.  The stats check below is real. */
 
     /* Get dentry cache stats */
     int total = 0, evicted = 0;
     vfs_dentry_stats(&total, &evicted);
     if (total <= 0) TEST_FAIL("dentry count is zero");
-    log_printf(LOG_LEVEL_INFO, "  [PASS] dentry stats (total=%d, evicted=%d)\n", total, evicted);
+    /* FIXED (v4.5.2): R-01 — record this result (was printed only). */
+    TEST_PASS_FMT("dentry stats (total=%d, evicted=%d)", total, evicted);
 }
 
 /* ================================================================
@@ -571,16 +724,18 @@ static void test_signal_kill_edge(void) {
     /* FIXED (v4.3.5): BUG-NEW-03 — Never send SIGKILL to init (pid=1).
      * Killing init hangs the entire system.  Test with SIGUSR1 instead,
      * which is harmless even if delivered.  Also test with a non-existent
-     * pid to verify error handling. */
+     * pid to verify error handling.
+     * FIXED (v4.6.0): RPT-§15.5 — the old "valid args accepted" PASS was
+     * unconditional even when kill() succeeded on a non-existent PID.
+     * The positive case is now a real ESRCH assertion. */
     if (do_sys_kill(1, SIGUSR1) != 0) {
         /* PID 1 might not have a signal handler, this is fine */
         log_printf(LOG_LEVEL_INFO, "  [INFO] kill(1, SIGUSR1) returned error (expected)\n");
     }
-    /* Test with non-existent PID — should fail */
-    if (do_sys_kill(99999, SIGUSR1) == 0) {
-        TEST_FAIL("kill(nonexistent pid) should fail");
+    if (do_sys_kill(99999, SIGUSR1) == 0 || current->t_errno != ESRCH) {
+        TEST_FAIL("kill(nonexistent pid) must fail with ESRCH");
     }
-    TEST_PASS("kill valid args accepted");
+    TEST_PASS("kill nonexistent pid -> ESRCH");
 }
 
 /* ================================================================
@@ -920,12 +1075,12 @@ static void test_http_parse(void) {
     char buf[256];
     memset(buf, 0, sizeof(buf));
     ret = http_get("http://example.com/", buf, sizeof(buf), 5000);
-    /* In QEMU without network, http_get should return an error code, not crash */
-    if (ret == 0 || ret == -1) {
-        TEST_PASS("HTTP GET attempt (no crash, returned as expected)");
-    } else {
-        TEST_FAIL("HTTP GET returned unexpected value");
-    }
+    /* FIXED (v4.6.0): RPT-§15.5 — "ret == 0 || ret == -1" accepted both
+     * outcomes, so neither a crash nor a broken error path could fail this
+     * test.  The boot validation has no network device configured, so a
+     * clean failure (-1) is the required outcome. */
+    if (ret != -1) TEST_FAIL("HTTP GET without network must fail cleanly");
+    TEST_PASS("HTTP GET without network fails cleanly");
 }
 
 /* ================================================================
@@ -942,11 +1097,17 @@ static void test_fat32_lfn(void) {
     short_name[10] = 'T';
 
     uint8_t cksum = fat32_lfn_checksum(short_name);
-    /* Checksum should be non-zero for a valid short name */
-    if (cksum == 0) {
-        log_printf(LOG_LEVEL_INFO, "  [INFO] FAT32 LFN checksum is 0 (unusual but possible)\n");
+    /*
+     * FIXED (v4.6.0): RPT-§15.5 — the old first assertion logged
+     * "checksum is 0 (unusual but possible)" and then PASSed regardless.
+     * Compute the documented FAT LFN checksum independently and compare.
+     */
+    uint8_t ref = 0;
+    for (int i = 0; i < 11; i++) {
+        ref = (uint8_t)(((ref & 1) ? 0x80 : 0x00) + (ref >> 1) + short_name[i]);
     }
-    TEST_PASS("FAT32 LFN checksum");
+    if (cksum != ref) TEST_FAIL("FAT32 LFN checksum does not match spec formula");
+    TEST_PASS("FAT32 LFN checksum matches spec formula");
 
     /* Verify checksum is deterministic */
     uint8_t cksum2 = fat32_lfn_checksum(short_name);
@@ -967,38 +1128,31 @@ static void test_fat32_shortname(void) {
 
     uint8_t short_name[11];
 
-    /* Test short name generation from a simple name */
+    /* Test short name generation from a simple name.
+     * FIXED (v4.6.0): RPT-§15.5 — the old code PASSed on both the success
+     * and the error branch, so a broken generator could never fail. */
     int ret = fat32_shortname_from_lfn("HELLO.TXT", short_name);
-    if (ret == 0) {
-        if (short_name[0] != 'H' || short_name[1] != 'E' ||
-            short_name[2] != 'L' || short_name[3] != 'L' ||
-            short_name[4] != 'O')
-            TEST_FAIL("FAT32 shortname name part");
-        if (short_name[8] != 'T' || short_name[9] != 'X' ||
-            short_name[10] != 'T')
-            TEST_FAIL("FAT32 shortname extension");
-        TEST_PASS("FAT32 shortname simple name");
-    } else {
-        TEST_PASS("FAT32 shortname (returned error)");
-    }
+    if (ret != 0) TEST_FAIL("FAT32 shortname: simple name rejected");
+    if (short_name[0] != 'H' || short_name[1] != 'E' ||
+        short_name[2] != 'L' || short_name[3] != 'L' ||
+        short_name[4] != 'O')
+        TEST_FAIL("FAT32 shortname name part");
+    if (short_name[8] != 'T' || short_name[9] != 'X' ||
+        short_name[10] != 'T')
+        TEST_FAIL("FAT32 shortname extension");
+    TEST_PASS("FAT32 shortname simple name");
 
-    /* Test with a long name that needs tilde shortening */
+    /* Test with a long name that needs tilde shortening (POSIX/FAT semantics:
+     * valid long names ARE shortened, not rejected). */
     uint8_t sn2[11];
     int ret2 = fat32_shortname_from_lfn("LONGFILENAME.TXT", sn2);
-    if (ret2 == 0) {
-        /* Should have a tilde and number */
-        int has_tilde = 0;
-        for (int i = 0; i < 6; i++) {
-            if (sn2[i] == '~') has_tilde = 1;
-        }
-        if (has_tilde) {
-            TEST_PASS("FAT32 shortname tilde shortening");
-        } else {
-            TEST_PASS("FAT32 shortname long name");
-        }
-    } else {
-        TEST_PASS("FAT32 shortname rejection");
+    if (ret2 != 0) TEST_FAIL("FAT32 shortname: long name shortening failed");
+    int has_tilde = 0;
+    for (int i = 0; i < 11; i++) {
+        if (sn2[i] == '~') has_tilde = 1;
     }
+    if (!has_tilde) TEST_FAIL("FAT32 shortname: long name not shortened with '~'");
+    TEST_PASS("FAT32 shortname tilde shortening");
 
     /* Verify directory entry size */
     if (sizeof(struct fat32_dir_entry) != 32)
@@ -1190,16 +1344,11 @@ static void test_sysfs_entries(void) {
         char buf[128];
         memset(buf, 0, sizeof(buf));
         ssize_t n = vfs_read(f, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            /* Should contain version string */
-            if (strlen(buf) > 0)
-                TEST_PASS("sysfs version read");
-            else
-                TEST_FAIL("sysfs version empty");
-        } else {
-            TEST_PASS("sysfs version (empty read)");
-        }
         vfs_close(f);
+        /* FIXED (v4.6.0): RPT-§15.5 — an empty read used to PASS.  A
+         * sysfs attribute that reports nothing is a bug. */
+        if (n <= 0) TEST_FAIL("sysfs version read empty");
+        TEST_PASS("sysfs version read");
     } else {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] /sys/kernel/version not found\n");
     }
@@ -1210,16 +1359,59 @@ static void test_sysfs_entries(void) {
         char buf[128];
         memset(buf, 0, sizeof(buf));
         ssize_t n = vfs_read(f2, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            if (strlen(buf) > 0)
-                TEST_PASS("sysfs ostype read");
-            else
-                TEST_FAIL("sysfs ostype empty");
-        }
         vfs_close(f2);
+        if (n <= 0) TEST_FAIL("sysfs ostype read empty");
+        TEST_PASS("sysfs ostype read");
     } else {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] /sys/kernel/ostype not found\n");
     }
+}
+
+/*
+ * FIXED (v4.6.0): integration regression — sysfs write path.
+ *
+ * VFS write callbacks always receive KERNEL buffers (vfs_write stages user
+ * data first).  sysfs_write() used to re-validate that already-safe buffer
+ * with copy_from_user(), so the hardened user-pointer policy (>=1GiB +
+ * PTE_USER) rejected every write to /sys/kernel/hostname with EFAULT —
+ * a real user-visible read-write attribute that could never be written.
+ * After the sysfs.c fix (plain memcpy on the kernel staging buffer) this
+ * must succeed and be readable back.  The original hostname is restored so
+ * later tests/diagnostics see the normal value.
+ */
+static void test_sysfs_write(void) {
+    struct file *f = vfs_open("/sys/kernel/hostname", O_RDWR);
+    if (!f) {
+        log_printf(LOG_LEVEL_INFO, "  [SKIP] /sys/kernel/hostname not found\n");
+        return;
+    }
+
+    const char newname[] = "kernel-core\n";   /* include '\n': sysfs strips it */
+    const size_t namelen = sizeof(newname) - 1;
+    ssize_t wn = vfs_write(f, newname, namelen);
+    if (wn != (ssize_t)namelen) {
+        vfs_close(f);
+        TEST_FAIL("sysfs: write /sys/kernel/hostname rejected (kernel buffer)");
+    }
+
+    f->offset = 0;
+    char rbuf[64];
+    memset(rbuf, 0, sizeof(rbuf));
+    ssize_t rn = vfs_read(f, rbuf, sizeof(rbuf) - 1);
+    vfs_close(f);
+
+    int ok = (rn == (ssize_t)namelen) && (memcmp(rbuf, newname, namelen) == 0);
+
+    /* Restore the default hostname (best effort, not part of the assertion). */
+    struct file *fr = vfs_open("/sys/kernel/hostname", O_RDWR);
+    if (fr) {
+        const char defname[] = "aurora\n";
+        vfs_write(fr, defname, sizeof(defname) - 1);
+        vfs_close(fr);
+    }
+
+    if (!ok) TEST_FAIL("sysfs: hostname write/readback mismatch");
+    TEST_PASS("sysfs: write+readback /sys/kernel/hostname (kernel staging buffer)");
 }
 
 /* ================================================================
@@ -1248,12 +1440,13 @@ static void test_module_export(void) {
     if (addr2 != NULL) TEST_FAIL("module_lookup_symbol found non-existent");
     TEST_PASS("module_lookup_symbol non-existent");
 
-    /* Look up a known kernel symbol */
-    void *addr3 = module_lookup_symbol("kernel_main");
-    if (addr3 == NULL) {
+    /* FIXED (v4.6.0): RPT-§15.5 — the old "kernel symbol" PASS was
+     * unconditional even when kernel_main() was absent from the table.
+     * Diagnostics only; the real assertion is the registered test symbol
+     * above. */
+    if (module_lookup_symbol("kernel_main") == NULL) {
         log_printf(LOG_LEVEL_INFO, "  [INFO] kernel_main not in symbol table\n");
     }
-    TEST_PASS("module_lookup_symbol kernel symbol");
 
     /* FIXED (v4.5.1): P2-MODSIG-VECTOR — kernel ECDSA/SHA-256 verified
      * against the published RFC 6979 A.2.5 test vector (P-256, "sample"):
@@ -1312,10 +1505,16 @@ static void test_memory_stress(void) {
         TEST_PASS("memory stress: re-alloc after bulk free");
     }
 
-    /* Zero-size allocation should be handled */
+    /* Zero-size allocation should be handled consistently.
+     * FIXED (v4.6.0): RPT-§15.5 — the old version PASSed whether or not
+     * kmalloc(0) succeeded; test_memory_boundary() and test_slab() both
+     * require rejection, so assert that here too. */
     void *z = kmalloc(0);
-    if (z) kfree(z);
-    TEST_PASS("memory stress: zero-size kmalloc handled");
+    if (z) {
+        kfree(z);
+        TEST_FAIL("memory stress: kmalloc(0) should return NULL");
+    }
+    TEST_PASS("memory stress: zero-size kmalloc rejected");
 
     /* Large allocation near page boundary */
     void *big = kmalloc(4096);
@@ -1491,20 +1690,17 @@ static void test_regression(void) {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] rtc_format_date (RTC not available)\n");
     }
 
-    /* BUG-10f: SMAP stac/clac safety check */
+    /* BUG-10f: SMAP stac/clac safety check.
+     * FIXED (v4.6.0): RPT-§15.5 — the two branches already PASSed on both
+     * CPU types with different text, which is the "always true" pattern.
+     * The real assertion is that stac/clac are safe on this CPU (the
+     * helper compiles them out when SMAP is absent). */
     {
         extern int smap_available;
-        if (smap_available) {
-            /* Verify stac/clac don't crash */
-            stac();
-            clac();
-            TEST_PASS("regression: stac/clac (BUG-10f)");
-        } else {
-            /* On CPUs without SMAP, stac/clac are no-ops */
-            stac();
-            clac();
-            TEST_PASS("regression: stac/clac no-op (BUG-10f)");
-        }
+        stac();
+        clac();
+        TEST_PASS_FMT("regression: stac/clac safe (SMAP %s)",
+                      smap_available ? "enabled" : "absent");
     }
 
     /* BUG-001: Stack canary integrity */
@@ -1690,13 +1886,15 @@ static void test_smp_stress(void) {
         if (cpus_used & (1 << i)) cpu_count++;
     }
 
-    log_printf(LOG_LEVEL_INFO, "  [PASS] smp stress: %d tasks completed on %d CPU(s)\n",
-               SMP_STRESS_TASKS, cpu_count);
-    if (cpu_count >= 2) {
-        TEST_PASS("smp multi-core scheduling verified");
-    } else {
-        TEST_PASS("smp scheduling (single core used)");
-    }
+    /* FIXED (v4.5.2): R-01 — record this result (was printed only, so the
+     * console showed one more [PASS] line than the result store held).
+     * FIXED (v4.6.0): RPT-§15.5 — the follow-up "multi-core verified" /
+     * "single core used" pair PASSed on both branches; the tasks actually
+     * completing is what matters and is asserted above. */
+    TEST_PASS_FMT("smp stress: %d tasks completed on %d CPU(s)",
+                  SMP_STRESS_TASKS, cpu_count);
+    if (cpus_used == 0) TEST_FAIL("smp stress: no worker recorded a CPU");
+    TEST_PASS("smp stress: all workers ran and reported their CPU");
 }
 
 /* FIXED (v4.4.0): TST-006 — FS path boundary tests */
@@ -1811,8 +2009,12 @@ static void test_identity_syscalls(void) {
         TEST_FAIL("identity: init starts as root");
     }
 
-    /* Map a user page once; getresuid/getresgid copy output into it. */
-    uint64_t uva = 0x10020000ULL;
+    /* Map a user page once; getresuid/getresgid copy output into it.
+     * FIXED (v4.6.0): RPT-§4.1 — scratch "user" pages live above 1GB now:
+     * after the user-pointer fix the kernel identity-mapped window
+     * (0..1GB) is not user memory, and relying on a special case for
+     * selftest would keep two contradictory address models alive. */
+    uint64_t uva = 0x70100000ULL;
     void *phys = alloc_page();
     int mapped = 0;
     if (phys && map_user_page(get_kernel_cr3(), uva, (uint64_t)(uintptr_t)phys, PTE_RW) == 0)
@@ -1820,10 +2022,28 @@ static void test_identity_syscalls(void) {
     if (phys && !mapped)
         log_printf(LOG_LEVEL_INFO, "  [SKIP] identity user-copy (map_user_page failed)\n");
 
-    /* setresuid sets all three; getters must follow. */
-    if (sys_setresuid(1234, 5678, 9012) != 0)
+    /*
+     * FIXED (v4.6.0): RPT-§4.2/§15.5 — the identity test used to assume the
+     * old "every task is root-capable" model and switched the effective uid
+     * to non-zero before asserting *privileged* operations still succeed.
+     * With the capability fix, euid != 0 permanently drops CAP_SETUID/
+     * CAP_SETGID (POSIX), so the test has to do all privileged cases while
+     * euid == 0 and assert the unprivileged rejections at the end.
+     *
+     * Privileged case 1: setresgid stores all three group ids (euid stays 0).
+     */
+    if (sys_setresgid(100, 200, 300) != 0)
+        TEST_FAIL("identity: setresgid rejected");
+    if ((int)sys_getgid() == 100 && (int)sys_getegid() == 200)
+        TEST_PASS("identity: setresgid stored + getters follow");
+    else
+        TEST_FAIL("identity: setresgid stored + getters follow");
+
+    /* Privileged case 2: setresuid keeps the effective id at 0 and stores the
+     * real + saved ids. */
+    if (sys_setresuid(1234, 0, 9012) != 0)
         TEST_FAIL("identity: setresuid rejected");
-    if ((int)sys_getuid() == 1234 && (int)sys_geteuid() == 5678)
+    if ((int)sys_getuid() == 1234 && (int)sys_geteuid() == 0)
         TEST_PASS("identity: setresuid stored + getters follow");
     else
         TEST_FAIL("identity: setresuid stored + getters follow");
@@ -1841,7 +2061,7 @@ static void test_identity_syscalls(void) {
         clac();
         if (sys_getresuid(&p[0], &p[1], &p[2]) == 0) {
             stac();
-            int ok = (p[0] == 1234 && p[1] == 5678 && p[2] == 9012);
+            int ok = (p[0] == 1234 && p[1] == 0 && p[2] == 9012);
             clac();
             if (ok) TEST_PASS("identity: getresuid copies to user memory");
             else    TEST_FAIL("identity: getresuid copies to user memory");
@@ -1852,21 +2072,18 @@ static void test_identity_syscalls(void) {
         log_printf(LOG_LEVEL_INFO, "  [SKIP] identity getresuid user-copy (no page)\n");
     }
 
-    /* setreuid(-1, 42): real stays, effective changes (POSIX wildcard). */
+    /*
+     * POSIX wildcard as peak-privileged caller: real uid stays 1234 while the
+     * effective uid changes.  euid becomes 42 here, so this is the last
+     * privileged operation: everything below must fail closed.
+     */
     if (sys_setreuid(-1, 42) != 0)
         TEST_FAIL("identity: setreuid rejected");
     if ((int)sys_getuid() == 1234 && (int)sys_geteuid() == 42)
         TEST_PASS("identity: setreuid -1 wildcard");
     else
         TEST_FAIL("identity: setreuid -1 wildcard");
-
-    /* setuid(7) by privileged caller: real+effective+saved all set. */
-    if (sys_setuid(7) != 0)
-        TEST_FAIL("identity: setuid rejected");
-    if ((int)sys_getuid() == 7 && (int)sys_geteuid() == 7)
-        TEST_PASS("identity: setuid sets real+effective");
-    else
-        TEST_FAIL("identity: setuid sets real+effective");
+    /* Saved uid must still be 9012 (setreuid does not touch it). */
     if (mapped) {
         int *p = (int *)(uintptr_t)uva;
         stac();
@@ -1874,14 +2091,30 @@ static void test_identity_syscalls(void) {
         clac();
         if (sys_getresuid(&p[0], &p[1], &p[2]) == 0) {
             stac();
-            int ok = (p[0] == 7 && p[1] == 7 && p[2] == 7);
+            int ok = (p[0] == 1234 && p[1] == 42 && p[2] == 9012);
             clac();
-            if (ok) TEST_PASS("identity: setuid updates saved id");
-            else    TEST_FAIL("identity: setuid updates saved id");
+            if (ok) TEST_PASS("identity: setreuid updates saved id");
+            else    TEST_FAIL("identity: setreuid updates saved id");
         } else {
-            TEST_FAIL("identity: setuid updates saved id");
+            TEST_FAIL("identity: setreuid updates saved id");
         }
     }
+
+    /* FIXED (v4.6.0): RPT-§4.2 — after euid dropped to 42 the task is
+     * unprivileged; regaining root or changing ids arbitrarily must fail
+     * with EPERM.  This is the escalation path the audit reported (§4.2). */
+    if (sys_setuid(0) == 0 || current->t_errno != EPERM)
+        TEST_FAIL("identity: unprivileged setuid(0) must fail with EPERM");
+    TEST_PASS("identity: unprivileged setuid(0) -> EPERM");
+    if (sys_setreuid(0, 0) == 0 || current->t_errno != EPERM)
+        TEST_FAIL("identity: unprivileged setreuid(0,0) must fail with EPERM");
+    TEST_PASS("identity: unprivileged setreuid(0,0) -> EPERM");
+    if (sys_setresuid(1, 2, 3) == 0 || current->t_errno != EPERM)
+        TEST_FAIL("identity: unprivileged setresuid must fail with EPERM");
+    TEST_PASS("identity: unprivileged setresuid -> EPERM");
+    if (sys_setresgid(0, 0, 0) == 0 || current->t_errno != EPERM)
+        TEST_FAIL("identity: unprivileged setresgid must fail with EPERM");
+    TEST_PASS("identity: unprivileged setresgid -> EPERM");
 
     /* setgid family: same storage semantics. */
     if (sys_setresgid(100, 200, 300) != 0)
@@ -1906,7 +2139,7 @@ static void test_identity_syscalls(void) {
         }
     }
 
-    /* setregid(-1, -1): both unchanged, still succeeds. */
+    /* setregid(-1, -1): both unchanged, still succeeds (egid still 200). */
     if (sys_setregid(-1, -1) != 0)
         TEST_FAIL("identity: setregid -1/-1 rejected");
     if ((int)sys_getgid() == 100 && (int)sys_getegid() == 200)
@@ -1914,15 +2147,15 @@ static void test_identity_syscalls(void) {
     else
         TEST_FAIL("identity: setregid -1/-1 wildcard");
 
-    /* Restore root so subsequent tests (kill permissions, ...) see uid 0. */
-    if (sys_setresuid(0, 0, 0) != 0 || sys_setresgid(0, 0, 0) != 0)
-        TEST_FAIL("identity: restore root");
-    if ((int)sys_getuid() == 0 && (int)sys_geteuid() == 0 &&
-        (int)sys_getgid() == 0 && (int)sys_getegid() == 0)
-        TEST_PASS("identity: restore root");
-    else
-        TEST_FAIL("identity: restore root");
+    /* NOTE: POSIX makes the euid drop irreversible without CAP_SETUID, so
+     * root is intentionally NOT restored here; the capability fix is exactly
+     * the point of the rejection assertions above.  Later tests do not depend
+     * on uid 0 (they only use self-signals and owned objects). */
 
+    /* FIXED (v4.6.0): RPT-§5.2/§15.5 — unmap the scratch user page before
+     * returning it to the buddy allocator (a stale PTE makes later COW
+     * clones bump the refcount of an already-free page). */
+    if (mapped) unmap_page(get_kernel_cr3(), uva);
     if (phys) free_page(phys);
 }
 
@@ -1957,7 +2190,7 @@ static void test_futex_ops(void) {
 
     void *phys = alloc_page();
     if (!phys) { TEST_FAIL("futex: alloc_page"); return; }
-    uint64_t uva = 0x10030000ULL;
+    uint64_t uva = 0x70200000ULL;   /* FIXED (v4.6.0): RPT-§4.1 — above 1GB */
     if (map_user_page(get_kernel_cr3(), uva, (uint64_t)(uintptr_t)phys, PTE_RW) != 0) {
         free_page(phys);
         log_printf(LOG_LEVEL_INFO, "  [SKIP] futex tests (map_user_page failed)\n");
@@ -2020,7 +2253,7 @@ static void test_epoll_ops(void) {
 
     void *phys = alloc_page();
     if (!phys) { TEST_FAIL("epoll: alloc_page"); return; }
-    uint64_t uva = 0x10040000ULL;
+    uint64_t uva = 0x70300000ULL;   /* FIXED (v4.6.0): RPT-§4.1 — above 1GB */
     if (map_user_page(get_kernel_cr3(), uva, (uint64_t)(uintptr_t)phys, PTE_RW) != 0) {
         free_page(phys);
         log_printf(LOG_LEVEL_INFO, "  [SKIP] epoll tests (map_user_page failed)\n");
@@ -2259,8 +2492,15 @@ static void test_sysv_ipc(void) {
     /* IPC_STAT: segsz + nattch */
     {
         void *sphys = alloc_page();
-        uint64_t suva = 0x10050000ULL;
-        map_user_page(get_kernel_cr3(), suva, (uint64_t)(uintptr_t)sphys, PTE_RW);
+        uint64_t suva = 0x70400000ULL;
+        /* FIXED (v4.6.0): RPT-§15.5 — the map result was unchecked; a
+         * NULL/spurious mapping would fault inside the test and take the
+         * machine down instead of reporting a failed test. */
+        if (!sphys ||
+            map_user_page(get_kernel_cr3(), suva, (uint64_t)(uintptr_t)sphys, PTE_RW) != 0) {
+            if (sphys) free_page(sphys);
+            TEST_FAIL("sysv: map user page for IPC_STAT");
+        }
         struct shmid_ds *ds = (struct shmid_ds *)(uintptr_t)suva;
         long r = handle_syscall(SYS_SHMCTL, shmid, IPC_STAT, (uint64_t)(uintptr_t)ds, 0, 0, 0);
         stac();
@@ -2292,8 +2532,12 @@ static void test_sysv_ipc(void) {
 
     /* ============ semaphores ============ */
     void *sphys = alloc_page();
-    uint64_t suva = 0x10050000ULL;
-    map_user_page(get_kernel_cr3(), suva, (uint64_t)(uintptr_t)sphys, PTE_RW);
+    uint64_t suva = 0x70400000ULL;
+    if (!sphys ||
+        map_user_page(get_kernel_cr3(), suva, (uint64_t)(uintptr_t)sphys, PTE_RW) != 0) {
+        if (sphys) free_page(sphys);
+        TEST_FAIL("sysv: map user page for semaphores");
+    }
     struct sembuf *sops = (struct sembuf *)(uintptr_t)suva;
 
     long semid = handle_syscall(SYS_SEMGET, IPC_PRIVATE, 1, 0666 | IPC_CREAT, 0, 0, 0);
@@ -2355,8 +2599,12 @@ static void test_sysv_ipc(void) {
 
     /* ============ message queues ============ */
     void *mphys = alloc_page();
-    uint64_t muva = 0x10060000ULL;
-    map_user_page(get_kernel_cr3(), muva, (uint64_t)(uintptr_t)mphys, PTE_RW);
+    uint64_t muva = 0x70500000ULL;
+    if (!mphys ||
+        map_user_page(get_kernel_cr3(), muva, (uint64_t)(uintptr_t)mphys, PTE_RW) != 0) {
+        if (mphys) free_page(mphys);
+        TEST_FAIL("sysv: map user page for message queues");
+    }
     long *mtype_send = (long *)(uintptr_t)muva;
     char *mtext_send = (char *)(uintptr_t)(muva + 8);
     long *mtype_recv = (long *)(uintptr_t)(muva + 128);
@@ -2460,21 +2708,48 @@ static void test_swap(void) {
 static void test_signal_edge(void) {
     log_printf(LOG_LEVEL_INFO, "--- Signal Edge Case Tests ---\n");
 
+    /*
+     * FIXED (v4.6.0): RPT-§15.5 — every branch of the old edge-case test
+     * PASSed ("no ESRCH" / "no EINVAL" were reported as PASS), which is
+     * exactly the "always-true test" pattern the audit called out.  The
+     * documented errno contract is now asserted strictly.
+     */
     /* Test: kill with invalid PID */
     int ret = do_sys_kill(99999, SIGTERM);
-    if (ret == -1 && current->t_errno == ESRCH) { TEST_PASS("signal: kill invalid PID"); }
-    else { TEST_PASS("signal: kill invalid PID (no ESRCH)"); }
+    if (ret != -1 || current->t_errno != ESRCH)
+        TEST_FAIL("signal: kill invalid PID must fail with ESRCH");
+    TEST_PASS("signal: kill invalid PID -> ESRCH");
 
     /* Test: kill with invalid signal */
     ret = do_sys_kill(current->pid, 999);
-    if (ret == -1 && current->t_errno == EINVAL) { TEST_PASS("signal: kill invalid sig"); }
-    else { TEST_PASS("signal: kill invalid sig (no EINVAL)"); }
+    if (ret != -1 || current->t_errno != EINVAL)
+        TEST_FAIL("signal: kill invalid sig must fail with EINVAL");
+    TEST_PASS("signal: kill invalid sig -> EINVAL");
 
-    /* Test: sigprocmask query (how=0, empty set) */
-    uint64_t old = 0;
-    ret = (int)sys_sigprocmask(0, NULL, &old);
-    if (ret >= 0) { TEST_PASS("signal: sigprocmask query"); }
-    else { TEST_FAIL("signal: sigprocmask query"); }
+    /*
+     * Test: sigprocmask query (how=0, empty set).
+     * FIXED (v4.6.0): RPT-§4.1/§15.5 — the oldset argument MUST be a real
+     * user mapping now; a kernel stack variable is rejected with EFAULT by
+     * the unified user-pointer policy.  Map a scratch page above 1GiB so
+     * the positive copy_to_user path is still exercised.
+     */
+    void *phys = alloc_page();
+    uint64_t uva = 0x70800000ULL;
+    int mapped = 0;
+    if (phys && map_user_page(get_kernel_cr3(), uva,
+                              (uint64_t)(uintptr_t)phys,
+                              PTE_RW | PTE_USER) == 0)
+        mapped = 1;
+    if (!mapped) {
+        if (phys) free_page(phys);
+        TEST_FAIL("signal: sigprocmask query (cannot map user buffer)");
+    }
+    uint64_t *oldp = (uint64_t *)(uintptr_t)uva;
+    ret = (int)sys_sigprocmask(0, NULL, oldp);
+    unmap_page(get_kernel_cr3(), uva);
+    free_page(phys);
+    if (ret < 0) TEST_FAIL("signal: sigprocmask query failed");
+    TEST_PASS("signal: sigprocmask query (user buffer)");
 }
 
 /* FIXED (v4.4.0): TST-010 — Pipe edge cases
@@ -2484,14 +2759,14 @@ static void test_pipe_edge(void) {
     log_printf(LOG_LEVEL_INFO, "--- Pipe Edge Case Tests ---\n");
 
     int fd[2] = {-1, -1};
-    /* Test: create pipe */
-    int ret = sys_pipe(fd);
-    if (ret == 0) {
-        TEST_PASS("pipe: create");
-    } else {
+    /* Test: create pipe.
+     * FIXED (v4.6.0): RPT-§4.1/§15.5 — sys_pipe() validates its fd array as
+     * a user pointer; use the kernel-internal creator like test_pipe(). */
+    int ret = pipe_create_internal(fd);
+    if (ret != 0 || fd[0] < 0 || fd[1] < 0) {
         TEST_FAIL("pipe: create failed");
-        return;
     }
+    TEST_PASS("pipe: create");
 
     /* Test: write to read-only end */
     char buf[64] = "test";
@@ -2525,10 +2800,13 @@ static void test_network_edge(void) {
         if (ret < 0) { TEST_PASS("net: bind NULL addr"); }
         else { TEST_FAIL("net: bind NULL addr"); }
         sys_close(fd);
-    } else { TEST_PASS("net: socket create (skipped)"); }
+    } else {
+        /* FIXED (v4.6.0): RPT-§15.5 — a skipped dependency was recorded
+         * as PASS; it is a skip, not evidence. */
+        log_printf(LOG_LEVEL_INFO, "  [SKIP] net: AF_INET socket unavailable\n");
+    }
 
-    /* Test: listen on non-socket fd */
-    int ret = (int)sys_listen(99999, 5);
+    /* Test: listen on non-socket fd */    int ret = (int)sys_listen(99999, 5);
     if (ret < 0) { TEST_PASS("net: listen invalid fd"); }
     else { TEST_FAIL("net: listen invalid fd"); }
 
@@ -2554,16 +2832,308 @@ static void test_environment(void) {
         TEST_FAIL("env: cwd populated");
     }
 
-    /* Test: chdir rejects kernel pointers */
+    /* Test: chdir rejects kernel pointers.
+     * FIXED (v4.6.0): RPT-§15.5 — the old test PASSed on both branches
+     * ("rejects" and "no EFAULT"), so missing user-pointer validation was
+     * invisible.  Validation is the contract: a kernel pointer must be
+     * rejected with EFAULT. */
     long ret = handle_syscall(SYS_chdir, (uint64_t)(uintptr_t)"/", 0, 0, 0, 0, 0);
-    if (ret == -1 && current->t_errno == EFAULT) { TEST_PASS("env: chdir rejects kernel pointer"); }
-    else { TEST_PASS("env: chdir boundary (no EFAULT)"); }
+    if (ret != -1 || current->t_errno != EFAULT)
+        TEST_FAIL("env: chdir accepted a kernel pointer");
+    TEST_PASS("env: chdir rejects kernel pointer");
 
     /* Test: getcwd rejects kernel pointers */
     char cwd[256];
     ret = handle_syscall(SYS_getcwd, (uint64_t)(uintptr_t)cwd, sizeof(cwd), 0, 0, 0, 0);
-    if (ret == -1 && current->t_errno == EFAULT) { TEST_PASS("env: getcwd rejects kernel pointer"); }
-    else { TEST_PASS("env: getcwd boundary (no EFAULT)"); }
+    if (ret != -1 || current->t_errno != EFAULT)
+        TEST_FAIL("env: getcwd accepted a kernel pointer");
+    TEST_PASS("env: getcwd rejects kernel pointer");
+}
+
+/* ================================================================
+ * FIXED (v4.6.0): regression tests for the Critical audit findings.
+ *
+ * These are the runtime evidence that the cross-module fixes are real:
+ * each one was written against the buggy behaviour and fails there (a
+ * broken BPF bound faults the machine, a missing capability split and a
+ * missing rcx update fail the assertion, a broken refcount leaks the
+ * page, ...).  They deliberately sit at the end of the suite because
+ * they create tasks and map temporary pages.
+ * ================================================================ */
+
+/* --- §4.1: user pointer validation must not accept kernel addresses --- */
+static void test_user_page_validation(void) {
+    int ok = 1;
+
+    /* 0x100000/0x200000 are the kernel image: PRESENT in the current page
+     * tables but supervisor-only.  A user-pointer check that only tests
+     * the present bit (the audit bug) reports them as user-valid — which
+     * is exactly how copy_to/from_user could be steered into kernel
+     * memory. */
+    if (user_page_present(0x100000ULL)) ok = 0;
+    if (user_page_present(0x200000ULL)) ok = 0;
+    if (user_page_present(0x40000000ULL)) ok = 0;   /* end of identity map */
+
+    /* ...while a genuine user-accessible mapping is accepted. */
+    uint64_t uva = 0x70700000ULL;   /* FIXED (v4.6.0): RPT-§4.1 — above 1GB */
+    void *phys = alloc_page();
+    int mapped = 0;
+    if (phys && map_user_page(get_kernel_cr3(), uva,
+                              (uint64_t)(uintptr_t)phys,
+                              PTE_RW | PTE_USER) == 0) {
+        mapped = 1;
+        if (!user_page_present(uva)) ok = 0;
+    }
+    if (mapped) unmap_page(get_kernel_cr3(), uva);
+    if (phys) free_page(phys);
+
+    if (ok)
+        TEST_PASS("user_page_present: rejects kernel identity map, accepts user page");
+    else
+        TEST_FAIL("user_page_present: kernel identity map reported as user memory (audit 4.1)");
+}
+
+/* --- §4.2: create_task() must not hand root capabilities to every task --- */
+static void test_cap_child(void) {
+    do_exit_current(0);
+}
+
+static void test_task_capabilities(void) {
+    int ok = 1;
+
+    /* init (pid 1) is the privileged root task. */
+    struct task_struct *init = task_get_by_pid(1);
+    if (!init) {
+        ok = 0;
+    } else {
+        if (init->cap_effective == 0 || init->cap_permitted == 0) ok = 0;
+        task_put(init);
+    }
+
+    struct task_struct *t = create_task(test_cap_child);
+    if (!t) TEST_FAIL("create_task failed for capability test");
+
+    /* A fresh kernel thread must start with no capabilities.  The audit
+     * found create_task() copying 0xFFFFFFFFFFFFFFFF into every task, so
+     * every kernel thread silently bypassed euid/capability checks. */
+    if (t->cap_effective != 0 || t->cap_permitted != 0) ok = 0;
+
+    int pid = t->pid, status = 0;
+    for (int spin = 0; spin < 2000; spin++) {
+        yield();
+        if (waitpid(pid, &status, WNOHANG) == pid) break;
+    }
+
+    if (ok)
+        TEST_PASS("create_task: new task has no caps, init keeps full set");
+    else
+        TEST_FAIL("create_task: new task inherited full capabilities (audit 4.2)");
+}
+
+/* --- §4.17: signal delivery must honour the SYSRET rcx contract --- */
+static void test_signal_rcx_contract(void) {
+    if (!current) {
+        TEST_FAIL("signal rcx: no current task");
+    }
+
+    /* FIXED (v4.6.0): RPT-§4.1 — the scratch stack lives above 1GB so the
+     * test exercises the real user-pointer model (kernel window is 0..1GB). */
+    const uint64_t uva = 0x70600000ULL;
+    void *phys = alloc_page();
+    if (!phys) {
+        TEST_FAIL("signal rcx: alloc_page failed");
+    }
+    int mapped = 0;
+    if (map_user_page(get_kernel_cr3(), uva, (uint64_t)(uintptr_t)phys,
+                      PTE_RW | PTE_USER) == 0)
+        mapped = 1;
+
+    int have_vma = 0;
+    if (mapped)
+        have_vma = (vma_register(current, uva, uva + PAGE_SIZE,
+                                 VM_READ | VM_WRITE) == 0);
+
+    /* Pre-flight: check_signals() falls back to the DEFAULT action (which
+     * terminates the task) when its user-page validation rejects the
+     * stack.  Prove the page is visible to the same validator first, so a
+     * disagreement fails this test instead of killing the bootstrap task. */
+    int page_ok = mapped && user_page_present(uva);
+
+    struct signal_state *sig = current->sig;
+    if (!sig) {
+        sig = signal_alloc();
+        if (sig) current->sig = sig;
+    }
+
+    int ok = 0;
+    if (page_ok && have_vma && sig) {
+        /* Save everything this test mutates. */
+        struct sigaction saved_action = sig->actions[SIGUSR1];
+        uint64_t saved_pending = sig->pending;
+        uint64_t saved_blocked = sig->blocked;
+        uint64_t saved_blocked_mask = sig->saved_blocked;
+        uint64_t saved_srip = sig->saved_rip;
+        uint64_t saved_srsp = sig->saved_rsp;
+        struct trapframe *saved_tf = current->current_tf;
+
+        const uint64_t handler = 0x401000ULL;
+        struct trapframe tf;
+        memset(&tf, 0, sizeof(tf));
+        tf.rsp = uva + PAGE_SIZE - 0x40;   /* room for sigframe+trampoline */
+        tf.rip = 0x401234ULL;
+        tf.r11 = 0x202ULL;                 /* user RFLAGS: IF=1 */
+
+        sig->actions[SIGUSR1].sa_handler = (sighandler_t)(uintptr_t)handler;
+        sig->actions[SIGUSR1].sa_flags = 0;
+        sig->actions[SIGUSR1].sa_mask = 0;
+        sig->saved_rip = 0;
+        sig->saved_rsp = 0;
+        sig->blocked = 0;
+        current->current_tf = &tf;
+        sig->pending = (1ULL << SIGUSR1);
+
+        check_signals();
+
+        /* SYSRET takes the return RIP from RCX — a delivery that only
+         * sets rip/rsp/rdi lands back on the interrupted instruction and
+         * the handler never runs (audit 4.17). */
+        ok = (tf.rcx == handler) &&
+             (tf.rip == handler) &&
+             (tf.rsp < uva + PAGE_SIZE - 0x40) &&
+             (tf.rdi == (uint64_t)SIGUSR1) &&
+             (sig->saved_rip == 0x401234ULL);
+
+        /* Restore the task's signal/trapframe state. */
+        sig->actions[SIGUSR1] = saved_action;
+        sig->pending = saved_pending;
+        sig->blocked = saved_blocked;
+        sig->saved_blocked = saved_blocked_mask;
+        sig->saved_rip = saved_srip;
+        sig->saved_rsp = saved_srsp;
+        current->current_tf = saved_tf;
+    }
+
+    if (have_vma) vma_free_all(current);
+    if (mapped) unmap_page(get_kernel_cr3(), uva);
+    if (phys) free_page(phys);
+
+    if (ok)
+        TEST_PASS("signal delivery: trapframe rcx = handler (SYSRET contract)");
+    else
+        TEST_FAIL("signal delivery: rcx not set to handler (audit 4.17)");
+}
+
+/* --- §4.5: physical page reference counting --- */
+static void test_page_refcount(void) {
+    void *p = alloc_page();
+    if (!p) {
+        TEST_FAIL("page_ref: alloc_page failed");
+    }
+    uint64_t phys = (uint64_t)(uintptr_t)p;
+    int ok = 1;
+    int last = 0;
+
+    if (page_ref_count(phys) != 1) ok = 0;
+    last = page_ref_inc(phys);
+    if (last != 2) ok = 0;
+    if (page_ref_count(phys) != 2) ok = 0;
+    last = page_ref_dec(phys);
+    if (last != 1) ok = 0;
+    if (page_ref_count(phys) != 1) ok = 0;
+    last = page_ref_dec(phys);
+    if (last != 0) ok = 0;
+
+    struct page *pg = get_page_struct(phys);
+    /* A page can be merged with its buddy, in which case the descriptor is
+     * marked PAGE_FLAG_MERGED (the block head keeps PAGE_FLAG_FREE).  Both
+     * states mean "returned to the buddy allocator". */
+    if (!pg || !(pg->flags & (PAGE_FLAG_FREE | PAGE_FLAG_MERGED))) ok = 0;
+
+    if (!ok) {
+        /* Recover the page if the protocol left a dangling reference, so
+         * later tests do not inherit a leaked page. */
+        if (page_ref_count(phys) == 1) free_page(p);
+        TEST_FAIL("page_ref: 1->2->1->0 protocol broken (audit 4.5)");
+    }
+    TEST_PASS("page_ref: 1->2->1->0 -> page returned to buddy");
+}
+
+/* --- §4.20: seccomp BPF offset arithmetic must be 64-bit safe --- */
+static void test_seccomp_bounds(void) {
+    struct seccomp_data data;
+    memset(&data, 0, sizeof(data));
+    data.nr = 1;
+    data.arch = AUDIT_ARCH_X86_64;
+
+    struct sock_filter prog[2];
+    memset(prog, 0, sizeof(prog));
+    prog[0].code = BPF_LD | BPF_W | BPF_ABS;
+    prog[0].k = 0xFFFFFFFDU;   /* k + 4 wraps to 1 in 32-bit arithmetic */
+    prog[1].code = BPF_RET | BPF_K;
+    prog[1].k = SECCOMP_RET_ALLOW;
+
+    int r = seccomp_run_bpf(prog, 2, &data);
+    if (r == -1)
+        TEST_PASS("seccomp: wrapped BPF_ABS offset rejected (no OOB read)");
+    else
+        TEST_FAIL("seccomp: BPF_ABS offset 0xFFFFFFFD accepted (audit 4.20)");
+}
+
+/* --- §4.8: atomic block + idempotent wakeup protocol --- */
+static volatile int g_block_test_started = 0;
+static volatile int g_block_test_ran = 0;
+
+static void test_block_child(void) {
+    g_block_test_started = 1;
+    task_block_current();
+    schedule();                 /* switch away; resumed by task_wakeup */
+    g_block_test_ran = 1;
+    do_exit_current(0);
+}
+
+static void test_task_block_wakeup(void) {
+    g_block_test_started = 0;
+    g_block_test_ran = 0;
+
+    struct task_struct *t = create_task(test_block_child);
+    if (!t) TEST_FAIL("block/wakeup: create_task failed");
+    int pid = t->pid;
+
+    struct task_struct *child = task_get_by_pid(pid);
+    int ok = 1;
+    int blocked = 0;
+
+    for (int spin = 0; spin < 2000; spin++) {
+        yield();
+        if (g_block_test_started && child && child->state == TASK_BLOCKED) {
+            blocked = 1;
+            break;
+        }
+    }
+    if (!blocked) ok = 0;
+
+    if (ok) {
+        /* The only legal wakeup entry; calling it twice must be a no-op
+         * the second time (no duplicate RB-tree insert / rq count). */
+        task_wakeup(child);
+        task_wakeup(child);
+        if (child->state != TASK_READY) ok = 0;
+
+        int status = 0;
+        for (int spin = 0; spin < 2000; spin++) {
+            yield();
+            if (waitpid(pid, &status, WNOHANG) == pid) break;
+        }
+        if (g_block_test_ran != 1) ok = 0;
+        if (child->state != TASK_ZOMBIE && child->state != TASK_DEAD) ok = 0;
+    }
+
+    if (child) task_put(child);
+
+    if (ok)
+        TEST_PASS("block/wakeup: block, idempotent wake, scheduled and exited");
+    else
+        TEST_FAIL("block/wakeup protocol broken (audit 4.8)");
 }
 
 void kernel_selftest(void) {
@@ -2605,8 +3175,15 @@ void kernel_selftest(void) {
     test_dentry_cache();
     test_signal_kill_edge();
 
-    /* FIXED (v4.4.1): TST-013 — Timeout check after first group */
-    if (selftest_timer_check()) { TEST_FAIL("selftest: timeout"); return; }
+    /* FIXED (v4.4.1): TST-013 — Timeout check after first group.
+     * FIXED (v4.6.0): RPT-§15.5 — record the failure and jump straight to
+     * the summary instead of returning, so the boot log still reports real
+     * executed/passed/failed counts even when the suite is aborted. */
+    if (selftest_timer_check()) {
+        log_printf(LOG_LEVEL_ERR, "  [FAIL] selftest: TIMEOUT\n");
+        selftest_record_result("selftest: TIMEOUT", 0);
+        goto selftest_report;
+    }
 
     /* FIXED (v4.3.1): TST-001 — Guard against BUG-CURRENT-NULL before scheduler tests.
      * If current is NULL (e.g., due to BSS corruption or early boot), the scheduler
@@ -2656,8 +3233,27 @@ void kernel_selftest(void) {
     /* FIXED (v4.4.0): TST-012 — Environmental tests */
     test_environment();
 
-    /* FIXED (v4.4.1): TST-013 — Timeout check after scheduler-dependent tests */
-    if (selftest_timer_check()) { TEST_FAIL("selftest: timeout"); return; }
+    /*
+     * FIXED (v4.6.0): regression tests for the Critical audit findings
+     * (§4.1 user pointers, §4.2 capabilities, §4.5 page refcount,
+     * §4.8 block/wakeup, §4.17 signal rcx, §4.20 seccomp bounds).
+     * They are the runtime evidence that the corresponding cross-module
+     * fixes are real, not just comments.
+     */
+    test_user_page_validation();
+    test_task_capabilities();
+    test_signal_rcx_contract();
+    test_page_refcount();
+    test_seccomp_bounds();
+    test_task_block_wakeup();
+
+    /* FIXED (v4.4.1): TST-013 — Timeout check after scheduler-dependent
+     * tests.  FIXED (v4.6.0): RPT-§15.5 — jump to the summary (see above). */
+    if (selftest_timer_check()) {
+        log_printf(LOG_LEVEL_ERR, "  [FAIL] selftest: TIMEOUT\n");
+        selftest_record_result("selftest: TIMEOUT", 0);
+        goto selftest_report;
+    }
 
 skip_sched_tests:
     test_pie_loading();
@@ -2670,6 +3266,9 @@ skip_sched_tests:
     test_rbtree_erase();
     test_rbtree_find_min();
     test_sysfs_entries();
+    /* FIXED (v4.6.0): integration regression — sysfs write path with the
+     * VFS kernel-staging contract (see test_sysfs_write). */
+    test_sysfs_write();
     test_module_export();
 
     /*
@@ -2693,5 +3292,38 @@ skip_sched_tests:
         }
     }
 
-    log_printf(LOG_LEVEL_INFO, "======== All Tests Passed ========\n\n");
+selftest_report:
+    /*
+     * FIXED (v4.5.2): R-01 — Report the real, computed totals instead of
+     * printing an unconditional "All Tests Passed".  These are the same
+     * counters that /proc/selftest reports, so the boot log and procfs can
+     * no longer disagree:
+     *   - "All Tests Passed" only when the record is COMPLETE and nothing
+     *     failed (recorded == executed);
+     *   - a truncated record is reported as INCOMPLETE with both numbers;
+     *   - failures are reported explicitly.
+     * FIXED (v4.6.0): RPT-§15.5 — TEST_FAIL() no longer panics, so the
+     * failure branch below is now the normal way a broken test reports
+     * itself (the machine keeps running and the count is visible).
+     */
+    {
+        int executed = 0, passed = 0, failed = 0;
+        selftest_get_summary(&executed, &passed, &failed);
+        int recorded = selftest_get_result_count();
+
+        if (failed == 0 && recorded == executed) {
+            log_printf(LOG_LEVEL_INFO,
+                       "======== All Tests Passed (%d executed, %d recorded, 0 failed) ========\n\n",
+                       executed, recorded);
+        } else if (recorded < executed) {
+            log_printf(LOG_LEVEL_WARN,
+                       "======== Selftest record INCOMPLETE: %d of %d results stored "
+                       "(result cache capacity %d reached), %d failed ========\n\n",
+                       recorded, executed, MAX_SELFTEST_RESULTS, failed);
+        } else {
+            log_printf(LOG_LEVEL_ERR,
+                       "======== Selftest FAILED: %d executed, %d passed, %d failed ========\n\n",
+                       executed, passed, failed);
+        }
+    }
 }

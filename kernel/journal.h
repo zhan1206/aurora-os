@@ -103,6 +103,13 @@ struct journal_handle {
     uint64_t              tail;            /* oldest valid */
     uint64_t              sequence;        /* next transaction ID */
     int                   in_transaction;  /* 1 if transaction is active */
+    /* FIXED (v4.6.0): RPT-§10.4 — nesting depth.  journal_begin() while a
+     * transaction is already active nests instead of failing, and
+     * journal_commit() only commits at depth 1.  This lets a filesystem
+     * operation (e.g. ext2 create = inode + directory + bitmaps) be wrapped
+     * in ONE crash-atomic transaction while the per-block write helper keeps
+     * its simple begin/write/commit pattern. */
+    int                   txn_depth;
     uint32_t              txn_blocks;      /* blocks in current transaction */
     uint32_t              txn_capacity;    /* max blocks in current transaction */
     uint32_t             *txn_fs_blocks;   /* fs block numbers in current txn */
@@ -134,8 +141,25 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
  * journal_begin: Start a new transaction.
  * @max_blocks: maximum number of blocks expected in this transaction
  * Returns 0 on success, -1 if a transaction is already active.
+ *
+ * Calling journal_begin() while a transaction is active is an error
+ * (the self-test asserts this).  Filesystems that need to group several
+ * block writes into one crash-atomic transaction use
+ * journal_begin_compound()/journal_end_compound() instead.
  */
 int journal_begin(uint32_t max_blocks);
+
+/*
+ * FIXED (v4.6.0): RPT-§10.4 — compound (nested) transactions.
+ * journal_begin_compound() starts a transaction or joins the active one
+ * (incrementing the nesting depth).  journal_end_compound() closes one level
+ * and only the outermost call actually commits.  While a compound transaction
+ * is active, filesystems must add blocks with journal_write() directly (a
+ * journal_begin() would correctly fail); journal_compound_active() tells them.
+ */
+int journal_begin_compound(uint32_t max_blocks);
+int journal_end_compound(void);
+int journal_compound_active(void);
 
 /*
  * journal_write: Add a block to the current transaction.

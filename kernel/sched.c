@@ -10,6 +10,7 @@
 
 #include "sched.h"
 #include "smp.h"
+#include "apic.h"    /* FIXED (v4.6.0): RPT-§6.1 — IPI_RESCHED_VECTOR for cross-CPU wakeup */
 #include "include/log.h"
 #include "include/assert.h"
 #include "include/errno.h"  /* FIXED (v4.3.7): BUG-08 */
@@ -25,9 +26,126 @@
 extern int num_cpus;
 
 /* ================================================================
+ * Task kernel-stack guard page (audit finding V-01)
+ *
+ * Each task's kernel stack is KERNEL_STACK_SIZE bytes (order 3).  The
+ * first page of the allocation is left UNMAPPED so that a stack overflow
+ * faults at the guard instead of silently writing into whatever object
+ * happens to sit below the stack — the v3 audit measured the exec path at
+ * ~20KB against a 16KB stack, and the overflow was corrupting adjacent
+ * kernel pages (a bare `hello` command ended in a #UD at RIP=0x3).
+ *
+ * The guard is unmapped when the stack is handed out and re-mapped before
+ * the pages go back to the buddy allocator, so page identity mappings are
+ * never left dangling.
+ * ================================================================ */
+static void kernel_stack_guard(void *stack_base, int enable) {
+    uint64_t va = (uint64_t)(uintptr_t)stack_base;
+    if (!va) return;
+    if (enable) {
+        unmap_page(get_kernel_cr3(), va);
+    } else {
+        /* Restore the identity mapping (physical == virtual here). */
+        (void)map_page(get_kernel_cr3(), va, va, PTE_PRESENT | PTE_RW | PTE_NX);
+    }
+}
+
+/* ================================================================
  * External declarations
  * ================================================================ */
 extern void context_switch(uint64_t **old_rsp_ptr, uint64_t *new_rsp);
+
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§6.1 — FPU/SSE state preservation.
+ *
+ * The old code only ran fxrstor64 when the incoming task's fpu_used was
+ * set, and schedule_tick()/context switches cleared that flag after the
+ * first save.  A task that used FPU/SSE was therefore correctly saved on
+ * its first switch-out but never restored on its second switch-in: every
+ * later context switch silently ran on the previous task's registers.
+ *
+ * The kernel cannot detect FPU usage cheaply (there is no CR0.TS/#NM
+ * machinery wired up yet), so save/restore is now unconditional.  That is
+ * both correct and simple: each task owns a 512-byte FXSAVE64 image, and
+ * each image must start out as a *valid* FPU state — fxrstor64 raises
+ * #GP if the MXCSR reserved bits (7..15) in the image are not all set,
+ * so a zeroed image cannot be loaded.  fpu_state_init() writes the
+ * architectural reset values (FCW=0x037F, MXCSR=0x1F80; all other
+ * fields zero is fine).
+ * ================================================================ */
+static void fpu_state_init(struct task_struct *t) {
+    if (!t) return;
+    memset(t->fpu_state, 0, sizeof(t->fpu_state));
+    /* x87 control word: all exceptions masked, extended precision. */
+    t->fpu_state[0] = 0x7F;
+    t->fpu_state[1] = 0x03;
+    /* MXCSR at byte offset 24 in the FXSAVE area. */
+    t->fpu_state[24] = 0x80;  /* 0x1F80 little-endian */
+    t->fpu_state[25] = 0x1F;
+    t->fpu_used = 1;          /* kept for compatibility; save is unconditional */
+}
+
+static inline void fpu_save(struct task_struct *t) {
+    asm volatile ("fxsave64 %0" :: "m"(t->fpu_state) : "memory");
+}
+
+static inline void fpu_restore(struct task_struct *t) {
+    asm volatile ("fxrstor64 %0" :: "m"(t->fpu_state) : "memory");
+}
+
+/* ================================================================
+ * Ready-tree helpers (all of these run with rq->lock held)
+ * ================================================================ */
+static inline void rq_tree_insert(struct run_queue *rq, struct task_struct *t) {
+    if (t->in_ready_tree) return;   /* never link the same node twice */
+    t->rb_node.key = t->vruntime;
+    rb_insert(&rq->ready_tree, &t->rb_node);
+    t->in_ready_tree = 1;
+}
+
+static inline void rq_tree_erase(struct run_queue *rq, struct task_struct *t) {
+    if (!t->in_ready_tree) return;  /* never erase an unlinked node */
+    rb_erase(&rq->ready_tree, &t->rb_node);
+    t->in_ready_tree = 0;
+}
+
+static inline int rq_has_runnable(struct run_queue *rq) {
+    return rb_find_min(&rq->ready_tree) != NULL;
+}
+
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§4.7 — deferred release of the running reference.
+ *
+ * do_exit_current() installs the departing task in rq->exit_pending just
+ * before its final schedule().  The next task that schedules on this CPU
+ * (and is therefore running on a different kernel stack) drops that
+ * reference.  This closes the reference-count leak that kept every exited
+ * task at ref_count 2 forever (task_free unreachable, PID space exhausts)
+ * without ever allowing waitpid() to free a ZOMBIE that is still running
+ * on its own kernel stack.
+ * ================================================================ */
+static void sched_process_exit_pending(int cpu_id) {
+    if (cpu_id < 0 || cpu_id >= MAX_CPUS) return;
+    struct run_queue *rq = &per_cpu_rq[cpu_id];
+    struct task_struct *dead = NULL;
+
+    uint64_t flags = irq_save();
+    spin_lock(&rq->lock);
+    if (rq->exit_pending && rq->exit_pending != current) {
+        dead = rq->exit_pending;
+        rq->exit_pending = NULL;
+    }
+    spin_unlock(&rq->lock);
+    irq_restore(flags);
+
+    if (dead) {
+        /* Running reference: created by task_get(next) in schedule(), it
+         * is the mirror of the task_put(prev) that a task performs for
+         * itself when it is resumed — an exiting task never resumes, so
+         * this is where that half of the pair is released. */
+        task_put(dead);
+    }
+}
 
 /* ================================================================
  * Global state
@@ -178,6 +296,22 @@ struct task_struct *task_get_by_pid(int pid) {
  * signal state, VMAs, PID, and finally the task_struct itself. */
 void task_free(struct task_struct *t) {
     if (!t) return;
+    /* FIXED (v4.6.0): RPT-§4.7 — defensive: freeing the task that is still
+     * executing would free the very kernel stack we are running on.  With
+     * the corrected reference accounting this cannot happen; if it does,
+     * leak instead of taking the machine down and leave a breadcrumb. */
+    if (t == current) {
+        log_printf(LOG_LEVEL_ERR, "task_free: refusing to free running task pid=%d\n", t->pid);
+        return;
+    }
+
+    /* FIXED (v4.6.0): RPT-§11.6 — let the net stack unlink/free any blocked
+     * AF_UNIX queue nodes owned by this task before its task_struct (and
+     * the task pointer they hold) is released.  Declared locally to keep
+     * this core scheduler file free of the net/vfs header dependency
+     * (net/unix.h pulls in fs.h); the definition lives in kernel/net/unix.c. */
+    extern void unix_task_exit(struct task_struct *t);
+    unix_task_exit(t);
 
     log_printf(LOG_LEVEL_DEBUG, "task_free: freeing pid=%d (%s)\n", t->pid, t->name);
 
@@ -194,40 +328,48 @@ void task_free(struct task_struct *t) {
     }
 
     /* 4. Free kernel stack
-     * FIXED (v4.5.0): P0-TASK-STACK — order-2 allocation now. */
+     * FIXED (v4.5.0): P0-TASK-STACK — order-2 allocation now.
+     * FIXED (v4.5.2): V-01 — order 3 (32KB) with a guard page; restore
+     * the guard's identity mapping before returning the pages. */
     if (t->stack_phys) {
-        free_pages(t->stack_phys, 2);
+        kernel_stack_guard(t->stack_phys, 0);
+        free_pages(t->stack_phys, KERNEL_STACK_ORDER);
         t->stack_phys = NULL;
     }
 
     /* FIXED (v4.5.0): P0-2 — User stack pages were previously stored in
      * stack_phys/stack_phys2, clobbering the kernel stack page pointer
      * (create_task allocated it) and leaking it forever.  User pages now
-     * live in their own fields; stack_phys stays the kernel stack. */
-    if (t->user_stack_phys) {
-        free_page(t->user_stack_phys);
-        t->user_stack_phys = NULL;
-    }
-    if (t->stack_phys2) {
-        free_page(t->stack_phys2);
-        t->stack_phys2 = NULL;
-    }
+     * live in their own fields.
+     *
+     * FIXED (v4.6.0): RPT-§4.5 — the user stack pages are MAPPED in t->cr3
+     * and their reference is owned by that mapping: free_pagetable() below
+     * walks the leaf PTEs and does the page_ref_dec (returning them to the
+     * buddy allocator).  Freeing them here first would double-decrement the
+     * page reference (buddy reuse while a child still maps it → cross-process
+     * UAF).  Only the field bookkeeping remains. */
+    t->user_stack_phys = NULL;
+    t->stack_phys2 = NULL;
 
-    /* 5. Free page tables (if not sharing kernel page tables) */
-    if (t->cr3 && t->cr3 != get_kernel_cr3()) {
+    /* 5. Free page tables (only if this task OWNS the address space) */
+    if (t->cr3 && t->cr3_owned && t->cr3 != get_kernel_cr3()) {
         extern void free_pagetable(uint64_t pml4_phys);
         free_pagetable(t->cr3);
-        t->cr3 = 0;
     }
+    t->cr3 = 0;
+    t->cr3_owned = 0;
 
-    /* 6. Free PID */
+    /* 6. Free PID.
+     * FIXED (v4.6.0): RPT-§6.1 — free_pid() clears the pid_table entry under
+     * pid_lock.  The old code then wrote pid_table[t->pid] = NULL *without*
+     * the lock, which could erase a new task that had just reused the PID:
+     * a classic PID-reuse race.  The unlocked write is gone; the state
+     * change to TASK_DEAD happens first so no lookup can hand the task out
+     * while the PID is being recycled. */
+    t->state = TASK_DEAD;
     free_pid(t->pid);
 
-    /* 7. Mark as DEAD and remove from pid_table */
-    t->state = TASK_DEAD;
-    pid_table[t->pid] = NULL;
-
-    /* 8. Free the task_struct itself */
+    /* 7. Free the task_struct itself */
     kfree(t);
 
     log_printf(LOG_LEVEL_DEBUG, "task_free: done\n");
@@ -239,7 +381,15 @@ void task_free(struct task_struct *t) {
 
 static void add_child(struct task_struct *parent, struct task_struct *child) {
     struct child_node *node = (struct child_node *)kmalloc(sizeof(*node));
-    if (!node) return;
+    if (!node) {
+        /* FIXED (v4.6.0): RPT-§6.1 — no longer silently drops the parent
+         * link: the child would have been invisible to waitpid() and its
+         * zombies uncollectable.  The child still has parent set, so
+         * reparent_children_to_init() on parent exit still finds it. */
+        log_printf(LOG_LEVEL_ERR, "add_child: kmalloc failed for pid=%d (child stays unlinked)\n",
+                   child ? child->pid : -1);
+        return;
+    }
     spin_lock((spinlock_t*)&parent->child_lock);
     node->child = child;
     node->next = parent->children;
@@ -352,9 +502,11 @@ void scheduler_init(void) {
      * stack with kernel_main.  With its own stack, the idle task's RSP is
      * properly captured by context_switch on the first schedule() call. */
     {
-        /* FIXED (v4.5.0): P0-TASK-STACK — order-2 stack like all tasks. */
-        void *idle_stack = alloc_pages(2);
+        /* FIXED (v4.5.0): P0-TASK-STACK — order-3 stack like all tasks,
+         * with the same unmapped guard page (v4.5.2, V-01). */
+        void *idle_stack = alloc_pages(KERNEL_STACK_ORDER);
         ASSERT(idle_stack != NULL);
+        kernel_stack_guard(idle_stack, 1);
         /* FIXED (v4.5.0): P0-19 — task->rsp is uint64_t *; cast the
          * computed top-of-stack address as a pointer instead of storing
          * an integer (removes -Wint-conversion, same address bits). */
@@ -383,6 +535,8 @@ void scheduler_init(void) {
     current->session_id = 0;
     current->t_errno    = 0;
     current->ref_count  = 1;         /* REFCOUNT (v4.2.6) */
+    current->in_ready_tree = 0;      /* set by the rb_insert below */
+    fpu_state_init(current);         /* FIXED (v4.6.0): RPT-§6.1 */
     strncpy(current->name, "idle", sizeof(current->name) - 1);
     fd_table_init(current);
     pid_register(0, current);
@@ -393,6 +547,7 @@ void scheduler_init(void) {
     per_cpu_rq[0].count = 1;
     current->rb_node.key = current->vruntime;
     rb_insert(&per_cpu_rq[0].ready_tree, &current->rb_node);
+    current->in_ready_tree = 1;
 
     /* Create init task (pid=1) */
     struct task_struct *init = (struct task_struct *)kmalloc(sizeof(*init));
@@ -410,8 +565,13 @@ void scheduler_init(void) {
         init->t_errno    = 0;
         init->ref_count  = 1;         /* REFCOUNT (v4.2.6) */
         init->vruntime   = 0;
-        init->cap_effective = 0xFFFFFFFFFFFFFFFFULL;  /* FIXED (v4.3.2): CAP-001 — root has all caps */
-        init->cap_permitted = 0xFFFFFFFFFFFFFFFFULL;  /* FIXED (v4.3.2): CAP-001 */
+        /* FIXED (v4.6.0): RPT-§4.2 — only the init task (pid 1) keeps the
+         * full capability set.  Every other task starts with an EMPTY
+         * capability set (see create_task); capabilities are raised by
+         * the credential model (setuid(0) + capability.c) instead of
+         * being granted to every new process on creation. */
+        init->cap_effective = 0xFFFFFFFFFFFFFFFFULL;
+        init->cap_permitted = 0xFFFFFFFFFFFFFFFFULL;
         strncpy(init->name, "init", sizeof(init->name) - 1);
         fd_table_init(init);
 
@@ -462,15 +622,19 @@ struct task_struct *create_task(void (*fn)(void)) {
 
     /* Allocate the task kernel stack.
      * FIXED (v4.5.0): P0-TASK-STACK — was a single 4KB page; the selftest
-     * running on the bootstrap task overflows that (see sched.h). */
-    void *stack_page = alloc_pages(2);
+     * running on the bootstrap task overflows that (see sched.h).
+     * FIXED (v4.5.2): V-01 — 32KB (order 3) with an unmapped guard page at
+     * the bottom (see kernel_stack_guard). */
+    void *stack_page = alloc_pages(KERNEL_STACK_ORDER);
     if (!stack_page) {
         kfree(t);
         return NULL;
     }
 
-    /* Stack grows downward: top of the region. */
+    /* Stack grows downward: top of the region.  The lowest page is the
+     * guard and stays unmapped. */
     uint8_t *stack_top = (uint8_t *)stack_page + KERNEL_STACK_SIZE;
+    kernel_stack_guard(stack_page, 1);
     uint64_t *sp = (uint64_t *)stack_top;
 
     /*
@@ -562,11 +726,18 @@ struct task_struct *create_task(void (*fn)(void)) {
      * corrupted on every context switch.  Since we cannot easily detect
      * FPU usage at runtime, assume every task uses FPU. */
     t->fpu_used    = 1;
-    t->cap_effective = 0xFFFFFFFFFFFFFFFFULL;  /* FIXED (v4.3.2): CAP-001 — root has all caps */
-    t->cap_permitted = 0xFFFFFFFFFFFFFFFFULL;  /* FIXED (v4.3.2): CAP-001 */
+    fpu_state_init(t);         /* FIXED (v4.6.0): RPT-§6.1 — valid initial FXSAVE image */
+    /* FIXED (v4.6.0): RPT-§4.2 — a new task starts with NO capabilities.
+     * The old code granted 0xFFFF... to every task, which made every
+     * capability check (setuid(0), chown, ...) succeed for unprivileged
+     * processes: one setuid(0) call away from root.  init (pid 1) is the
+     * only task that keeps the full set (scheduler_init). */
+    t->cap_effective = 0;
+    t->cap_permitted = 0;
     t->pid         = alloc_pid();
     if (t->pid < 0) {
-        free_pages(stack_page, 2);
+        kernel_stack_guard(stack_page, 0);
+        free_pages(stack_page, KERNEL_STACK_ORDER);
         kfree(t);
         return NULL;
     }
@@ -580,9 +751,17 @@ struct task_struct *create_task(void (*fn)(void)) {
     fd_table_init(t);
     pid_register(t->pid, t);
 
-    /* Choose a CPU for this task (round-robin across CPUs) */
+    /* Choose a CPU for this task.
+     *
+     * FIXED (v4.5.2): SMP-AP-PARK — while APs are parked after bring-up
+     * (see ap_idle_loop), a task placed on an AP run queue would never be
+     * executed: the selftest bootstrap task landed on CPU 1 and the whole
+     * test suite silently never ran on a -smp 2 boot ("All Tests Passed"
+     * simply never appeared).  Keep placement on the BSP until AP
+     * scheduling is re-enabled. */
+    extern int smp_ap_sched_enabled;
     if (num_cpus == 0) num_cpus = 1;
-    int target_cpu = t->pid % num_cpus;
+    int target_cpu = smp_ap_sched_enabled ? (t->pid % num_cpus) : 0;
     if (target_cpu >= num_cpus) target_cpu = 0;
     t->cpu_id = target_cpu;  /* FIXED (v4.3.4): SMP-001 — track assigned CPU */
 
@@ -601,8 +780,7 @@ struct task_struct *create_task(void (*fn)(void)) {
     }
     rq->count++;
     /* Also insert into red-black tree for O(log n) scheduling */
-    t->rb_node.key = t->vruntime;
-    rb_insert(&rq->ready_tree, &t->rb_node);
+    rq_tree_insert(rq, t);   /* FIXED (v4.6.0): RPT-§6.1 — tracks tree membership */
     spin_unlock(&rq->lock);
     irq_restore(create_irq_flags);
     add_child(current, t);
@@ -625,7 +803,7 @@ struct task_struct *create_task(void (*fn)(void)) {
  * ================================================================ */
 
 void schedule(void) {
-    if (!current || !current->next) return;
+    if (!current) return;
 
     /* FIXED (v4.5.0): P2-INIT-REAP — reap init's orphan zombies on every
      * scheduling round so reparented children cannot leak.  Must run
@@ -633,7 +811,15 @@ void schedule(void) {
     reap_init_zombies();
 
     int cpu_id = current_cpu_id();
+    if (cpu_id < 0 || cpu_id >= MAX_CPUS) cpu_id = 0;
     struct run_queue *rq = &per_cpu_rq[cpu_id];
+
+    /* FIXED (v4.6.0): RPT-§4.7 — release the running reference of a task
+     * that exited on this CPU earlier.  Runs before rq->lock is taken
+     * because task_put() may reach task_free(), which takes VFS/heap
+     * locks.  Skipped for the exiting task itself (== current), which is
+     * still executing on its own kernel stack. */
+    sched_process_exit_pending(cpu_id);
 
     /*
      * Acquire the run queue lock to protect against concurrent
@@ -650,37 +836,53 @@ void schedule(void) {
     uint64_t irq_flags = irq_save();
     spin_lock(&rq->lock);
 
-    if (rq->head == NULL) {
+retry_pick:
+    /*
+     * FIXED (v4.5.0): P0-STALE-KEY / FIXED (v4.6.0): RPT-§6.1
+     *
+     * The halt path must only be taken when there is genuinely nothing
+     * runnable: rq->count counts *linked-list* members, which includes
+     * BLOCKED tasks, so the old `if (rq->count > 0) break;` spun instead
+     * of sleeping (and recursed into schedule() until the stack died).
+     * Here the CPU really sleeps (sti; hlt) and re-checks the RB tree.
+     */
+    if (rq->head == NULL && !rq_has_runnable(rq)) {
         spin_unlock(&rq->lock);
         irq_restore(irq_flags);
-        /* No tasks in this CPU's run queue — enable interrupts and halt.
-         * sti; hlt (not cli; hlt) ensures IPIs and timer interrupts can
-         * wake this CPU when new tasks are added to its queue. */
         log_printf(LOG_LEVEL_ERR, "schedule: CPU %d has no tasks, halting\n", cpu_id);
         for (;;) {
             asm volatile ("sti; hlt");
-            if (rq->count > 0) break;
+            uint64_t hf = irq_save();
+            spin_lock(&rq->lock);
+            int have = rq_has_runnable(rq);
+            spin_unlock(&rq->lock);
+            irq_restore(hf);
+            if (have) break;
         }
-        /* New tasks arrived, re-enter schedule */
-        schedule();
-        return;
+        irq_flags = irq_save();
+        spin_lock(&rq->lock);
+        goto retry_pick;   /* iterative re-entry: no unbounded recursion */
     }
 
     /*
      * FIXED (v4.4.4): P2-13 — RB tree scheduler: use O(log n) min-node lookup.
-     * Previously the code did an in-order traversal of the entire RB tree,
-     * skipping BLOCKED tasks, which was O(n).  Now blocked tasks are removed
-     * from the tree (see erase below), so the tree only contains runnable
-     * tasks.  rb_find_min() directly returns the task with the smallest
-     * vruntime in O(log n).
+     * FIXED (v4.6.0): RPT-§6.1 — purge non-runnable residues first.  A
+     * node whose task is neither READY nor RUNNING can only be the
+     * leftover of a blocking transition that was still in flight when
+     * this CPU scheduled again (e.g. a legacy caller that set
+     * TASK_BLOCKED before calling schedule()).  Leaving it in the tree
+     * would let rb_find_min() return a task that must not run.
      */
     struct task_struct *next = NULL;
-    struct rb_node *min_node = rb_find_min(&rq->ready_tree);
-    if (min_node) {
+    struct rb_node *min_node;
+    while ((min_node = rb_find_min(&rq->ready_tree)) != NULL) {
         struct task_struct *candidate = (struct task_struct *)((uintptr_t)min_node - offsetof(struct task_struct, rb_node));
-        if (candidate != current) {
-            next = candidate;
+        if (candidate->state != TASK_READY && candidate->state != TASK_RUNNING) {
+            rq_tree_erase(rq, candidate);
+            continue;
         }
+        if (candidate != current) next = candidate;
+        break;
     }
 
     /* If no runnable task found (or only current), fall back to idle or round-robin */
@@ -694,9 +896,8 @@ void schedule(void) {
              * kept winning the pick, so the tree key stayed stale and
              * equal-key tasks starved forever (selftest waitpid child
              * never ran; observed in QEMU).  Re-key current here. */
-            rb_erase(&rq->ready_tree, &current->rb_node);
-            current->rb_node.key = current->vruntime;
-            rb_insert(&rq->ready_tree, &current->rb_node);
+            rq_tree_erase(rq, current);
+            rq_tree_insert(rq, current);
             current->state = TASK_RUNNING;
             spin_unlock(&rq->lock);
             irq_restore(irq_flags);
@@ -707,19 +908,24 @@ void schedule(void) {
             log_printf(LOG_LEVEL_ERR, "schedule: CPU %d no runnable tasks, halting\n", cpu_id);
             for (;;) {
                 asm volatile ("sti; hlt");
-                if (rq->count > 0) break;
+                uint64_t hf = irq_save();
+                spin_lock(&rq->lock);
+                int have = rq_has_runnable(rq);
+                spin_unlock(&rq->lock);
+                irq_restore(hf);
+                if (have) break;
             }
-            schedule();
-            return;
+            irq_flags = irq_save();
+            spin_lock(&rq->lock);
+            goto retry_pick;   /* iterative re-entry: no unbounded recursion */
         }
     }
 
     if (next == current) {
         /* FIXED (v4.5.0): P0-STALE-KEY — same re-key as the fallback
          * path above (covers the direct candidate==current case). */
-        rb_erase(&rq->ready_tree, &current->rb_node);
-        current->rb_node.key = current->vruntime;
-        rb_insert(&rq->ready_tree, &current->rb_node);
+        rq_tree_erase(rq, current);
+        rq_tree_insert(rq, current);
         current->state = TASK_RUNNING;
         spin_unlock(&rq->lock);
         irq_restore(irq_flags);
@@ -767,13 +973,21 @@ void schedule(void) {
         }
 
         /* FIXED (v4.2.8): BUG-VRUNTIME-REINSERT
-         * After updating vruntime, re-insert the task into the RB tree
-         * with the new key so the tree stays correctly ordered.  Without
-         * this, the RB tree key is stale and vruntime-based scheduling
-         * degenerates to the order tasks were created. */
-        rb_erase(&rq->ready_tree, &prev->rb_node);
-        prev->rb_node.key = prev->vruntime;
-        rb_insert(&rq->ready_tree, &prev->rb_node);
+         * After updating vruntime, re-key the task in the RB tree so the
+         * tree stays correctly ordered.  Without this, the RB tree key is
+         * stale and vruntime-based scheduling degenerates to the order
+         * tasks were created.
+         * FIXED (v4.6.0): RPT-§6.1 — use the tracked insert/erase helpers
+         * (idempotent, keeps in_ready_tree coherent). */
+        rq_tree_erase(rq, prev);
+        rq_tree_insert(rq, prev);
+        /* FIXED (v4.6.0): RPT-§6.1 — a preempted task gets a fresh time
+         * slice.  The old code refilled time_slice inside schedule_tick()
+         * the moment it hit 0, so by the time schedule() ran the charge
+         * "full_slice - time_slice" was always 0/1 tick: every task was
+         * charged the same minimal cost no matter how long it had run,
+         * which made vruntime (and thus CFS fairness) meaningless.  The
+         * slice is now refilled exactly when the task is switched in. */
     } else if (prev_state == TASK_READY && prev != idle_task) {
         /* FIXED (v4.5.0): P0-STALE-KEY-READY — yield() already added
          * vruntime and set TASK_READY; the RUNNING branch above (the
@@ -782,18 +996,20 @@ void schedule(void) {
          * favors the lower-address (older) node, starving new tasks
          * (selftest waitpid child never ran; observed in QEMU).  Re-key
          * READY tasks here too. */
-        rb_erase(&rq->ready_tree, &prev->rb_node);
-        prev->rb_node.key = prev->vruntime;
-        rb_insert(&rq->ready_tree, &prev->rb_node);
+        rq_tree_erase(rq, prev);
+        rq_tree_insert(rq, prev);
     }
     /* FIXED (v4.4.4): P2-13 — remove blocked tasks from the RB tree so
      * the tree only contains runnable tasks.  This makes rb_find_min()
      * return the correct next task in O(log n).  Blocked tasks keep
-     * their vruntime and are re-inserted when they wake up. */
+     * their vruntime and are re-inserted when they wake up.
+     * FIXED (v4.6.0): RPT-§6.1 — the erase is a no-op for tasks that
+     * task_block_current() already unlinked (in_ready_tree == 0). */
     if (prev_state == TASK_BLOCKED) {
-        rb_erase(&rq->ready_tree, &prev->rb_node);
+        rq_tree_erase(rq, prev);
     }
     /* ZOMBIE tasks are removed from the tree in do_exit_current(). */
+
 
     /* Update min_vruntime: track the minimum vruntime across all ready tasks.
      * The scheduled task (next) has the minimum vruntime among ready tasks
@@ -826,13 +1042,31 @@ void schedule(void) {
     }
 
     next->state = TASK_RUNNING;
+    /* FIXED (v4.6.0): RPT-§6.1 — refill the incoming task's time slice
+     * here (not in schedule_tick()), so schedule() can charge the task
+     * for the ticks it actually consumed before being switched out. */
+    {
+        int slice = BASE_SLICE * (256 - next->priority) / 256;
+        next->time_slice = (slice < 1) ? 1 : slice;
+    }
     task_get(next);              /* REFCOUNT (v4.2.6): hold ref while running */
-    current = next;
 
-    /* Update per-CPU current task pointer */
+    /* FIXED (v4.6.0): RPT-§5.5 — do NOT reassign `current` before dropping
+     * rq->lock.  MCS lock ownership is tracked by the current-task pointer:
+     * spin_lock() pushes a frame owned by `prev`, so switching `current` to
+     * `next` mid-critical-section made spin_unlock() look up a frame for the
+     * wrong owner and raise the stage-7 "unbalanced unlock" panic right after
+     * boot.  All state below is updated through the `next` local; `current`
+     * is committed with interrupts still disabled, immediately after the
+     * unlock. */
+
+    /* Update per-CPU kernel stack/TSS slots for the incoming task.  NOTE:
+     * cpu_data[cpu].current_task is deliberately NOT updated here — the MCS
+     * lock owner identity is this_cpu()->current_task, so changing it while
+     * still holding rq->lock would make spin_unlock() see a different owner
+     * ("unbalanced unlock" stage-7 panic).  It is published after the
+     * unlock, together with the global `current`. */
     if (cpu_id >= 0 && cpu_id < MAX_CPUS) {
-        cpu_data[cpu_id].current_task = current;
-
         /* FIXED (v4.5.0): P0-2 — Keep the per-CPU kernel_stack slot
          * (GS:200) in sync with the task we are switching to.  syscall.S
          * loads it on syscall entry; it was never initialized anywhere,
@@ -840,8 +1074,8 @@ void schedule(void) {
          * the kernel crashed on the first GS-relative store.
          * stack_phys is the kernel stack page (create_task); user stacks
          * are tracked separately in user_stack_phys/stack_phys2. */
-        if (current->stack_phys) {
-            uint64_t kstk = (uint64_t)(uintptr_t)current->stack_phys +
+        if (next->stack_phys) {
+            uint64_t kstk = (uint64_t)(uintptr_t)next->stack_phys +
                             KERNEL_STACK_SIZE;
             cpu_data[cpu_id].kernel_stack = kstk;
 
@@ -867,6 +1101,10 @@ void schedule(void) {
      * the new task won't know to release it, causing a deadlock.
      */
     spin_unlock(&rq->lock);
+    current = next;
+    if (cpu_id >= 0 && cpu_id < MAX_CPUS) {
+        cpu_data[cpu_id].current_task = next;
+    }
     irq_restore(irq_flags);
 
     /*
@@ -896,23 +1134,19 @@ void schedule(void) {
 
     /*
      * FIXED (v4.1.4): Save/restore FPU/SSE state across context switch.
-     * Without fxsave64/fxrstor64, floating-point and SSE registers are
-     * not preserved, causing incorrect computation results when tasks
-     * use FPU/SSE instructions.  (BUG 4.7)
      *
-     * FIXED (v4.1.9): Lazy FPU saving.  Only save FPU state if the
-     * previous task actually used FPU/SSE.  This avoids the expensive
-     * FXSAVE/FXRSTOR on every context switch for tasks that don't use
-     * floating-point operations.  (H-32: FPU state save optimization)
+     * FIXED (v4.6.0): RPT-§6.1 — save/restore UNCONDITIONALLY.  The
+     * v4.1.9 lazy scheme ("save only if fpu_used") cleared fpu_used after
+     * the first save and had no #NM path to set it again, so after a
+     * task's second context switch its FPU state was neither saved nor
+     * restored: every later switch silently ran on whatever registers
+     * the previous task left behind.  fpu_state_init() gives every task
+     * a valid initial image, so an unconditional fxrstor64 is safe even
+     * for a task that has never used FPU/SSE.
      */
-    if (prev->fpu_used) {
-        asm volatile ("fxsave64 %0" :: "m"(prev->fpu_state) : "memory");
-        prev->fpu_used = 0;  /* Reset after saving */
-    }
+    fpu_save(prev);
     context_switch(&prev->rsp, current->rsp);
-    if (current->fpu_used) {
-        asm volatile ("fxrstor64 %0" :: "m"(current->fpu_state) : "memory");
-    }
+    fpu_restore(current);
     /* REFCOUNT (v4.2.6): release reference to the task we switched away from.
      * This runs on the NEW task's stack, so it's safe even if task_put
      * frees prev (the old task). */
@@ -955,11 +1189,18 @@ void yield(void) {
 
 void check_resched(void) {
     extern volatile int need_resched;
-    if (__sync_lock_test_and_set(&need_resched, 0) || (current && current->need_resched)) {
-        if (current) {
-            current->need_resched = 0;
-            current->state = TASK_READY;
-        }
+    int global = __sync_lock_test_and_set(&need_resched, 0);
+    if (!current) return;
+    int per_task = current->need_resched;
+    if (!global && !per_task) return;
+
+    current->need_resched = 0;
+    /* FIXED (v4.6.0): RPT-§6.1 — only a task that is actually RUNNING may
+     * be turned READY here.  The old code wrote TASK_READY unconditionally,
+     * which could resurrect a task that had already blocked (or was in
+     * the middle of exiting) and re-link it into the ready tree. */
+    if (current->state == TASK_RUNNING) {
+        current->state = TASK_READY;
         schedule();
     }
 }
@@ -974,13 +1215,33 @@ void check_resched(void) {
  * time_slice. When the time slice is exhausted, the task is marked for
  * preemption via need_resched. The actual context switch happens at the
  * next safe point (iretq return or syscall return).
- *
- * Recharge: when time_slice reaches 0, the task's vruntime is NOT
- * updated here — that happens in schedule() when the task is actually
- * switched out. This ensures blocked tasks keep their low vruntime.
  */
 void schedule_tick(void) {
     if (!current) return;
+
+    /*
+     * FIXED (v4.6.0): RPT-§6.1 — the global `current` describes the task
+     * running on the *scheduler* CPU (the BSP).  APs currently come online
+     * but are parked (smp_ap_sched_enabled == 0); their LAPIC timers still
+     * fire this handler, and without this guard an AP tick decremented the
+     * BSP task's time_slice from another core (a data race on an unrelated
+     * task) and armed need_resched globally.  A CPU that does not own the
+     * scheduler must not account ticks for a task it is not running.
+     *
+     * The full fix (per-CPU `current`, GS-based) is tracked as deferred
+     * because it needs the smp_init/scheduler_init ordering changed (the
+     * cpudata array is zeroed by smp_init after scheduler_init) and the
+     * `extern struct task_struct *current;` declarations removed from
+     * pit_handler.c, syscall.c and elfloader.c (not owned by sched-ipc).
+     */
+    {
+        int my_cpu = current_cpu_id();
+        if (!smp_ap_sched_enabled && my_cpu != 0) return;
+        if (current->cpu_id != my_cpu) {
+            /* Task is owned by another CPU: not ours to account. */
+            return;
+        }
+    }
 
     /* Preemption is disabled — don't preempt */
     if (current->preempt_count > 0) return;
@@ -990,14 +1251,14 @@ void schedule_tick(void) {
             current->time_slice--;
         }
         if (current->time_slice <= 0) {
-            /* Time slice exhausted — mark for preemption */
+            /* Time slice exhausted — mark for preemption.  The slice is
+             * refilled on the next switch-in in schedule(), NOT here: see
+             * the RPT-§6.1 fix there (refilling here made the vruntime
+             * charge degenerate to a constant 1 tick per slice). */
             current->need_resched = 1;
             /* Also set the global flag for backward compatibility */
             extern volatile int need_resched;
             __sync_lock_test_and_set(&need_resched, 1);
-            /* Recharge time slice for next run */
-            current->time_slice = BASE_SLICE * (256 - current->priority) / 256;
-            if (current->time_slice < 1) current->time_slice = 1;
         }
     }
 }
@@ -1017,18 +1278,69 @@ void preempt_disable(void) {
 
 /* FIXED (v4.5.1): P1-CONSOLE-WAKE — re-READY a blocked task and put it
  * back into its CPU's RB tree so the scheduler can run it again.
- * (Factored from the parent-wake logic in do_exit_current.) */
+ *
+ * FIXED (v4.6.0): RPT-§6.1 — this is the ONLY legal wakeup entry point.
+ * The old version checked t->state outside the run-queue lock, so two
+ * concurrent wakeups (e.g. pipe writer + signal delivery on another CPU)
+ * both saw TASK_BLOCKED and both called rb_insert() on the same node —
+ * the RB tree has no "already linked" guard, so the tree was corrupted.
+ * Now the state transition and the tree insertion happen in one rq->lock
+ * critical section: exactly one caller wins, and in_ready_tree keeps the
+ * insertion idempotent even if a legacy path re-READYs the task.
+ *
+ * Wakeups for a task owned by a different CPU send an IPI_RESCHED to that
+ * CPU: if it is sleeping in hlt it must be kicked, and if it is running
+ * another task it needs a reschedule to notice the newly runnable one. */
 void task_wakeup(struct task_struct *t) {
     if (!t) return;
-    if (t->state != TASK_BLOCKED) return;
-    t->state = TASK_READY;
     int cpu = t->cpu_id;
-    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu >= num_cpus) cpu = 0;
     struct run_queue *rq = &per_cpu_rq[cpu];
+
     uint64_t flags = irq_save();
     spin_lock(&rq->lock);
-    t->rb_node.key = t->vruntime;
-    rb_insert(&rq->ready_tree, &t->rb_node);
+    if (t->state != TASK_BLOCKED) {
+        spin_unlock(&rq->lock);
+        irq_restore(flags);
+        return;   /* already runnable/running/zombie: idempotent no-op */
+    }
+    t->state = TASK_READY;
+    rq_tree_insert(rq, t);
+    spin_unlock(&rq->lock);
+    irq_restore(flags);
+
+    if (cpu != current_cpu_id()) {
+        smp_send_ipi(cpu, IPI_RESCHED_VECTOR);
+    }
+}
+
+/* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol (Lead-frozen API).
+ *
+ * Removes the current task from its run queue's ready tree and marks it
+ * TASK_BLOCKED in a single rq->lock critical section.  Previously every
+ * blocking site wrote `current->state = TASK_BLOCKED` and only later let
+ * schedule() erase the task from the tree; a wakeup arriving in that
+ * window re-READY'd the task and rb_insert()ed it, after which schedule()
+ * rb_erase()d it again (double insertion / corrupted tree).  With this
+ * helper there is no window: after it returns the task is unlinked and
+ * BLOCKED, so a wakeup can only be a clean task_wakeup().
+ *
+ * Callers must call schedule() themselves afterwards (a blocking syscall
+ * does so directly; other paths return to a reschedule point).
+ */
+void task_block_current(void) {
+    struct task_struct *t = current;
+    if (!t) return;
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    struct run_queue *rq = &per_cpu_rq[cpu];
+
+    uint64_t flags = irq_save();
+    spin_lock(&rq->lock);
+    if (t->state == TASK_RUNNING || t->state == TASK_READY) {
+        rq_tree_erase(rq, t);
+        t->state = TASK_BLOCKED;
+    }
     spin_unlock(&rq->lock);
     irq_restore(flags);
 }
@@ -1043,8 +1355,11 @@ void preempt_enable(void) {
     if (current->preempt_count > 0) current->preempt_count--;
     if (current->preempt_count == 0 && current->need_resched) {
         current->need_resched = 0;
-        current->state = TASK_READY;
-        schedule();
+        /* FIXED (v4.6.0): RPT-§6.1 — only a running task may be re-READY'd. */
+        if (current->state == TASK_RUNNING) {
+            current->state = TASK_READY;
+            schedule();
+        }
     }
 }
 
@@ -1091,29 +1406,25 @@ void do_exit_current(int code) {
     spin_unlock((spinlock_t*)&current->state_lock);
 
     /*
-     * Wake parent: if parent is blocked in waitpid(), set it to READY
-     * so it can collect this ZOMBIE.
-     * FIXED (v4.3.0): NEW-8 EXIT-LOCK — protect parent->state with lock.
+     * Wake parent: if parent is blocked in waitpid(), re-READY it so it can
+     * collect this ZOMBIE.
+     *
+     * FIXED (v4.6.0): RPT-§6.1/§4.7 — the wake goes through task_wakeup()
+     * (atomic state check + RB insertion under rq->lock) instead of writing
+     * state and rb_insert()ing by hand.  The state probe runs under the
+     * parent's state_lock, which is the same lock waitpid() holds across its
+     * "re-check children → task_block_current()" window: that serialisation
+     * is what makes the wakeup impossible to lose.
      */
     if (current->parent) {
-        spin_lock((spinlock_t*)&current->parent->state_lock);
-        if (current->parent->state == TASK_BLOCKED) {
-            log_printf(LOG_LEVEL_DEBUG, "exit: waking parent pid=%d\n",
-                       current->parent->pid);
-            current->parent->state = TASK_READY;
-            /* FIXED (v4.4.4): P2-13 — re-insert parent into the RB tree.
-             * When the parent blocked (in waitpid), it was removed from the
-             * tree.  Now it must be re-inserted so the scheduler can find it. */
-            {
-                int parent_cpu = current->parent->cpu_id;
-                if (parent_cpu >= 0 && parent_cpu < MAX_CPUS) {
-                    struct run_queue *parent_rq = &per_cpu_rq[parent_cpu];
-                    current->parent->rb_node.key = current->parent->vruntime;
-                    rb_insert(&parent_rq->ready_tree, &current->parent->rb_node);
-                }
-            }
+        struct task_struct *parent = current->parent;
+        spin_lock((spinlock_t*)&parent->state_lock);
+        int parent_blocked = (parent->state == TASK_BLOCKED);
+        spin_unlock((spinlock_t*)&parent->state_lock);
+        if (parent_blocked) {
+            log_printf(LOG_LEVEL_DEBUG, "exit: waking parent pid=%d\n", parent->pid);
+            task_wakeup(parent);
         }
-        spin_unlock((spinlock_t*)&current->parent->state_lock);
     }
 
     /*
@@ -1127,63 +1438,79 @@ void do_exit_current(int code) {
      * tree; setting state to TASK_READY is sufficient for the
      * scheduler to find it on the next schedule() call.
      */
-    /* FIXED (v4.3.0): NEW-9 VFORK-LOCK — protect vfork_done with lock. */
+    /* FIXED (v4.3.0): NEW-9 VFORK-LOCK — protect vfork_done with lock.
+     * FIXED (v4.6.0): RPT-§6.1 — a vfork parent blocked in sys_fork() was
+     * removed from the ready tree by task_block_current(); setting the flag
+     * alone left it unqueueable.  Wake it through task_wakeup(). */
     if (current->vfork_child && current->parent) {
+        int need_wake = 0;
         spin_lock((spinlock_t*)&current->parent->state_lock);
         if (current->parent->vfork_done == 0) {
             current->parent->vfork_done = 1;
+            need_wake = 1;
         }
         spin_unlock((spinlock_t*)&current->parent->state_lock);
+        if (need_wake) task_wakeup(current->parent);
     }
 
     /* Remove from run queue (SMP-safe: acquire run queue lock to prevent
      * races with smp_schedule() which may try to steal tasks from this CPU).
      * CRITICAL: Disable interrupts to prevent self-deadlock with
-     * pit_irq_c_handler() which also acquires rq->lock. */
+     * pit_irq_c_handler() which also acquires rq->lock.
+     *
+     * FIXED (v4.6.0): RPT-§6.1/§4.7 — the list walk is bounded (a corrupt
+     * list previously spun forever with rq->lock held and IRQs disabled),
+     * the tree node is removed through the tracked helper, and the
+     * departing task publishes itself in exit_pending so the running
+     * reference is released by the next task that schedules here. */
     int cpu_id = current_cpu_id();
+    if (cpu_id < 0 || cpu_id >= MAX_CPUS) cpu_id = 0;
     struct run_queue *rq = &per_cpu_rq[cpu_id];
+
+    /* FIXED (v4.6.0): RPT-§4.7 — if a previous exit on this CPU left its
+     * deferred running-reference release unprocessed (the incoming task
+     * exited again before scheduling), drain it now so installing ours
+     * cannot drop that reference on the floor. */
+    sched_process_exit_pending(cpu_id);
+
     uint64_t exit_irq_flags = irq_save();
     spin_lock(&rq->lock);
 
-    struct task_struct *prev_node = current;
-    while (prev_node->next != current) prev_node = prev_node->next;
-
-    if (prev_node == current) {
-        spin_unlock(&rq->lock);
-        irq_restore(exit_irq_flags);
-        log_printf(LOG_LEVEL_INFO, "do_exit_current: last task exiting, halting\n");
-        for (;;) {
-            asm volatile ("sti; hlt");
-            if (rq->count > 0) break;
+    /* Locate the predecessor in the circular list; bounded scan. */
+    if (rq->head == current && current->next == current) {
+        /* Only task in the list. */
+        rq->head = NULL;
+        rq->count = 0;
+    } else if (rq->head) {
+        struct task_struct *scan = rq->head;
+        int guard = rq->count + 1;
+        while (guard-- > 0 && scan->next != current) scan = scan->next;
+        if (scan->next == current) {
+            scan->next = current->next;
+            if (rq->head == current) rq->head = current->next;
+            if (rq->count > 0) rq->count--;
         }
-        /* New tasks arrived, schedule them */
-        schedule();
-        /* NOTREACHED */
     }
-
-    prev_node->next = current->next;
-
-    /* Update rq->head if we're removing the head of the queue */
-    if (rq->head == current) {
-        rq->head = current->next;
-    }
-
-    /* Also remove from the red-black tree */
-    rb_erase(&rq->ready_tree, &current->rb_node);
-
-    /* Decrement run queue count */
-    if (rq->count > 0) rq->count--;
-
+    rq_tree_erase(rq, current);
+    /* Deferred running-reference release (see sched_process_exit_pending). */
+    rq->exit_pending = current;
     spin_unlock(&rq->lock);
     irq_restore(exit_irq_flags);
 
     /*
-     * REFCOUNT (v4.2.6): Call schedule() which will task_put(prev) after
-     * context_switch, dropping the running reference (ref_count: 2→1).
-     * The remaining existence reference (ref_count=1) is held until the
-     * parent calls waitpid() to collect this ZOMBIE.  waitpid() will then
-     * task_put() the child, dropping ref_count to 0 and triggering
-     * task_free().
+     * FIXED (v4.6.0): RPT-§4.7 — reference-count accounting for exit:
+     *   create_task:            existence reference        +1 → 1
+     *   schedule() task_get():  running reference          +1 → 2
+     *   this exit path:         running ref released by the NEXT schedule()
+     *                           on this CPU (exit_pending)  -1 → 1
+     *   waitpid()/reaper:       existence ref released      -1 → 0 → task_free
+     * The old code relied on schedule()'s post-context_switch task_put(prev)
+     * to drop the running reference — but that code only runs when prev is
+     * resumed, and an exiting task never is; every zombie therefore stayed
+     * at ref_count 2 forever, task_free() was unreachable and the PID
+     * space (8192) leaked.  The release now happens from another task's
+     * kernel stack, so waitpid() can never free a zombie that is still
+     * executing on its own stack.
      */
     schedule();
     /* NOTREACHED — schedule() context_switches away and never returns here */
@@ -1237,13 +1564,14 @@ retry:
             if ((pid == -1 || child->pid == pid) &&
                 child->state == TASK_ZOMBIE) {
 
-                /* REFCOUNT (v4.2.6): Hold a reference to the child while
-                 * we collect its data.  This prevents the child from being
-                 * freed by another concurrent waitpid. */
-                task_get(child);
+                /* FIXED (v4.6.0): RPT-§4.7 — a ZOMBIE can only be collected
+                 * by its parent (this task), and the child list node is
+                 * removed under child_lock below, so no other collector can
+                 * drop the existence reference concurrently.  The old
+                 * task_get()/task_put() pair was a net no-op and must not
+                 * be paired with the existence-reference put below. */
 
-                /* Found ZOMBIE child — collect it.
-                 * Save values BEFORE releasing the reference (use-after-free safety). */
+                /* Found ZOMBIE child — collect it. */
                 int collected_pid   = child->pid;
                 int collected_code  = child->exit_code;
                 /* P2-TIMES-REAL: fold the child's CPU time into our
@@ -1266,11 +1594,14 @@ retry:
 
                 spin_unlock((spinlock_t*)&current->child_lock);
 
-                /* REFCOUNT (v4.2.6): Release the existence reference.
-                 * This drops ref_count from 1 to 0.  Since the child is
-                 * in ZOMBIE state, task_put() will call task_free() to
-                 * actually free all resources (kernel stack, page tables,
-                 * file descriptors, signal state, VMAs, PID, task_struct). */
+                /* FIXED (v4.6.0): RPT-§4.7 — release the child's EXISTENCE
+                 * reference (creation: +1; running ref was released by the
+                 * exit path's deferred put).  This is the put that brings
+                 * ref_count to 0 and runs task_free() (kernel stack, page
+                 * tables, fds, signal state, VMAs, PID, task_struct).
+                 * It is safe now: the child is a ZOMBIE whose own kernel
+                 * stack is no longer in use (its running reference was
+                 * dropped from a different task's stack by schedule()). */
                 task_put(child);
 
                 log_printf(LOG_LEVEL_INFO, "waitpid: collected pid=%d exit_code=%d\n",
@@ -1322,13 +1653,20 @@ retry:
 
         /*
          * FIXED (v4.1.4): Set TASK_BLOCKED atomically with the child
-         * scan to prevent a wakeup-loss race.  The lock is re-acquired
-         * to ensure that between scanning children and setting
-         * TASK_BLOCKED, no child can exit without seeing the parent
-         * as blocked.  Without this, the child could exit in the gap
-         * between unlock and TASK_BLOCKED, and the wakeup would be
-         * lost forever.  (BUG 3.3)
+         * scan to prevent a wakeup-loss race.
+         *
+         * FIXED (v4.6.0): RPT-§6.1 — the old sequence (re-check, then
+         * current->state = TASK_BLOCKED, unlock, schedule()) still had a
+         * window: the child could exit and its task_wakeup() could run
+         * before the parent was marked BLOCKED, losing the wakeup
+         * forever.  do_exit_current() wakes the parent under the *parent's
+         * state_lock*, so taking that lock around the re-check + the
+         * atomic block closes the window: either the child's wakeup runs
+         * first (and the re-check then sees the ZOMBIE), or the parent is
+         * already BLOCKED when the child takes the lock (and task_wakeup()
+         * re-queues it).
          */
+        spin_lock((spinlock_t*)&current->state_lock);
         spin_lock((spinlock_t*)&current->child_lock);
         /* Re-check: a child might have become ZOMBIE between unlock and re-lock */
         {
@@ -1342,14 +1680,18 @@ retry:
                     spin_unlock((spinlock_t*)&child2->state_lock);
                     if (is_zombie) {
                         spin_unlock((spinlock_t*)&current->child_lock);
+                        spin_unlock((spinlock_t*)&current->state_lock);
                         goto retry;  /* retry the outer loop to collect the zombie */
                     }
                 }
                 node2 = node2->next;
             }
         }
-        current->state = TASK_BLOCKED;
+        /* FIXED (v4.6.0): RPT-§6.1 — unlink from the ready tree and mark
+         * BLOCKED as one atomic operation under rq->lock. */
+        task_block_current();
         spin_unlock((spinlock_t*)&current->child_lock);
+        spin_unlock((spinlock_t*)&current->state_lock);
         schedule();
 
         /* Resumed: re-scan children (the ZOMBIE should now be there) */
@@ -1388,8 +1730,8 @@ void smp_enqueue_task(struct task_struct *t, int cpu_id) {
     }
     rq->count++;
     /* Also insert into the red-black tree */
-    t->rb_node.key = t->vruntime;
-    rb_insert(&rq->ready_tree, &t->rb_node);
+    rq_tree_insert(rq, t);   /* FIXED (v4.6.0): RPT-§6.1 */
+    t->cpu_id = cpu_id;      /* FIXED (v4.6.0): RPT-§6.1 — keep cpu_id honest */
 
     spin_unlock(&rq->lock);
     irq_restore(irq);
@@ -1418,7 +1760,7 @@ void smp_dequeue_task(struct task_struct *t, int cpu_id) {
     if (rq->head == t && t->next == t) {
         rq->head = NULL;
         rq->count = 0;
-        rb_erase(&rq->ready_tree, &t->rb_node);
+        rq_tree_erase(rq, t);
         spin_unlock(&rq->lock);
         irq_restore(irq);
         return;
@@ -1443,7 +1785,7 @@ void smp_dequeue_task(struct task_struct *t, int cpu_id) {
     }
     rq->count--;
     /* Also remove from the red-black tree */
-    rb_erase(&rq->ready_tree, &t->rb_node);
+    rq_tree_erase(rq, t);
 
     spin_unlock(&rq->lock);
     irq_restore(irq);
@@ -1543,6 +1885,7 @@ void smp_schedule(int my_cpu_id) {
             src_rq->count--;
         }
         rb_erase(&src_rq->ready_tree, &stolen->rb_node);
+        stolen->in_ready_tree = 0;
 
         /* ---- Enqueue stolen task into my_rq ---- */
         if (my_rq->head == NULL) {
@@ -1553,8 +1896,13 @@ void smp_schedule(int my_cpu_id) {
             my_rq->head->next = stolen;
         }
         my_rq->count++;
-        stolen->rb_node.key = stolen->vruntime;
-        rb_insert(&my_rq->ready_tree, &stolen->rb_node);
+        /* FIXED (v4.6.0): RPT-§6.1 — a migrated task must follow its new
+         * run queue: cpu_id stayed at the source CPU before, so later
+         * wakeups inserted it into the WRONG tree and do_exit_current()'s
+         * list walk could not find its predecessor.  Also mark the tree
+         * membership via the tracked insertion helper. */
+        stolen->cpu_id = my_cpu_id;
+        rq_tree_insert(my_rq, stolen);
 
         log_printf(LOG_LEVEL_DEBUG, "smp: migrated task pid=%d from CPU %d to CPU %d\n",
                    stolen->pid, busiest_cpu, my_cpu_id);

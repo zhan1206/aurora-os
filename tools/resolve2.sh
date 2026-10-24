@@ -1,6 +1,8 @@
 #!/bin/bash
 # 解析 ra0=0x14ccb9 所属函数
-cd /mnt/d/自制操作系统 || exit 1
+# FIXED (v4.6.0): RPT-§16.3 — derive the root from the script location.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)" || exit 1
+cd "$ROOT" || exit 1
 A2L=$(command -v x86_64-elf-addr2line || command -v addr2line)
 NM=$(command -v x86_64-elf-nm || command -v nm)
 OBJ=$(command -v x86_64-elf-objdump || command -v objdump)

@@ -288,10 +288,16 @@ void drm_init_gop(void *fb_addr, uint32_t width, uint32_t height,
 int drm_fb_create(uint32_t width, uint32_t height, uint32_t bpp) {
     if (!drm_initialized) return -ENODEV;
     if (drm_dev.num_fbs >= DRM_MAX_FBS) return -ENOSPC;
-    if (width == 0 || height == 0 || bpp == 0) return -EINVAL;
+    if (width == 0 || height == 0) return -EINVAL;
+    /* FIXED (v4.6.0): RPT-§12.2 — only the pixel formats the drawing code
+     * actually supports, and no 32-bit size/pitch overflow. */
+    if (bpp != 16 && bpp != 24 && bpp != 32) return -EINVAL;
+    if (width > 16384 || height > 16384) return -EINVAL;
 
     uint32_t pitch = width * (bpp / 8);
-    size_t size = (size_t)pitch * height;
+    if (pitch / (bpp / 8) != width) return -EINVAL;
+    size_t size = (size_t)pitch * (size_t)height;
+    if (size / (size_t)pitch != (size_t)height) return -EINVAL;
 
     void *buf = kmalloc(size);
     if (!buf) return -ENOMEM;
@@ -322,10 +328,24 @@ int drm_fb_destroy(int fb_id) {
     struct drm_framebuffer *fb = drm_get_fb(fb_id);
     if (!fb) return -EINVAL;
 
+    /*
+     * FIXED (v4.6.0): RPT-§12.2 — first detach the framebuffer from every
+     * CRTC that still scans it out.  The old code freed the pixel buffer
+     * and left crtcs[].framebuffer pointing at it, so the next
+     * drm_fb_present()/mode set used freed memory.
+     */
+    for (int i = 0; i < drm_dev.num_crtcs; i++) {
+        if (drm_dev.crtcs[i].framebuffer == fb) {
+            drm_dev.crtcs[i].framebuffer = NULL;
+            drm_dev.crtcs[i].active = 0;
+        }
+    }
+
     /* Don't free the GOP framebuffer */
     if (fb->buffer == drm_dev.gop_fb) {
         fb->buffer = NULL;
         fb->refcount = 0;
+        fb->fb_id = 0;
         return 0;
     }
 
@@ -334,6 +354,11 @@ int drm_fb_destroy(int fb_id) {
         fb->buffer = NULL;
     }
     fb->refcount = 0;
+    fb->fb_id = 0;
+    fb->width = 0;
+    fb->height = 0;
+    fb->pitch = 0;
+    fb->size = 0;
 
     log_printf(LOG_LEVEL_INFO, "drm: fb%d destroyed\n", fb_id);
     return 0;
@@ -344,28 +369,36 @@ int drm_fb_destroy(int fb_id) {
  * ================================================================ */
 void drm_fb_fill_rect(int fb_id, int x, int y, int w, int h, uint32_t color) {
     struct drm_framebuffer *fb = drm_get_fb(fb_id);
-    if (!fb) return;
+    if (!fb || !fb->buffer || w <= 0 || h <= 0) return;
 
-    /* Clamp to framebuffer bounds */
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > (int)fb->width) w = (int)fb->width - x;
-    if (y + h > (int)fb->height) h = (int)fb->height - y;
-    if (w <= 0 || h <= 0) return;
+    /*
+     * Clamp to framebuffer bounds using 64-bit math.
+     * FIXED (v4.6.0): RPT-§12.2 — `x + w` overflowed int for extreme
+     * coordinates, which let the clamp pass and the loop write out of
+     * bounds.  Filling a fully off-screen rectangle is a no-op.
+     */
+    int64_t x0 = x, y0 = y, w0 = w, h0 = h;
+    if (x0 < 0) { w0 += x0; x0 = 0; }
+    if (y0 < 0) { h0 += y0; y0 = 0; }
+    if (w0 <= 0 || h0 <= 0) return;
+    if (x0 >= (int64_t)fb->width || y0 >= (int64_t)fb->height) return;
+    if (x0 + w0 > (int64_t)fb->width)  w0 = (int64_t)fb->width  - x0;
+    if (y0 + h0 > (int64_t)fb->height) h0 = (int64_t)fb->height - y0;
+    if (w0 <= 0 || h0 <= 0) return;
 
     if (fb->bpp == 32) {
-        for (int row = 0; row < h; row++) {
+        for (int64_t row = 0; row < h0; row++) {
             uint32_t *dst = (uint32_t *)((uint8_t *)fb->buffer +
-                             (uint32_t)(y + row) * fb->pitch +
-                             (uint32_t)x * 4);
-            for (int col = 0; col < w; col++) {
+                             (uint32_t)(y0 + row) * fb->pitch +
+                             (uint32_t)x0 * 4);
+            for (int64_t col = 0; col < w0; col++) {
                 dst[col] = color;
             }
         }
     } else {
-        for (int row = 0; row < h; row++) {
-            for (int col = 0; col < w; col++) {
-                drm_fb_set_pixel(fb, x + col, y + row, color);
+        for (int64_t row = 0; row < h0; row++) {
+            for (int64_t col = 0; col < w0; col++) {
+                drm_fb_set_pixel(fb, (int)(x0 + col), (int)(y0 + row), color);
             }
         }
     }
@@ -426,7 +459,7 @@ void drm_fb_draw_text(int fb_id, int x, int y, const char *text,
  * ================================================================ */
 void drm_fb_present(int fb_id) {
     struct drm_framebuffer *fb = drm_get_fb(fb_id);
-    if (!fb) return;
+    if (!fb || !fb->buffer) return;
 
     /* If double buffering is enabled, copy to GOP framebuffer */
     if (drm_dev.using_double_buf && drm_dev.gop_available && drm_dev.back_buffer) {
@@ -548,10 +581,21 @@ static int g_input_initialized = 0;
  * GUI (v4.2.6) — Internal helpers
  * ================================================================ */
 
-/* Set a pixel on a raw 32bpp framebuffer */
-static void gui_set_pixel(void *fb, int pitch, int x, int y, uint32_t color) {
-    if (!fb || x < 0 || y < 0) return;
-    uint32_t *dst = (uint32_t *)((uint8_t *)fb + (uint32_t)y * (uint32_t)pitch + (uint32_t)x * 4);
+/*
+ * Set a pixel on a raw 32bpp framebuffer.
+ *
+ * FIXED (v4.6.0): RPT-§12.2 — the surface dimensions are now passed in and
+ * checked, so no drawing primitive can write outside the surface.  The old
+ * version only rejected negative coordinates, and callers that were handed
+ * a window/screen rectangle extending past the surface wrote past the end
+ * of the kmalloc'ed framebuffer.
+ */
+static void gui_set_pixel(void *fb, int pitch, int width, int height,
+                          int x, int y, uint32_t color) {
+    if (!fb || pitch <= 0) return;
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    uint32_t *dst = (uint32_t *)((uint8_t *)fb + (uint32_t)y * (uint32_t)pitch
+                     + (uint32_t)x * 4);
     *dst = color;
 }
 
@@ -593,26 +637,48 @@ static int win_client_hit(struct drm_window *w, int px, int py) {
             py < w->y + DRM_WIN_TITLE_HEIGHT + w->height);
 }
 
-/* Blit a 32bpp client framebuffer to the screen framebuffer */
-static void gui_blit_fb(struct drm_window *w, void *screen_fb, int screen_pitch) {
-    if (!w->framebuffer || !screen_fb) return;
+/* Blit a 32bpp client framebuffer to the screen framebuffer, clipped to the
+ * screen in both axes.
+ *
+ * FIXED (v4.6.0): RPT-§12.2 — a window moved partially or fully off-screen
+ * used to make this loop write rows/columns outside screen_fb (a kmalloc'ed
+ * backing store), corrupting the kernel heap.  Off-screen parts are now
+ * skipped instead. */
+static void gui_blit_fb(struct drm_window *w, void *screen_fb,
+                        int screen_w, int screen_h, int screen_pitch) {
+    if (!w || !w->framebuffer || !screen_fb) return;
+
     int src_pitch = w->width * 4;
     int dst_x = w->x + DRM_WIN_BORDER;
     int dst_y = w->y + DRM_WIN_TITLE_HEIGHT;
 
-    for (int row = 0; row < w->height; row++) {
-        uint32_t *src = (uint32_t *)((uint8_t *)w->framebuffer + (uint32_t)row * (uint32_t)src_pitch);
-        uint32_t *dst = (uint32_t *)((uint8_t *)screen_fb +
-                         (uint32_t)(dst_y + row) * (uint32_t)screen_pitch +
-                         (uint32_t)dst_x * 4);
-        for (int col = 0; col < w->width; col++) {
-            dst[col] = src[col];
-        }
+    int start_col = 0, start_row = 0;
+    if (dst_x < 0) start_col = -dst_x;
+    if (dst_y < 0) start_row = -dst_y;
+
+    int end_col = w->width;
+    if (dst_x + end_col > screen_w) end_col = screen_w - dst_x;
+    int end_row = w->height;
+    if (dst_y + end_row > screen_h) end_row = screen_h - dst_y;
+
+    if (start_col >= end_col || start_row >= end_row) return;
+
+    size_t row_bytes = (size_t)(end_col - start_col) * 4;
+    for (int row = start_row; row < end_row; row++) {
+        const uint32_t *src = (const uint32_t *)((const uint8_t *)w->framebuffer
+                             + (uint32_t)row * (uint32_t)src_pitch)
+                             + start_col;
+        uint32_t *dst = (uint32_t *)((uint8_t *)screen_fb
+                       + (uint32_t)(dst_y + row) * (uint32_t)screen_pitch
+                       + (uint32_t)(dst_x + start_col) * 4);
+        memcpy(dst, src, row_bytes);
     }
 }
 
-/* Draw a single character on the screen framebuffer */
-static void gui_draw_char(void *fb, int pitch, int x, int y, char c, uint32_t fg) {
+/* Draw a single character on the screen framebuffer (pixels outside the
+ * surface are clipped individually). */
+static void gui_draw_char(void *fb, int pitch, int surface_w, int surface_h,
+                          int x, int y, char c, uint32_t fg) {
     if (!fb) return;
     int glyph_index = (unsigned char)c;
     if (glyph_index < 32 || glyph_index > 126) glyph_index = 32;
@@ -622,7 +688,8 @@ static void gui_draw_char(void *fb, int pitch, int x, int y, char c, uint32_t fg
     for (int row = 0; row < DRM_FONT_HEIGHT; row++) {
         for (int col = 0; col < DRM_FONT_WIDTH; col++) {
             if ((glyph[row] >> (7 - col)) & 1) {
-                gui_set_pixel(fb, pitch, x + col, y + row, fg);
+                gui_set_pixel(fb, pitch, surface_w, surface_h,
+                              x + col, y + row, fg);
             }
         }
     }
@@ -656,6 +723,37 @@ static void compositor_insert_sorted(struct drm_compositor *comp, struct drm_win
     while (cur->next && cur->next->z_order <= w->z_order) cur = cur->next;
     w->next = cur->next;
     cur->next = w;
+}
+
+/*
+ * Clipped rectangle fill on an explicit surface.
+ *
+ * FIXED (v4.6.0): RPT-§12.2 — every GUI rectangle is now clipped against
+ * the real surface dimensions (negative origin, overflow past the right/
+ * bottom edge, and 64-bit intermediate math against int overflow).  The
+ * unbounded public drm_fill_rect() remains only for callers that own a
+ * buffer and pass coordinates inside it (main.c/shell.c window back
+ * buffers); all compositor drawing uses this bounded version.
+ */
+static void gui_fill_rect(void *fb, int pitch, int surface_w, int surface_h,
+                          int x, int y, int w, int h, uint32_t color) {
+    if (!fb || pitch <= 0 || w <= 0 || h <= 0) return;
+
+    int64_t x0 = x, y0 = y, w0 = w, h0 = h;
+    if (x0 < 0) { w0 += x0; x0 = 0; }
+    if (y0 < 0) { h0 += y0; y0 = 0; }
+    if (w0 <= 0 || h0 <= 0) return;
+    if (x0 >= surface_w || y0 >= surface_h) return;
+    if (x0 + w0 > (int64_t)surface_w) w0 = (int64_t)surface_w - x0;
+    if (y0 + h0 > (int64_t)surface_h) h0 = (int64_t)surface_h - y0;
+    if (w0 <= 0 || h0 <= 0) return;
+
+    for (int64_t row = 0; row < h0; row++) {
+        uint32_t *dst = (uint32_t *)((uint8_t *)fb
+                         + (uint32_t)(y0 + row) * (uint32_t)pitch
+                         + (uint32_t)x0 * 4);
+        for (int64_t col = 0; col < w0; col++) dst[col] = color;
+    }
 }
 
 /* ================================================================
@@ -707,17 +805,20 @@ void drm_compositor_init(void) {
 void drm_compositor_render(void) {
     if (!g_compositor.initialized || !g_compositor.screen_fb) return;
 
+    int sw = g_compositor.screen_width;
+    int sh = g_compositor.screen_height;
+
     /* Clear screen to background color */
-    drm_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
-                  0, 0, g_compositor.screen_width, g_compositor.screen_height,
-                  GUI_COLOR_BG);
+    gui_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
+                  sw, sh, 0, 0, sw, sh, GUI_COLOR_BG);
 
     /* Render each window from bottom to top */
     struct drm_window *w = g_compositor.windows;
     while (w) {
         if (w->visible) {
             drm_draw_window_frame(w);
-            gui_blit_fb(w, g_compositor.screen_fb, g_compositor.screen_pitch);
+            gui_blit_fb(w, g_compositor.screen_fb, sw, sh,
+                        g_compositor.screen_pitch);
         }
         w = w->next;
     }
@@ -735,13 +836,15 @@ void drm_compositor_render(void) {
                     for (int dy = -1; dy <= 1; dy++) {
                         for (int dx = -1; dx <= 1; dx++) {
                             if (dx == 0 && dy == 0) continue;
-                            gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
-                                          cx + col + dx, cy + row + dy, GUI_COLOR_CURSOR_OUTLINE);
+                            gui_set_pixel(g_compositor.screen_fb,
+                                          g_compositor.screen_pitch, sw, sh,
+                                          cx + col + dx, cy + row + dy,
+                                          GUI_COLOR_CURSOR_OUTLINE);
                         }
                     }
                     /* Draw cursor pixel */
                     gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
-                                  cx + col, cy + row, GUI_COLOR_CURSOR);
+                                  sw, sh, cx + col, cy + row, GUI_COLOR_CURSOR);
                 }
             }
         }
@@ -784,8 +887,11 @@ struct drm_window *drm_window_create(int x, int y, int w, int h, const char *tit
         win->title[i] = '\0';
     }
 
-    /* Allocate client framebuffer (32bpp) */
-    size_t fb_size = (size_t)w * h * 4;
+    /* Allocate client framebuffer (32bpp).  FIXED (v4.6.0): RPT-§12.2 —
+     * reject sizes whose byte count would overflow the 32-bit size math. */
+    if (w > 16384 || h > 16384) { kfree(win); return NULL; }
+    size_t fb_size = (size_t)w * (size_t)h * 4;
+    if (fb_size / (size_t)4 / (size_t)w != (size_t)h) { kfree(win); return NULL; }
     win->framebuffer = kmalloc(fb_size);
     if (!win->framebuffer) {
         kfree(win);
@@ -794,7 +900,7 @@ struct drm_window *drm_window_create(int x, int y, int w, int h, const char *tit
     memset(win->framebuffer, 0, fb_size);
 
     /* Fill with default background */
-    drm_fill_rect(win->framebuffer, w * 4, 0, 0, w, h, GUI_COLOR_SURFACE);
+    gui_fill_rect(win->framebuffer, w * 4, w, h, 0, 0, w, h, GUI_COLOR_SURFACE);
 
     /* Assign z_order and insert into compositor list */
     win->z_order = g_compositor.next_z_order++;
@@ -840,10 +946,15 @@ void drm_window_move(struct drm_window *window, int x, int y) {
 
 void drm_window_resize(struct drm_window *window, int w, int h) {
     if (!window || w <= 0 || h <= 0) return;
+    if (w > 16384 || h > 16384) return;
 
-    void *new_fb = kmalloc((size_t)w * h * 4);
+    /* FIXED (v4.6.0): RPT-§12.2 — 32-bit size math overflow check. */
+    size_t new_size = (size_t)w * (size_t)h * 4;
+    if (new_size / (size_t)4 / (size_t)w != (size_t)h) return;
+
+    void *new_fb = kmalloc(new_size);
     if (!new_fb) return;
-    memset(new_fb, 0, (size_t)w * h * 4);
+    memset(new_fb, 0, new_size);
 
     /* Copy old content (clamped) */
     int copy_w = (w < window->width) ? w : window->width;
@@ -860,10 +971,12 @@ void drm_window_resize(struct drm_window *window, int w, int h) {
 
     /* Fill new area with background */
     if (w > window->width) {
-        drm_fill_rect(new_fb, new_pitch, window->width, 0, w - window->width, h, GUI_COLOR_SURFACE);
+        gui_fill_rect(new_fb, new_pitch, w, h, window->width, 0,
+                      w - window->width, h, GUI_COLOR_SURFACE);
     }
     if (h > window->height) {
-        drm_fill_rect(new_fb, new_pitch, 0, window->height, w, h - window->height, GUI_COLOR_SURFACE);
+        gui_fill_rect(new_fb, new_pitch, w, h, 0, window->height,
+                      w, h - window->height, GUI_COLOR_SURFACE);
     }
 
     kfree(window->framebuffer);
@@ -1026,7 +1139,9 @@ void drm_input_cycle_focus(void) {
 
 void drm_draw_rect(int x, int y, int w, int h, uint32_t color) {
     if (!g_compositor.initialized || !g_compositor.screen_fb) return;
-    drm_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch, x, y, w, h, color);
+    gui_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
+                  g_compositor.screen_width, g_compositor.screen_height,
+                  x, y, w, h, color);
 }
 
 void drm_draw_line(int x1, int y1, int x2, int y2, uint32_t color) {
@@ -1038,12 +1153,15 @@ void drm_draw_line(int x1, int y1, int x2, int y2, uint32_t color) {
     int abs_dy = (dy < 0) ? -dy : dy;
     int sx = (dx > 0) ? 1 : (dx < 0) ? -1 : 0;
     int sy = (dy > 0) ? 1 : (dy < 0) ? -1 : 0;
+    int sw = g_compositor.screen_width;
+    int sh = g_compositor.screen_height;
 
     if (abs_dx >= abs_dy) {
         int err = abs_dx / 2;
         int y = y1;
         for (int x = x1; ; x += sx) {
-            gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch, x, y, color);
+            gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
+                          sw, sh, x, y, color);
             if (x == x2) break;
             err -= abs_dy;
             if (err < 0) { y += sy; err += abs_dx; }
@@ -1052,7 +1170,8 @@ void drm_draw_line(int x1, int y1, int x2, int y2, uint32_t color) {
         int err = abs_dy / 2;
         int x = x1;
         for (int y = y1; ; y += sy) {
-            gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch, x, y, color);
+            gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
+                          sw, sh, x, y, color);
             if (y == y2) break;
             err -= abs_dx;
             if (err < 0) { x += sx; err += abs_dy; }
@@ -1062,6 +1181,8 @@ void drm_draw_line(int x1, int y1, int x2, int y2, uint32_t color) {
 
 void drm_draw_text(int x, int y, const char *text, uint32_t color) {
     if (!g_compositor.initialized || !g_compositor.screen_fb || !text) return;
+    int sw = g_compositor.screen_width;
+    int sh = g_compositor.screen_height;
     int cx = x;
     for (int i = 0; text[i]; i++) {
         if (text[i] == '\n') {
@@ -1069,7 +1190,8 @@ void drm_draw_text(int x, int y, const char *text, uint32_t color) {
             y += DRM_FONT_HEIGHT;
             continue;
         }
-        gui_draw_char(g_compositor.screen_fb, g_compositor.screen_pitch, cx, y, text[i], color);
+        gui_draw_char(g_compositor.screen_fb, g_compositor.screen_pitch,
+                      sw, sh, cx, y, text[i], color);
         cx += DRM_FONT_WIDTH;
     }
 }
@@ -1082,23 +1204,30 @@ void drm_draw_window_frame(struct drm_window *window) {
     uint32_t text_color = is_active ? GUI_COLOR_TEXT_ACTIVE : GUI_COLOR_TEXT_INACTIVE;
     uint32_t border_color = GUI_COLOR_BORDER;
 
+    int sw = g_compositor.screen_width;
+    int sh = g_compositor.screen_height;
+    int pitch = g_compositor.screen_pitch;
+    void *fb = g_compositor.screen_fb;
+
     int total_w = win_total_width(window);
     int total_h = win_total_height(window);
 
-    /* Draw border (outer rectangle) */
-    drm_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
+    /*
+     * FIXED (v4.6.0): RPT-§12.2 — all three fills and the title text are
+     * clipped to the real surface; a window dragged to any edge or fully
+     * off-screen can no longer write outside screen_fb.
+     */
+    gui_fill_rect(fb, pitch, sw, sh,
                   window->x, window->y, total_w, total_h, border_color);
 
-    /* Draw title bar */
-    drm_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
+    gui_fill_rect(fb, pitch, sw, sh,
                   window->x + DRM_WIN_BORDER,
                   window->y + DRM_WIN_BORDER,
                   total_w - 2 * DRM_WIN_BORDER,
                   DRM_WIN_TITLE_HEIGHT - DRM_WIN_BORDER,
                   title_color);
 
-    /* Draw client area background */
-    drm_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
+    gui_fill_rect(fb, pitch, sw, sh,
                   window->x + DRM_WIN_BORDER,
                   window->y + DRM_WIN_TITLE_HEIGHT,
                   total_w - 2 * DRM_WIN_BORDER,
@@ -1111,14 +1240,25 @@ void drm_draw_window_frame(struct drm_window *window) {
     drm_draw_text(title_x, title_y, window->title, text_color);
 }
 
+/*
+ * Raw rectangle fill (public, caller owns the buffer).
+ * The surface size is unknown here, so only the negative side can be
+ * clipped; the compositor and window creation paths use gui_fill_rect()
+ * with explicit dimensions.  FIXED (v4.6.0): RPT-§12.2.
+ */
 void drm_fill_rect(void *fb, int pitch, int x, int y, int w, int h, uint32_t color) {
-    if (!fb || w <= 0 || h <= 0) return;
+    if (!fb || pitch <= 0 || w <= 0 || h <= 0) return;
 
-    for (int row = 0; row < h; row++) {
-        uint32_t *dst = (uint32_t *)((uint8_t *)fb + (uint32_t)(y + row) * (uint32_t)pitch + (uint32_t)x * 4);
-        for (int col = 0; col < w; col++) {
-            dst[col] = color;
-        }
+    int64_t x0 = x, y0 = y, w0 = w, h0 = h;
+    if (x0 < 0) { w0 += x0; x0 = 0; }
+    if (y0 < 0) { h0 += y0; y0 = 0; }
+    if (w0 <= 0 || h0 <= 0) return;
+
+    for (int64_t row = 0; row < h0; row++) {
+        uint32_t *dst = (uint32_t *)((uint8_t *)fb
+                         + (uint32_t)(y0 + row) * (uint32_t)pitch
+                         + (uint32_t)x0 * 4);
+        for (int64_t col = 0; col < w0; col++) dst[col] = color;
     }
 }
 

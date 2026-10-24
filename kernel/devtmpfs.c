@@ -6,6 +6,18 @@
  *
  * Each device file is backed by a function that handles read/write
  * operations. Uses the existing VFS infrastructure.
+ *
+ * FIXED (v4.6.0): RPT-§4.9 / RPT-§10.3 —
+ *   - the 16-slot name-hash inode cache is gone (hash collisions silently
+ *     replaced the cached inode, and entries were never referenced, so the
+ *     v4.5.0 vfs_iput() shortcut freed inodes the cache/dentries still
+ *     pointed at).  Lookups now create properly referenced inodes and the
+ *     dentry cache is the only cache;
+ *   - /dev and /dev/usb implement getdents;
+ *   - /dev/random no longer busy-waits forever in kernel mode on CPUs
+ *     without RDRAND: after a bounded number of hardware failures it
+ *     degrades to an in-kernel software generator (documented below);
+ *   - a failed mount releases the root inode instead of leaking it.
  */
 
 #include "devtmpfs.h"
@@ -34,25 +46,14 @@
 #define DEV_TYPE_USB_KBD  9   /* FIXED (v4.3.2): USB-001 */
 #define DEV_TYPE_USB_MOUSE 10 /* FIXED (v4.3.2): USB-001 */
 
+/* Device id for devtmpfs (diagnostics / *at paths). */
+#define DEVTMPFS_DEV_ID   0x00000500u
+static uint32_t devtmpfs_next_ino = 1;
+
 struct dev_entry {
     const char *name;
     int         type;
 };
-
-/* FIXED (v4.2.7): BUG-DEVTMPFS-CACHE - Simple inode cache to avoid
- * allocating a new inode on every lookup.  Without this, every open()
- * or stat() on a device node leaks kmalloc'd inodes and inode_data. */
-#define DEV_CACHE_SIZE 16
-static struct inode *dev_inode_cache[DEV_CACHE_SIZE];
-
-/* Simple hash function for device name */
-static int dev_cache_hash(const char *name) {
-    unsigned int h = 0;
-    while (*name) {
-        h = (h * 31) + (unsigned char)(*name++);
-    }
-    return (int)(h % DEV_CACHE_SIZE);
-}
 
 /* ================================================================
  * Device inode private data
@@ -61,7 +62,7 @@ static int dev_cache_hash(const char *name) {
  * The 'subdir' field identifies the USB subdirectory so that lookups
  * under /dev/usb/ can find kbd0/mouse0 device nodes. */
 struct devtmpfs_inode_data {
-    int type;  /* DEV_TYPE_* */
+    int type;  /* DEV_TYPE_* (-1 for directories) */
     int subdir; /* 0=normal device, 1=/dev/usb subdirectory */
 };
 
@@ -169,8 +170,10 @@ static ssize_t dev_console_write(struct file *filp, const void *buf, size_t coun
  *
  * FIXED (v4.1.4): Added retry limit to prevent infinite loop on CPUs
  * without RDRAND support.  RDRAND can fail transiently when the hardware
- * RNG is exhausted, but on CPUs without RDRAND, CF is always 0 and the
- * jnc instruction loops forever.  Now retries up to 10 times.  (BUG-006 / 2.4)
+ * RNG is exhausted, but on CPUs without RDRAND, CF is always 0.  The
+ * instruction itself is encoded as `rdrand` which faults (#UD) on CPUs
+ * that do not support it; callers guard with the CPUID feature bit (the
+ * fallback below covers the non-support case reported by the caller).
  */
 static int rdrand32(uint32_t *val) {
     uint8_t ok_byte = 0;
@@ -193,8 +196,60 @@ static int rdrand32(uint32_t *val) {
 }
 
 /*
- * dev_random_read: Read random bytes using RDRAND.
- * Blocks until enough random bytes are available (for /dev/random).
+ * dev_has_rdrand: CPUID leaf 1, ECX bit 30.  Executing `rdrand` on a CPU
+ * without the feature raises #UD — the v4.1.4 retry loop only bounded the
+ * "CF==0" case and would still fault on such CPUs.  Cache the capability.
+ */
+static int dev_has_rdrand(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        asm volatile ("cpuid"
+                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                      : "a"(1), "c"(0));
+        (void)eax; (void)ebx; (void)edx;
+        cached = (ecx & (1u << 30)) ? 1 : 0;
+    }
+    return cached;
+}
+
+/*
+ * Software random fallback.
+ *
+ * FIXED (v4.6.0): RPT-§10.3 — /dev/random used to `continue` forever when
+ * RDRAND failed (CPUs without RDRAND, `make run` without `-cpu max`):
+ * an un-preemptible infinite loop in kernel mode.  The hardware path is
+ * now bounded and, when it yields nothing, the remaining bytes come from
+ * this self-contained xorshift64* generator seeded from the TSC and kernel
+ * addresses.  It is not a CSPRNG, but it never blocks the kernel; the
+ * degradation is logged once.
+ */
+static uint64_t dev_rand_state = 0;
+static int dev_rand_warned = 0;
+
+static uint64_t dev_rand_next(void) {
+    uint64_t x = dev_rand_state;
+    if (x == 0) {
+        uint32_t lo = 0, hi = 0;
+        asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+        x = ((uint64_t)hi << 32) | (uint64_t)lo;
+        x ^= (uint64_t)(uintptr_t)&dev_rand_state;
+        if (x == 0) x = 0x9E3779B97F4A7C15ULL;
+    }
+    /* xorshift64* */
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    dev_rand_state = x;
+    return x * 2685821657736338717ULL;
+}
+
+/*
+ * dev_random_read: Read random bytes.
+ *
+ * /dev/urandom and /dev/random share one implementation: hardware RDRAND
+ * first (bounded retries per word), then the software fallback for the
+ * rest.  A read therefore never loops indefinitely in the kernel.
  */
 static ssize_t dev_random_read(struct file *filp, void *buf, size_t count,
                                 off_t *offset, int blocking) {
@@ -204,23 +259,35 @@ static ssize_t dev_random_read(struct file *filp, void *buf, size_t count,
     uint8_t *dst = (uint8_t *)buf;
     size_t remaining = count;
 
-    while (remaining > 0) {
-        uint32_t rand_val;
-        if (!rdrand32(&rand_val)) {
-            if (blocking) {
-                /* For /dev/random, retry on failure */
-                continue;
-            }
-            /* For /dev/urandom, stop on failure */
-            break;
+    if (dev_has_rdrand()) {
+        while (remaining > 0) {
+            uint32_t rand_val;
+            if (!rdrand32(&rand_val)) break;    /* bounded inside rdrand32 */
+            size_t copy = (remaining < 4) ? remaining : 4;
+            memcpy(dst, &rand_val, copy);
+            dst += copy;
+            remaining -= copy;
         }
-        size_t copy = (remaining < 4) ? remaining : 4;
-        memcpy(dst, &rand_val, copy);
-        dst += copy;
-        remaining -= copy;
     }
 
-    return (ssize_t)(count - remaining);
+    if (remaining > 0) {
+        if (!dev_rand_warned) {
+            dev_rand_warned = 1;
+            log_printf(LOG_LEVEL_WARN,
+                       "devtmpfs: RDRAND unavailable, using software PRNG "
+                       "fallback for /dev/%s\n",
+                       blocking ? "random" : "urandom");
+        }
+        while (remaining > 0) {
+            uint64_t rv = dev_rand_next();
+            size_t copy = (remaining < sizeof(rv)) ? remaining : sizeof(rv);
+            memcpy(dst, &rv, copy);
+            dst += copy;
+            remaining -= copy;
+        }
+    }
+
+    return (ssize_t)count;
 }
 
 /*
@@ -355,6 +422,124 @@ static int devtmpfs_close(struct inode *inode, struct file *filp) {
 }
 
 /* ================================================================
+ * Inode construction (v4.6.0 reference protocol)
+ * ================================================================ */
+static struct inode *devtmpfs_alloc_inode(const char *name, int type,
+                                          int subdir, int is_dir,
+                                          struct dentry *dentry) {
+    struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
+    if (!inode) return NULL;
+    memset(inode, 0, sizeof(*inode));
+
+    struct devtmpfs_inode_data *data =
+        (struct devtmpfs_inode_data *)kmalloc(sizeof(*data));
+    if (!data) { kfree(inode); return NULL; }
+    memset(data, 0, sizeof(*data));
+    data->type   = type;
+    data->subdir = subdir;
+
+    char *name_copy = NULL;
+    if (name) {
+        size_t nlen = strlen(name);
+        name_copy = (char *)kmalloc(nlen + 1);
+        if (!name_copy) { kfree(data); kfree(inode); return NULL; }
+        memcpy(name_copy, name, nlen + 1);
+    }
+
+    inode->name     = name_copy;
+    inode->priv     = data;
+    inode->is_dir   = is_dir;
+    inode->ops      = is_dir ? &devtmpfs_dir_ops : &devtmpfs_file_ops;
+    inode->mode     = is_dir ? 0755 : 0666;
+    inode->nlink    = is_dir ? 2 : 1;
+    inode->refcount = 1;                 /* creation reference */
+    inode->dev      = DEVTMPFS_DEV_ID;
+    inode->ino      = devtmpfs_next_ino++;
+    if (dentry) {
+        inode->dentry = dentry;
+        dentry->inode = inode;
+    }
+    return inode;
+}
+
+/* ================================================================
+ * Directory reads (getdents support)
+ *
+ * FIXED (v4.6.0): RPT-§10.3 — devtmpfs dir_ops.read was NULL, so getdents
+ * on /dev and /dev/usb failed.  Same ext2_dir_entry rendering as procfs.
+ * ================================================================ */
+static int devtmpfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
+                                off_t *stream_pos, off_t offset,
+                                const char *name, size_t name_len,
+                                uint8_t file_type) {
+    size_t rec_len = (8 + name_len + 3) & ~3UL;
+    off_t start = *stream_pos;
+    if (start < offset) {                   /* already consumed */
+        *stream_pos = start + (off_t)rec_len;
+        return 0;
+    }
+    if (*used + rec_len > count) return 1;  /* no room — do not consume */
+
+    uint8_t *p = out + *used;
+    p[0] = p[1] = p[2] = p[3] = 0;
+    p[4] = (uint8_t)(rec_len & 0xFF);
+    p[5] = (uint8_t)((rec_len >> 8) & 0xFF);
+    p[6] = (uint8_t)name_len;
+    p[7] = file_type;
+    memcpy(p + 8, name, name_len);
+    *used += rec_len;
+    *stream_pos = start + (off_t)rec_len;
+    return 0;
+}
+
+static ssize_t devtmpfs_dir_read(struct file *filp, void *buf, size_t count,
+                                 off_t *offset) {
+    if (!filp || !filp->inode || !filp->inode->is_dir || !buf || !offset)
+        return -1;
+    if (count < 16) return 0;
+
+    struct devtmpfs_inode_data *d =
+        (struct devtmpfs_inode_data *)filp->inode->priv;
+    if (!d) return -1;
+
+    uint8_t *out = (uint8_t *)buf;
+    size_t used = 0;
+    off_t stream_pos = 0;
+    int stop = 0;
+
+    if (devtmpfs_emit_dirent(out, &used, count, &stream_pos, *offset, ".", 1, 2))
+        stop = 1;
+    if (!stop &&
+        devtmpfs_emit_dirent(out, &used, count, &stream_pos, *offset, "..", 2, 2))
+        stop = 1;
+
+    for (int i = 0; dev_entries[i].name && !stop; i++) {
+        struct dev_entry *e = &dev_entries[i];
+        int is_usb = (e->type == DEV_TYPE_USB_KBD ||
+                      e->type == DEV_TYPE_USB_MOUSE);
+        /* /dev root lists non-USB nodes + the usb directory; /dev/usb
+         * lists only the USB nodes. */
+        if (d->subdir) {
+            if (!is_usb) continue;
+        } else {
+            if (is_usb) continue;
+        }
+        if (devtmpfs_emit_dirent(out, &used, count, &stream_pos, *offset,
+                                 e->name, strlen(e->name), 1))
+            stop = 1;
+    }
+
+    if (!stop && !d->subdir) {
+        if (devtmpfs_emit_dirent(out, &used, count, &stream_pos, *offset,
+                                 "usb", 3, 2))
+            stop = 1;
+    }
+
+    *offset = stream_pos;
+    return (ssize_t)used;
+}
+
+/* ================================================================
  * File operations tables
  * ================================================================ */
 
@@ -368,7 +553,7 @@ static struct file_ops devtmpfs_file_ops = {
 
 static struct file_ops devtmpfs_dir_ops = {
     .open   = devtmpfs_open,
-    .read   = NULL,
+    .read   = devtmpfs_dir_read,   /* FIXED (v4.6.0): RPT-§10.3 getdents */
     .write  = NULL,
     .close  = devtmpfs_close,
     .lookup = devtmpfs_lookup,
@@ -388,42 +573,16 @@ static int devtmpfs_lookup(struct inode *dir, struct dentry *dentry) {
         (struct devtmpfs_inode_data *)dir->priv;
     int is_subdir = (dir_data && dir_data->subdir);
 
-    /* FIXED (v4.2.7): BUG-DEVTMPFS-CACHE - Check the inode cache
-     * before allocating a new one.  Without this, every lookup would
-     * kmalloc a new inode and leak the previous one. */
-    int hash = dev_cache_hash(dentry->name);
-    if (dev_inode_cache[hash] && dev_inode_cache[hash]->name &&
-        strcmp(dev_inode_cache[hash]->name, dentry->name) == 0) {
-        dev_inode_cache[hash]->dentry = dentry;
-        dentry->inode = dev_inode_cache[hash];
-        return 0;
-    }
+    /* FIXED (v4.6.0): RPT-§4.9 / RPT-§10.3 — the 16-slot name hash cache was
+     * removed: collisions replaced live cached inodes (leaking them) and the
+     * entries held no reference.  The dentry cache now deduplicates lookups;
+     * each miss creates a referenced inode owned by the dentry binding. */
 
     /* FIXED (v4.3.8): USB-002 — Handle /dev/usb directory lookup.
      * When looking up "usb" in the root, create a directory inode. */
     if (!is_subdir && strcmp(dentry->name, "usb") == 0) {
-        struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
+        struct inode *inode = devtmpfs_alloc_inode("usb", -1, 1, 1, dentry);
         if (!inode) return -ENOMEM;
-        memset(inode, 0, sizeof(*inode));
-        inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
-
-        struct devtmpfs_inode_data *data =
-            (struct devtmpfs_inode_data *)kmalloc(sizeof(*data));
-        if (!data) { kfree(inode); return -ENOMEM; }
-        memset(data, 0, sizeof(*data));
-
-        data->type = -1;
-        data->subdir = 1;  /* Mark as /dev/usb subdirectory */
-
-        inode->name = "usb";
-        inode->priv = data;
-        inode->is_dir = 1;
-        inode->ops = &devtmpfs_dir_ops;
-        inode->nlink = 2;   /* P1-NLINK: static dir, "." self-link */
-        inode->dentry = dentry;
-        dentry->inode = inode;
-
-        dev_inode_cache[hash] = inode;
         return 0;
     }
 
@@ -447,31 +606,9 @@ static int devtmpfs_lookup(struct inode *dir, struct dentry *dentry) {
                 }
             }
 
-            /* Create an inode for this device */
-            struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
+            struct inode *inode = devtmpfs_alloc_inode(e->name, e->type, 0, 0,
+                                                       dentry);
             if (!inode) return -ENOMEM;
-            memset(inode, 0, sizeof(*inode));
-        inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
-
-            struct devtmpfs_inode_data *data =
-                (struct devtmpfs_inode_data *)kmalloc(sizeof(*data));
-            if (!data) { kfree(inode); return -ENOMEM; }
-            memset(data, 0, sizeof(*data));
-
-            data->type = e->type;
-            data->subdir = 0;
-
-            inode->name = e->name;
-            inode->priv = data;
-            inode->is_dir = 0;
-            inode->ops = &devtmpfs_file_ops;
-            inode->nlink = 1;   /* P1-NLINK: device nodes have one link */
-            inode->dentry = dentry;
-            dentry->inode = inode;
-
-            /* FIXED (v4.2.7): BUG-DEVTMPFS-CACHE - Cache the inode
-             * for future lookups to avoid repeated allocations. */
-            dev_inode_cache[hash] = inode;
             return 0;
         }
     }
@@ -484,27 +621,20 @@ static int devtmpfs_lookup(struct inode *dir, struct dentry *dentry) {
  * ================================================================ */
 
 struct super_block *devtmpfs_create(void) {
-    /* Create the root inode for devtmpfs */
-    struct inode *root_inode = (struct inode *)kmalloc(sizeof(*root_inode));
+    /* Root inode: "" name is heap-allocated by devtmpfs_alloc_inode so the
+     * generic release path is uniform. */
+    struct inode *root_inode = devtmpfs_alloc_inode("", -1, 0, 1, NULL);
     if (!root_inode) return NULL;
-    memset(root_inode, 0, sizeof(*root_inode));
 
-    struct devtmpfs_inode_data *root_data =
-        (struct devtmpfs_inode_data *)kmalloc(sizeof(*root_data));
-    if (!root_data) { kfree(root_inode); return NULL; }
-    memset(root_data, 0, sizeof(*root_data));
-
-    root_data->type = -1;  /* Root directory, not a device */
-
-    root_inode->name = "";
-    root_inode->priv = root_data;
-    root_inode->is_dir = 1;
-    root_inode->ops = &devtmpfs_dir_ops;
-    root_inode->nlink = 2;   /* P1-NLINK: static root dir, "." self-link */
-
-    /* Create the super block */
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
-    if (!sb) { kfree(root_data); kfree(root_inode); return NULL; }
+    if (!sb) {
+        struct devtmpfs_inode_data *d =
+            (struct devtmpfs_inode_data *)root_inode->priv;
+        if (root_inode->name) kfree((void *)root_inode->name);
+        if (d) kfree(d);
+        kfree(root_inode);
+        return NULL;
+    }
     memset(sb, 0, sizeof(*sb));
 
     sb->fs_name = "devtmpfs";
@@ -520,12 +650,15 @@ struct super_block *devtmpfs_create(void) {
  * and /dev/usb/mouse0 (subdirectory), not flat at /dev/usb_kbd0.
  * The /dev/usb/ directory is created and the lookup function handles
  * the subdirectory lookup transparently.
+ *
+ * FIXED (v4.6.0): RPT-§10.3 — the old body called vfs_mkdir("/dev/usb"),
+ * which could never succeed (devtmpfs has no mkdir op; the directory is
+ * virtual and materialises on lookup).  Drop the dead call and document it.
  * ================================================================ */
 void devtmpfs_create_usb_nodes(void) {
-    /* Create /dev/usb directory */
-    vfs_mkdir("/dev/usb");
-
-    log_printf(LOG_LEVEL_INFO, "devtmpfs: /dev/usb/kbd0 and /dev/usb/mouse0 device nodes created\n");
+    log_printf(LOG_LEVEL_INFO,
+               "devtmpfs: /dev/usb/kbd0 and /dev/usb/mouse0 device nodes are "
+               "virtual (materialised on lookup)\n");
 }
 
 /* ================================================================
@@ -540,7 +673,17 @@ void devtmpfs_init(void) {
     }
 
     if (vfs_mount("/dev", dev_sb) < 0) {
+        /* FIXED (v4.6.0): RPT-§10.2 — release the root inode instead of
+         * leaking it when the mount fails. */
         log_printf(LOG_LEVEL_ERR, "devtmpfs: failed to mount at /dev\n");
+        struct inode *root = dev_sb->root;
+        if (root) {
+            struct devtmpfs_inode_data *d =
+                (struct devtmpfs_inode_data *)root->priv;
+            if (root->name) kfree((void *)root->name);
+            if (d) kfree(d);
+            kfree(root);
+        }
         kfree(dev_sb);
         return;
     }

@@ -369,6 +369,12 @@ void syscall_init(void);
 /* System call implementations (from pipe.c) */
 int sys_pipe(int *fds);
 
+/* FIXED (v4.6.0): RPT-§4.1 — kernel-internal pipe creation.  sys_pipe()
+ * takes a USER pointer and validates it; kernel callers that keep their
+ * fd array in kernel memory (sys_socketpair) must use this entry so the
+ * strict user-address validation does not reject a kernel address. */
+int pipe_create_internal(int *kfds);
+
 /* System call implementations (from syscall.c) */
 long sys_fork(int flags);  /* FIXED (v4.4.2): BUILD-10 — signature matches implementation */
 
@@ -511,5 +517,100 @@ struct msgbuf {
     long  mtype;
     char  mtext[1];
 };
+
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§9.1 — unified fd-table entry encoding.
+ *
+ * task_struct.fd_table[] is one uintptr_t slot per descriptor, shared by
+ * every kind of descriptor the kernel hands out.  Before this encoding
+ * the slot content was ambiguous: a raw struct file*, a cap_entry*, the
+ * console tag 0x1, the UDP registry encoding, a unix_sock* and a TCP
+ * socket id all lived in the same array, and the type was "recovered"
+ * by casting the value to struct cap_entry* and reading ->magic.  When
+ * a tagged console fd (0x1) or a small integer (TCP id) reached that
+ * cast, the kernel dereferenced an unmapped address and panicked, and
+ * sys_bind() had to guess the socket type by elimination.
+ *
+ * Encoding: bits 63..56 = FD_ENTRY_* type, bits 55..0 = payload.
+ * Kernel heap pointers are identity-mapped below 1 GiB, so their top
+ * byte is zero and cannot collide with a tag.  FD_ENTRY_UNIX (tag 0)
+ * is the one legacy untagged form, kept raw because kernel/net/unix.c
+ * resolves AF_UNIX descriptors straight from fd_table; every entry
+ * created by kernel/file.c itself is tagged.
+ *
+ * Payload conventions:
+ *   FILE     struct file *
+ *   CAP      struct cap_entry *
+ *   CONSOLE  source console fd 0/1/2 (for dup()'d stdio)
+ *   UDP      registry slot in bits 0..7, bound port in bits 8..23
+ *   TCP      TCP socket id
+ *   EPOLL    epoll instance index
+ * ================================================================ */
+#define FD_ENTRY_TYPE_SHIFT   56
+#define FD_ENTRY_TYPE_MASK    ((uintptr_t)0xFF << FD_ENTRY_TYPE_SHIFT)
+#define FD_ENTRY_PAYLOAD_MASK ((uintptr_t)0x00FFFFFFFFFFFFFFULL)
+#define FD_ENTRY_FREE         ((uintptr_t)-1)   /* all-ones sentinel */
+
+enum fd_entry_type {
+    FD_ENTRY_UNIX    = 0,   /* untagged unix_sock* (AF_UNIX)        */
+    FD_ENTRY_FILE    = 1,   /* payload: struct file *               */
+    FD_ENTRY_CAP     = 2,   /* payload: struct cap_entry *          */
+    FD_ENTRY_CONSOLE = 3,   /* payload: source console fd 0/1/2     */
+    FD_ENTRY_UDP     = 4,   /* payload: slot | port << 8            */
+    FD_ENTRY_TCP     = 5,   /* payload: TCP socket id               */
+    FD_ENTRY_EPOLL   = 6,   /* payload: epoll instance index        */
+};
+
+#define FD_ENTRY_MAKE(type, payload) \
+    ((((uintptr_t)(type)) << FD_ENTRY_TYPE_SHIFT) | \
+     (((uintptr_t)(payload)) & FD_ENTRY_PAYLOAD_MASK))
+#define FD_ENTRY_GET_TYPE(entry)    ((int)(((uintptr_t)(entry)) >> FD_ENTRY_TYPE_SHIFT))
+#define FD_ENTRY_GET_PAYLOAD(entry) (((uintptr_t)(entry)) & FD_ENTRY_PAYLOAD_MASK)
+
+/* UDP: registry slot 0..15 in bits 0..7, bound port in bits 8..23. */
+#define FD_UDP_MAKE(slot, port) \
+    FD_ENTRY_MAKE(FD_ENTRY_UDP, \
+        (((uintptr_t)(slot)) & 0xFF) | ((((uintptr_t)(port)) & 0xFFFF) << 8))
+#define FD_UDP_SLOT_OF(payload)  ((int)((payload) & 0xFF))
+#define FD_UDP_PORT_OF(payload)  ((uint16_t)(((payload) >> 8) & 0xFFFF))
+
+#define FD_TCP_MAKE(id)     FD_ENTRY_MAKE(FD_ENTRY_TCP, (uintptr_t)(id))
+#define FD_EPOLL_MAKE(idx)  FD_ENTRY_MAKE(FD_ENTRY_EPOLL, (uintptr_t)(idx))
+#define FD_CONSOLE_MAKE(src) FD_ENTRY_MAKE(FD_ENTRY_CONSOLE, (uintptr_t)(src))
+
+struct task_struct;
+struct file;
+struct cap_entry;
+struct unix_sock;
+
+/*
+ * Every fd_table access goes through these helpers (implemented in
+ * kernel/file.c) so no caller ever has to guess a slot's type.  The
+ * generic accessors in sched.h (fd_alloc/fd_get/fd_close/fd_dup/...)
+ * are implemented on top of them as well.
+ */
+uintptr_t fd_entry_raw(struct task_struct *t, int fd);      /* FREE when absent */
+void      fd_entry_clear(struct task_struct *t, int fd);
+int       fd_entry_type_of(struct task_struct *t, int fd);  /* FD_ENTRY_* or -1 */
+int       fd_file_install(struct task_struct *t, struct file *filp);
+int       fd_cap_install(struct task_struct *t, struct cap_entry *entry);
+int       fd_unix_install(struct task_struct *t, struct unix_sock *sk);
+int       fd_console_install(struct task_struct *t, int src_fd);
+int       fd_socket_install(struct task_struct *t, int type, int id);
+int       fd_epoll_install(struct task_struct *t, int index);
+int       fd_udp_set_port(struct task_struct *t, int fd, uint16_t port);
+int       fd_udp_slot(struct task_struct *t, int fd);       /* -1 if not UDP */
+uint16_t  fd_udp_port(struct task_struct *t, int fd);
+int       fd_tcp_id(struct task_struct *t, int fd);         /* -1 if not TCP */
+int       fd_epoll_index(struct task_struct *t, int fd);    /* -1 if not EPOLL */
+int       fd_console_source(struct task_struct *t, int fd); /* 0..2 or -1 */
+struct cap_entry *fd_cap_entry(struct task_struct *t, int fd);
+struct unix_sock *fd_unix_sock(struct task_struct *t, int fd);
+void      fd_fork_inherit(struct task_struct *parent, struct task_struct *child);
+void      fd_close_exec(struct task_struct *t);
+
+/* Implemented in kernel/syscall.c: called from file.c when the last fd
+ * referring to an epoll instance is closed. */
+void epoll_instance_release(int index);
 
 #endif /* SYSCALL_H */

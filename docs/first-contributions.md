@@ -2,6 +2,11 @@
 
 > 欢迎来到 AuroraOS！无论你是操作系统开发的新手，还是经验丰富的内核开发者，这里都有适合你的任务。本文档将带你从零开始，逐步成长为 AuroraOS 的贡献者。
 
+> **v4.6.0 修订**：构建/运行环境的受支持范围是 **Linux（Ubuntu 22.04+）与 WSL2**；
+> macOS 未经本仓库验证（原 macOS CI 作业已删除），相关小节保留仅作参考。
+> 命令表中的 `make help` 等不存在的目标已删除；真实目标以
+> [configuration.md](configuration.md) 与 Makefile 为准。
+
 ---
 
 ## 目录
@@ -78,7 +83,7 @@ AuroraOS/
 │   ├── libc.c            # 自研 libc（syscall 封装 + malloc/free）
 │   ├── hello.c           # 示例程序
 │   ├── shell.c           # 用户态 Shell
-│   └── Makefile.user     # 用户态构建
+│   └── Makefile          # 用户态构建（Makefile.user 是兼容入口，include 同一份规则）
 ├── docs/                 # 文档
 │   ├── architecture.md   # 系统架构设计文档
 │   ├── api.md            # 系统调用 API 文档
@@ -171,8 +176,8 @@ WSL2 是 Windows 用户的最佳选择，无需双系统即可拥有完整的 Li
 # 重启电脑后进入 Ubuntu 终端
 
 # 第二步：使用项目自带的快速安装脚本
-# 假设你的项目在 D:\自制操作系统
-cd /mnt/d/自制操作系统
+# 假设你的仓库克隆在 /path/to/aurora-os（按实际位置替换）
+cd /path/to/aurora-os
 chmod +x scripts/wsl-setup.sh
 ./scripts/wsl-setup.sh
 
@@ -190,7 +195,10 @@ make clean && make iso
 > - 如果 WSL2 访问 Windows 文件系统很慢，建议将项目克隆到 WSL 原生文件系统（`~/aurora-os`）
 > - 如果 QEMU 报 "Could not initialize SDL"，请确认 WSL2 已安装 WSLg 支持
 
-### 3.3 macOS
+### 3.3 macOS（未验证，不受支持）
+
+> **v4.6.0 说明**：macOS 不是本仓库验证过的构建环境（原 `build-macos` CI 作业因
+> 结构性问题已删除）。以下内容仅作参考，失败不在支持范围内；建议使用 Ubuntu 或 WSL2。
 
 使用 Homebrew 安装所有依赖。
 
@@ -240,12 +248,14 @@ make run
 | 命令 | 说明 |
 |------|------|
 | `make` | Release 构建（-O2 优化） |
-| `make debug` | Debug 构建（-g -O0，含调试符号） |
+| `make debug` | Debug 构建（-g -O0，产物 build/debug/kernel.elf） |
+| `make BUILD_TYPE=debug iso` | 用 debug 内核生成 ISO |
 | `make iso` | 构建 + 生成可启动 ISO 镜像 |
 | `make run` | 构建 ISO + 在 QEMU 中运行 |
-| `make uefi` | 构建 UEFI 引导加载器 |
-| `make clean` | 清理所有构建产物 |
-| `make help` | 显示帮助信息 |
+| `make uefi` | 构建实验性自研 UEFI loader（未在固件下验证） |
+| `make modules` | 构建示例内核模块 |
+| `make userspace` / `make embed` | 构建用户态程序 / 生成嵌入源码 |
+| `make clean` / `make distclean` | 清理构建产物（clean 会删 ISO 与用户态二进制） |
 
 ---
 
@@ -511,14 +521,14 @@ history <N>             执行历史中第 N 条命令
 
 ```bash
 cd userspace
-make -f Makefile.user guess   # 需要在 Makefile.user 中添加 guess 目标
+make -C userspace guess   # 需要在 userspace/Makefile 中添加 guess 目标
 ```
 
 **预期成果**：
 
 提交一个 Pull Request，包含：
 - `userspace/guess.c` — 游戏源代码
-- 更新 `userspace/Makefile.user` — 添加 `guess` 构建目标
+- 更新 `userspace/Makefile` — 添加 `guess` 构建目标
 - 在 `kernel/shell.c` 的嵌入式文件列表中注册 `guess` 程序（可选）
 
 **提示与参考资源**：
@@ -571,7 +581,7 @@ calc --help         显示帮助信息
 
 提交一个 Pull Request，包含：
 - `userspace/calc.c` — 计算器源代码
-- 更新 `userspace/Makefile.user` — 添加 `calc` 构建目标
+- 更新 `userspace/Makefile` — 添加 `calc` 构建目标
 
 **提示与参考资源**：
 
@@ -622,7 +632,7 @@ viewer --help                  显示帮助信息
 
 提交一个 Pull Request，包含：
 - `userspace/viewer.c` — 文件查看器源代码
-- 更新 `userspace/Makefile.user` — 添加 `viewer` 构建目标
+- 更新 `userspace/Makefile` — 添加 `viewer` 构建目标
 - 如果需要，在 `userspace/libc.c` 中添加 `open()` 和 `close()` 的封装
 
 **提示与参考资源**：
@@ -1019,13 +1029,8 @@ sudo apt install -y xorriso mtools
 
 #### Q: macOS 上 `grub-mkrescue` 报错
 
-**A**: macOS 的 GRUB 工具可能不完整。尝试：
-
-```bash
-brew install grub
-# 或安装最新开发版
-brew install grub --HEAD
-```
+**A**: macOS 不是受支持的构建环境（未验证）。请改用 Ubuntu 或 WSL2；如果只是想在
+macOS 上阅读/修改代码，可以，但构建与启动验证请在 Linux 环境进行。
 
 ### 6.2 QEMU 相关
 
@@ -1101,7 +1106,7 @@ git push origin feat/my-feature
 
 | 特性 | 内核代码（`kernel/`） | 用户态代码（`userspace/`） |
 |------|----------------------|---------------------------|
-| 编译方式 | 由顶层 `Makefile` 编译，链接为 `kernel.elf` | 由 `userspace/Makefile.user` 单独编译 |
+| 编译方式 | 由顶层 `Makefile` 编译，链接为 `kernel.elf` | 由 `userspace/Makefile` 单独编译 |
 | 可用函数 | 直接调用内核函数（`vfs_open`, `kmalloc` 等） | 只能通过系统调用（`read`, `write`, `exit` 等） |
 | 头文件 | 可包含 `kernel/include/` 下的所有头文件 | 只能使用 `userspace/libc.c` 中提供的函数 |
 | 运行模式 | Ring 0（最高权限） | Ring 3（受限权限） |

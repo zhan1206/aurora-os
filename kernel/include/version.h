@@ -11,14 +11,20 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      5
-#define AURORAOS_PATCH      1
+#define AURORAOS_MINOR      6
+#define AURORAOS_PATCH      0
 
-/* FIXED (v4.5.1): P4-VERSION — the working tree carries v4.5.1 fix
- * annotations (P0-GDT-USER, P0-SYSRET-SWAP, P0-IRQ-STACK, P0-6 ld.so
- * chain, P1-MUNMAP/MSYNC, P3-22/23/24 ...) but still reported v4.5.0
- * in the boot banner and uname. */
-#define AURORAOS_VERSION    "AuroraOS v4.5.1"
+/* Version is the single source of truth for the boot banner, uname and
+ * /proc/version.  Keep it in sync with CHANGELOG.md and the
+ * "FIXED (vX.Y.Z)" annotations in the source.
+ *
+ * History: the tree carried v4.5.2 fix annotations while still reporting
+ * v4.5.1 here, and CHANGELOG.md had no v4.5.2 entry at all, so one source
+ * tree answered "what version is this?" three different ways (audit
+ * finding V-10).  v4.6.0 is the deep-audit repair release: every FIXED
+ * annotation added by this pass carries that version, and this header is
+ * the only place that spells the version out. */
+#define AURORAOS_VERSION    "AuroraOS v4.6.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

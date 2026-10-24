@@ -17,7 +17,18 @@
  * Globals — LAPIC virtual base
  * ================================================================ */
 static volatile uint32_t *lapic_vbase = NULL;
+
+/* LAPIC ID of the CPU that ran lapic_init().  Read from the MMIO ID
+ * register once, so code paths that must not touch MMIO early (an AP
+ * still setting up its per-CPU state and page-table expectations) can
+ * still know their hardware id. */
+static int lapic_id_cached = -1;
+
+int lapic_get_cached_id(void) {
+    return lapic_id_cached;
+}
 static volatile uint32_t *ioapic_base_v = NULL;  /* FIXED (v4.3.9): RUN-06/RUN-07 — for ioapic_route */
+static int ioapic_max_redir = -1;                /* highest valid redirection entry */
 static int lapic_timer_divisor = 0;
 static uint32_t lapic_timer_calib_count = 0;
 static int bsp_lapic_id = -1;
@@ -66,10 +77,10 @@ void lapic_init(void) {
         bsp_lapic_id = (int)(id_reg >> 24);
     }
     int my_id = (int)(id_reg >> 24);
+    lapic_id_cached = my_id;
     log_printf(LOG_LEVEL_INFO, "apic: LAPIC mapped at %p, CPU ID=%d, version=0x%x\n",
                (void *)lapic_vbase, my_id,
                lapic_read(LAPIC_VERSION) & 0xFF);
-
     /* Enable LAPIC via Spurious Interrupt Vector Register.
      * Spurious vector = 0xFF (must be 0x0F upper nibble).
      * Software enable bit = 0x100.
@@ -116,10 +127,16 @@ int lapic_is_bsp(void) {
 /* ================================================================
  * lapic_timer_calibrate: Measure the LAPIC timer rate
  *
- * Uses the PIT to calibrate: set a known PIT count, start the
- * LAPIC timer at maximum, wait for PIT to expire, then read
- * how many LAPIC timer ticks elapsed.
+ * Uses PIT channel 2 in mode 0 as a 10 ms time reference and counts how
+ * many LAPIC timer ticks elapse in that interval.
  * ================================================================ */
+
+/* PIT channel 2 gate/speaker control lives in port 0x61:
+ *   bit 0 = GATE2, bit 1 = SPEAKER DATA (keep it 0), bit 5 = OUT2 (read). */
+#define PIT_PORT_61     0x61
+#define PIT61_GATE2     0x01
+#define PIT61_SPEAKER   0x02
+#define PIT61_OUT2      0x20
 
 static void lapic_timer_calibrate(void) {
     if (!lapic_vbase) return;
@@ -128,39 +145,61 @@ static void lapic_timer_calibrate(void) {
     lapic_write(LAPIC_TIMER_DIV, 3);
     lapic_timer_divisor = 16;
 
-    /* Set initial count to max (0xFFFFFFFF) */
-    lapic_write(LAPIC_TIMER_INIT, 0xFFFFFFFFU);
+    /* Calibrate over APIC_TIMER_CALIB_MS using PIT channel 2 in mode 0.
+     * PIT frequency = 1193182 Hz. */
+    uint32_t pit_count = (uint32_t)((1193182ULL * APIC_TIMER_CALIB_MS) / 1000ULL);
+    if (pit_count == 0 || pit_count > 0xFFFF) pit_count = 11932;
 
-    /* Calibrate over 10ms using PIT channel 2.
-     * PIT frequency = 1193180 Hz.
-     * For 10ms: 1193180 / 100 = 11932 ticks. */
-    uint32_t pit_count = 11932;
-    uint8_t pit_cmd = 0xB0; /* channel 2, lobyte/hibyte, mode 0, binary */
-    outb(0x43, pit_cmd);
+    uint8_t p61 = inb(PIT_PORT_61);
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — PIT channel 2 is gated by port 0x61
+     * bit 0 and its output is visible in port 0x61 bit 5.  The old code
+     * never opened the gate, so OUT2 never changed and the read-back
+     * polling loop always timed out, leaving the LAPIC timer driven by a
+     * hard-coded fallback constant.  Sequence: gate low, program count,
+     * start LAPIC, then a gate rising edge starts the countdown; poll
+     * OUT2 for terminal count and measure the LAPIC ticks counted.
+     */
+    outb(PIT_PORT_61, (uint8_t)(p61 & ~(PIT61_GATE2 | PIT61_SPEAKER)));
+
+    outb(0x43, 0xB0);  /* channel 2, lobyte/hibyte, mode 0, binary */
     outb(0x42, (uint8_t)(pit_count & 0xFF));
     outb(0x42, (uint8_t)((pit_count >> 8) & 0xFF));
 
-    /* Wait for PIT to count down (mode 0: output goes high when done).
-     * Read back command: latch count for channel 2.
-     * FIXED (v4.2.1): Add timeout counter to prevent infinite loop
-     * if the PIT doesn't respond.  (BUG-DRV-M7) */
-    int calib_timeout = 1000000;
-    while (calib_timeout > 0) {
-        calib_timeout--;
-        outb(0x43, 0xE2); /* read-back: channel 2, latch count, don't latch status */
-        uint8_t lo = inb(0x42);
-        uint8_t hi = inb(0x42);
-        uint16_t count = lo | ((uint16_t)hi << 8);
-        if (count == 0 || count > pit_count) break;
+    /* Start the LAPIC timer at its maximum count. */
+    lapic_write(LAPIC_TIMER_INIT, 0xFFFFFFFFU);
+
+    /* Gate rising edge starts the PIT countdown. */
+    outb(PIT_PORT_61, (uint8_t)((p61 & ~PIT61_SPEAKER) | PIT61_GATE2));
+
+    /* Wait for OUT2 to go high (mode 0 terminal count).  The loop bound is
+     * only a safety net: 10 ms elapse long before it on real hardware. */
+    int out_timeout = 50000000;
+    int reached = 0;
+    while (out_timeout-- > 0) {
+        if (inb(PIT_PORT_61) & PIT61_OUT2) { reached = 1; break; }
+        asm volatile ("pause" ::: "memory");
     }
-    if (calib_timeout <= 0) {
-        log_printf(LOG_LEVEL_WARN, "apic: timer calibration timeout\n");
-        lapic_timer_calib_count = 0xFFFFFFFFU / 100;  /* fallback estimate */
+
+    uint32_t elapsed = 0xFFFFFFFFU - lapic_read(LAPIC_TIMER_CURRENT);
+
+    /* Stop the timer so the calibration run does not fire an interrupt. */
+    lapic_write(LAPIC_TIMER_INIT, 0);
+
+    /* Restore the gate/speaker state we found. */
+    outb(PIT_PORT_61, p61);
+
+    /* Sanity: 10 ms must have counted a plausible, non-wrapped amount. */
+    if (!reached || elapsed == 0 || elapsed > 0x7FFFFFFFU) {
+        log_printf(LOG_LEVEL_WARN,
+                   "apic: timer calibration failed (reached=%d, elapsed=%u)\n",
+                   reached, elapsed);
+        /* Conservative fallback: ~2.5M ticks per 10 ms. */
+        lapic_timer_calib_count = 25000000U;
         return;
     }
 
-    /* Read current count and calculate elapsed */
-    uint32_t elapsed = 0xFFFFFFFFU - lapic_read(LAPIC_TIMER_CURRENT);
     lapic_timer_calib_count = elapsed;
 
     log_printf(LOG_LEVEL_INFO, "apic: timer calibrated: %u ticks in %d ms "
@@ -184,11 +223,16 @@ void lapic_timer_init(uint32_t freq_hz) {
 
     if (freq_hz == 0) freq_hz = 100;  /* default 100 Hz */
 
-    /* Calculate initial count: ticks_per_ms * 1000 / freq_hz */
-    uint32_t ticks_per_ms = lapic_timer_calib_count / APIC_TIMER_CALIB_MS;
-    uint32_t init_count = ticks_per_ms * 1000 / freq_hz;
-
-    if (init_count == 0) init_count = 1;
+    /* Calculate initial count: ticks_per_ms * 1000 / freq_hz.
+     * FIXED (v4.6.0): RPT-§11.3 — 64-bit intermediate math and clamping;
+     * ticks_per_ms * 1000 overflowed uint32_t for fast timer inputs. */
+    uint64_t ticks_per_ms = (uint64_t)lapic_timer_calib_count /
+                            (uint64_t)APIC_TIMER_CALIB_MS;
+    if (ticks_per_ms == 0) ticks_per_ms = 1;
+    uint64_t init_count64 = ticks_per_ms * 1000ULL / (uint64_t)freq_hz;
+    if (init_count64 == 0) init_count64 = 1;
+    if (init_count64 > 0xFFFFFFFFULL) init_count64 = 0xFFFFFFFFULL;
+    uint32_t init_count = (uint32_t)init_count64;
 
     /* Set timer divider (already set during calibration) */
     lapic_write(LAPIC_TIMER_DIV, 3);  /* divide by 16 */
@@ -268,11 +312,9 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
     log_printf(LOG_LEVEL_INFO, "apic: step1 INIT assert (0xC500)\n");
 
     /* Step 1: Send INIT IPI (INIT level-assert: DM=0x500 | trigger=level |
-     * assert=1 → 0xC500, matching Linux apic_send_init_ipi; the old
-     * 0x0C00 bits never assert the INIT level, so the AP never left
-     * SeaBIOS's protected-mode wait and never saw the SIPIs —
-     * observed: trampoline phase marker stayed 0 and the AP sat in
-     * BIOS ROM (EIP 0xfd0a9, CR0.PE stuck, CR3=0).) */
+     * assert=1 -> 0xC500; the old 0x0C00 bits never assert the INIT level,
+     * so the AP never left SeaBIOS's protected-mode wait and never saw the
+     * SIPIs). */
     lapic_write(LAPIC_ICR_HI, (uint32_t)lapic_id << 24);
     lapic_write(LAPIC_ICR_LO, (uint32_t)(LAPIC_DM_INIT | 0x4000 | 0x8000));
 
@@ -338,23 +380,35 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
     g_apic_step = 3;
     log_printf(LOG_LEVEL_INFO, "apic: step3 SIPI x2 (vector 0x%x)\n", vector);
 
-    /* Send two STARTUP IPIs like the Linux kernel: the first can be
-     * dropped if the AP is still finishing BIOS POST after the INIT,
-     * so it is followed by a short delay (200us) and a retry.  No
-     * ICR busy-wait: QEMU clears the bit promptly (verified by the
-     * readback above) and the online-wait in smp.c handles timeouts. */
+    /* Send two STARTUP IPIs: the first can be dropped if the AP is still
+     * finishing BIOS POST after the INIT, so it is followed by a short
+     * delay (200us) and a retry.  No ICR busy-wait: QEMU clears the bit
+     * promptly and the online-wait in smp.c handles timeouts. */
     for (int i = 0; i < 2; i++) {
         lapic_write(LAPIC_ICR_HI, (uint32_t)lapic_id << 24);
         g_apic_step = 4;
-        log_printf(LOG_LEVEL_INFO, "apic: step4a ICR_HI\n");
+        log_trace("APIC: step4a iteration=%d ICR_HI\n", i);
         lapic_write(LAPIC_ICR_LO, (uint32_t)(vector | LAPIC_DM_STARTUP | ICR_DSH_DEST));
         g_apic_step = 5;
-        log_printf(LOG_LEVEL_INFO, "apic: step4b ICR_LO, readback=0x%x\n",
-                   (unsigned int)lapic_read(LAPIC_ICR_LO));
-        /* ~200us delay via rep;nop loop */
-        for (volatile int d = 0; d < 4000; d++) {
-            asm volatile ("pause" ::: "memory");
+        log_trace("APIC: step4b iteration=%d ICR_LO readback=0x%x\n", i,
+                  (unsigned int)lapic_read(LAPIC_ICR_LO));
+
+        /* ~200us between the two STARTUP IPIs.  Bounded PIT wait. */
+        {
+            uint32_t pit_delay = 238;  /* ~200us */
+            outb(0x43, 0xB0);
+            outb(0x42, (uint8_t)(pit_delay & 0xFF));
+            outb(0x42, (uint8_t)((pit_delay >> 8) & 0xFF));
+            int delay_timeout = 100000;
+            while (delay_timeout-- > 0) {
+                outb(0x43, 0xE2);
+                uint8_t lo = inb(0x42);
+                uint8_t hi = inb(0x42);
+                uint16_t count = lo | ((uint16_t)hi << 8);
+                if (count == 0 || count > pit_delay) break;
+            }
         }
+        log_trace("APIC: step4c iteration=%d delay done\n", i);
     }
 
     g_apic_step = 6;
@@ -396,57 +450,76 @@ void ioapic_init(uint64_t ioapic_base) {
     outb(0x21, 0xFF);  /* mask all on master PIC */
     outb(0xA1, 0xFF);  /* mask all on slave PIC */
 
-    /* Mask all I/O APIC redirection entries.
-     * FIXED (v4.2.1): Set mask bit BEFORE modifying low 32 bits.
-     * Previously, we wrote 0 to the high 32 bits (clearing the mask),
-     * then read back and set the mask.  This left a window where
-     * interrupts could fire with incorrect routing.  Now we read the
-     * high 32 bits first, set the mask, and write back atomically.
-     * (BUG-DRV-H9) */
+    /*
+     * Mask all I/O APIC redirection entries.
+     * FIXED (v4.6.0): RPT-§11.3 — the mask bit is bit 16 of the LOW 32-bit
+     * half of a redirection entry.  The old code selected the high half and
+     * OR'ed 0x10000 there (a reserved bit), so no entry was ever masked.
+     */
     for (int i = 0; i <= max_redir; i++) {
-        uint32_t regsel = IOAPIC_REDTBL_BASE + 2 * i;
-        /* Select high 32 bits, read current value, set mask bit */
-        *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_REGSEL) = regsel + 1;
-        uint32_t high = *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN);
-        *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN) = high | 0x10000;
+        uint32_t regsel = IOAPIC_REDTBL_BASE + (uint32_t)(2 * i);
+        *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_REGSEL) = regsel;
+        uint32_t low = *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN);
+        low |= (1U << 16);   /* mask */
+        *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN) = low;
     }
+    ioapic_max_redir = max_redir;
 
-    /* Route IRQ0 (PIT) -> vector 0x20 (remapped via I/O APIC).
-     * Normally IRQ0 is pin 2 on the I/O APIC, but we use the APIC timer
-     * instead, so we just mask everything for now. */
     log_printf(LOG_LEVEL_INFO, "apic: IOAPIC initialized, legacy PIC disabled\n");
 }
 
-/* FIXED (v4.3.9): RUN-06 — Fix ioapic_route mask (0x0000FF00, not 0xFFFFFF00)
- * FIXED (v4.3.9): RUN-07 — Set I/O APIC destination to broadcast (0xFF) */
+/*
+ * Route one I/O APIC pin to a vector.
+ *
+ * FIXED (v4.6.0): RPT-§11.3 — four defects in one function:
+ *   1. re-routing OR'ed the new vector into the old low dword (only bits
+ *      8-15 were cleared, so the old vector in bits 7:0 and the delivery
+ *      mode survived), producing a combined/garbage entry;
+ *   2. the "logical broadcast" path cleared the destination-mode bit and
+ *      wrote 0xFF as a physical destination;
+ *   3. `irq` had no upper bound check against the redirection table size;
+ *   4. the `dest` argument was ignored.
+ * The entry is now rebuilt explicitly (fixed delivery, physical
+ * destination, active-high, edge-triggered), masked while it is updated and
+ * unmasked afterwards.  `dest` is the destination LAPIC ID; dest < 0 means
+ * physical broadcast (0xFF).
+ */
 void ioapic_route(int irq, int vector, int dest) {
     if (!ioapic_base_v) return;
+    if (irq < 0 || (ioapic_max_redir >= 0 && irq > ioapic_max_redir)) {
+        log_printf(LOG_LEVEL_WARN, "apic: ioapic_route: IRQ %d out of range\n", irq);
+        return;
+    }
+    if (vector < 0x20 || vector > 0xFF) {
+        log_printf(LOG_LEVEL_WARN, "apic: ioapic_route: bad vector %d\n", vector);
+        return;
+    }
 
-    uint32_t regsel = IOAPIC_REDTBL_BASE + irq * 2;
+    uint32_t regsel = IOAPIC_REDTBL_BASE + (uint32_t)(2 * irq);
+    uint8_t destination = (dest < 0 || dest > 0xFF) ? 0xFF : (uint8_t)dest;
 
-    /* Read low 32 bits */
-    *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_REGSEL) = regsel;
-    uint32_t low = *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN);
+    volatile uint32_t *regsel_reg =
+        (volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_REGSEL);
+    volatile uint32_t *iowin_reg =
+        (volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN);
 
-    /* FIXED (v4.3.9): RUN-06 — Clear vector/type/delivery fields with 0x0000FF00 mask */
-    low &= ~0x0000FF00;
-    low |= (uint32_t)(vector & 0xFF) << 0;  /* Vector */
-    /* Clear mask bit explicitly */
-    low &= ~(1U << 16);  /* Unmask */
+    /* High dword: destination in bits 31:24 (all other bits reserved). */
+    *regsel_reg = regsel + 1;
+    *iowin_reg = (uint32_t)destination << 24;
 
-    /* Write low 32 bits */
-    *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_REGSEL) = regsel;
-    *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN) = low;
+    /* Low dword, masked while it is reprogrammed. */
+    uint32_t low = (uint32_t)(vector & 0xFF)   /* vector */
+                 | (0U << 8)                    /* fixed delivery */
+                 | (0U << 11)                   /* physical destination */
+                 | (0U << 13)                   /* active high */
+                 | (0U << 15)                   /* edge triggered */
+                 | (1U << 16);                  /* masked */
+    *regsel_reg = regsel;
+    *iowin_reg = low;
+    __sync_synchronize();
 
-    /* FIXED (v4.3.9): RUN-07 — Set destination to broadcast (logical mode, all CPUs) */
-    /* Read high 32 bits */
-    *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_REGSEL) = regsel + 1;
-    uint32_t high = *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN);
-
-    high &= ~(0xFFU << 24);
-    high |= (0xFFU << 24);  /* Destination: broadcast to all */
-
-    *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN) = high;
-
-    (void)dest;
+    /* Unmask. */
+    low &= ~(1U << 16);
+    *regsel_reg = regsel;
+    *iowin_reg = low;
 }

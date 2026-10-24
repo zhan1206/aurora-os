@@ -160,8 +160,11 @@ typedef struct {
 #define LD_MAX_LIBS         32
 #define LD_MAX_NEEDED       64
 #define LD_MAX_PATH         256
-#define LD_SYMTAB_MAX       4096
-#define LD_STRSZ_MAX        65536
+/* FIXED (v4.6.0): RPT-S14.2 - the old 4096 cap silently truncated symbol
+ * tables; DT_HASH nchain or the dynsym/dynstr distance is now authoritative
+ * and anything above this hard cap is a reported load failure. */
+#define LD_SYMTAB_MAX       65536
+#define LD_STRSZ_MAX        1048576
 
 struct ld_library {
     char     name[128];               /* library name (e.g., "libc.so") */

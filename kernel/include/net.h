@@ -377,6 +377,24 @@ int  tcp_accept(int sock, uint8_t remote_ip[4], uint16_t *remote_port);
 int  tcp_listen(int sock, int backlog);
 int  tcp_shutdown(int sock, int how);
 
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§11.4 — TCP connection lifecycle queries.
+ *
+ * sys-abi owns fd refcounting (its own registry calls tcp_close() once,
+ * on the last close): net-stack therefore keeps the existing signatures
+ * and treats tcp_close() as "owner released the handle".  These two
+ * queries exist for the in-tree consumers (http.c) and for poll()
+ * readiness; they never extend an id's lifetime.
+ *
+ * tcp_close() contract (v4.6.0): always releases the handle — it now
+ * finishes the close for every TCP state (non-ESTABLISHED states are
+ * torn down instead of returning -1), and once the TCP state machine
+ * reaches CLOSED the socket object is freed.  Callers must not use the
+ * id after tcp_close() returns, exactly as before.
+ * ================================================================ */
+int  tcp_peer_closed(int id);     /* 1 after the peer's FIN was received */
+int  tcp_socket_state(int id);    /* enum tcp_state, or -1 if the id is dead */
+
 /* UDP recvfrom */
 int  udp_recvfrom(uint16_t port, void *buf, int max_len,
                   uint8_t src_ip[4], uint16_t *src_port);
@@ -431,8 +449,12 @@ int  ndp_lookup(const ipv6_addr_t *ip, uint8_t mac_out[6]);
 int  ndp_send_solicitation(const ipv6_addr_t *target);
 void ipv6_neighbor_age(void);  /* FIXED (v4.2.9): BUG-IPV6-NEIGH — cache aging */
 
-/* IPv6 packet handler (called from Ethernet layer) */
-void ipv6_handle_packet(struct net_device *netdev, const uint8_t *data, int len);
+/* IPv6 packet handler (called from Ethernet layer).
+ * FIXED (v4.6.0): RPT-§11.5 — the Ethernet source MAC is passed down so
+ * received ND/echo traffic can populate the neighbour cache without a
+ * second round trip, and so ipv6_send() never has to guess a unicast MAC. */
+void ipv6_handle_packet(struct net_device *netdev, const uint8_t *data,
+                        int len, const uint8_t src_mac[6]);
 
 /* ================================================================
  * TCP Congestion Control API

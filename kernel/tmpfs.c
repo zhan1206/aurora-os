@@ -6,8 +6,17 @@
  * tmpfs is a memory-backed filesystem that supports all VFS operations
  * without persistence.  It uses the slab allocator for metadata and
  * alloc_pages() for file data.
+ *
+ * FIXED (v4.6.0): RPT-§4.9 / RPT-§10.2 —
+ *   - real inode reference counting with deferred destruction (POSIX
+ *     unlink-while-open: data and pages survive until the last close);
+ *   - page indexes / page-array sizes are size_t (the old uint32_t
+ *     truncated >= 16 TiB offsets and the "size updated but data lost"
+ *     success return);
+ *   - directory reads no longer consume entries that did not fit;
+ *   - initialisation failure paths release the root node instead of
+ *     leaking a dangling global.
  */
-
 #include "tmpfs.h"
 #include "fs.h"
 #include "vfs.h"
@@ -16,6 +25,9 @@
 #include "include/log.h"
 #include <string.h>
 #include <stdint.h>
+
+/* Device id for tmpfs instances (diagnostics / *at paths). */
+#define TMPFS_DEV_ID   0x00000200u
 
 /* ================================================================
  * tmpfs inode private data
@@ -33,7 +45,10 @@ struct tmpfs_inode {
     uint64_t atime, mtime, ctime;
     uint32_t nlink;  /* FIXED (v4.3.3): TMPFS-001 — proper nlink tracking */
     void    **pages;  /* FIXED (v4.3.8): TMPFS-002 — page array instead of kmalloc */
-    uint32_t num_pages; /* number of allocated pages */
+    /* FIXED (v4.6.0): RPT-§10.2 — was uint32_t: a 64-bit offset write above
+     * 4 GiB of pages truncated the count and silently dropped data while
+     * still updating i_size. */
+    size_t   num_pages; /* number of allocated page slots */
     struct tmpfs_inode *next;     /* next sibling in parent's children list */
     struct tmpfs_inode *children; /* first child (for directories) */
 };
@@ -50,6 +65,66 @@ static struct file_ops tmpfs_file_ops;
 static struct file_ops tmpfs_dir_ops;
 
 /* ================================================================
+ * Inode initialization / release (v4.6.0 inode reference protocol)
+ * ================================================================ */
+
+static void tmpfs_inode_init(struct tmpfs_inode *n, const char *name,
+                             int is_dir) {
+    n->ino            = tmpfs_next_ino++;
+    n->mode           = is_dir ? 0755 : 0644;
+    n->uid            = 0;
+    n->gid            = 0;
+    n->nlink          = is_dir ? 2 : 1;
+    n->inode.name     = name;
+    n->inode.priv     = n;
+    n->inode.ops      = is_dir ? &tmpfs_dir_ops : &tmpfs_file_ops;
+    n->inode.is_dir   = is_dir;
+    n->inode.mode     = (int)n->mode;
+    n->inode.nlink    = n->nlink;
+    n->inode.size     = 0;
+    n->inode.refcount = 1;               /* creation / directory-tree ref */
+    n->inode.dev      = TMPFS_DEV_ID;
+    n->inode.ino      = n->ino;
+    n->pages          = NULL;
+    n->num_pages      = 0;
+}
+
+/* Free all data pages of a node.  Called from the release callback. */
+static void tmpfs_free_pages_locked(struct tmpfs_inode *n) {
+    if (n->pages) {
+        for (size_t i = 0; i < n->num_pages; i++) {
+            if (n->pages[i]) {
+                free_page(n->pages[i]);
+                n->pages[i] = NULL;
+            }
+        }
+        kfree(n->pages);
+        n->pages = NULL;
+    }
+    n->num_pages = 0;
+}
+
+/* Release the whole node (called by vfs_iput through release_inode). */
+static void tmpfs_release_inode(struct inode *inode) {
+    if (!inode) return;
+    struct tmpfs_inode *n = (struct tmpfs_inode *)inode->priv;
+    if (!n) n = (struct tmpfs_inode *)inode;   /* inode is the first member */
+
+    spin_lock(&tmpfs_lock);
+    const char *name = inode->name;
+    char *target     = inode->symlink_target;
+    inode->name = NULL;
+    inode->symlink_target = NULL;
+    tmpfs_free_pages_locked(n);
+    spin_unlock(&tmpfs_lock);
+
+    /* Root's name is the static "" literal; all other names are kmalloc'd. */
+    if (name && name[0] != '\0') kfree((void *)name);
+    if (target) kfree(target);
+    kfree(n);
+}
+
+/* ================================================================
  * File operations
  * ================================================================ */
 
@@ -60,10 +135,10 @@ static int tmpfs_open(struct inode *inode, struct file *filp) {
 static ssize_t tmpfs_read(struct file *filp, void *buf, size_t count,
                           off_t *offset) {
     struct tmpfs_inode *n = (struct tmpfs_inode *)filp->inode->priv;
-    if (!n || !buf) return -1;
+    if (!n || !buf || !offset) return -1;
 
     spin_lock(&tmpfs_lock);
-    if (*offset >= (off_t)n->inode.size) {
+    if (*offset < 0 || *offset >= (off_t)n->inode.size) {
         spin_unlock(&tmpfs_lock);
         return 0;
     }
@@ -79,8 +154,8 @@ static ssize_t tmpfs_read(struct file *filp, void *buf, size_t count,
     off_t cur_off = *offset;
 
     while (total < toread) {
-        uint32_t page_idx = (uint32_t)(cur_off / PAGE_SIZE);
-        uint32_t page_off = (uint32_t)(cur_off % PAGE_SIZE);
+        size_t page_idx = (size_t)(cur_off / (off_t)PAGE_SIZE);
+        size_t page_off = (size_t)(cur_off % (off_t)PAGE_SIZE);
         size_t chunk = toread - total;
         if (page_off + chunk > PAGE_SIZE) chunk = PAGE_SIZE - page_off;
 
@@ -114,9 +189,18 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
     /* FIXED (v4.3.8): TMPFS-002 — Use alloc_page for page cache.
      * Allocate pages as needed for the write range.  Each page is
      * independently allocated and freed, supporting sparse files
-     * and swap awareness. */
-    uint32_t needed_pages = (uint32_t)((new_size + PAGE_SIZE - 1) / PAGE_SIZE);
+     * and swap awareness.
+     *
+     * FIXED (v4.6.0): RPT-§10.2 — page count is size_t and both the
+     * multiplication and the page-array growth are overflow-checked, so a
+     * huge offset either allocates correctly or fails with ENOMEM/EFBIG
+     * instead of silently truncating data. */
+    size_t needed_pages = (new_size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (needed_pages > n->num_pages) {
+        if (needed_pages > SIZE_MAX / sizeof(void *)) {
+            spin_unlock(&tmpfs_lock);
+            return -1;
+        }
         /* Grow the page pointer array */
         void **new_pages = (void **)kmalloc(needed_pages * sizeof(void *));
         if (!new_pages) { spin_unlock(&tmpfs_lock); return -1; }
@@ -125,7 +209,7 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
             kfree(n->pages);
         }
         /* Initialize new slots to NULL */
-        for (uint32_t i = n->num_pages; i < needed_pages; i++) {
+        for (size_t i = n->num_pages; i < needed_pages; i++) {
             new_pages[i] = NULL;
         }
         n->pages = new_pages;
@@ -133,10 +217,10 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
     }
 
     /* Allocate pages for the write range */
-    uint32_t start_page = (uint32_t)((size_t)(*offset) / PAGE_SIZE);
-    uint32_t end_page = (uint32_t)((new_size + PAGE_SIZE - 1) / PAGE_SIZE);
+    size_t start_page = (size_t)(*offset) / PAGE_SIZE;
+    size_t end_page = (new_size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (end_page > n->num_pages) end_page = n->num_pages;
-    for (uint32_t pi = start_page; pi < end_page; pi++) {
+    for (size_t pi = start_page; pi < end_page; pi++) {
         if (!n->pages[pi]) {
             n->pages[pi] = alloc_page();
             if (!n->pages[pi]) {
@@ -152,13 +236,18 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
     off_t cur_off = *offset;
 
     while (total < count) {
-        uint32_t page_idx = (uint32_t)(cur_off / PAGE_SIZE);
-        uint32_t page_off = (uint32_t)(cur_off % PAGE_SIZE);
+        size_t page_idx = (size_t)(cur_off / (off_t)PAGE_SIZE);
+        size_t page_off = (size_t)(cur_off % (off_t)PAGE_SIZE);
         size_t chunk = count - total;
         if (page_off + chunk > PAGE_SIZE) chunk = PAGE_SIZE - page_off;
 
         if (page_idx < n->num_pages && n->pages[page_idx]) {
             memcpy((char *)n->pages[page_idx] + page_off, src + total, chunk);
+        } else {
+            /* Allocation failed above (or a sparse hole): stop cleanly with
+             * the data that could be stored. */
+            spin_unlock(&tmpfs_lock);
+            return (total > 0) ? (ssize_t)total : -1;
         }
         total += chunk;
         cur_off += (off_t)chunk;
@@ -183,6 +272,7 @@ static int tmpfs_close(struct inode *inode, struct file *filp) {
 
 static int tmpfs_lookup(struct inode *dir, struct dentry *dentry) {
     struct tmpfs_inode *head = (struct tmpfs_inode *)dir->priv;
+    if (!head || !dentry) return -1;
     spin_lock(&tmpfs_lock);
     struct tmpfs_inode *n = head->children;
 
@@ -219,23 +309,11 @@ static int tmpfs_create_file(struct inode *dir, const char *name, int flags) {
     if (!n) { spin_unlock(&tmpfs_lock); return -1; }
     memset(n, 0, sizeof(*n));
 
-    n->inode.name = (const char *)kmalloc(strlen(name) + 1);
-    if (!n->inode.name) { kfree(n); spin_unlock(&tmpfs_lock); return -1; }
-    strcpy((char *)n->inode.name, name);
+    char *name_copy = (char *)kmalloc(strlen(name) + 1);
+    if (!name_copy) { kfree(n); spin_unlock(&tmpfs_lock); return -1; }
+    strcpy(name_copy, name);
 
-    n->ino = tmpfs_next_ino++;
-    n->mode = 0644;
-    n->uid = 0;
-    n->gid = 0;
-    n->nlink = 1;
-    n->inode.nlink = 1;   /* P1-NLINK: mirror into struct inode */
-    n->inode.size = 0;
-    n->pages = NULL;      /* FIXED (v4.3.8): TMPFS-002 — page cache */
-    n->num_pages = 0;     /* FIXED (v4.3.8): TMPFS-002 */
-    n->inode.ops = &tmpfs_file_ops;
-    n->inode.is_dir = 0;
-    n->inode.priv = n;
-    n->inode.mode = (int)n->mode;
+    tmpfs_inode_init(n, name_copy, 0);
 
     n->next = head->children;
     head->children = n;
@@ -263,28 +341,16 @@ static int tmpfs_mkdir(struct inode *dir, const char *name) {
     if (!n) { spin_unlock(&tmpfs_lock); return -1; }
     memset(n, 0, sizeof(*n));
 
-    n->inode.name = (const char *)kmalloc(strlen(name) + 1);
-    if (!n->inode.name) { kfree(n); spin_unlock(&tmpfs_lock); return -1; }
-    strcpy((char *)n->inode.name, name);
+    char *name_copy = (char *)kmalloc(strlen(name) + 1);
+    if (!name_copy) { kfree(n); spin_unlock(&tmpfs_lock); return -1; }
+    strcpy(name_copy, name);
 
-    n->ino = tmpfs_next_ino++;
-    n->mode = 0755;
-    n->uid = 0;
-    n->gid = 0;
-    n->nlink = 2;  /* FIXED (v4.3.3): TMPFS-001 — "." and ".." */
-    n->inode.nlink = 2;   /* P1-NLINK: mirror into struct inode */
-    n->inode.size = 0;
-    n->pages = NULL;      /* FIXED (v4.3.8): TMPFS-002 */
-    n->num_pages = 0;     /* FIXED (v4.3.8): TMPFS-002 */
-    n->inode.ops = &tmpfs_dir_ops;
-    n->inode.is_dir = 1;
-    n->inode.priv = n;
-    n->inode.mode = (int)n->mode;
+    tmpfs_inode_init(n, name_copy, 1);
     n->children = NULL;
 
     /* FIXED (v4.3.3): TMPFS-001 — increment parent nlink for ".." */
     head->nlink++;
-    head->inode.nlink++;  /* P1-NLINK: mirror into struct inode */
+    head->inode.nlink++;
 
     n->next = head->children;
     head->children = n;
@@ -293,9 +359,19 @@ static int tmpfs_mkdir(struct inode *dir, const char *name) {
     return 0;
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§10.2 — unlink/rmdir used to free the node (and its
+ * pages) immediately even when a dentry binding or an open file still
+ * referenced it: open()→unlink()→read() and write() after unlink touched
+ * freed memory.  The node is now detached from the directory, its
+ * directory-tree reference is dropped through vfs_iput(), and the release
+ * callback frees the pages only at the last reference.
+ */
 static int tmpfs_unlink(struct inode *dir, const char *name) {
     struct tmpfs_inode *head = (struct tmpfs_inode *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+
+    struct tmpfs_inode *victim = NULL;
 
     spin_lock(&tmpfs_lock);
 
@@ -308,28 +384,28 @@ static int tmpfs_unlink(struct inode *dir, const char *name) {
                 prev->next = cur->next;
             else
                 head->children = cur->next;
-            if (cur->inode.name) kfree((void *)cur->inode.name);
-            /* FIXED (v4.3.8): TMPFS-002 — Free all allocated pages */
-            if (cur->pages) {
-                for (uint32_t i = 0; i < cur->num_pages; i++) {
-                    if (cur->pages[i]) free_page(cur->pages[i]);
-                }
-                kfree(cur->pages);
-            }
-            kfree(cur);
-            spin_unlock(&tmpfs_lock);
-            return 0;
+            cur->next = NULL;
+            cur->nlink = 0;
+            cur->inode.nlink = 0;
+            victim = cur;
+            break;
         }
         prev = cur;
         cur = cur->next;
     }
     spin_unlock(&tmpfs_lock);
-    return -1;
+
+    if (!victim) return -1;
+
+    vfs_iput(&victim->inode);
+    return 0;
 }
 
 static int tmpfs_rmdir(struct inode *dir, const char *name) {
     struct tmpfs_inode *head = (struct tmpfs_inode *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+
+    struct tmpfs_inode *victim = NULL;
 
     spin_lock(&tmpfs_lock);
 
@@ -343,26 +419,24 @@ static int tmpfs_rmdir(struct inode *dir, const char *name) {
                 prev->next = cur->next;
             else
                 head->children = cur->next;
+            cur->next = NULL;
             /* FIXED (v4.3.3): TMPFS-001 — decrement parent nlink */
             head->nlink--;
-            head->inode.nlink--;  /* P1-NLINK: mirror into struct inode */
-            if (cur->inode.name) kfree((void *)cur->inode.name);
-            /* FIXED (v4.3.8): TMPFS-002 — Free pages if any */
-            if (cur->pages) {
-                for (uint32_t i = 0; i < cur->num_pages; i++) {
-                    if (cur->pages[i]) free_page(cur->pages[i]);
-                }
-                kfree(cur->pages);
-            }
-            kfree(cur);
-            spin_unlock(&tmpfs_lock);
-            return 0;
+            head->inode.nlink--;
+            cur->nlink = 0;
+            cur->inode.nlink = 0;
+            victim = cur;
+            break;
         }
         prev = cur;
         cur = cur->next;
     }
     spin_unlock(&tmpfs_lock);
-    return -1;
+
+    if (!victim) return -1;
+
+    vfs_iput(&victim->inode);
+    return 0;
 }
 
 /* ================================================================
@@ -371,6 +445,10 @@ static int tmpfs_rmdir(struct inode *dir, const char *name) {
  * failed (errno 1).  Same fix as ramfs: render the directory as
  * ext2_dir_entry records (".", "..", children) with byte-offset
  * continuation for large directories.
+ *
+ * FIXED (v4.6.0): RPT-§10.2 — only entries that fit are consumed; the old
+ * helper advanced the stream position before the capacity check, silently
+ * losing one entry per too-small buffer.
  * ================================================================ */
 static int tmpfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
                              off_t *stream_pos, off_t offset,
@@ -378,9 +456,11 @@ static int tmpfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
                              uint8_t file_type) {
     size_t rec_len = (8 + name_len + 3) & ~3UL;
     off_t start = *stream_pos;
-    *stream_pos = start + (off_t)rec_len;
-    if (start < offset) return 0;
-    if (*used + rec_len > count) return 1;
+    if (start < offset) {                   /* already consumed */
+        *stream_pos = start + (off_t)rec_len;
+        return 0;
+    }
+    if (*used + rec_len > count) return 1;  /* no room — do not consume */
 
     uint8_t *p = out + *used;
     p[0] = p[1] = p[2] = p[3] = 0;
@@ -390,12 +470,13 @@ static int tmpfs_emit_dirent(uint8_t *out, size_t *used, size_t count,
     p[7] = file_type;
     memcpy(p + 8, name, name_len);
     *used += rec_len;
+    *stream_pos = start + (off_t)rec_len;
     return 0;
 }
 
 static ssize_t tmpfs_dir_read(struct file *filp, void *buf, size_t count,
                               off_t *offset) {
-    struct tmpfs_inode *dir = (struct tmpfs_inode *)filp->inode;
+    struct tmpfs_inode *dir = (struct tmpfs_inode *)filp->inode->priv;
     if (!dir || !dir->inode.is_dir || !buf || !offset) return -1;
     if (count < 16) return 0;
 
@@ -437,14 +518,7 @@ static int tmpfs_truncate(struct inode *inode) {
     struct tmpfs_inode *n = (struct tmpfs_inode *)inode->priv;
     if (!n || n->inode.is_dir) return -1;
     spin_lock(&tmpfs_lock);
-    if (n->pages) {
-        for (uint32_t i = 0; i < n->num_pages; i++) {
-            if (n->pages[i]) free_page(n->pages[i]);
-        }
-        kfree(n->pages);
-        n->pages = NULL;
-    }
-    n->num_pages = 0;
+    tmpfs_free_pages_locked(n);
     n->inode.size = 0;
     spin_unlock(&tmpfs_lock);
     return 0;
@@ -457,6 +531,7 @@ static struct file_ops tmpfs_file_ops = {
     .close  = tmpfs_close,
     .truncate = tmpfs_truncate,
     .lookup = NULL,
+    .release_inode = tmpfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };
 
 static struct file_ops tmpfs_dir_ops = {
@@ -469,6 +544,7 @@ static struct file_ops tmpfs_dir_ops = {
     .mkdir  = tmpfs_mkdir,
     .unlink = tmpfs_unlink,
     .rmdir  = tmpfs_rmdir,
+    .release_inode = tmpfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };
 
 /* ================================================================
@@ -479,22 +555,17 @@ struct super_block *tmpfs_create(void) {
     if (!head) return NULL;
     memset(head, 0, sizeof(*head));
 
-    head->ino = tmpfs_next_ino++;
-    head->mode = 0755;
-    head->uid = 0;
-    head->gid = 0;
-    head->nlink = 2;  /* FIXED (v4.3.3): TMPFS-001 — root directory nlink */
-    head->inode.nlink = 2;  /* P1-NLINK: mirror into struct inode */
-    head->inode.name  = "";
-    head->inode.ops   = &tmpfs_dir_ops;
-    head->inode.is_dir = 1;
-    head->inode.priv  = head;
-    head->inode.mode  = (int)head->mode;
+    tmpfs_inode_init(head, "", 1);   /* root: static name, tree reference */
+    head->inode.nlink = 2;
+    head->nlink = 2;
     head->next = NULL;
     head->children = NULL;
 
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
-    if (!sb) { kfree(head); return NULL; }
+    if (!sb) {
+        kfree(head);
+        return NULL;
+    }
     memset(sb, 0, sizeof(*sb));
     sb->fs_name = "tmpfs";
     sb->root    = &head->inode;
@@ -515,7 +586,17 @@ void tmpfs_init(void) {
     }
 
     if (vfs_mount("/tmp", tmpfs_sb) < 0) {
+        /* FIXED (v4.6.0): RPT-§10.2 — release the root node and super block
+         * instead of leaking them and leaving tmpfs_root dangling (the
+         * global is only meaningful when the filesystem is mounted). */
         log_printf(LOG_LEVEL_ERR, "tmpfs: failed to mount at /tmp\n");
+        struct tmpfs_inode *root = (struct tmpfs_inode *)tmpfs_sb->sb_data;
+        tmpfs_root = NULL;
+        if (root) {
+            struct inode *ri = &root->inode;
+            if (ri->name && ri->name[0] != '\0') kfree((void *)ri->name);
+            kfree(root);
+        }
         kfree(tmpfs_sb);
         return;
     }

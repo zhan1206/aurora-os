@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """展示 M 跑段的上下文，判断 console_write 收到的字符串内容"""
 import re, sys
+from pathlib import Path
 
-path = sys.argv[1] if len(sys.argv) > 1 else "/mnt/d/自制操作系统/dbg_run.log"
+# FIXED (v4.6.0): RPT-§16.3 — derive the default log path from the repo.
+ROOT = Path(__file__).resolve().parent.parent
+path = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "dbg_run.log")
 data = open(path, "rb").read().decode("utf-8", "replace")
 print(f"size={len(data)}")
 

@@ -1,28 +1,22 @@
 # ================================================================
-# AuroraOS Makefile — Windows(MinGW) + WSL(QEMU) 跨环境构建
+# AuroraOS Makefile — WSL(Ubuntu) 构建 + QEMU 运行
 #
-# 【已实测的关键事实，决定本 Makefile 的设计】
-#   * MinGW ld 2.42 仅支持 PE emulation（i386pep / i386pe），
-#     不支持 elf_x86_64 —— 无法链接出 Multiboot 所需的 ELF 内核。
-#   * MinGW objcopy 支持 elf64-x86-64 输出（可转格式，但缺 ELF 链接器）。
-#   * WSL(Ubuntu) 的 gcc/ld 支持 elf_x86_64，且 QEMU 就装在 WSL。
+# 【实测构建链】
+#   * 编译/链接/QEMU 全部在 WSL(Ubuntu) 内完成：x86_64-elf-gcc（缺省回退
+#     gcc/ld）产出 build/kernel.elf（Multiboot2 ELF）。
+#   * 引导：GRUB2(multiboot2) + ISO（grub-mkrescue），QEMU 以 -cdrom 启动；
+#     Windows 侧不参与编译（MinGW ld 不支持 elf_x86_64）。
+#   * 目标平台仅 x86_64 真实可用；arch/ 下 aarch64/riscv64/loongarch64
+#     是占位骨架，没有构建目标，见 LIMITATIONS.md。
 #
-# 【结论】编译 + 链接 + QEMU 运行全部在 WSL 内完成（唯一可靠链路）：
-#   1. 编译   -> WSL gcc 产出 build/*.o
-#   2. 链接   -> WSL ld -m elf_x86_64 产出 build/kernel.elf（Multiboot1 ELF）
-#   3. 引导   -> WSL qemu-system-x86_64 -kernel 直载（Multiboot1，
-#                免 grub-mkrescue / ISO；entry.S 的 .multiboot 头已满足）
-#
-# 【用法】在 WSL 内执行（Windows 侧可运行 run.bat 或直接 wsl make）：
-#   wsl make            # 构建（release -O2）
-#   wsl make debug      # 调试构建（-g -O0）
-#   wsl make run        # 构建 + QEMU 运行（串口输出）
-#   wsl make clean      # 清理
-#
-# 说明：本精简版聚焦 x86_64 主流程（编译/链接/运行/调试/清理）。
-#   原 Makefile 的多架构(riscv64/aarch64/loongarch64)、模块签名
-#   (gen-key/sign-module)、checksum/ci 等高级 target 未被破坏，
-#   需要时按原文件逻辑单独恢复。
+# 【用法】（WSL 内，或 Windows 侧 `wsl make ...`）
+#   make                       # release 构建（-O2）
+#   make debug                 # debug 构建（-g -O0，独立 build/debug 目录）
+#   make BUILD_TYPE=debug iso  # 用 debug 内核生成 ISO
+#   make run                   # 构建 ISO 并 QEMU 运行（串口输出）
+#   make uefi                  # 实验性 UEFI loader（build/BOOTX64.EFI）
+#   make modules               # 样例内核模块（build/modules/mod_hello.ko）
+#   make clean / distclean     # 清理构建产物
 # ================================================================
 
 # ---------- 工具链（WSL 内）：优先 x86_64-elf 交叉编译器 ----------
@@ -33,10 +27,11 @@ OBJCOPY := $(or $(shell which x86_64-elf-objcopy 2>/dev/null), objcopy)
 QEMU := $(or $(shell which qemu-system-x86_64 2>/dev/null), /usr/bin/qemu-system-x86_64)
 
 SRCDIR   := kernel
-BUILDDIR := build
 ARCH     ?= x86_64
 
-KERNEL := $(BUILDDIR)/kernel.elf
+# Recursive assignment: BUILDDIR is selected below by BUILD_TYPE, after the
+# CFLAGS block (FIXED v4.6.0: separate debug/release object trees).
+KERNEL = $(BUILDDIR)/kernel.elf
 
 # ---------- 编译标志（freestanding 裸机） ----------
 # 关键：-mno-red-zone（长模式红区禁）、-mno-sse/-mgeneral-regs-only（内核态禁 SSE）、
@@ -48,17 +43,45 @@ CFLAGS_BASE := -ffreestanding -fno-pie -fno-pic -fstack-protector-strong \
                -std=gnu17 -Wall -Wextra -Ikernel/include \
                -DMODULE_SIGN_CHECK
 
+# FIXED (v4.6.0): RPT-§13.1 — pass the architecture explicitly instead of
+# relying on the compiler target macros alone (arch.h validates the match).
+ifeq ($(ARCH),x86_64)
+CFLAGS_BASE += -DARCH_X86_64
+endif
+
 CFLAGS_RELEASE := -O2
 CFLAGS_DEBUG   := -g -O0 -DDEBUG
 
-CFLAGS := $(CFLAGS_BASE) $(CFLAGS_RELEASE)
+# FIXED (v4.6.0): RPT-§16.2 — debug and release builds used to share build/
+# and ignore CFLAGS changes, so `make` followed by `make debug` performed
+# zero recompiles and shipped a release kernel labelled "debug".  Each build
+# type now owns its own object directory.
+BUILD_TYPE ?= release
+ifeq ($(BUILD_TYPE),debug)
+BUILDDIR := build/debug
+CFLAGS   := $(CFLAGS_BASE) $(CFLAGS_DEBUG)
+else
+BUILDDIR := build
+CFLAGS   := $(CFLAGS_BASE) $(CFLAGS_RELEASE)
+endif
+
+# FIXED (v4.6.0): RPT-§4.21 — warnings-as-errors is an opt-in flag appended
+# to the real CFLAGS.  CI used `make CFLAGS="-Werror -Wall -Wextra"`, which
+# replaced every freestanding/include flag and could never compile.
+WERROR ?= 0
+ifeq ($(WERROR),1)
+CFLAGS += -Werror
+endif
 
 # 链接标志：显式 elf_x86_64（x86_64-elf-ld 默认即 elf_x86_64，显式更稳）
 LDFLAGS := -nostdlib -m elf_x86_64 -T linker.ld
 
 # ---------- 源码发现 ----------
-K_C_SRCS := $(shell find $(SRCDIR) -type f -name '*.c' 2>/dev/null)
-K_S_SRCS := $(shell find $(SRCDIR) arch/$(ARCH) -type f -name '*.S' 2>/dev/null)
+# FIXED (v4.6.0): RPT-§16.2 — `find` order is filesystem-dependent; the
+# unsorted object list made the link order (and therefore the ELF layout)
+# vary between machines.  LC_ALL=C sort makes it deterministic.
+K_C_SRCS := $(shell find $(SRCDIR) -type f -name '*.c' 2>/dev/null | LC_ALL=C sort)
+K_S_SRCS := $(shell find $(SRCDIR) arch/$(ARCH) -type f -name '*.S' 2>/dev/null | LC_ALL=C sort)
 
 OBJS := $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(K_C_SRCS))
 OBJS += $(patsubst arch/%.S,$(BUILDDIR)/arch/%.o,$(filter arch/%,$(K_S_SRCS)))
@@ -66,21 +89,132 @@ OBJS += $(patsubst $(SRCDIR)/%.S,$(BUILDDIR)/%.o,$(filter $(SRCDIR)/%,$(K_S_SRCS
 
 .DEFAULT_GOAL := all
 
-.PHONY: all debug run iso clean
+.PHONY: all debug run iso clean distclean embed userspace uefi modules
+
+# ---------- 用户态程序与嵌入 ----------
+# 关键（F-06 / R-09）：kernel/embedded_files.c 是生成文件，且被 .gitignore
+# 排除。原 Makefile 既不生成它、也不依赖它，于是“干净 clone 单命令构建”
+# 得到的镜像里没有任何用户态程序（0 次 Embedded file 日志），README 的
+# 《快速开始》产出是不完整的系统。这里把“构建用户态 → 生成嵌入源码”接进
+# 默认目标，使干净 checkout 也能得到完整系统镜像。
+USER_CC      := $(or $(shell which x86_64-linux-gnu-gcc 2>/dev/null), gcc)
+# FIXED (v4.6.0): RPT-§16.2 — the kernel's ELF loader/entry contract requires
+# user code to avoid SSE and the x86-64 red zone (kernel switches stacks
+# around the user entry without an aligned SSE frame).
+USER_CFLAGS  := -O2 -nostdlib -ffreestanding -fno-stack-protector \
+                -fno-pie -fno-pic \
+                -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only -mno-red-zone
+
+# FIXED (v4.6.0): RPT-§4.1 — user images must live ABOVE the kernel's shared
+# 0-1GiB identity map.  The old static rules produced ET_EXEC at 0x400000,
+# which the hardened map_page() correctly refuses (it would overwrite the
+# kernel direct map in the shared CR3).  Non-PIE static code still uses
+# 32-bit absolute relocations, so the load base has to stay in the low 4GiB:
+# 1GiB (= KERNEL_PHYS_MAX) is the first legal page and remains reachable with
+# R_X86_64_32 relocations (0x40000000 + small image < 4GiB).
+USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-Ttext-segment=0x40000000
+
+# FIXED (v4.5.2): V-05 — the default build had silently dropped the
+# dynamic-linking demo (dynhello + libdyn.so + ld.so) added in v4.5.1:
+# USER_BINS listed only three programs while scripts/build_all.sh still
+# embedded six, so `make` and build_all.sh produced different systems and
+# the README's dynamic-linking feature was missing from the `make` image.
+# The full set is restored here, with the PIC/shared/PIE rules they need.
+USER_BINS    := userspace/hello userspace/shell userspace/syscall_test \
+                userspace/cat userspace/echo userspace/ls \
+                userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
+EMBED_SRC    := $(SRCDIR)/embedded_files.c
+
+# PIC/shared/PIE rules must not inherit the explicit non-PIC flags.
+USER_PIC_CFLAGS := $(filter-out -fno-pie -fno-pic,$(USER_CFLAGS)) -fPIC
+
+userspace: $(USER_BINS)
+
+userspace/hello: userspace/hello.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+userspace/shell: userspace/shell.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+userspace/syscall_test: userspace/syscall_test.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+# FIXED (v4.6.0): RPT-§14.3 — the user/{cat,echo,ls} sources were dead code
+# (no build entry, README claimed them).  Build them into /cat /echo /ls.
+userspace/cat: user/cat.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+userspace/echo: user/echo.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+userspace/ls: user/ls.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+# Dynamic-linking chain: libdyn.so is a shared library, dynhello is a PIE
+# whose PT_INTERP requests /ld.so and whose DT_NEEDED requests libdyn.so.
+userspace/libdyn.so: userspace/libdyn.c
+	$(USER_CC) $(USER_PIC_CFLAGS) -shared -Wl,-soname,libdyn.so -o $@ $^
+
+userspace/dynhello: userspace/dynhello.c userspace/libdyn.so
+	$(USER_CC) $(USER_PIC_CFLAGS) -pie \
+		-Wl,--dynamic-linker=/ld.so -Wl,-e,_start \
+		-Wl,-rpath-link,userspace \
+		-o $@ userspace/dynhello.c -Luserspace -ldyn
+
+userspace/ld-so/ld.so: userspace/ld-so/ld-so.c userspace/ld-so/ld-so.h
+	$(USER_CC) -fPIC -ffreestanding -nostdlib -fno-stack-protector \
+		-mno-sse -mgeneral-regs-only -mno-red-zone -O2 -std=gnu17 \
+		-Iuserspace/ld-so -shared -Bsymbolic -Wl,-soname,ld.so \
+		-o $@ userspace/ld-so/ld-so.c
+
+# 嵌入源码由用户态二进制派生；缺失或不新于输入时重新生成。
+$(EMBED_SRC): $(USER_BINS) scripts/embed_binary.py
+	python3 scripts/embed_binary.py $(USER_BINS) $@
+
+embed: $(EMBED_SRC)
+
+# ── Kernel modules ───────────────────────────────────────────────────
+# FIXED (v4.6.0): RPT-§4.22 — the release workflow called `make modules`,
+# a target that did not exist, so the release pipeline could never run.
+# The sample module is linked as a relocatable .ko whose external kernel
+# symbols are resolved by the in-kernel module loader at load time.
+MODULES_OUT := $(BUILDDIR)/modules
+modules:
+	@mkdir -p $(MODULES_OUT)
+	$(MAKE) -C modules -f Makefile.template MODULE=mod_hello \
+		BUILDDIR=$(abspath $(MODULES_OUT))
+	@echo "  MOD   $(MODULES_OUT)/mod_hello.ko"
 
 # ---------- 构建规则 ----------
 all: $(KERNEL)
 
-debug: CFLAGS := $(CFLAGS_BASE) $(CFLAGS_DEBUG)
-debug: $(KERNEL)
+# FIXED (v4.6.0): RPT-§16.2 — debug builds go through a sub-make with a
+# separate BUILD_TYPE so they never reuse release objects.
+debug:
+	$(MAKE) BUILD_TYPE=debug all
+
+# ---------- 头文件依赖 ----------
+# 关键：原规则没有头文件依赖，改动 kernel/*.h（如 mcs_lock.h）不会触发任何
+# .c 重新编译，产物会静默地停留在旧版本上——曾导致“修好的内核其实没被编进
+# 去”，浪费整轮调试。这里用 -MMD -MP 让编译器为每个 .o 生成 .d 依赖文件。
+# 注意：单独一个变量，避免被 target-specific 的 CFLAGS 覆盖掉。
+DEPFLAGS := -MMD -MP
+
+-include $(OBJS:.o=.d)
 
 $(BUILDDIR)/%.o: $(SRCDIR)/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BUILDDIR)/%.o: $(SRCDIR)/%.S
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# 嵌入源码由规则生成，因此必须在 SOURCES 展开时不存在的情况下也被编译。
+# 显式补进 OBJS，并声明它依赖生成文件；否则干净 clone 下该对象不会被编译，
+# 内核将没有 embed_init() 可用。
+OBJS += $(BUILDDIR)/embedded_files.o
+$(BUILDDIR)/embedded_files.o: $(EMBED_SRC)
 
 $(BUILDDIR)/arch/%.o: arch/%.S
 	@mkdir -p $(dir $@)
@@ -89,6 +223,46 @@ $(BUILDDIR)/arch/%.o: arch/%.S
 $(KERNEL): $(OBJS)
 	@echo "  LD    $(KERNEL)"
 	$(LD) $(LDFLAGS) -o $@ $^
+
+# ---------- UEFI 应用（F-07）：boot/efi_main.c ----------
+# boot/efi_main.c 是独立 UEFI 应用（PE32+ EFI binary），不是 multiboot 内核的
+# 一部分，因此单独建目标、不进入 all/iso：已验证的启动链仍是 GRUB2(multiboot2)
+# -> kernel（含 OVMF 下的 multiboot2 启动）。本目标是实验性 EFI loader 的构建
+# 入口，产物 build/BOOTX64.EFI 需拷到 FAT ESP 的 EFI/BOOT/BOOTX64.EFI 后在
+# OVMF 下运行（见 README 的 UEFI 小节）。
+#
+# 构建链：
+#   boot/efi_main.c --gcc -fpic -fshort-wchar--> build/efi_main.o
+#     --ld -shared -Bsymbolic -T boot/uefi.lds --emit-relocs--> build/efi_app.elf
+#     --python3 scripts/elf2efi.py--> build/BOOTX64.EFI（PE32+，含 .reloc）
+# 注：不使用 objcopy -O efi-app-x86_64 —— 该路径依赖 binutils 的 EFI BFD 目标
+# （很多发行版未编译进去，且新版本有回归），并且不会把 ELF 重定位翻译成 PE 基址
+# 重定位；固件无法重定位这样的镜像。scripts/elf2efi.py 自己生成 PE32+ 头部和
+# .reloc，并在产物不合法（头部/入口/.reloc/段布局）时大声失败。
+EFI_CFLAGS := -std=gnu17 -O2 -Wall -Wextra -Iboot \
+              -ffreestanding -fno-builtin -fshort-wchar -fpic \
+              -m64 -mno-red-zone -mno-sse -mno-mmx -mno-80387 \
+              -mgeneral-regs-only -fno-stack-protector -fno-stack-check \
+              -fno-asynchronous-unwind-tables -fno-unwind-tables \
+              -fcf-protection=none -fno-tree-loop-distribute-patterns
+EFI_LDFLAGS := -shared -Bsymbolic -z defs -m elf_x86_64 --emit-relocs \
+               -T boot/uefi.lds
+EFI_OBJ := $(BUILDDIR)/efi_main.o
+EFI_ELF := $(BUILDDIR)/efi_app.elf
+EFI_APP := $(BUILDDIR)/BOOTX64.EFI
+
+uefi: $(EFI_APP)
+
+$(EFI_OBJ): boot/efi_main.c boot/uefi.h boot/boot_info.h
+	@mkdir -p $(dir $@)
+	$(CC) $(EFI_CFLAGS) -c $< -o $@
+
+$(EFI_ELF): $(EFI_OBJ) boot/uefi.lds
+	$(LD) $(EFI_LDFLAGS) -o $@ $(EFI_OBJ)
+
+$(EFI_APP): $(EFI_ELF) scripts/elf2efi.py
+	python3 scripts/elf2efi.py $(EFI_ELF) $@
+	@echo "  UEFI  $(EFI_APP)  (experimental EFI loader; see README)"
 
 # ---------- 运行：GRUB2 + ISO 引导 ----------
 # 说明：QEMU 内置 multiboot 加载器（-kernel）拒绝 64 位 ELF 内核
@@ -102,11 +276,35 @@ iso: $(KERNEL)
 	@mkdir -p $(ISODIR)/boot/grub
 	cp $(KERNEL) $(ISODIR)/boot/kernel.elf
 	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
-	grub-mkrescue -o $(ISO) $(ISODIR) 2>/dev/null
+	# FIXED (v4.6.0): RPT-§4.22 — the release pipeline expected the UEFI app
+	# inside the ISO tree, but the iso target never copied it.  Copy it when
+	# the (experimental) EFI application has been built with `make uefi`.
+	@mkdir -p $(ISODIR)/EFI/BOOT
+	@if [ -f $(EFI_APP) ]; then cp $(EFI_APP) $(ISODIR)/EFI/BOOT/BOOTX64.EFI; \
+	  echo "  UEFI  $(ISODIR)/EFI/BOOT/BOOTX64.EFI"; fi
+	grub-mkrescue -o $(ISO) $(ISODIR)
 
 run: iso
 	@echo "  QEMU  (GRUB2 multiboot2 + ISO)"
-	$(QEMU) -m 256M -cdrom $(ISO) -nographic -no-reboot
+	# FIXED (v4.6.0): RPT-§16.2 — match run.sh (-cpu max: RDRAND/TSC features
+	# the kernel uses for ASLR and calibration) and keep the echo test port
+	# on loopback only.
+	$(QEMU) -m 256M -cpu max -cdrom $(ISO) -nographic -no-reboot \
+		-netdev user,id=net0,hostfwd=tcp:127.0.0.1:8080-:7 -device virtio-net-pci,netdev=net0
 
+# FIXED (v4.6.0): RPT-§16.2 — `clean` did not remove the ISO, the iso/
+# staging tree, the userspace binaries or the generated embedded_files.c,
+# so stale artifacts (including an old BOOTX64.EFI) leaked into later builds.
 clean:
-	rm -rf $(BUILDDIR)
+	rm -rf $(BUILDDIR) build/debug
+	rm -f $(ISO)
+	rm -rf $(ISODIR)/boot $(ISODIR)/EFI
+	rm -f $(USER_BINS) $(EMBED_SRC)
+
+distclean: clean
+	rm -rf iso os.iso build build/debug
+	rm -f userspace/hello userspace/shell userspace/syscall_test \
+	      userspace/cat userspace/echo userspace/ls \
+	      userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
+	rm -f kernel/embedded_files.c
+

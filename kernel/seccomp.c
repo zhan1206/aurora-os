@@ -55,9 +55,11 @@ int seccomp_set_filter_prctl(struct sock_fprog *uprog) {
         current->t_errno = EFAULT; return -1;
     }
 
-    /* len == 0: install an empty filter (deny nothing at BPF level);
-     * treat as a no-op rather than a 0-instruction program. */
-    if (prog.len == 0) return 0;
+    /* FIXED (v4.6.0): RPT-§9.3 — a zero-length program used to return
+     * success WITHOUT installing any filter, so the caller believed it
+     * had entered a sandbox while nothing was armed.  Reject it instead
+     * (fail closed, like Linux's EINVAL for len==0). */
+    if (prog.len == 0) { current->t_errno = EINVAL; return -1; }
     if (prog.len > SECCOMP_MAX_BPF_LEN) { current->t_errno = E2BIG; return -1; }
 
     size_t prog_bytes = (size_t)prog.len * sizeof(struct sock_filter);
@@ -183,10 +185,13 @@ int seccomp_set_filter(struct task_struct *task, struct seccomp_filter *filter) 
  * instruction set supporting loads, arithmetic, jumps, and returns.
  *
  * The BPF program reads from seccomp_data via BPF_ABS offsets.
- * Returns SECCOMP_RET_ALLOW (converted to 0) or -1 for KILL.
  *
- * FIXED (v4.1.9): Implemented BPF interpreter for argument-level
- * syscall filtering.  (H-29: seccomp BPF argument verification)
+ * Return value: 0 = allow, -1 = deny.  FIXED (v4.6.0): RPT-§9.3 —
+ * the old comments claimed every rejection performed SECCOMP_RET_KILL
+ * (process termination) while the syscall layer in fact returned
+ * -EPERM.  The engine now documents its real policy: a rejected
+ * syscall fails with EPERM (SECCOMP_RET_ERRNO-like, fail-closed); no
+ * signal is raised and the task keeps running.  See handle_syscall().
  * ================================================================ */
 
 int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
@@ -203,7 +208,7 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
      * infinite loops.  Classic BPF supports backward jumps (JMP with
      * negative offset), which could create infinite loops.  Linux
      * kernel uses BPF_MAXINSNS=4096.  We limit to 4096 instructions
-     * per evaluation; exceeding this returns SECCOMP_RET_KILL.
+     * per evaluation; exceeding this denies the syscall (fail closed).
      */
     #define BPF_MAX_EXEC_INSNS 4096
     uint32_t insn_count = 0;
@@ -226,8 +231,8 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
          * declared but never incremented, so a program with a backward
          * jump (e.g. BPF_JA 0 self-loop) made this interpreter loop
          * forever, hanging whichever syscall ran the filter on that
-         * task (kernel livelock / DoS).  Exceeding the limit now
-         * evaluates to SECCOMP_RET_KILL, matching the comment above.
+         * task (kernel livelock / DoS).  Exceeding the limit now denies
+         * the syscall (fail closed).
          */
         if (++insn_count > BPF_MAX_EXEC_INSNS) return -1;
         const struct sock_filter *insn = &prog[pc];
@@ -252,10 +257,13 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
              */
             {
                 const uint8_t *base = (const uint8_t *)data;
-                if (k + 4 > sizeof(struct seccomp_data)) {
-                    /* Out of bounds: return KILL */
-                    return -1;
-                }
+                /* FIXED (v4.6.0): RPT-§4.20 — k is uint32_t, so k + 4
+                 * wrapped at k >= 0xFFFFFFFC (e.g. 0xFFFFFFFD + 4 == 1)
+                 * and the check passed, then a 4-byte load happened ~4GB
+                 * past seccomp_data.  Compare in 64-bit arithmetic and
+                 * keep an explicit lower bound (k is unsigned, so the
+                 * only wrap risk was the addition). */
+                if ((uint64_t)k + 4 > sizeof(struct seccomp_data)) return -1;
                 A = *(const uint32_t *)(base + k);
             }
             break;
@@ -273,7 +281,9 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
             /* Load 16-bit halfword */
             {
                 const uint8_t *base = (const uint8_t *)data;
-                if (k + 2 > sizeof(struct seccomp_data)) return -1;
+                /* FIXED (v4.6.0): RPT-§4.20 — 64-bit bounds check (32-bit
+                 * k+2 wrapped for k >= 0xFFFFFFFE). */
+                if ((uint64_t)k + 2 > sizeof(struct seccomp_data)) return -1;
                 A = *(const uint16_t *)(base + k);
             }
             break;
@@ -282,7 +292,9 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
             /* Load 8-bit byte */
             {
                 const uint8_t *base = (const uint8_t *)data;
-                if (k + 1 > sizeof(struct seccomp_data)) return -1;
+                /* FIXED (v4.6.0): RPT-§4.20 — 64-bit bounds check (32-bit
+                 * k+1 wrapped for k == 0xFFFFFFFF). */
+                if ((uint64_t)k + 1 > sizeof(struct seccomp_data)) return -1;
                 A = *(const uint8_t *)(base + k);
             }
             break;
@@ -302,7 +314,11 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
                 if (X > UINT32_MAX - k) return -1;  /* overflow check */
                 offset = X + k;
                 const uint8_t *base = (const uint8_t *)data;
-                if (offset + 4 > sizeof(struct seccomp_data)) return -1;
+                /* FIXED (v4.6.0): RPT-§4.20 — check the addition in
+                 * 64-bit arithmetic: (uint32_t)offset + 4 wraps to a
+                 * small value for offset >= 0xFFFFFFFC, passing the old
+                 * check and reading up to ~4GB past the buffer. */
+                if ((uint64_t)offset + 4 > sizeof(struct seccomp_data)) return -1;
                 A = *(const uint32_t *)(base + offset);
             }
             break;
@@ -340,7 +356,9 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
              */
             {
                 const uint8_t *base = (const uint8_t *)data;
-                if (k + 1 > sizeof(struct seccomp_data)) return -1;
+                /* FIXED (v4.6.0): RPT-§4.20 — 64-bit bounds check (same
+                 * 32-bit wrap as the other BPF_ABS loads). */
+                if ((uint64_t)k + 1 > sizeof(struct seccomp_data)) return -1;
                 X = 4 * (base[k] & 0x0F);
             }
             break;
@@ -450,9 +468,11 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
          * ================================================ */
         case BPF_RET | BPF_K:
             /*
-             * Return value interpretation:
-             *   SECCOMP_RET_ALLOW (0x7FFF0000) → allow (return 0)
-             *   Anything else → kill (return -1)
+             * FIXED (v4.6.0): RPT-§9.3 — truthful verdict mapping.
+             * SECCOMP_RET_ALLOW (0x7FFF0000) → allow (0); every other
+             * return value → deny (-1), which the syscall layer turns
+             * into -EPERM.  This is a documented fail-closed policy,
+             * NOT SECCOMP_RET_KILL (the old comment said "kill").
              */
             if (k == SECCOMP_RET_ALLOW) return 0;
             return -1;
@@ -463,6 +483,9 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
              * register A, not the immediate k.  Previously, both
              * BPF_RET | BPF_K and BPF_RET | BPF_A used k, which
              * ignored the computed A register value.  (BUG-SEC-M1)
+             * FIXED (v4.6.0): RPT-§9.3 — same truthful verdict mapping
+             * as BPF_RET | BPF_K: only ALLOW allows, everything else
+             * fails closed (-1 → EPERM), not SIGKILL.
              */
             if (A == SECCOMP_RET_ALLOW) return 0;
             return -1;

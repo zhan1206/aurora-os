@@ -1,20 +1,35 @@
-# AuroraOS 按模块完成度表 (v4.5.1)
+# AuroraOS 按模块完成度表 (v4.6.0)
 
 > FIXED (v4.5.1): DOC-COMPLETION — 第四阶段交付物：按模块的真实完成度评估。
 > 判定原则：以代码为准（不在文档承诺代码里没有的东西）；"完成" = 该模块声明的功能在
 > 启动自检 / QEMU / 宿主回归中有验证路径或可静态核实的完整实现；"部分" = 有真实实现
 > 但受明确限制；"未开始" = 仅有占位/挂载点。每条限制给出原因与后续方案。
+>
+> **审计 v3 修订 (v4.5.2)**：按最终验证结果修正能力声明，不夸大——
+> SMP 改为“部分”（AP 上线并响应中断、自检全量执行，但 **AP 不执行任务**，多核任务
+> 调度未启用）；网络行补充 DHCP + TCP/UDP echo 已在 QEMU virtio-net 下端到端实测
+> （真实网卡仍未验证）；引导行明确“UEFI 启动已由 OVMF/GRUB multiboot2 实测”，而
+> 自研 EFI loader（`make uefi`）只是可构建的实验组件：构建与 PE32+ 结构已验证
+> （`file`/`objdump` 确认），但固件加载从未成功（一次 OVMF 实验在 EDK2 打开 ESP
+> 文件系统阶段失败，未到达 `efi_main`）。相关修改同时反映在 README 的
+> “当前实现状态 / 已知限制 / 核心特性 / UEFI 应用（实验）”中。
+
+> **v4.6.0 修订**：按 2026-10 深度审查报告复核本表，修正三处与代码不符的表述——
+> KASLR（未实现，非"部分完成"）、SMP 多核自检的 executed 数字（删除无法复现的
+> "198"）、示例模块名（`modules/mod_hello.c`，非 `mod_sample`）；自检函数由 45 更新为
+> 54（`grep -c 'static void test_' kernel/selftest.c`）。逐条修复见
+> `docs/FIX_REPORT-v4.6.0.md`。
 
 ## 一、按模块完成度总表
 
 | # | 模块 | 文件 | 完成度 | 功能要点 | 限制 / 不符点 | 限制原因 | 后续方案 |
 |---|------|------|--------|----------|--------------|----------|----------|
-| 1 | 引导（MB1/MB2/UEFI） | entry.S, boot/efi_main.c | 完成 | Multiboot1/2 头 + 32→64 自切换；UEFI 桥接（ELF 符号表解析 uefi_kernel_entry，ms_abi，加载 \boot\kernel.elf） | UEFI 路径未在实体固件实测；无 UEFI 运行期服务（ExitBootServices 后不再调用） | 开发环境无实体 UEFI 固件 | 真机 UEFI 验证；运行期服务保留技术债条目 |
+| 1 | 引导（MB1/MB2/UEFI） | entry.S, boot/efi_main.c | 完成 | Multiboot1/2 头 + 32→64 自切换；ISO 在 BIOS 与 OVMF(UEFI)/GRUB(multiboot2) 下均实测可启动并进入 Shell（UEFI 路径已由 OVMF 实测，而非仅“桥接入口”）；自研 EFI loader（boot/efi_main.c）可经 `make uefi` 构建为 PE32+ EFI 应用（含 .reloc；`file`/`objdump` 确认为 PE32+ EFI application，entry RVA 0x10d0、4 段、非空 .reloc），但属独立实验组件 | 自研 EFI loader 从未在固件下成功启动过（不属于已验证启动路径）；一次 OVMF 实验在 EDK2 打开 ESP 文件系统阶段失败（`Cannot open filesystem`，未到达 efi_main，无法区分 ESP 几何与镜像加载问题）；无 UEFI 运行期服务（ExitBootServices 后不再调用） | 无实体 UEFI 固件/未安排 EFI loader 启动验证 | 自研 loader 的 OVMF 启动验证（先用 GRUB EFI 做同镜像对照实验）；运行期服务保留技术债条目 |
 | 2 | 物理内存（Buddy） | mem.c/h | 完成 | MAX_ORDER=10 伙伴分配器、E820/MB1/MB2 内存图、按 __kernel_end 保留内核足迹 | 无内存热插拔/稀疏内存 | 桌面/虚拟机场景不需要 | — |
 | 3 | 内核堆（Slab） | mem.c/h | 完成 | 8 个大小类（32B–4KB），kmalloc/kmalloc(0) 语义 | 无 per-CPU slab 缓存（单全局锁粒度） | SMP 负担尚未驱动 | 需要时引入 per-CPU slab |
 | 4 | 分页/COW | pagetable.c/h | 完成 | 四级页表、COW 克隆、惰性分配 + VM_WRITE 强制、VMA 链表（vma_lock 全程保护）、brk VMA 幂等注册（v4.5.1）、swap 换页（匿名页换出/换入，v4.5.1） | 无 1GB 巨页协作；swap 为内核保留内存后备（非磁盘交换分区） | 设计取舍 | 磁盘 swap 分区列入后续 |
-| 5 | 调度器 | sched.c/h, sched.h | 完成 | VRFair（min-vruntime 优先，红黑树）、五状态模型、时间片抢占、check_resched 抢占点、sleep 扫描 guard（v4.5.1） | 全局单队列扫描在大量任务时 O(n)；无 RT 优先级类 | 教学内核取舍 | 定时器轮 + 每任务唤醒器 |
-| 6 | SMP | smp.c/h | 完成 | AP 启动、per-CPU 运行队列（缓存行对齐）、任务窃取负载均衡、TLB shootdown、per-CPU idle 环（ap_idle_loop）、cpu_data 每项 4 缓存行整（MCS-002） | 无 CPU 热插拔；负载均衡未压测 | 多种子场景未覆盖 | 双核压力测试（自检已含 SMP 基础项） |
+| 5 | 调度器 | sched.c/h, sched.h | 完成 | vruntime 红黑树（min-vruntime）、五状态模型、时间片抢占、check_resched 抢占点、sleep 扫描 guard | 全局就绪队列 + 仅 BSP 调度；无 RT 优先级类 | 教学内核取舍；多核调度协议未完成 | 每 CPU 运行队列 + 任务放置策略 | 定时器轮 + 每任务唤醒器 |
+| 6 | SMP | smp.c/h | 部分 | AP 启动与上线（2/8 核实测：所有 CPU 上线、响应中断，内核自检在多核下全量执行，executed 以该次启动横幅为准）；per-CPU 数据结构与 TLB shootdown 已实现 | **AP 不执行任务**：任务放置固定在 BSP，per-CPU 运行队列协议未完成，任务窃取负载均衡未启用——即“多核启动可用、多核任务调度未启用”；无 CPU 热插拔 | 多核任务调度协议（per-CPU runqueue 一致性/放置策略）尚未完成 | 完成 per-CPU 运行队列协议并实测任务在 AP 上执行；双核压力测试 |
 | 7 | 系统调用框架 | syscall.c/h | 完成 | 182 个 Linux ABI 编号全 dispatch（含 epoll/System V IPC）、6 参 ABI（r10/r8/r9）、syscall_trap 抢占检查、-1+t_errno→-errno 回传 | 无 syscall restart 语义；部分调用参数静默忽略（见各条目） | 范围控制 | 按 API 文档逐项收紧 |
 | 8 | 身份/权限系统调用 | syscall.c, capability.c/h | 完成 | get/set/setre/setres uid/gid 全链真实存储与报告、fork 继承 uid/gid/euid/egid/suid/sgid/cap，fstat/st_uid 真实、cap_can_setuid/setgid/chown/kill 强制、fd 能力全链路（CAP_* MAGIC）；TST-015 行为测试（v4.5.1） | setreuid 不写 suid（按 POSIX 特权调用）| 与 Linux 语义差异已注释 | — |
 | 9 | 信号 | signal.c/h | 完成 | 18 种宏、用户态 handler + sigframe + sigreturn（%gs:208 同步）、默认动作、kill/tgkill 权限（cap_can_kill） | 无 sigaltstack；无实时信号排序 | 教学取舍 | — |
@@ -25,14 +40,14 @@
 | 14 | FAT32 | fat32.c | 部分 | 读为主、簇链校验（fat32_valid_cluster + 4096 上限）、时间戳 | 写入路径未压测 | 只读场景为主 | 写路径测试 |
 | 15 | devtmpfs/sysfs/procfs/tmpfs | 各文件 | 完成 | /dev/null/zero/console/tty/random/urandom、/dev/usb/kbd0+mouse0（HID 事件队列）、/proc/* 12+ 项、/tmp（RamFS） | tmpfs 仅挂载点（实现复用 RamFS） | 一致性简化 | — |
 | 16 | 管道 | pipe.c | 完成 | 匿名管道 4KB 环形缓冲、读写阻塞 + 唤醒、pipe2/CLOEXEC | 无 FIFO（named pipe） | 未规划 | — |
-| 17 | 网络栈 | net/*.c | 部分 | ARP（10min 老化）/IPv4（无分片）/ICMP ping/UDP/TCP（SACK+NewReno，动态连接池，v4.5.1）/DHCP（有 REBIND）/DNS（LRU，流程不完整）/AF_UNIX（~800 行）/IPv6 最小实现 | TCP 端到端数据通路未经真实网卡实测；virtio_net 未经实测；IPv6 最小；UNIX 引用计数有已知问题 | 教学取舍；无真实网卡测试环境 | 网络压测框架（LIM-005） |
-| 18 | 块设备/VirtIO | block_dev.c, virtio_blk/net | 部分 | 块设备抽象、jc 路由；virtio_blk/net 已接入启动序列 | virtio_net O(n) 扫描；NVMe 未经实测 | 未压测 | LIM-004 专项 |
+| 17 | 网络栈 | net/*.c | 部分 | ARP（10min 老化）/IPv4（无分片）/ICMP ping/UDP/TCP（SACK+NewReno，动态连接池，v4.5.1）/DHCP（DISCOVER→OFFER→REQUEST→ACK，v4.5.2 端到端）/DNS（LRU，流程不完整）/AF_UNIX（~800 行）/IPv6 最小实现；DHCP 与 TCP/UDP echo（guest 端口 7）已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM/TCG） | 真实物理网卡未验证；IPv6 最小；UNIX 引用计数有已知问题 | 教学取舍；无真实网卡测试环境 | 网络压测框架（LIM-005）；真实网卡验证 |
+| 18 | 块设备/VirtIO | block_dev.c, virtio_blk/net | 部分 | 块设备抽象、jc 路由；virtio_blk/net 已接入启动序列；virtio_net 已由 DHCP + TCP/UDP echo 端到端实测（QEMU，KVM/TCG） | virtio_net 收包 O(n) 扫描；virtio_blk/NVMe 未经实测 | 未压测 | LIM-004 专项 |
 | 19 | ELF 加载/动态链接 | elfloader.c, userspace/ld-so/ | 完成 | 静态/PIE/动态（PT_INTERP + DT_NEEDED + PLT 懒绑定 + auxv 私有项）；QEMU 实测 dynhello 通过 | 无 ET_DYN 自启用库；无 dlopen | 范围控制 | dlopen 列入后续 |
-| 20 | 用户态/libc | userspace/*.c | 完成 | printf（%d/%s/%x/%p/%0Nd/%ll…）、malloc(brk)、fopen 全模式、errno、39 断言 syscall_test | 无 scanf、无 setjmp/longjmp、无信号屏蔽包装 | 需求未驱动 | 按需补齐 |
-| 21 | 模块系统 | module.c/h, module_sign.c | 完成 | ELF 可重定位加载、符号解析/导出、5 类重定位、ECDSA P-256 签名（RFC 6979 全向量命中）、引用计数卸载、mod_sample 接入构建 | 模块与内核同特权级（无隔离语义） | 教学内核设计 | — |
+| 20 | 用户态/libc | userspace/*.c | 完成 | printf（%d/%s/%x/%p/%0Nd/%ll…）、malloc(brk)、fopen 全模式、errno、39 断言 syscall_test；用户态 Shell 的 `exec` 用户态程序端到端验证（V-02） | 无 scanf、无 setjmp/longjmp、无信号屏蔽包装 | 需求未驱动 | 按需补齐 |
+| 21 | 模块系统 | module.c/h, module_sign.c | 完成 | ELF 可重定位加载、符号解析/导出、5 类重定位、ECDSA P-256 签名验证（RFC 6979 向量命中）、引用计数卸载、`make modules` 构建示例 `mod_hello` | 模块与内核同特权级（无隔离语义）；默认构建嵌入**未开通的开发公钥**，`mod load` fail-closed，需注入真实公钥 | 密钥开通属部署步骤，不是代码缺陷 | 文档给出 `tools/module_sign.py` 完整签发流程 |
 | 22 | seccomp | seccomp.c/h | 完成 | 经典 BPF 解释器（执行上限 + 跳转语义修正）、PR_SET_SECCOMP 安装、位图 384 位 + BPF 两级强制、单向门 + 免锁快路径（v4.5.1） | 无 TSYNC/多线程过滤继承模型 | 无线程模型驱动 | — |
-| 23 | SMAP/SMEP | userspace.h, vfs_safe_copy.h | 完成 | CR4 按 CPUID 启用、stac/clac 集中管理（user_access.h）、读/写/字符串三路径 + user_pages_mapped 双重校验 | QEMU 默认 CPU 不支持（按能力降级） | 虚拟化环境限制 | 真实硬件验证脚本 |
-| 24 | ASLR/KASLR | aslr.c/h | 部分 | ChaCha20 CSPRNG 栈/mm or 地址随机化、._text/data 偏移（v4.3.4 声明）、mm 基址钳制到规范窗口 | 非 -fPIE 全量链接时随机化（内核文本基址固定）；死代码 kaslr_apply_kernel_slide 已删（v4.5.1） | 需 -fPIE + .rela.dyn 重定位处理（TECH-DEBT 行动项在案） | 按 TECH-DEBT 三项推进 |
+| 23 | SMAP/SMEP | userspace.h, vfs_safe_copy.h | 完成 | CR4 按 CPUID 启用、stac/clac 集中管理（user_access.h）、读/写/字符串三路径 + user_pages_mapped 双重校验 | QEMU 需 `-cpu max` 才暴露 SMEP/SMAP（按能力降级） | 虚拟化环境限制 | 真实硬件验证脚本 |
+| 24 | ASLR/KASLR | aslr.c/h | 部分 | ChaCha20 CSPRNG：用户态栈顶/mmap 基址/PIE 装载基址随机化（exec/mmap 路径真实消费） | **KASLR 未实现**：内核为非 PIE 固定地址镜像，无重定位处理，`kaslr_offset` 恒为 0（启动日志打印 not applied）；旧版"`._text/data` 已随机化"为不实声明，v4.6.0 删除 | 需 PIE 内核 + 随机物理装载 + `.rela.dyn` 处理 | 作为独立技术债推进，不在文档中宣称已实现 |
 | 25 | 中断/定时器 | irq.c, pit_handler.c, apic.c | 完成 | IDT + PIC/APIC 双路径、EOI 顺序修正、专用中断栈、sleep 扫描 guard（v4.5.1）、per-CPU IRQ 计数 | 无软中断/下半部机制（softirq 延后：现有可推迟工作已被 guard 覆盖，完整机制需调度模型重构） | 无运行时验证条件不冒险 | 待网络/驱动负载驱动 |
 | 26 | 性能监控 | perf.c/h, sysctl.c | 完成 | 9 类计数器 per-CPU 槽位（普通自增零锁竞争，读取聚合，v4.5.1）、IRQ 256 向量追踪、TSC 校准（HPET/PIT/2GHz 回退）、sysctl 全部接入 | syscall 延迟为 1/64 采样（牺牲精度换热路径） | 热路径成本取舍 | 采样率可配置化 |
 | 34 | 并发同步 | mcs_lock.h, smp.h | 完成 | MCS 排队锁（MCS-001：FIFO、per-CPU 64B 节点本地自旋、单交接、锁字 32 位兼容 int 别名）；原 TTAS 与 console/vfs/ext2 三处手写锁统一消灭；ticket_lock 保留为文档化替代 | IRQ 不变式依赖调用方 irqsave 纪律；嵌套深度上限 32（超出即停）；真机多核未压测 | 无物理多核验证环境 | 真机压测 + 需要时软中断后移锁压强 |
@@ -42,8 +57,8 @@
 | 29 | ACPI 电源 | acpi.c/h | 完成 | RSDP/XSDT、MADT/HPET/FADT、DSDT \_S5（AML PkgLength 正确跳过，v4.5.1）、关机/重启 syscall | SLP_TYP 有硬件回退机制（5/7 尝试） | 主板差异 | — |
 | 30 | KGDB | kgdb.c/h | 完成 | INT3 断点、TF 单步、RSP 协议、寄存器转储、栈回溯 | 与串口输出共用（日志量大时交互慢） | 协议取舍 | 增加网口 KGDB |
 | 31 | GUI/合成器 | compositor.c, drm.c, widget.c | 部分 | 真实合成器（back buffer + 窗口树 + render/swap + 演示窗口）、GOP 驱动 | 无上位 GUI 应用；鼠标应用联动有限 | 应用生态未建设 | GUI 应用路线图 |
-| 32 | 自检框架 | selftest.c | 完成 | 20 组测试函数（TST-001..020，含身份/信号/管道/网络/环境/调度/并发/故障注入/内存/边界/SMP/System V IPC/swap），共 196 项 PASS；selftest 结果可经 /proc/selftest、5s 超时护栏 | 无用户态端到端覆盖（另有 syscall_test 39 断言互补） | 双层覆盖已互为补充 | — |
-| 33 | 文档一致性 | README/CHANGELOG/LIMITATIONS/docs/本表 | 完成 | 代码同步的版本号/数量/状态（182 syscall、81c/76h、196 自检），D1–D9 不符点复查闭合 | 遗留文档（architecture-visual 等）未逐行同步 | 视觉文档更新成本高 | 每版本差异清单复查 |
+| 32 | 自检框架 | selftest.c | 完成 | 54 个测试函数（TST-001..020 分组，含身份/信号/管道/网络/环境/调度/并发/故障注入/内存/边界/SMP/System V IPC/swap），参考运行（BIOS, smp=1）206 项断言全部 PASS；多核运行（smp=2/8）自检同样全量执行，executed 以该次启动横幅为准（不虚构固定数字）；内核收尾行打印真实计数 `All Tests Passed (E executed, R recorded, 0 failed)`（R-01：executed 与 recorded 分开计数，结果缓存容量 256）；/proc/selftest 同时报告 Executed/Recorded，仅在记录完整时才输出 ALL PASSED，逐条列表被 4096B 输出缓冲截断时显式标注 | 无用户态端到端覆盖（另有 syscall_test 39 断言互补）；多核运行 executed 数可能与单核 196 不同，以当次启动日志为准 | 双层覆盖已互为补充 | — |
+| 33 | 文档一致性 | README/CHANGELOG/LIMITATIONS/docs/本表 | 完成 | 代码同步的版本号/数量/状态（182 syscall、81c/77h、206 自检断言基线/54 函数），v4.6.0 已修正 README 徽章/安全节、LIMITATIONS 的 KASLR/SMP、test_report 的日期/SMAP/VirtIO/调度器描述；docs/test_report.md 的自检数量引用内核打印的 executed/recorded（R-01） | 遗留文档（architecture-visual/demo-guide 等）以"历史快照"标注，未逐行同步 | 视觉文档更新成本高 | 每版本差异清单复查 |
 
 ## 二、v4.5.1 新完成的模块条目
 

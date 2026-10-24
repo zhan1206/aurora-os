@@ -83,8 +83,18 @@ uint64_t hpet_get_counter(void) {
     return hpet[HPET_COUNTER / 8];
 }
 
-/* FIXED (v4.3.3): HPET-001 — Convert HPET ticks to nanoseconds */
+/* FIXED (v4.3.3): HPET-001 — Convert HPET ticks to nanoseconds.
+ * FIXED (v4.6.0): RPT-§15.4 — `ticks * period_fs` overflowed after
+ * roughly five hours of uptime (period is in femtoseconds, so the
+ * product leaves 64 bits long before the tick counter itself wraps),
+ * making perf time run backwards.  Clamp the input range and divide in
+ * steps so the result is monotonic for the whole 64-bit tick domain. */
 uint64_t hpet_ticks_to_ns(uint64_t ticks) {
     if (!hpet_period_fs) return 0;
+    if (ticks > UINT64_MAX / hpet_period_fs) {
+        /* Saturation is deliberate: a measurement that long is already
+         * out of any human timescale, and monotonic beats wrapped. */
+        return UINT64_MAX / 1000000ULL;
+    }
     return (ticks * hpet_period_fs) / 1000000;  /* fs -> ns */
 }

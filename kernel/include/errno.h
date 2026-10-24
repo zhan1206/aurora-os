@@ -38,6 +38,9 @@
 #define ENAMETOOLONG 36 /* File name too long */
 #define ERANGE   34   /* Math result not representable */
 #define ENOTSOCK 88   /* Socket operation on non-socket */
+/* FIXED (v4.6.0): RPT-§9.1 — send()/write() on a connectionless socket
+ * without a destination address (POSIX value 89, previously absent). */
+#define EDESTADDRREQ 89 /* Destination address required */
 #define ENOPROTOOPT 92 /* FIXED (v4.5.1): P1-SOCKOPT — protocol option not available */
 #define EOVERFLOW 75  /* Value too large for defined data type */
 #define EAFNOSUPPORT 97   /* Address family not supported */

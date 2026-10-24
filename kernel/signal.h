@@ -28,6 +28,9 @@ struct task_struct;
 #define SIGALRM   14
 #define SIGTERM   15
 #define SIGCHLD   17
+/* FIXED (v4.6.0): RPT-§7.3 — SIGCONT is needed by the job-control
+ * SIGSTOP/SIGCONT state machine (SIGSTOP was already defined). */
+#define SIGCONT   18
 #define SIGSTOP   19
 #define NSIG      32
 
@@ -68,6 +71,10 @@ struct signal_state {
     uint64_t         blocked;
     uint64_t         saved_rsp;  /* for sigreturn: original user RSP */
     uint64_t         saved_rip;  /* for sigreturn: original user RIP */
+    /* FIXED (v4.6.0): RPT-§7.3 — the mask to restore if the sigframe on
+     * the user stack cannot be read back (sigreturn failure path used to
+     * restore uninitialised stack garbage into ->blocked). */
+    uint64_t         saved_blocked;
 };
 
 /* Signal API — implementation in signal.c */
@@ -84,6 +91,17 @@ void do_sys_sigreturn(void);
 
 /* Check and deliver pending signals at safe points */
 void check_signals(void);
+
+/*
+ * FIXED (v4.6.0): RPT-§8.2/§4.17 — queue a signal on the current task
+ * and deliver it immediately into current->current_tf (honouring the
+ * SYSRET contract: rip/rsp/rdi and rcx are all updated).  Used by the
+ * exception dispatcher to turn user-mode #DE/#UD/#GP into SIGFPE/SIGILL/
+ * SIGSEGV instead of panicking the whole machine.  Returns 0 if the
+ * signal was queued, <0 if it cannot be delivered (kernel thread, no
+ * trapframe, invalid signal).
+ */
+int signal_raise_current(int signo);
 
 /* Execute default action for a signal */
 void do_signal_default(int sig);

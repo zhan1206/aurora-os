@@ -113,16 +113,18 @@ void explain_dump(void (*emit)(const char *line)) {
     for (uint32_t i = 0; i < count; ++i) {
         struct explain_event *e = &explain_buf[(start + i) % EXPLAIN_MAX_EVENTS];
         const char *tname = (e->type < 5) ? explain_type_names[e->type] : "???";
-        char *p = line;
-        *p++ = '['; p += uitoa(e->timestamp, p, sizeof(line) - (size_t)(p - line));
-        *p++ = ']'; *p++ = ' ';
-        while (*tname) *p++ = *tname++;
-        *p++ = ' '; *p++ = 'p'; *p++ = 'i'; *p++ = 'd'; *p++ = '=';
-        p += uitoa((uint64_t)e->pid, p, sizeof(line) - (size_t)(p - line));
-        *p++ = ' ';
-        const char *r = e->reason;
-        while (*r) *p++ = *r++;
-        *p = '\0';
+        /*
+         * FIXED (v4.6.0): RPT-§15.5 — the old loop appended with "*p++"
+         * and never checked the remaining space.  A full ring of 112-byte
+         * reasons could write "[" + timestamp + "] " + type + " pid=" +
+         * pid + " " + reason past line[256] and corrupt the caller's
+         * stack.  snprintf() bounds the record; the recorded reason is
+         * already NUL-terminated by explain_record().
+         */
+        int n = snprintf(line, sizeof(line), "[%llu] %s pid=%u %s",
+                         (unsigned long long)e->timestamp, tname,
+                         (unsigned)e->pid, e->reason);
+        if (n <= 0) continue;
         emit(line);
     }
 }

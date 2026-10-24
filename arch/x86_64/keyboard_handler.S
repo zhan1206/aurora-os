@@ -1,8 +1,39 @@
 /*
  * keyboard_handler.S - IRQ1 (keyboard) entry/exit wrapper (FIXED v2)
  *
- * Runs in kernel context — no swapgs needed.
- * swapgs is only for user↔kernel transitions via syscall/sysret.
+ * GS DISCIPLINE (documented in v4.6.0, RPT-§8.4 — design invariant, not a
+ * bug in the current configuration):
+ *
+ *   This IRQ stub deliberately does NOT execute swapgs, and it is correct
+ *   only because of one invariant established by kernel/smp.c
+ *   smp_set_gs_bases(): MSR_GS_BASE (the "user" base) and
+ *   MSR_KERNEL_GS_BASE (the "kernel" base) are BOTH programmed with the
+ *   same per-CPU `struct cpu_data` address.
+ *
+ *   Consequences:
+ *     - swapgs anywhere (syscall.S, pf_handler.S) exchanges two identical
+ *       values, i.e. it is a no-op;
+ *     - ring 3 runs with the kernel per-CPU GS base, so a ring-3 -> ring-0
+ *       interrupt gate (this stub) can use `%gs:`-relative per-CPU state
+ *       without any GS transition;
+ *     - the kernel never relies on a distinct user GS base, so there is no
+ *       "forgot to swapgs" leak today.
+ *
+ *   If user-space TLS is ever implemented (a real per-thread GS base), ALL
+ *   of the following must change together, otherwise the whole swapgs
+ *   discipline is inverted and user GS state corrupts kernel per-CPU
+ *   accesses:
+ *     1. smp_set_gs_bases() must stop writing MSR_GS_BASE (it currently
+ *        writes both); user tasks then own MSR_GS_BASE.
+ *     2. Every ring-3 entry must swapgs first: syscall.S (already does),
+ *        this IRQ stub, arch/x86_64/exception_handlers.S (exc_common, which
+ *        currently needs none), pf_handler.S (already conditional), and
+ *        the timer/IPI stubs in kernel/irq_handler.S.
+ *     3. GS:200 (kernel_stack) / GS:208 (user_rsp) accesses must only
+ *        happen after swapgs and must not be issued between the user-RSP
+ *        restore and sysretq (see the exit-window note in syscall.S).
+ *   Until then, "no swapgs in IRQ stubs" is the documented, intended
+ *   contract — not an oversight.
  */
     .text
     .global irq1_handler

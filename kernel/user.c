@@ -7,6 +7,7 @@
 #include "include/log.h"
 #include "pagetable.h"
 #include "aslr.h"
+#include <string.h>
 
 /* Safety-net trampoline: create_user_task_from_entry() rewrites the
  * task's context frame (frame[6..8]) to ret into start_user before this
@@ -45,23 +46,59 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
         uint64_t phys_p2 = (uint64_t)(uintptr_t)p2;
 
         if (map_user_page(pml4_phys, stack_base_v, phys_p1, PTE_RW) != 0) {
-            free_page(p1); free_page(p2);
+            /* Neither page is mapped: drop the segments' allocation refs
+             * and hand the (caller-owned) page table back to the teardown
+             * path so the already-loaded ELF image pages are released too. */
+            page_ref_dec(phys_p1);
+            page_ref_dec(phys_p2);
+            free_pagetable(pml4_phys);
             return -1;
         }
         if (map_user_page(pml4_phys, stack_base_v + 4096, phys_p2, PTE_RW) != 0) {
-            /* Unmap p1 before freeing, to avoid dangling page table entry */
+            /* FIXED (v4.6.0): RPT-§4.5/§6.3 — unmap the first page and drop
+             * BOTH allocation references (the mapping itself owns the
+             * reference; page_ref_dec returns the page to the buddy
+             * allocator).  The old code free_page()d a page that was still
+             * mapped and leaked the page table. */
             extern void unmap_page(uint64_t pml4_phys, uint64_t vaddr);
             unmap_page(pml4_phys, stack_base_v);
-            free_page(p1); free_page(p2);
+            page_ref_dec(phys_p1);
+            page_ref_dec(phys_p2);
+            free_pagetable(pml4_phys);
             return -1;
         }
     }
 
+    /*
+     * FIXED (v4.6.0): RPT-§6.3 — create_task() publishes the new task on a
+     * run queue immediately, so on SMP (or from a timer tick) the child
+     * could start running with its default context frame before the lines
+     * below rewrite frame[6..8], its cr3 and its VMAs: the child would ret
+     * into user_trampoline (an endless hlt loop) or run in the old address
+     * space.  Disable preemption across the hand-off window; the child is
+     * only runnable once everything is consistent.
+     */
+    preempt_disable();
+
     struct task_struct *t = create_task(user_trampoline);
     if (!t) {
-        if (p1) free_page(p1);
-        if (p2) free_page(p2);
+        preempt_enable();
+        /* FIXED (v4.6.0): RPT-§4.5/§6.3 — the user stack pages (if we
+         * allocated them) are mapped in pml4_phys and their reference is
+         * owned by that mapping; free_pagetable() releases them (plus the
+         * whole ELF image).  The old code free_page()d them directly,
+         * double-decrementing their refcount, and leaked the page table. */
+        free_pagetable(pml4_phys);
         return -1;
+    }
+
+    /* FIXED (v4.5.2): R-03 — create_task() zero-fills task->name, which is
+     * what made `ps` print "-" for launched programs.  Give the task a real
+     * default here; exec_elf() overwrites it with the program's basename as
+     * soon as this call returns. */
+    if (t->name[0] == '\0') {
+        strncpy(t->name, "user", sizeof(t->name) - 1);
+        t->name[sizeof(t->name) - 1] = '\0';
     }
 
     /*
@@ -87,6 +124,9 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
     frame[8] = (uint64_t)entry;
 
     t->cr3 = pml4_phys;
+    /* FIXED (v4.6.0): RPT-§4.7/§6.1 — this task owns the address space;
+     * task_free() is allowed to free it. */
+    t->cr3_owned = 1;
     /* FIXED (v4.5.0): P0-2 — stack_phys holds the KERNEL stack page
      * (allocated by create_task, used to set cpu_data.kernel_stack on
      * syscall entry).  User stack pages now go to user_stack_phys
@@ -103,10 +143,19 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
     /* FIXED (v4.1.4): Transfer VMAs from the calling task (current) to
      * the new task.  The VMAs were registered during elf_load_core for
      * each PT_LOAD segment.  This ensures the page fault handler can
-     * validate lazy allocations.  (BUG 3.1) */
+     * validate lazy allocations.  (BUG 3.1)
+     *
+     * FIXED (v4.6.0): RPT-§6.3 — move the list under current->vma_lock
+     * (the list is normally protected by that lock; an unsynchronised
+     * pointer steal races with a concurrent page-fault/VMA update on the
+     * same task's mm).  The new task is not yet runnable (preemption is
+     * disabled around this whole hand-off), so only the source lock is
+     * needed. */
     extern void vma_free_all(struct task_struct *task);
+    spin_lock(&current->vma_lock);
     t->vm_areas = current->vm_areas;
     current->vm_areas = NULL;
+    spin_unlock(&current->vma_lock);
 
     /* Register VMA for the user stack (if we allocated one) */
     if (p1 && p2 && user_stack == 0) {
@@ -117,5 +166,8 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
 
     log_printf(LOG_LEVEL_INFO, "Created user task pid=%d entry=%p cr3=%p\n",
                t->pid, entry, (void *)(uintptr_t)pml4_phys);
+    /* FIXED (v4.6.0): RPT-§6.3 — the hand-off is complete; the child may
+     * now be scheduled. */
+    preempt_enable();
     return t->pid;
 }

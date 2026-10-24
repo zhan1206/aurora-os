@@ -39,15 +39,24 @@ static spinlock_t journal_lock = {0};
  * Internal helpers
  * ================================================================ */
 
-/* Calculate a simple XOR checksum over a buffer */
+/* Calculate a checksum over a buffer.
+ *
+ * FIXED (v4.6.0): RPT-§10.4 — replace the weak rotate-XOR checksum (which two
+ * different blocks could easily share) with CRC-32 (IEEE), computed bitwise
+ * to avoid a 1 KiB lookup table.  The journal format is self-contained, so no
+ * compatibility shim is needed: an old on-disk journal simply fails the
+ * superblock checksum validation and is reset as clean. */
 static uint32_t calc_checksum(const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
-    uint32_t sum = 0;
+    uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; i++) {
-        sum = (sum << 1) | (sum >> 31);
-        sum ^= p[i];
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)0u - (crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
     }
-    return sum;
+    return ~crc;
 }
 
 /* Convert journal-relative offset to device-absolute block number */
@@ -57,16 +66,59 @@ static uint64_t journal_to_device(uint64_t offset) {
 
 /* Write a single block to the journal area at the given offset */
 static int journal_write_block(uint64_t offset, const void *data) {
+    /* FIXED (v4.6.0): RPT-§10.7 — pass the exact buffer length to the block
+     * layer and reject geometries where a block is not sector-aligned. */
+    if (g_journal.block_size < g_journal.bdev->block_size ||
+        (g_journal.block_size % g_journal.bdev->block_size) != 0)
+        return -EINVAL;
     uint32_t sectors_per_block = g_journal.block_size / g_journal.bdev->block_size;
     uint64_t sector = journal_to_device(offset) * sectors_per_block;
-    return block_dev_write(g_journal.bdev, data, sector, (int)sectors_per_block);
+    return block_dev_write(g_journal.bdev, data, sector,
+                           (int)sectors_per_block, g_journal.block_size);
 }
 
 /* Read a single block from the journal area at the given offset */
 static int journal_read_block(uint64_t offset, void *buf) {
+    if (g_journal.block_size < g_journal.bdev->block_size ||
+        (g_journal.block_size % g_journal.bdev->block_size) != 0)
+        return -EINVAL;
     uint32_t sectors_per_block = g_journal.block_size / g_journal.bdev->block_size;
     uint64_t sector = journal_to_device(offset) * sectors_per_block;
-    return block_dev_read(g_journal.bdev, buf, sector, (int)sectors_per_block);
+    return block_dev_read(g_journal.bdev, buf, sector,
+                          (int)sectors_per_block, g_journal.block_size);
+}
+
+/* ================================================================
+ * Ring position arithmetic (journal data area = offsets 1..blocks-1)
+ * ================================================================ */
+
+/* Number of usable journal data slots (block 0 holds the superblock). */
+static uint64_t journal_usable_blocks(void) {
+    return g_journal.journal_blocks > 1 ? g_journal.journal_blocks - 1 : 0;
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§10.4 — add @n to a journal-relative offset inside the
+ * circular data area [1, journal_blocks).  The old advance_head() merely
+ * subtracted journal_blocks once, so a transaction longer than the remaining
+ * space (or a large @n) left head outside the data area and journal writes
+ * landed in the filesystem area or on top of the superblock.
+ */
+static uint64_t journal_pos_add(uint64_t pos, uint64_t n) {
+    uint64_t usable = journal_usable_blocks();
+    if (usable == 0) return 1;
+    uint64_t rel = (pos >= 1 && pos <= usable) ? (pos - 1) : 0;
+    rel = (rel + n) % usable;
+    return rel + 1;
+}
+
+/* Distance from @from to @to walking forward through the ring. */
+static uint64_t journal_ring_distance(uint64_t from, uint64_t to) {
+    uint64_t usable = journal_usable_blocks();
+    if (usable == 0) return 0;
+    uint64_t a = (from >= 1 && from <= usable) ? (from - 1) : 0;
+    uint64_t b = (to >= 1 && to <= usable) ? (to - 1) : 0;
+    return (b + usable - a) % usable;
 }
 
 /* Write the journal superblock to disk */
@@ -109,40 +161,61 @@ static void free_transaction(void) {
     /* Protect in_transaction clear with spinlock to pair with journal_begin */
     spin_lock(&journal_lock);
     g_journal.in_transaction = 0;
+    g_journal.txn_depth = 0;
     spin_unlock(&journal_lock);
 }
 
 /*
- * Advance head pointer by n blocks, wrapping around if needed.
- * If the journal is full, advance tail (evict oldest transactions).
+ * Advance head pointer by n blocks, wrapping around inside the circular data
+ * area.  If the journal is full, evict the oldest transactions by advancing
+ * tail as well.
+ *
+ * FIXED (v4.6.0): RPT-§10.4 — rewrite of the original one-subtraction ring
+ * arithmetic:
+ *   - head is always kept inside [1, journal_blocks), never offset 0 (the
+ *     superblock block),
+ *   - a transaction longer than the free window evicts transactions until it
+ *     fits instead of escaping the data area,
+ *   - tail is advanced with the same wrap arithmetic.
  */
 static void advance_head(uint64_t n) {
-    uint64_t usable = g_journal.journal_blocks - 1; /* reserve 1 block for safety */
-    g_journal.head += n;
-    /* If head would overtake tail, advance tail */
-    while (g_journal.head >= g_journal.tail + usable) {
-        /* Skip the oldest transaction */
+    uint64_t usable = journal_usable_blocks();
+    if (usable == 0) return;
+    if (n > usable) {
+        /* A transaction larger than the whole data area can never fit; chain
+         * it over the entire ring rather than corrupting the area before it. */
+        n = usable;
+    }
+
+    uint64_t guard = usable + 1;
+    while (guard-- > 0) {
+        uint64_t used = journal_ring_distance(g_journal.tail, g_journal.head);
+        if (used + n <= usable) break;
+
+        /* Skip the oldest transaction at tail. */
+        uint64_t txn_blocks = 1;
         uint8_t *io_buf = (uint8_t *)kmalloc(g_journal.block_size);
-        if (!io_buf) break;
-        if (journal_read_block(g_journal.tail, io_buf) == 0 &&
-            ((struct journal_block_header *)io_buf)->jbh_magic == JOURNAL_MAGIC_DESC) {
-            struct journal_block_header *hdr = (struct journal_block_header *)io_buf;
-            uint64_t txn_blocks = 1 + hdr->jbh_num_blocks + 1; /* desc + data + commit */
-            g_journal.tail += txn_blocks;
-        } else {
-            g_journal.tail++;
+        if (io_buf) {
+            if (journal_read_block(g_journal.tail, io_buf) == 0) {
+                struct journal_block_header *hdr =
+                    (struct journal_block_header *)io_buf;
+                uint32_t desc_capacity =
+                    (uint32_t)((g_journal.block_size -
+                                sizeof(struct journal_block_header)) /
+                               sizeof(struct journal_data_block));
+                if (hdr->jbh_magic == JOURNAL_MAGIC_DESC &&
+                    hdr->jbh_num_blocks >= 1 &&
+                    hdr->jbh_num_blocks <= desc_capacity) {
+                    txn_blocks = 1 + (uint64_t)hdr->jbh_num_blocks + 1;
+                }
+            }
+            kfree(io_buf);
         }
-        kfree(io_buf);
+        if (txn_blocks > usable) txn_blocks = 1;
+        g_journal.tail = journal_pos_add(g_journal.tail, txn_blocks);
     }
-    if (g_journal.head >= g_journal.journal_blocks) {
-        g_journal.head -= g_journal.journal_blocks;
-        /* Only decrement tail if it also wrapped past the end of the
-         * circular buffer.  Otherwise tail stays at its current position
-         * (the data between tail and the old end of the buffer is still valid). */
-        if (g_journal.tail >= g_journal.journal_blocks) {
-            g_journal.tail -= g_journal.journal_blocks;
-        }
-    }
+
+    g_journal.head = journal_pos_add(g_journal.head, n);
     write_jsb();
 }
 
@@ -155,14 +228,40 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
                  uint64_t fs_total_blocks) {
     if (!bdev || journal_blocks < 8 || block_size < 512) return -1;
 
+    /* FIXED (v4.6.0): RPT-§10.7 — a 4K-logical-sector device with a 1K fs
+     * block cannot be addressed by this journal; the old code divided by
+     * (block_size / bdev->block_size) which is 0 → #DE on x86.  Reject the
+     * geometry explicitly, then compute the device block count safely. */
+    if (bdev->block_size == 0 || block_size < bdev->block_size ||
+        (block_size % bdev->block_size) != 0) {
+        log_printf(LOG_LEVEL_WARN,
+                   "journal: block size %u incompatible with device sector %u\n",
+                   block_size, bdev->block_size);
+        return -EINVAL;
+    }
+    uint64_t sectors_per_block = block_size / bdev->block_size;
+    uint64_t dev_blocks = bdev->total_sectors / sectors_per_block;
+
     /* FIXED (v4.3.5): BUG-NEW-04 — Verify block device is large enough for journal.
      * The journal needs at least 128 blocks at the end of the device.
      * If the device is too small, skip journal initialization gracefully. */
-    uint64_t dev_blocks = bdev->total_sectors / (block_size / bdev->block_size);
     if (dev_blocks < 128) {
         log_printf(LOG_LEVEL_WARN, "journal: device too small (%lu blocks, need 128), skipping\n",
                    (unsigned long)dev_blocks);
         return -ENOSPC;
+    }
+
+    /* FIXED (v4.6.0): RPT-§10.4 — the journal area itself must lie inside the
+     * device, otherwise every journal write would hit the block layer's
+     * bounds check (or, before that check existed, wrap into the fs area). */
+    if (journal_start >= dev_blocks ||
+        journal_blocks > dev_blocks - journal_start) {
+        log_printf(LOG_LEVEL_WARN,
+                   "journal: area [%llu,%llu) outside device (%llu blocks)\n",
+                   (unsigned long long)journal_start,
+                   (unsigned long long)(journal_start + journal_blocks),
+                   (unsigned long long)dev_blocks);
+        return -EINVAL;
     }
 
     /* FIXED (v4.3.5): BUG-NEW-04 — Verify block device is writable.
@@ -200,14 +299,39 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
                    (unsigned long long)g_journal.tail,
                    g_journal.dirty);
 
+        /* FIXED (v4.6.0): RPT-§10.4 — the on-disk superblock is untrusted
+         * input: validate its geometry and head/tail pointers before they are
+         * used to drive a recovery scan.  A forged head/tail used to be
+         * replayed verbatim (scanning arbitrary journal offsets) and a
+         * mismatched block size silently used the wrong arithmetic. */
+        int jsb_trusted = 1;
+        if (jsb->jsb_block_size != block_size ||
+            jsb->jsb_num_blocks != journal_blocks ||
+            jsb->jsb_start_block != journal_start) {
+            log_printf(LOG_LEVEL_WARN,
+                       "journal: on-disk superblock geometry mismatch, reinitializing\n");
+            jsb_trusted = 0;
+        }
+        if (g_journal.head < 1 || g_journal.head >= journal_blocks ||
+            g_journal.tail < 1 || g_journal.tail >= journal_blocks) {
+            log_printf(LOG_LEVEL_WARN,
+                       "journal: invalid head/tail (%llu/%llu), resetting\n",
+                       (unsigned long long)g_journal.head,
+                       (unsigned long long)g_journal.tail);
+            jsb_trusted = 0;
+        }
+
         /* FIXED (v4.3.1): JRNL-001 — Add checksum verification before journal replay.
          * If the superblock checksum is corrupt, force the journal clean and
-         * skip recovery rather than replaying potentially corrupt transactions.
-         * LIMITATION: This only validates the superblock checksum.  Individual
-         * transaction block checksums are verified during replay, but a
-         * physically corrupt journal may still cause data loss.  A future
-         * improvement would add a panic() fallback for unrecoverable corruption. */
-        if (jsb->jsb_checksum != calc_checksum(jsb, offsetof(struct journal_superblock, jsb_checksum))) {
+         * skip recovery rather than replaying potentially corrupt transactions. */
+        if (!jsb_trusted) {
+            g_journal.head = 1;
+            g_journal.tail = 1;
+            if (g_journal.sequence == 0) g_journal.sequence = 1;
+            g_journal.dirty = 0;
+            write_jsb();
+            log_printf(LOG_LEVEL_INFO, "journal: reset to a clean empty journal\n");
+        } else if (jsb->jsb_checksum != calc_checksum(jsb, offsetof(struct journal_superblock, jsb_checksum))) {
             log_printf(LOG_LEVEL_WARN, "journal: superblock checksum mismatch, forcing clean\n");
             g_journal.dirty = 0;
             write_jsb();
@@ -247,17 +371,18 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
 
 int journal_begin(uint32_t max_blocks) {
     if (!g_journal_initialized) return -1;
+    if (max_blocks == 0) max_blocks = 1;
 
-    /* Protect in_transaction check-and-set to prevent race conditions */
+    /* A plain journal_begin() while a transaction is active is an error; use
+     * journal_begin_compound() to nest (RPT-§10.4). */
     spin_lock(&journal_lock);
     if (g_journal.in_transaction) {
         spin_unlock(&journal_lock);
         return -1;
     }
     g_journal.in_transaction = 1;
+    g_journal.txn_depth = 1;
     spin_unlock(&journal_lock);
-
-    if (max_blocks == 0) max_blocks = 1;
 
     /*
      * BUGFIX: The descriptor block must fit within a single block_size buffer.
@@ -273,6 +398,20 @@ int journal_begin(uint32_t max_blocks) {
                            / sizeof(struct journal_data_block);
     if (max_blocks > desc_capacity) max_blocks = desc_capacity;
 
+    /* FIXED (v4.6.0): RPT-§10.4 — the whole transaction (descriptor + data +
+     * commit) must also fit inside the circular data area. */
+    uint64_t usable = journal_usable_blocks();
+    if (usable < 3 || (uint64_t)max_blocks + 2 > usable) {
+        if (usable >= 3) max_blocks = (uint32_t)(usable - 2);
+        else {
+            spin_lock(&journal_lock);
+            g_journal.in_transaction = 0;
+            g_journal.txn_depth = 0;
+            spin_unlock(&journal_lock);
+            return -1;
+        }
+    }
+
     g_journal.txn_fs_blocks = (uint32_t *)kmalloc(max_blocks * sizeof(uint32_t));
     g_journal.txn_data = (uint8_t **)kmalloc(max_blocks * sizeof(uint8_t *));
     if (!g_journal.txn_fs_blocks || !g_journal.txn_data) {
@@ -283,6 +422,7 @@ int journal_begin(uint32_t max_blocks) {
         /* Clear in_transaction on allocation failure */
         spin_lock(&journal_lock);
         g_journal.in_transaction = 0;
+        g_journal.txn_depth = 0;
         spin_unlock(&journal_lock);
         return -1;
     }
@@ -293,6 +433,42 @@ int journal_begin(uint32_t max_blocks) {
     g_journal.txn_capacity = max_blocks;
 
     return 0;
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§10.4 — compound transaction scope.  Filesystem code
+ * wraps a multi-block metadata operation in begin_compound/end_compound so
+ * all its writes land in ONE crash-atomic transaction, while the per-block
+ * helper keeps using journal_write() (journal_begin() would fail inside the
+ * scope by design).
+ */
+int journal_begin_compound(uint32_t max_blocks) {
+    if (!g_journal_initialized) return -1;
+
+    spin_lock(&journal_lock);
+    if (g_journal.in_transaction) {
+        g_journal.txn_depth++;
+        spin_unlock(&journal_lock);
+        return 0;
+    }
+    spin_unlock(&journal_lock);
+
+    if (journal_begin(max_blocks) != 0) return -1;
+    return 0;
+}
+
+int journal_end_compound(void) {
+    if (!g_journal_initialized || !g_journal.in_transaction) return -1;
+    if (g_journal.txn_depth > 1) {
+        g_journal.txn_depth--;
+        return 0;
+    }
+    return journal_commit();
+}
+
+int journal_compound_active(void) {
+    return g_journal_initialized && g_journal.in_transaction &&
+           g_journal.txn_depth > 0;
 }
 
 int journal_write(uint64_t fs_block, const void *data) {
@@ -313,6 +489,12 @@ int journal_write(uint64_t fs_block, const void *data) {
 
 int journal_commit(void) {
     if (!g_journal_initialized || !g_journal.in_transaction) return -1;
+    /* Only journal_end_compound() should reach a commit with depth 1; an
+     * inner scope closing through here just decrements (defensive). */
+    if (g_journal.txn_depth > 1) {
+        g_journal.txn_depth--;
+        return 0;
+    }
     if (g_journal.txn_blocks == 0) {
         free_transaction();
         return 0;
@@ -378,9 +560,10 @@ int journal_commit(void) {
     /* Phase 4: Checkpoint — write data to actual filesystem locations */
     uint32_t sectors_per_block = block_size / g_journal.bdev->block_size;
     for (uint32_t i = 0; i < g_journal.txn_blocks; i++) {
-        uint64_t sector = g_journal.txn_fs_blocks[i] * sectors_per_block;
+        uint64_t sector = (uint64_t)g_journal.txn_fs_blocks[i] * sectors_per_block;
         if (block_dev_write(g_journal.bdev, g_journal.txn_data[i],
-                            sector, (int)sectors_per_block) < 0) {
+                            sector, (int)sectors_per_block,
+                            (size_t)block_size) < 0) {
             log_printf(LOG_LEVEL_ERR, "journal: checkpoint write failed for block %llu\n",
                        (unsigned long long)g_journal.txn_fs_blocks[i]);
             free_transaction();
@@ -388,10 +571,14 @@ int journal_commit(void) {
         }
     }
 
-    /* Phase 5: Advance head and mark clean */
-    advance_head(total_blocks);
+    /* Phase 5: Advance head and mark clean.
+     * FIXED (v4.6.0): RPT-§10.4 — mark clean *before* advance_head(), which
+     * writes the superblock once; the old code wrote it a third time right
+     * after.  A crash between the journal commit record and this update still
+     * replays the transaction (idempotent checkpoint), so the ordering stays
+     * crash-safe. */
     g_journal.dirty = 0;
-    write_jsb();
+    advance_head(total_blocks);
 
     log_printf(LOG_LEVEL_DEBUG, "journal: committed transaction %llu (%u blocks)\n",
                (unsigned long long)seq, g_journal.txn_blocks);
@@ -402,6 +589,12 @@ int journal_commit(void) {
 
 int journal_rollback(void) {
     if (!g_journal_initialized || !g_journal.in_transaction) return -1;
+    /* FIXED (v4.6.0): RPT-§10.4 — only the outermost rollback discards the
+     * transaction; inner scopes detach without destroying the outer work. */
+    if (g_journal.txn_depth > 1) {
+        g_journal.txn_depth--;
+        return 0;
+    }
 
     log_printf(LOG_LEVEL_DEBUG, "journal: rolling back transaction (%u blocks)\n",
                g_journal.txn_blocks);
@@ -415,57 +608,77 @@ int journal_recover(void) {
 
     uint32_t block_size = g_journal.block_size;
     uint64_t pos = g_journal.tail;
-    uint64_t end = g_journal.head;
+    uint64_t head = g_journal.head;
     int recovered = 0;
 
     log_printf(LOG_LEVEL_INFO, "journal: scanning for transactions (tail=%llu, head=%llu)\n",
                (unsigned long long)g_journal.tail, (unsigned long long)g_journal.head);
 
+    uint64_t usable = journal_usable_blocks();
+    if (usable < 3) return -1;
+    if (pos < 1 || pos >= g_journal.journal_blocks ||
+        head < 1 || head >= g_journal.journal_blocks) {
+        log_printf(LOG_LEVEL_ERR,
+                   "journal: refusing recovery with invalid head/tail (%llu/%llu)\n",
+                   (unsigned long long)head, (unsigned long long)pos);
+        g_journal.tail = 1;
+        g_journal.head = 1;
+        g_journal.dirty = 0;
+        write_jsb();
+        return 0;
+    }
+
     uint8_t *block_buf = (uint8_t *)kmalloc(block_size);
     if (!block_buf) return -1;
 
-    while (pos < end) {
+    uint32_t max_desc_blocks =
+        (uint32_t)((block_size - sizeof(struct journal_block_header)) /
+                   sizeof(struct journal_data_block));
+    uint32_t sectors_per_block = block_size / g_journal.bdev->block_size;
+
+    /* FIXED (v4.6.0): RPT-§10.4 — walk the ring from tail to head with wrap
+     * arithmetic instead of `pos < end`; the old linear scan silently
+     * skipped every transaction after a wrap. */
+    while (pos != head) {
+        uint64_t avail = journal_ring_distance(pos, head);
+        if (avail == 0) break;
+
         /* Read descriptor block header into the heap buffer */
         if (journal_read_block(pos, block_buf) < 0) break;
         struct journal_block_header *hdr = (struct journal_block_header *)block_buf;
-        if (hdr->jbh_magic != JOURNAL_MAGIC_DESC) {
-            pos++;
+        if (hdr->jbh_magic != JOURNAL_MAGIC_DESC ||
+            hdr->jbh_checksum != calc_checksum(hdr, sizeof(struct journal_block_header) - sizeof(uint32_t))) {
+            /* Not a valid descriptor — resync one block forward. */
+            pos = journal_pos_add(pos, 1);
             continue;
         }
 
-        /* FIXED (v4.5.1): P0-JRNL-VALIDATE — capture the descriptor
-         * fields ONCE and validate the transaction length BEFORE
-         * block_buf is reused for the commit record.  Previously the
-         * code dereferenced hdr again after block_buf had been
-         * overwritten: the sequence comparison could match garbage
-         * against itself and a bogus on-disk block count could drive
-         * the replay loop far past the journal buffers (observed via
-         * the fault-injection test: "replaying transaction 1
-         * (1233125379 blocks)" followed by silent heap corruption). */
+        /* Capture the descriptor fields ONCE and validate the transaction
+         * length BEFORE block_buf is reused for the commit record. */
         uint32_t num_blocks = hdr->jbh_num_blocks;
         uint64_t seq        = hdr->jbh_sequence;
 
-        uint32_t max_desc_blocks =
-            (uint32_t)((block_size - sizeof(struct journal_block_header)) /
-                       sizeof(struct journal_data_block));
         if (num_blocks == 0 || num_blocks > max_desc_blocks ||
-            (uint64_t)num_blocks >= end - pos) {
+            (uint64_t)num_blocks + 2 > avail) {
             log_printf(LOG_LEVEL_ERR,
                        "journal: invalid transaction length %u at block %llu, "
                        "stopping recovery scan\n",
                        num_blocks, (unsigned long long)pos);
-            break;
+            pos = journal_pos_add(pos, 1);
+            continue;
         }
 
-        uint64_t commit_pos = pos + 1 + num_blocks;
-        if (commit_pos >= end) break;
+        uint64_t commit_pos = journal_pos_add(pos, 1 + (uint64_t)num_blocks);
+        if (journal_ring_distance(commit_pos, head) == 0)
+            break;   /* commit block not written yet: interrupted transaction */
 
         if (journal_read_block(commit_pos, block_buf) < 0) break;
         struct journal_commit_record *cmt = (struct journal_commit_record *)block_buf;
         if (cmt->jcr_magic != JOURNAL_MAGIC_COMMIT ||
-            cmt->jcr_sequence != seq) {
-            /* No valid commit — transaction was interrupted, skip it */
-            pos = commit_pos + 1;
+            cmt->jcr_sequence != seq ||
+            cmt->jcr_checksum != calc_checksum(cmt, sizeof(struct journal_commit_record) - sizeof(uint32_t))) {
+            /* No valid commit — transaction was interrupted, resync. */
+            pos = journal_pos_add(pos, 1);
             continue;
         }
 
@@ -478,8 +691,6 @@ int journal_recover(void) {
 
         struct journal_data_block *jdbs = (struct journal_data_block *)
             (block_buf + sizeof(struct journal_block_header));
-
-        uint32_t sectors_per_block = block_size / g_journal.bdev->block_size;
 
         for (uint32_t i = 0; i < num_blocks; i++) {
             /* Validate that the target block is within the filesystem's own range.
@@ -498,14 +709,16 @@ int journal_recover(void) {
             uint8_t *data_buf = (uint8_t *)kmalloc(block_size);
             if (!data_buf) continue;
 
-            if (journal_read_block(pos + 1 + i, data_buf) == 0) {
+            uint64_t data_pos = journal_pos_add(pos, 1 + (uint64_t)i);
+            if (journal_read_block(data_pos, data_buf) == 0) {
                 /* Verify checksum */
                 uint32_t csum = calc_checksum(data_buf, block_size);
                 if (csum == jdbs[i].jdb_checksum) {
                     /* Write to the actual filesystem location */
-                    uint64_t sector = jdbs[i].jdb_fs_block * sectors_per_block;
+                    uint64_t sector = (uint64_t)jdbs[i].jdb_fs_block * sectors_per_block;
                     if (block_dev_write(g_journal.bdev, data_buf, sector,
-                                        (int)sectors_per_block) < 0) {
+                                        (int)sectors_per_block,
+                                        (size_t)block_size) < 0) {
                         log_printf(LOG_LEVEL_ERR, "journal: replay write failed for block %llu\n",
                                    (unsigned long long)jdbs[i].jdb_fs_block);
                     }
@@ -518,7 +731,7 @@ int journal_recover(void) {
         }
 
         recovered++;
-        pos = commit_pos + 1;
+        pos = journal_pos_add(commit_pos, 1);
     }
 
     kfree(block_buf);
@@ -552,8 +765,10 @@ void journal_get_stats(uint64_t *total_blocks, uint64_t *used_blocks,
         return;
     }
     if (total_blocks) *total_blocks = g_journal.journal_blocks;
-    if (used_blocks) *used_blocks = (g_journal.head >= g_journal.tail) ?
-        (g_journal.head - g_journal.tail) : 0;
+    /* FIXED (v4.6.0): RPT-§10.4 — used blocks is the ring distance; the old
+     * (head - tail) returned 0 for a wrapped (non-empty) journal. */
+    if (used_blocks) *used_blocks = journal_ring_distance(g_journal.tail,
+                                                          g_journal.head);
     if (num_transactions) *num_transactions = g_journal.sequence - 1;
     if (dirty) *dirty = g_journal.dirty;
 }
@@ -615,8 +830,14 @@ int journal_validate_transaction(struct journal_block_header *txn_hdr,
         return -EIO;  /* FIXED (v4.3.3): JRNL-002 — reject corrupted transactions */
     }
 
-    /* Validate block count */
-    if (num_blocks == 0 || num_blocks > MAX_JOURNAL_BLOCKS) {
+    /* Validate block count against both the descriptor capacity and the
+     * journal's own data area (FIXED v4.6.0: RPT-§10.4). */
+    uint32_t desc_capacity =
+        (uint32_t)((g_journal.block_size - sizeof(struct journal_block_header)) /
+                   sizeof(struct journal_data_block));
+    uint64_t usable = journal_usable_blocks();
+    if (num_blocks == 0 || num_blocks > MAX_JOURNAL_BLOCKS ||
+        num_blocks > desc_capacity || (uint64_t)num_blocks + 2 > usable) {
         log_printf(LOG_LEVEL_ERR,
                    "journal: invalid block count %u in transaction %llu\n",
                    num_blocks,
@@ -624,29 +845,20 @@ int journal_validate_transaction(struct journal_block_header *txn_hdr,
         return -EINVAL;
     }
 
-    /* Verify per-block checksums if data descriptors are provided */
+    /* Per-block data checksums are verified by journal_recover(), which knows
+     * the on-disk position of each data block.  This validator only has the
+     * descriptor in memory, so it cannot read the data blocks; it validates
+     * the descriptor-level fields and the target-block ranges instead. */
     if (jdbs) {
-        uint32_t block_size = g_journal.block_size;
         for (uint32_t i = 0; i < num_blocks; i++) {
-            /* Read the data block from the journal to verify its checksum */
-            uint8_t *data_buf = (uint8_t *)kmalloc(block_size);
-            if (!data_buf) continue;
-
-            /* The data block is at position: head offset within the txn */
-            uint64_t block_pos = 0;  /* caller should provide position */
-            (void)block_pos;
-
-            if (journal_read_block(block_pos, data_buf) == 0) {
-                uint32_t data_csum = calc_checksum(data_buf, block_size);
-                if (data_csum != jdbs[i].jdb_checksum) {
-                    log_printf(LOG_LEVEL_ERR,
-                               "journal: data checksum mismatch in txn %llu, block %u\n",
-                               (unsigned long long)txn_hdr->jbh_sequence, i);
-                    kfree(data_buf);
-                    return -EIO;
-                }
+            if (g_journal.fs_total_blocks > 0 &&
+                jdbs[i].jdb_fs_block >= g_journal.fs_total_blocks) {
+                log_printf(LOG_LEVEL_ERR,
+                           "journal: descriptor %u targets block %llu outside fs (%llu)\n",
+                           i, (unsigned long long)jdbs[i].jdb_fs_block,
+                           (unsigned long long)g_journal.fs_total_blocks);
+                return -EINVAL;
             }
-            kfree(data_buf);
         }
     }
 

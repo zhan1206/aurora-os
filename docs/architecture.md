@@ -1,18 +1,20 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# AuroraOS 系统架构设计文档
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# AuroraOS 系统架构设计文档
 
 ## 1. 概述
 
-AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用混合内核（Hybrid Kernel）设计，支持多任务调度、虚拟内存管理、虚拟文件系统、POSIX 信号机制、ELF 可执行文件加载、SMP 多核、动态模块加载、硬件性能监控、USB 3.x 设备栈、ACPI 电源管理、KGDB 内核调试、KASLR 内核随机化、AF_UNIX 域套接字、动态链接器（ld.so）[计划中]、GUI/DRM 显示框架(compositor [计划中])、devtmpfs 设备文件系统和 sysfs 内核对象导出。 <!-- FIXED (v4.3.1): compositor.c 标注为计划中 -->
+AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用混合内核（Hybrid Kernel）设计，支持多任务调度、虚拟内存管理、虚拟文件系统、POSIX 信号机制、ELF 可执行文件加载、SMP 多核启动、可加载模块、硬件性能监控、USB 3.x 设备栈、ACPI 电源管理、KGDB 内核调试、AF_UNIX 域套接字、动态链接器（ld.so，已实现）、GUI/DRM 显示框架（compositor 已有真实合成器，无上层应用）、devtmpfs 设备文件系统和 sysfs 内核对象导出。**KASLR 未实现**（非 PIE 固定地址内核，见 §3.20）。
 
-- **版本**: 4.2.8
-- **目标架构**: x86_64 (AMD64)
+- **版本**: 4.6.0
+- **目标架构**: x86_64 (AMD64)；aarch64/riscv64/loongarch64 仅有占位骨架，不可构建
 - **内核类型**: 混合内核（宏内核 + 可加载模块）
-- **启动方式**: Multiboot1 (GRUB2) / UEFI
+- **启动方式**: Multiboot2 (GRUB2) / UEFI（GRUB multiboot2；自研 EFI loader 为未验证的实验组件）
 - **许可证**: MIT
 
-> **参考项目**: 本项目受 [CoolPotOS](https://cpos.plos-clan.org) 启发，在 procfs 设计、IRQ 追踪、内核模块签名、CMake 构建系统等方面借鉴了 CoolPotOS 的架构理念。
+> **参考项目**: 本项目受 [CoolPotOS](https://cpos.plos-clan.org) 启发，在 procfs 设计、IRQ 追踪、内核模块签名等方面借鉴了其架构理念；构建系统是 GNU Make（仓库中没有 CMake 构建）。
 >
-> **配套文档**: [架构可视化文档](architecture-visual.md) | [多媒体演示指南](demo-guide.md) | [模块功能说明](modules.md) | [API 文档](api.md)
+> **文档状态（v4.6.0）**: 本文现状描述已按代码事实修订；§8 的 v4.0.0 里程碑是历史快照，描述当时的目标与状态，不代表当前实现。
+>
+> **配套文档**: [架构可视化文档](architecture-visual.md)（历史快照） | [多媒体演示指南](demo-guide.md)（历史快照） | [模块功能说明](modules.md) | [API 文档](api.md)
 
 ## 2. 系统架构图
 
@@ -98,7 +100,7 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 | 主初始化 | `main.c` | 内核启动流程，各子系统初始化 |
 | 日志 | `log.c` | 分级日志输出（DEBUG/INFO/WARN/ERR） |
 | 断言 | `include/assert.h` | 运行时断言宏 |
-| 自检 | `selftest.c` | 内核自检框架（196 项 PASS，TST-001..020） |
+| 自检 | `selftest.c` | 内核自检框架（206 项 PASS，TST-001..020） |
 
 ### 3.2 内存管理
 
@@ -113,7 +115,7 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 
 | 模块 | 文件 | 职责 |
 |------|------|------|
-| 调度器 | `sched.c` | 轮转调度、PID 管理、任务切换、fork/exec、per-CPU 就绪队列 /* FIXED (v4.2.9): DOC-SMP — AP cores idle, only CPU0 runs scheduler */
+| 调度器 | `sched.c` | 轮转/时间片 + vruntime 红黑树就绪队列、PID 管理、任务切换、fork/exec；调度只在 CPU0（BSP）执行，AP 不执行任务 |
 | 调度器头 | `sched.h` | 任务结构体、调度器接口 |
 | 上下文切换 | `arch/x86_64/context.S` | 汇编级上下文保存与恢复 |
 | 用户态入口 | `arch/x86_64/enter_user.S` | 从内核态切换到用户态 |
@@ -247,7 +249,7 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 |------|------|------|
 | 模块加载器 | `module.c` | ELF 可重定位文件加载、符号解析、x86_64 重定位（5 种类型） |
 | 模块头 | `module.h` | 模块描述符、符号表、加载/卸载接口 |
-| 示例模块 | `userspace/mod_sample.c` | 示例内核模块 |
+| 示例模块 | `modules/mod_hello.c`（`make modules`） | 示例内核模块 |
 
 ### 3.17 USB 子系统（v4.2.7 更新）
 
@@ -273,13 +275,13 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 | 调试器核心 | `kgdb.c` | INT3 断点引擎、单步执行（RFLAGS.TF）、寄存器转储、内存 hexdump、栈回溯、GDB RSP 远程协议 (v4.2.7) |
 | 调试器头文件 | `kgdb.h` | 异常帧结构体、符号表、调试器状态定义 |
 
-### 3.20 KASLR 内核地址随机化（v4.2.6 新增）
+### 3.20 ASLR / KASLR（v4.6.0 更正）
 
 | 模块 | 文件 | 职责 |
 |------|------|------|
-<!-- FIXED (v4.3.0): DOC-ARCH-PATH -->
-| KASLR 实现 | `aslr.c` | 内核加载地址随机化、ChaCha20 CSPRNG 熵源、重定位处理 |
-| KASLR 头文件 | `aslr.h` | KASLR 偏移量、随机化接口定义 |
+| 用户态 ASLR | `aslr.c` | 栈顶、mmap 基址、PIE 装载基址随机化（ChaCha20 CSPRNG），由 exec/mmap 路径真实消费 |
+| KASLR | `aslr.c` | **未实现**：内核是非 PIE、固定物理地址镜像，没有 `.rela.dyn` 重定位处理，`kaslr_offset` 恒为 0；`kaslr_init()` 只打印 `KASLR: not applied`，不生成没有任何消费者的"偏移量" |
+| 头文件 | `aslr.h` | 用户态随机化接口 + 明确标注未接线的 KASLR 辅助函数 |
 
 ### 3.21 AF_UNIX 域套接字（v4.2.6 新增）
 
@@ -321,7 +323,7 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 | 内存模型 | 4 级分页 (PML4) | x86_64 标准，支持 48 位虚拟地址 |
 | 物理内存分配 | Buddy 伙伴系统 | 高效的连续页分配与合并 |
 | 内核堆分配 | Slab 分配器 | 小对象高效分配，减少碎片 |
-| 进程调度 | VRFair (CFS/EEVDF 启发) | 基于 vruntime 的公平调度，per-CPU 就绪队列 /* FIXED (v4.2.9): DOC-SMP — AP cores idle, only CPU0 runs scheduler; load balancing is dead code */ |
+| 进程调度 | vruntime 红黑树（min-vruntime 优先） | 全局就绪队列在 CPU0 上调度；AP 只停泊/响应中断 |
 | 文件系统 | VFS + RamFS + Ext2 | 抽象层支持多种文件系统，ext2 支持持久化 |
 | 块设备 | block_dev 抽象层 + ramdisk + VirtIO | 统一块设备接口，支持多种后端 |
 | 系统调用 | SYSCALL 指令 (MSR) + seccomp 过滤 | x86_64 快速系统调用标准，256 位位图过滤 |
@@ -364,10 +366,10 @@ ASLR 随机化:
    d. boot_print_logo()      - 显示 Aurora 极光 Logo
    e. phys_mem_init()        - 初始化物理内存管理 (E820/MB1/MB2/UEFI)
    f. slab_init()            - 初始化 Slab 分配器
-   g. aslr_init()            - 初始化 ASLR 随机数生成器
-   h. kaslr_init()           - 初始化 KASLR 内核地址空间随机化（ChaCha20 CSPRNG）
+   g. aslr_init()            - 初始化随机数生成器与用户态 ASLR
+   h. kaslr_init()           - 打印 "KASLR: not applied"（非 PIE 内核，未实现 KASLR）
    i. page_table_init()      - 初始化 4 级页表 (NX 启用)
-   j. scheduler_init()       - 初始化调度器 (per-CPU 就绪队列)
+   j. scheduler_init()       - 初始化调度器（全局 vruntime 红黑树就绪队列）
    k. syscall_init()         - 配置 MSR 系统调用
    l. irq_init()             - 初始化 IDT + PIC/IOAPIC + 键盘
    m. smp_init()             - SMP 初始化，解析 ACPI MADT，启动 AP
@@ -393,7 +395,8 @@ ASLR 随机化:
 - PIT 定时器中断触发 `schedule_tick()` 递减时间片
 - 时间片耗尽时设置 `need_resched` 标志，在安全点（iretq/syscall 返回）切换
 - 支持 `preempt_disable()`/`preempt_enable()` 嵌套保护临界区
-- SMP 支持工作窃取（work stealing）负载均衡 /* FIXED (v4.2.9): DOC-SMP — AP cores idle, only CPU0 runs scheduler; load balancing is dead code */
+- CPU0（BSP）执行全部任务；AP 上线并响应中断，但不执行任务、也没有工作窃取负载均衡
+  （per-CPU 运行队列与 `smp_steal_task` 是未接线的死代码）
 
 ### 7.3 安全架构
 - 用户/内核地址空间隔离（高半核）
@@ -412,7 +415,8 @@ ASLR 随机化:
 - ACPI MADT 表解析，自动检测 CPU 核心数
 - AP 启动跳板代码（trampoline at 0x8000）
 - per-CPU 数据结构（cpu_data），GS 段基址快速访问
-- per-CPU 就绪队列（per_cpu_rq[MAX_CPUS]），支持工作窃取 /* FIXED (v4.2.9): DOC-SMP — AP cores idle, only CPU0 runs scheduler; load balancing is dead code */
+- per-CPU 就绪队列（per_cpu_rq[MAX_CPUS]）与工作窃取**未接线**：结构存在，但 AP 不执行任务、
+  没有任务被窃取（v4.6.0 复核）
 - 原子自旋锁（lock cmpxchg + pause）替代 CLI/STI
 - 票据锁（ticket lock）提供公平、可扩展的替代方案
 - IPI 中断处理（reschedule 0xFE、TLB shootdown 0xFD）
@@ -454,10 +458,10 @@ ASLR 随机化:
 |------|----------|-----------|------|
 | 内核类型 | 混合内核 | 混合内核 | 均支持内核模块动态加载 |
 | 目标架构 | x86_64 | x86_64, riscv64, loongarch64, aarch64 | CoolPotOS 多架构支持更广 |
-| 调度器 | VRFair (CFS/EEVDF 启发) | EEVDF | 均采用公平调度策略 |
-| 构建系统 | Makefile + CMake | CMake | 均支持 CMake 构建 |
-| 代码质量 | clang-format + clang-tidy | clang-format + clang-tidy | 均采用静态分析工具 |
-| 模块签名 | 演示性占位实现（未启用） | ECC 密钥验证 | 不同签名方案 |
+| 调度器 | VRFair（min-vruntime，红黑树；AP 不执行任务） | EEVDF | 均采用公平调度策略 |
+| 构建系统 | GNU Make | CMake | 构建系统不同（本仓库无 CMake） |
+| 代码质量 | clang-format + checkstyle.sh + cppcheck | clang-format + clang-tidy | 静态分析工具选择不同 |
+| 模块签名 | ECDSA P-256 验证路径（默认未开通开发公钥，fail-closed） | ECC 密钥验证 | 不同签名方案 |
 | procfs | 12 项 | 丰富 | 均受 Linux procfs 启发 |
 | 文件系统 | VFS + RamFS + EXT2 | VFS + procfs + pipefs + devtmpfs + squashfs | CoolPotOS 文件系统类型更丰富 |
 | 终端 | VGA + 帧缓冲 | flanterm 终端渲染 | 不同终端实现方案 |
@@ -465,7 +469,11 @@ ASLR 随机化:
 | 70+ POSIX syscall | 是 (182 个) | 是 | AuroraOS 已覆盖 182 个 Linux ABI 系统调用 |
 | 多平台引导 | BIOS + UEFI | UEFI (Limine) | 启动方式不同 |
 
-## 9. 未来规划
+## 9. 历史里程碑与规划
+
+> **历史快照声明**: 本节记录 v4.0.0（2026-07-11）当时的里程碑状态与后续规划，**不是当前实现状态**。
+> 当前状态见 §1-§7 与 README/LIMITATIONS；例如"per-CPU rbtree""IPv6""110 syscall"等表述
+> 是当时的目标/状态，现状以代码为准（如调度器仍为全局红黑树，AP 不执行任务）。
 
 > **v4.0.0 里程碑 (2026-07-11)**: 主要功能已实现。PIE 支持、DHCP/DNS/HTTP 客户端、FAT32 LFN + squashfs、红黑树调度器、抢占式调度、NVMe 驱动、TCP 拥塞控制 + IPv6、用户态 ELF、110 个 POSIX 系统调用、DRM/KMS 框架、模块独立编译、26 组自测试、冒烟测试、回归测试框架已集成。多架构代码已准备但未集成到构建系统。
 

@@ -195,7 +195,13 @@ build_project() {
             log_ok "ISO created: $(du -h os.iso 2>/dev/null | cut -f1)"
         fi
         # Generate checksum
-        make checksum 2>/dev/null || true
+        # FIXED (v4.6.0): RPT-§16.2 — this tree has no `make checksum`
+        # target; compute the SHA-256 with coreutils so the step does
+        # something real instead of silently failing.
+        if command -v sha256sum >/dev/null 2>&1 && [ -f os.iso ]; then
+            sha256sum os.iso > os.iso.sha256
+            log_ok "SHA-256: $(cut -d' ' -f1 os.iso.sha256)"
+        fi
         return 0
     else
         log_error "Build failed"

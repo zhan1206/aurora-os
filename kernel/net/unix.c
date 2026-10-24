@@ -1,5 +1,5 @@
 /*
- * unix.c - AF_UNIX (Unix domain sockets) implementation      
+ * unix.c - AF_UNIX (Unix domain sockets) implementation
  *
  * Provides local IPC through filesystem-path-addressed sockets.
  * SOCK_STREAM uses a ring buffer (pipe-like) for bidirectional
@@ -7,6 +7,19 @@
  *
  * Synchronisation: spinlock_t on each socket; a global lock
  * protects the bound-socket registry.
+ *
+ * FIXED (v4.6.0): RPT-§11.6 — object-lifetime rework:
+ *   - the peer pointer is a WEAK reference; every use that outlives the
+ *     current critical section takes a temporary reference
+ *     (unix_sock_get/put), so close() on either end can no longer free an
+ *     object another path is using (the two reported UAFs: accept()
+ *     returning a socket that close() already freed while it was still on
+ *     the accept queue, and send()/recv() dereferencing a local peer
+ *     pointer after dropping the lock);
+ *   - blocked-task queue nodes are heap allocated and owned by the waiter
+ *     (no more kernel-stack dangling pointer when a task is killed while
+ *     blocked; see struct unix_blocked_node in unix.h);
+ *   - SOCK_DGRAM queues are bounded by depth and by total bytes.
  */
 #include "unix.h"
 #include "../sched.h"
@@ -17,46 +30,133 @@
 #include <string.h>
 #include <stdint.h>
 
-/* Blocked-reader/writer nodes are stored on the blocking task's KERNEL
- * stack while it sleeps; every wakeup path (connect, peer event, socket
- * close via unix_wake_all, and the task's own signal check) unlinks the
- * node before the task resumes or returns, so the address never outlives
- * the frame.  GCC 13's -Wdangling-pointer cannot prove that unlink-
- * before-return invariant across the schedule() boundary.  KNOWN
- * LIMITATION (documented in docs/self_development_audit.md): a task
- * killed while blocked leaves its node on the list until the next
- * socket event unlinks it — the stale frame is then read once more by
- * unix_wake_all.  A fully heap-allocated node pool is future work. */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdangling-pointer"
-
 /* ================================================================
- * Global bound-socket registry                                 
+ * Global bound-socket registry
  * ================================================================ */
-#define UNIX_MAX_SOCKETS  64
-
 static struct unix_sock *unix_bound_list = NULL;
 static spinlock_t unix_global_lock;
 
 /* ================================================================
- * Helpers                                                      
+ * Helpers
  * ================================================================ */
 
-/* Wake all tasks in a blocked-node linked list.
- * FIXED (v4.5.1): P0-UNIX-WAKE — the old code wrote state=TASK_READY
- * directly; a BLOCKED task set READY without rb_insert never re-enters
- * the run queue and hangs forever (same class as the SIGCHLD wakeup
- * bug).  Use task_wakeup() which re-READYs BLOCKED tasks AND re-inserts
- * them into the scheduler RB tree under the runqueue lock. */
+/* Atomic reference counting.
+ *
+ * Ownership model (FIXED (v4.6.0): RPT-§11.6):
+ *   - unix_socket_create() returns an object with refcount 1.  That single
+ *     "ownership" reference belongs to whoever will expose the socket: the
+ *     fd for a user socket, or the listener's accept queue for a
+ *     server-side connection that has not been accepted yet.
+ *   - accept() transfers the queued child's ownership reference to the new
+ *     fd (no refcount change).
+ *   - close() drops the ownership reference.
+ *   - peer pointers are weak and never hold a reference.  Any path that
+ *     must use a peer after releasing its own lock first takes a temporary
+ *     reference with unix_sock_get() and releases it with unix_sock_put().
+ */
+static inline void unix_sock_get(struct unix_sock *sk) {
+    if (!sk) return;
+    __sync_fetch_and_add(&sk->refcount, 1);
+}
+
+static void unix_socket_flush_queues(struct unix_sock *sk);
+
+/* Decrement; free when the count reaches zero.  The caller must not hold
+ * any socket lock (the free path flushes queues and kfree's the object). */
+static void unix_sock_put(struct unix_sock *sk) {
+    if (!sk) return;
+    if (__sync_sub_and_fetch(&sk->refcount, 1) == 0) {
+        /* Last reference: peer pointers must already have been cleared by
+         * unix_close(); clear defensively so a bug cannot leave a dangling
+         * peer pointer behind. */
+        sk->peer = NULL;
+        unix_socket_flush_queues(sk);
+        sk->magic = 0;
+        kfree(sk);
+    }
+}
+
+/* Wake every waiter on a blocked-node list.  Caller holds the owning
+ * socket's lock.
+ *
+ * FIXED (v4.6.0): RPT-§11.6 — the waker only UNLINKS the node and marks it
+ * woken; the sleeping task still owns the allocation and frees it after
+ * resuming.  task_wakeup() is the scheduler's only legal wakeup entry, and
+ * it is called while the owner lock is held so the waiter cannot free the
+ * node before we read n->task. */
 static void unix_wake_all(struct unix_blocked_node **list) {
     struct unix_blocked_node *n = *list;
     *list = NULL;
     while (n) {
-        if (n->task) {
-            task_wakeup(n->task);
-        }
-        n = n->next;
+        struct unix_blocked_node *next = n->next;
+        n->next = NULL;
+        n->woken = 1;
+        if (n->task) task_wakeup(n->task);
+        n = next;
     }
+}
+
+/* Allocate a blocked node for the current task. */
+static struct unix_blocked_node *unix_block_alloc(void) {
+    struct unix_blocked_node *n =
+        (struct unix_blocked_node *)kmalloc(sizeof(*n));
+    if (!n) return NULL;
+    n->task = current;
+    n->next = NULL;
+    n->woken = 0;
+    return n;
+}
+
+/* Publish the node on `*list`, block the current task and sleep.
+ * Called with the owner's `lock` held; returns with the lock RELEASED. */
+static void unix_block_sleep(struct unix_blocked_node **list,
+                             struct unix_blocked_node *n, spinlock_t *lock) {
+    n->next = *list;
+    *list = n;
+    /* FIXED (v4.6.0): RPT-§11.6 — use the scheduler's atomic block/wakeup
+     * protocol instead of writing task->state directly (a wakeup racing
+     * with the state store could otherwise be lost). */
+    task_block_current();
+    spin_unlock(lock);
+    schedule();
+}
+
+/* Re-acquire the owner lock, unlink the node if it is still queued, free
+ * it and report whether a waker claimed it.
+ * Called with the owner's `lock` NOT held; returns with it NOT held. */
+static int unix_block_done(struct unix_blocked_node **list,
+                           struct unix_blocked_node *n, spinlock_t *lock) {
+    spin_lock(lock);
+    int woken = n->woken;
+    struct unix_blocked_node **pp = list;
+    while (*pp && *pp != n) pp = &(*pp)->next;
+    if (*pp) {
+        *pp = n->next;
+        woken = 1;
+    }
+    spin_unlock(lock);
+    kfree(n);
+    return woken;
+}
+
+/* Lock two sockets in address order (avoids AB-BA deadlock). */
+static void unix_lock_pair(struct unix_sock *a, struct unix_sock *b) {
+    if (!b || a == b) {
+        spin_lock(&a->lock);
+        return;
+    }
+    if ((uintptr_t)a < (uintptr_t)b) {
+        spin_lock(&a->lock);
+        spin_lock(&b->lock);
+    } else {
+        spin_lock(&b->lock);
+        spin_lock(&a->lock);
+    }
+}
+
+static void unix_unlock_pair(struct unix_sock *a, struct unix_sock *b) {
+    spin_unlock(&a->lock);
+    if (b && b != a) spin_unlock(&b->lock);
 }
 
 /* Find a bound socket by path (caller must hold unix_global_lock) */
@@ -72,12 +172,12 @@ static struct unix_sock *unix_find_bound(const char *path) {
 }
 
 /* FIXED (v4.5.0): P0-22 — fd_to_unix_sock(): resolve an AF_UNIX socket
- * from an fd number.  Documented in unix.h ('fd_to_unix_sock() validates
- * this magic before casting an fd entry', BOOT-03) but never defined —
- * unix_socket_close() referenced it, an unavoidable link error.
- * AF_UNIX fd-table entries ARE the unix_sock pointer itself (see the
- * fd_is_unix() convention in file.c), so look it up via the fd table and
- * verify the magic to prevent type confusion with struct file* entries. */
+ * from an fd number.  Per the sys-abi fd convention, AF_UNIX fd-table
+ * entries ARE the unix_sock pointer itself (untagged), so look it up via
+ * the fd table and verify the magic to prevent type confusion with
+ * struct file* entries.  (kernel heap is identity-mapped below 1 GiB, so a
+ * range test cannot distinguish the two object types; the magic check is
+ * the discriminator, exactly as file.c's fd_is_unix() does it.) */
 static struct unix_sock *fd_to_unix_sock(int fd) {
     if (!current) return NULL;
     if (fd < 0 || fd >= MAX_FDS) return NULL;
@@ -85,13 +185,21 @@ static struct unix_sock *fd_to_unix_sock(int fd) {
     if (entry == (uintptr_t)-1 || entry == 0 || entry == 0x1 || (entry & 1))
         return NULL;
     struct unix_sock *sk = (struct unix_sock *)entry;
-    /* BOOT-03: magic check — refuse struct file or arbitrary pointers */
     if (sk->magic != UNIX_SOCK_MAGIC) return NULL;
     return sk;
 }
 
+/* Close by fd (kept for the sys-abi convention; protected by a refdrop). */
+static int unix_socket_close(int fd) __attribute__((unused));
+static int unix_socket_close(int fd) {
+    struct unix_sock *sock = fd_to_unix_sock(fd);
+    if (!sock) return -EBADF;
+    unix_close(sock);
+    return 0;
+}
+
 /* ================================================================
- * unix_init                                                   
+ * unix_init
  * ================================================================ */
 void unix_init(void) {
     spin_init(&unix_global_lock);
@@ -100,7 +208,7 @@ void unix_init(void) {
 }
 
 /* ================================================================
- * unix_socket_create                                          
+ * unix_socket_create
  * ================================================================ */
 struct unix_sock *unix_socket_create(int type) {
     struct unix_sock *sk = (struct unix_sock *)kmalloc(sizeof(*sk));
@@ -111,8 +219,8 @@ struct unix_sock *unix_socket_create(int type) {
     sk->type      = type;
     sk->read_open  = 1;
     sk->write_open = 1;
-    sk->refcount   = 1;  /* FIXED (v4.3.3): UNIX-001 — atomic refcount */
-    sk->magic      = UNIX_SOCK_MAGIC;  /* FIXED (v4.3.9): BOOT-03 — type confusion guard */
+    sk->refcount   = 1;  /* FIXED (v4.3.3): UNIX-001 — ownership reference */
+    sk->magic      = UNIX_SOCK_MAGIC;  /* FIXED (v4.3.9): BOOT-03 */
     spin_init(&sk->lock);
 
     if (type == SOCK_STREAM) {
@@ -129,7 +237,7 @@ struct unix_sock *unix_socket_create(int type) {
 }
 
 /* ================================================================
- * unix_bind                                                   
+ * unix_bind
  * ================================================================ */
 int unix_bind(struct unix_sock *sk, const struct sockaddr_un *addr) {
     if (!sk || !addr) return -EINVAL;
@@ -184,7 +292,7 @@ int unix_bind(struct unix_sock *sk, const struct sockaddr_un *addr) {
 }
 
 /* ================================================================
- * unix_listen                                                   
+ * unix_listen
  * ================================================================ */
 int unix_listen(struct unix_sock *sk, int backlog) {
     if (!sk) return -EINVAL;
@@ -210,84 +318,82 @@ int unix_listen(struct unix_sock *sk, int backlog) {
 }
 
 /* ================================================================
- * unix_accept                                                   
- *
- * FIXED (v4.2.7): BUG-UNIX-BACKLOG — The backlog limit is enforced by
- * unix_connect() before adding a connection to the accept queue.
- * unix_accept() does not need to check the backlog because it only
- * dequeues from the already-bounded queue.  The queue length is
- * guaranteed to be <= backlog by unix_connect().
+ * unix_accept
  * ================================================================ */
 struct unix_sock *unix_accept(struct unix_sock *sk) {
     if (!sk) return NULL;
     if (sk->type != SOCK_STREAM) return NULL;
 
-    spin_lock(&sk->lock);
+    /*
+     * FIXED (v4.6.0): RPT-§11.6 — hold a temporary reference on the
+     * listening socket for the whole call.  close() on the listener from
+     * another thread would otherwise free the object while this task is
+     * blocked on its blocked_readers list / re-acquiring its lock
+     * (block_done() must still touch sk->lock after waking up).
+     */
+    unix_sock_get(sk);
 
-    if (sk->state != UNIX_LISTENING) {
-        spin_unlock(&sk->lock);
-        return NULL;
-    }
-
-    /* Block until a connection is pending or signal.
-     *
-     * The blocked-reader node lives on THIS task's kernel stack for the
-     * whole blocking period and every wakeup path (incoming connect,
-     * pending signal, socket close) unlinks it before the task resumes
-     * or returns, so the address never outlives this frame.  GCC 13's
-     * -Wdangling-pointer cannot prove the unlink-before-return property
-     * across the schedule() boundary, so it is silenced for this file
-     * with the invariant documented here. */
-    struct unix_blocked_node node;
-    node.task = current;
-    node.next = NULL;
+    struct unix_blocked_node *node = NULL;
+    struct unix_sock *result = NULL;
 
     for (;;) {
-        if (sk->accept_queue_len > 0) break;
-
-        /* Block: add to blocked_readers and wait */
-        current->state = TASK_BLOCKED;
-        node.next = sk->blocked_readers;
-        sk->blocked_readers = &node;
-        spin_unlock(&sk->lock);
-
-        if (current && current->sig && current->sig->pending) {
-            /* Remove from blocked list on signal */
-            spin_lock(&sk->lock);
-            struct unix_blocked_node **prev = &sk->blocked_readers;
-            while (*prev) {
-                if (*prev == &node) {
-                    *prev = node.next;
-                    break;
-                }
-                prev = &(*prev)->next;
-            }
-            spin_unlock(&sk->lock);
-            current->state = TASK_READY;
-            current->t_errno = EINTR;
-            return NULL;
-        }
-        schedule();
-
         spin_lock(&sk->lock);
+
         if (sk->state != UNIX_LISTENING) {
             spin_unlock(&sk->lock);
-            return NULL;
+            break;
+        }
+
+        if (sk->accept_queue_len > 0) {
+            struct unix_sock *new_sk = sk->accept_queue;
+            sk->accept_queue = new_sk->next;
+            new_sk->next = NULL;
+            sk->accept_queue_len--;
+            /*
+             * FIXED (v4.6.0): RPT-§11.6 — the queued child is always a
+             * live object here: its ownership reference was held by this
+             * queue, so a concurrent close() of the client can clear its
+             * peer/open flags but can no longer free it (the reported UAF
+             * where accept() returned a freed socket).  If the client
+             * already went away the returned socket simply reports EOF.
+             */
+            spin_unlock(&sk->lock);
+            result = new_sk;
+            break;
+        }
+
+        /* Pending signal aborts the wait. */
+        if (current && current->sig && current->sig->pending) {
+            spin_unlock(&sk->lock);
+            current->t_errno = EINTR;
+            break;
+        }
+
+        if (!node) {
+            node = unix_block_alloc();
+            if (!node) {
+                spin_unlock(&sk->lock);
+                break;
+            }
+        }
+
+        unix_block_sleep(&sk->blocked_readers, node, &sk->lock);
+        unix_block_done(&sk->blocked_readers, node, &sk->lock);
+        node = NULL;
+
+        if (current && current->sig && current->sig->pending) {
+            current->t_errno = EINTR;
+            break;
         }
     }
 
-    /* Dequeue first pending connection */
-    struct unix_sock *new_sk = sk->accept_queue;
-    sk->accept_queue = new_sk->next;
-    sk->accept_queue_len--;
-    new_sk->next = NULL;
-
-    spin_unlock(&sk->lock);
-    return new_sk;
+    if (node) kfree(node);
+    unix_sock_put(sk);
+    return result;
 }
 
 /* ================================================================
- * unix_connect                                                  
+ * unix_connect
  * ================================================================ */
 int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
     if (!sk || !addr) return -EINVAL;
@@ -318,7 +424,9 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
         return -ECONNREFUSED;
     }
 
-    if (listener->accept_queue_len >= listener->backlog) {
+    /* The backlog check below covers the queue depth; a socket with a
+     * zero backlog accepts one pending connection (same rule as TCP). */
+    if (listener->accept_queue_len >= (listener->backlog > 0 ? listener->backlog : 1)) {
         spin_unlock(&listener->lock);
         spin_unlock(&unix_global_lock);
         return -ECONNREFUSED;
@@ -332,7 +440,7 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
         return -ENOMEM;
     }
 
-    /* Set up the connection pair */
+    /* Set up the connection pair (weak, symmetric peer pointers). */
     spin_lock(&sk->lock);
 
     sk->peer = server_sk;
@@ -343,7 +451,10 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
     /* Copy the path from listener for getsockname */
     memcpy(server_sk->path, listener->path, UNIX_PATH_MAX);
 
-    /* Add server socket to the listener's accept queue */
+    /* Add server socket to the listener's accept queue.
+     * FIXED (v4.6.0): RPT-§11.6 — the queued object's single ownership
+     * reference is held by the queue until accept() transfers it to the
+     * new fd, so a client that closes immediately cannot free it. */
     server_sk->next = listener->accept_queue;
     listener->accept_queue = server_sk;
     listener->accept_queue_len++;
@@ -355,12 +466,12 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
     spin_unlock(&listener->lock);
     spin_unlock(&unix_global_lock);
 
-    log_printf(LOG_LEVEL_DEBUG, "unix: connected to '%s'\n", listener->path);
+    log_printf(LOG_LEVEL_DEBUG, "unix: connected to '%s'\n", addr->sun_path);
     return 0;
 }
 
 /* ================================================================
- * unix_send (SOCK_STREAM)                                      
+ * unix_send (SOCK_STREAM)
  * ================================================================ */
 int unix_send(struct unix_sock *sk, const void *data, int len) {
     if (!sk || !data || len <= 0) return -EINVAL;
@@ -372,19 +483,20 @@ int unix_send(struct unix_sock *sk, const void *data, int len) {
         return -ENOTCONN;
     }
 
+    /*
+     * FIXED (v4.6.0): RPT-§11.6 — take a temporary reference on the peer
+     * before dropping our own lock.  The old comment claimed "we hold a
+     * reference to peer (via the connection)" but the connection reference
+     * did not exist: a concurrent close() could free the peer and the
+     * writes below went into freed memory.
+     */
     struct unix_sock *peer = sk->peer;
-
-    /* Release our lock before acquiring peer's to avoid deadlock.
-     * We hold a reference to peer (via the connection), so it won't
-     * disappear. */
+    unix_sock_get(peer);
     spin_unlock(&sk->lock);
 
-    /* Block until there is space in the peer's ring buffer */
-    struct unix_blocked_node node;
-    node.task = current;
-    node.next = NULL;
-
+    struct unix_blocked_node *node = NULL;
     int total = 0;
+    int ret = 0;
     const char *src = (const char *)data;
 
     while (total < len) {
@@ -393,39 +505,35 @@ int unix_send(struct unix_sock *sk, const void *data, int len) {
         /* Check peer is still open for reading */
         if (!peer->read_open || peer->state != UNIX_CONNECTED) {
             spin_unlock(&peer->lock);
-            return -EPIPE;
+            ret = (total > 0) ? total : -EPIPE;
+            break;
         }
 
-        for (;;) {
-            if (peer->count < peer->buf_size) break; /* space available */
-
+        while (peer->count >= peer->buf_size) {
             /* Block: add to peer's blocked_writers */
-            current->state = TASK_BLOCKED;
-            node.next = peer->blocked_writers;
-            peer->blocked_writers = &node;
-            spin_unlock(&peer->lock);
-
             if (current && current->sig && current->sig->pending) {
-                spin_lock(&peer->lock);
-                struct unix_blocked_node **prev = &peer->blocked_writers;
-                while (*prev) {
-                    if (*prev == &node) {
-                        *prev = node.next;
-                        break;
-                    }
-                    prev = &(*prev)->next;
-                }
                 spin_unlock(&peer->lock);
-                current->state = TASK_READY;
                 current->t_errno = EINTR;
-                return (total > 0) ? total : -1;
+                ret = (total > 0) ? total : -EINTR;
+                goto out;
             }
-            schedule();
+            if (!node) {
+                node = unix_block_alloc();
+                if (!node) {
+                    spin_unlock(&peer->lock);
+                    ret = (total > 0) ? total : -ENOMEM;
+                    goto out;
+                }
+            }
+            unix_block_sleep(&peer->blocked_writers, node, &peer->lock);
+            unix_block_done(&peer->blocked_writers, node, &peer->lock);
+            node = NULL;
             spin_lock(&peer->lock);
 
             if (!peer->read_open || peer->state != UNIX_CONNECTED) {
                 spin_unlock(&peer->lock);
-                return -EPIPE;
+                ret = (total > 0) ? total : -EPIPE;
+                goto out;
             }
         }
 
@@ -452,60 +560,63 @@ int unix_send(struct unix_sock *sk, const void *data, int len) {
         total += (int)towrite;
     }
 
-    return total;
+out:
+    if (node) kfree(node);
+    unix_sock_put(peer);
+    return ret;
 }
 
 /* ================================================================
- * unix_recv (SOCK_STREAM)                                      
+ * unix_recv (SOCK_STREAM)
  * ================================================================ */
 int unix_recv(struct unix_sock *sk, void *buf, int max_len) {
     if (!sk || !buf || max_len <= 0) return -EINVAL;
     if (sk->type != SOCK_STREAM) return -EOPNOTSUPP;
 
+    /* FIXED (v4.6.0): RPT-§11.6 — temp reference keeps the socket alive
+     * across the blocking wait (close() on the same fd from another thread
+     * must not free the object under block_done()/the ring-buffer read). */
+    unix_sock_get(sk);
+
+    struct unix_blocked_node *node = NULL;
+    int ret;
+
     spin_lock(&sk->lock);
-    if (sk->state != UNIX_CONNECTED) {
-        spin_unlock(&sk->lock);
-        return -ENOTCONN;
-    }
-
-    /* Block until data is available, write end closed, or signal */
-    struct unix_blocked_node node;
-    node.task = current;
-    node.next = NULL;
-
     for (;;) {
+        if (sk->state == UNIX_CLOSED) {
+            spin_unlock(&sk->lock);
+            ret = -ENOTCONN;
+            goto out;
+        }
         if (sk->count > 0) break;
-        if (!sk->write_open || !sk->peer || sk->peer->state != UNIX_CONNECTED) {
+        if (!sk->write_open) {
+            /* EOF: peer closed its write side */
             spin_unlock(&sk->lock);
-            return 0; /* EOF */
+            ret = 0;
+            goto out;
         }
-
-        current->state = TASK_BLOCKED;
-        node.next = sk->blocked_readers;
-        sk->blocked_readers = &node;
-        spin_unlock(&sk->lock);
-
         if (current && current->sig && current->sig->pending) {
-            spin_lock(&sk->lock);
-            struct unix_blocked_node **prev = &sk->blocked_readers;
-            while (*prev) {
-                if (*prev == &node) {
-                    *prev = node.next;
-                    break;
-                }
-                prev = &(*prev)->next;
-            }
             spin_unlock(&sk->lock);
-            current->state = TASK_READY;
             current->t_errno = EINTR;
-            return -1;
+            ret = -1;
+            goto out;
         }
-        schedule();
+        if (!node) {
+            node = unix_block_alloc();
+            if (!node) {
+                spin_unlock(&sk->lock);
+                ret = -ENOMEM;
+                goto out;
+            }
+        }
+        unix_block_sleep(&sk->blocked_readers, node, &sk->lock);
+        unix_block_done(&sk->blocked_readers, node, &sk->lock);
+        node = NULL;
         spin_lock(&sk->lock);
-        if (sk->state != UNIX_CONNECTED) {
-            spin_unlock(&sk->lock);
-            return -ENOTCONN;
-        }
+    }
+    if (node) {
+        kfree(node);
+        node = NULL;
     }
 
     /* Read from own ring buffer */
@@ -526,17 +637,25 @@ int unix_recv(struct unix_sock *sk, void *buf, int max_len) {
     unix_wake_all(&sk->blocked_writers);
 
     spin_unlock(&sk->lock);
-    return (int)toread;
+    ret = (int)toread;
+
+out:
+    if (node) kfree(node);
+    unix_sock_put(sk);
+    return ret;
 }
 
 /* ================================================================
- * unix_sendto (SOCK_DGRAM)                                     
+ * unix_sendto (SOCK_DGRAM)
  * ================================================================ */
 int unix_sendto(struct unix_sock *sk, const void *data, int len,
                 const struct sockaddr_un *addr) {
     if (!sk || !data || len <= 0) return -EINVAL;
     if (sk->type != SOCK_DGRAM) return -EOPNOTSUPP;
     if (!addr || addr->sun_family != AF_UNIX) return -EINVAL;
+
+    /* FIXED (v4.6.0): RPT-§11.6 — reject absurd single datagrams. */
+    if (len > UNIX_DGRAM_MAX_MSG) return -EMSGSIZE;
 
     spin_lock(&unix_global_lock);
 
@@ -553,6 +672,19 @@ int unix_sendto(struct unix_sock *sk, const void *data, int len,
         spin_unlock(&dest->lock);
         spin_unlock(&unix_global_lock);
         return -ECONNREFUSED;
+    }
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.6 — bound the queue by depth AND bytes.
+     * Before this, a local task could loop sendto() into a socket nobody
+     * read from and exhaust kernel memory (system-wide DoS); now the
+     * sender gets EAGAIN once the receiver's queue is full.
+     */
+    if (dest->dgram_count >= UNIX_DGRAM_MAX_QUEUE ||
+        dest->dgram_bytes + len > UNIX_DGRAM_MAX_BYTES) {
+        spin_unlock(&dest->lock);
+        spin_unlock(&unix_global_lock);
+        return -EAGAIN;
     }
 
     /* Allocate a datagram node */
@@ -593,6 +725,7 @@ int unix_sendto(struct unix_sock *sk, const void *data, int len,
         dest->dgram_tail = dg;
     }
     dest->dgram_count++;
+    dest->dgram_bytes += len;
 
     /* Wake blocked readers */
     unix_wake_all(&dest->blocked_readers);
@@ -604,49 +737,51 @@ int unix_sendto(struct unix_sock *sk, const void *data, int len,
 }
 
 /* ================================================================
- * unix_recvfrom (SOCK_DGRAM)                                   
+ * unix_recvfrom (SOCK_DGRAM)
  * ================================================================ */
 int unix_recvfrom(struct unix_sock *sk, void *buf, int max_len,
                   struct sockaddr_un *addr, int *addrlen) {
     if (!sk || !buf || max_len <= 0) return -EINVAL;
     if (sk->type != SOCK_DGRAM) return -EOPNOTSUPP;
 
+    /* FIXED (v4.6.0): RPT-§11.6 — temp reference for the blocking wait. */
+    unix_sock_get(sk);
+
+    struct unix_blocked_node *node = NULL;
+    int ret;
+
     spin_lock(&sk->lock);
 
     /* Block until a datagram is available or signal */
-    struct unix_blocked_node node;
-    node.task = current;
-    node.next = NULL;
-
     for (;;) {
         if (sk->dgram_count > 0) break;
         if (!sk->read_open) {
             spin_unlock(&sk->lock);
-            return 0;
+            ret = 0;
+            goto out;
         }
-
-        current->state = TASK_BLOCKED;
-        node.next = sk->blocked_readers;
-        sk->blocked_readers = &node;
-        spin_unlock(&sk->lock);
-
         if (current && current->sig && current->sig->pending) {
-            spin_lock(&sk->lock);
-            struct unix_blocked_node **prev = &sk->blocked_readers;
-            while (*prev) {
-                if (*prev == &node) {
-                    *prev = node.next;
-                    break;
-                }
-                prev = &(*prev)->next;
-            }
             spin_unlock(&sk->lock);
-            current->state = TASK_READY;
             current->t_errno = EINTR;
-            return -1;
+            ret = -1;
+            goto out;
         }
-        schedule();
+        if (!node) {
+            node = unix_block_alloc();
+            if (!node) {
+                spin_unlock(&sk->lock);
+                ret = -ENOMEM;
+                goto out;
+            }
+        }
+        unix_block_sleep(&sk->blocked_readers, node, &sk->lock);
+        unix_block_done(&sk->blocked_readers, node, &sk->lock);
+        node = NULL;
         spin_lock(&sk->lock);
+    }
+    if (node) {
+        kfree(node);
+        node = NULL;
     }
 
     /* Dequeue the first datagram */
@@ -654,6 +789,7 @@ int unix_recvfrom(struct unix_sock *sk, void *buf, int max_len,
     sk->dgram_head = dg->next;
     if (!sk->dgram_head) sk->dgram_tail = NULL;
     sk->dgram_count--;
+    sk->dgram_bytes -= dg->len;
 
     int copy_len = dg->len;
     if (copy_len > max_len) copy_len = max_len;
@@ -673,7 +809,12 @@ int unix_recvfrom(struct unix_sock *sk, void *buf, int max_len,
 
     kfree(dg->data);
     kfree(dg);
-    return copy_len;
+    ret = copy_len;
+
+out:
+    if (node) kfree(node);
+    unix_sock_put(sk);
+    return ret;
 }
 
 /* ================================================================
@@ -686,6 +827,7 @@ static void unix_socket_flush_queues(struct unix_sock *sk) {
     if (sk->buf) {
         kfree(sk->buf);
         sk->buf = NULL;
+        sk->buf_size = 0;
     }
 
     /* Free any remaining datagrams */
@@ -695,115 +837,19 @@ static void unix_socket_flush_queues(struct unix_sock *sk) {
         if (dg->data) kfree(dg->data);
         kfree(dg);
     }
+    sk->dgram_tail = NULL;
+    sk->dgram_count = 0;
+    sk->dgram_bytes = 0;
 }
 
 /* ================================================================
- * unix_sock_get — Atomic refcount increment
- * ================================================================ */
-static inline void unix_sock_get(struct unix_sock *sk) {
-    if (!sk) return;
-    __sync_fetch_and_add(&sk->refcount, 1);
-}
-
-/* ================================================================
- * unix_sock_put — Atomic refcount decrement & free when zero
- * ================================================================ */
-static void unix_sock_put(struct unix_sock *sk) {
-    if (!sk) return;
-    if (__sync_sub_and_fetch(&sk->refcount, 1) == 0) {
-        /* Last reference — free the socket */
-        if (sk->peer) {
-            sk->peer->peer = NULL;
-            unix_sock_put(sk->peer);
-        }
-        unix_socket_flush_queues(sk);
-        kfree(sk);  /* FIXED (v4.3.3): UNIX-001 — safe cleanup */
-    }
-}
-
-/* ================================================================
- * unix_socket_close — Close by fd with atomic refcount
- * ================================================================ */
-static int unix_socket_close(int fd)
-    __attribute__((unused)); /* close-by-fd path kept beside close-by-sock */
-static int unix_socket_close(int fd) {
-    struct unix_sock *sock = fd_to_unix_sock(fd);
-    if (!sock) return -EBADF;
-
-    spin_lock(&sock->lock);
-    sock->state = UNIX_CLOSED;
-    spin_unlock(&sock->lock);
-
-    /* Notify peer */
-    if (sock->peer) {
-        sock->peer->peer = NULL;
-    }
-
-    /* Drop the fd reference */
-    unix_sock_put(sock);
-    return 0;
-}
-
-/* ================================================================
- * unix_socket_fork — Child inherits reference on fork
- * ================================================================ */
-int unix_socket_fork(struct unix_sock *sock) {
-    if (!sock) return -EINVAL;
-    unix_sock_get(sock);  /* Child inherits reference */
-    return 0;
-}
-
-/* ================================================================
- * unix_close                                                   
+ * unix_close
  * ================================================================ */
 void unix_close(struct unix_sock *sk) {
-    if (!sk) return;
+    if (!sk || sk->magic != UNIX_SOCK_MAGIC) return;
 
-    /* Acquire locks in address order to avoid AB-BA deadlock */
-    struct unix_sock *peer = NULL;
-
-    spin_lock(&sk->lock);
-    peer = sk->peer;
-    if (peer) {
-        /* Lock ordering: lower address first */
-        if ((uintptr_t)sk < (uintptr_t)peer) {
-            spin_lock(&peer->lock);
-        } else {
-            spin_unlock(&sk->lock);
-            spin_lock(&peer->lock);
-            spin_lock(&sk->lock);
-        }
-    }
-
-    /* Mark both ends closed */
-    sk->read_open = 0;
-    sk->write_open = 0;
-
-    /* Wake all blocked readers and writers */
-    unix_wake_all(&sk->blocked_readers);
-    unix_wake_all(&sk->blocked_writers);
-
-    /* Wake peer's blocked readers/writers */
-    if (peer) {
-        peer->read_open = 0;
-        peer->write_open = 0;
-        unix_wake_all(&peer->blocked_readers);
-        unix_wake_all(&peer->blocked_writers);
-        /* FIXED (v4.3.3): UNIX-001 — Clear the peer's
-         * back-reference.  The peer's own state is NOT set to
-         * CLOSED here — the peer manages its own lifecycle.
-         * Release locks before calling unix_sock_put to avoid
-         * use-after-free on the lock object. */
-        peer->peer = NULL;
-        sk->peer = NULL;
-        spin_unlock(&peer->lock);
-    }
-
-    sk->state = UNIX_CLOSED;
-
-    spin_unlock(&sk->lock);
-
-    /* Remove from global bound list */
+    /* 1. Remove from the global bound-socket registry (registry lock only;
+     *    lock order is global -> socket everywhere). */
     spin_lock(&unix_global_lock);
     if (sk->path[0] != '\0') {
         struct unix_sock **prev = &unix_bound_list;
@@ -817,68 +863,209 @@ void unix_close(struct unix_sock *sk) {
     }
     spin_unlock(&unix_global_lock);
 
-    /* FIXED (v4.3.3): UNIX-001 — Drop references after all locks released.
-     * unix_sock_put is atomic and may free the socket if refcount reaches 0. */
+    /* 2. Detach the peer (weak pointer: take a temporary reference while
+     *    our lock is held so it cannot be freed under us), detach any
+     *    connections queued for accept(), and close our own end. */
+    struct unix_sock *peer = NULL;
+    struct unix_sock *pending = NULL;
+
+    spin_lock(&sk->lock);
+    peer = sk->peer;
+    if (peer) unix_sock_get(peer);
+    pending = sk->accept_queue;
+    sk->accept_queue = NULL;
+    sk->accept_queue_len = 0;
+
+    sk->read_open = 0;
+    sk->write_open = 0;
+    sk->state = UNIX_CLOSED;
+    unix_wake_all(&sk->blocked_readers);
+    unix_wake_all(&sk->blocked_writers);
+    spin_unlock(&sk->lock);
+
+    /* 3. Close the other end of the connection: both peers' peer pointers
+     *    are cleared and both directions are marked closed, waking every
+     *    task blocked on either end. */
     if (peer) {
-        unix_sock_put(peer);
+        unix_lock_pair(sk, peer);
+        sk->read_open = 0;
+        sk->write_open = 0;
+        if (sk->peer == peer) sk->peer = NULL;
+        if (peer->peer == sk) peer->peer = NULL;
+        peer->read_open = 0;
+        peer->write_open = 0;
+        unix_wake_all(&peer->blocked_readers);
+        unix_wake_all(&peer->blocked_writers);
+        unix_unlock_pair(sk, peer);
+        unix_sock_put(peer);   /* release the temporary reference */
     }
+
+    /*
+     * 4. Tear down connections that were queued for accept() but never
+     *    accepted.  FIXED (v4.6.0): RPT-§11.6 — closing a listener used to
+     *    leak (or, before the ownership rules above, UAF) every pending
+     *    child; the queue held their only reference.
+     */
+    while (pending) {
+        struct unix_sock *child = pending;
+        pending = child->next;
+        child->next = NULL;
+
+        struct unix_sock *cp = NULL;
+        spin_lock(&child->lock);
+        cp = child->peer;
+        if (cp) unix_sock_get(cp);
+        child->peer = NULL;
+        child->read_open = 0;
+        child->write_open = 0;
+        child->state = UNIX_CLOSED;
+        unix_wake_all(&child->blocked_readers);
+        unix_wake_all(&child->blocked_writers);
+        spin_unlock(&child->lock);
+
+        if (cp) {
+            spin_lock(&cp->lock);
+            if (cp->peer == child) cp->peer = NULL;
+            cp->read_open = 0;
+            cp->write_open = 0;
+            unix_wake_all(&cp->blocked_readers);
+            unix_wake_all(&cp->blocked_writers);
+            spin_unlock(&cp->lock);
+            unix_sock_put(cp);
+        }
+        unix_sock_put(child);
+    }
+
+    /* 5. Drop the ownership reference (frees when this was the last one). */
     unix_sock_put(sk);
 }
 
 /* ================================================================
- * unix_poll                                                    
+ * unix_task_exit — reclaim blocked nodes of an exiting task
+ *
+ * FIXED (v4.6.0): RPT-§11.6 — with heap-allocated nodes a killed task no
+ * longer leaves a dangling stack pointer, but its node would stay queued
+ * (a bounded leak) and a later wakeup would touch a dead task_struct.
+ * The scheduler calls this from its task-exit path (see unix.h) so the
+ * nodes are unlinked and freed before the task_struct is released.
+ *
+ * Limitation (documented in FIXME-net section of the audit report): this
+ * walks the bound-socket registry only, so a task blocked on an unbound
+ * connected socket is not covered — such sockets are reachable only from
+ * fd tables, which the net stack cannot walk from here.
+ * ================================================================ */
+void unix_task_exit(struct task_struct *t) {
+    if (!t) return;
+
+    spin_lock(&unix_global_lock);
+    struct unix_sock *sk = unix_bound_list;
+    while (sk) {
+        struct unix_sock *next = sk->next;
+        spin_lock(&sk->lock);
+        struct unix_blocked_node **lists[2] = {
+            &sk->blocked_readers, &sk->blocked_writers
+        };
+        for (int li = 0; li < 2; li++) {
+            struct unix_blocked_node **pp = lists[li];
+            while (*pp) {
+                struct unix_blocked_node *n = *pp;
+                if (n->task == t) {
+                    *pp = n->next;
+                    kfree(n);
+                } else {
+                    pp = &n->next;
+                }
+            }
+        }
+        spin_unlock(&sk->lock);
+        sk = next;
+    }
+    spin_unlock(&unix_global_lock);
+}
+
+/* ================================================================
+ * unix_socket_fork — Child inherits reference on fork
+ * ================================================================ */
+int unix_socket_fork(struct unix_sock *sock) {
+    if (!sock) return -EINVAL;
+    unix_sock_get(sock);  /* Child inherits reference */
+    return 0;
+}
+
+/* ================================================================
+ * unix_poll
  * ================================================================ */
 int unix_poll(struct unix_sock *sk, int events) {
     if (!sk) return 0;
     int revents = 0;
 
+    /* POSIX poll bits */
+    enum { UPOLLIN = 0x001, UPOLLOUT = 0x004, UPOLLERR = 0x008, UPOLLHUP = 0x010 };
+
     spin_lock(&sk->lock);
 
+    int connected = (sk->state == UNIX_CONNECTED);
+    int listening = (sk->state == UNIX_LISTENING);
+
     if (sk->type == SOCK_STREAM) {
-        if (events & 0x001) { /* POLLIN */
-            if (sk->state == UNIX_LISTENING && sk->accept_queue_len > 0) {
-                revents |= 0x001;
-            } else if (sk->state == UNIX_CONNECTED && sk->count > 0) {
-                revents |= 0x001;
-            } else if (sk->state != UNIX_CONNECTED && sk->state != UNIX_LISTENING) {
-                revents |= 0x001; /* HUP */
+        if (events & UPOLLIN) {
+            if (listening && sk->accept_queue_len > 0) {
+                revents |= UPOLLIN;
+            } else if (connected && sk->count > 0) {
+                revents |= UPOLLIN;
+            } else if (connected && !sk->write_open) {
+                revents |= UPOLLIN;   /* EOF is readable */
             }
         }
-        if (events & 0x004) { /* POLLOUT */
-            if (sk->state == UNIX_CONNECTED) {
-                struct unix_sock *peer = sk->peer;
-                if (peer) {
-                    spin_lock(&peer->lock);
-                    if (peer->count < peer->buf_size) {
-                        revents |= 0x004;
-                    }
-                    spin_unlock(&peer->lock);
-                }
-            }
-        }
-        if (events & 0x010) { /* POLLHUP */
-            if (sk->state != UNIX_CONNECTED) {
-                revents |= 0x001; /* readable with EOF */
+        if (events & (UPOLLHUP | UPOLLIN)) {
+            if (!connected && !listening) {
+                /* FIXED (v4.6.0): RPT-§11.6 — the HUP branch used to set
+                 * the POLLIN bit instead of POLLHUP. */
+                revents |= UPOLLHUP;
             }
         }
     } else {
         /* SOCK_DGRAM */
-        if (events & 0x001) {
+        if (events & UPOLLIN) {
             if (sk->dgram_count > 0 || !sk->read_open) {
-                revents |= 0x001;
+                revents |= UPOLLIN;
             }
         }
-        if (events & 0x004) {
-            revents |= 0x004; /* DGRAM is always writable */
+        if (events & UPOLLOUT) {
+            if (sk->read_open) revents |= UPOLLOUT;  /* DGRAM is writable */
+            else revents |= UPOLLHUP;
         }
     }
 
+    int want_out = (events & UPOLLOUT) && sk->type == SOCK_STREAM && connected;
+    struct unix_sock *peer = NULL;
+    if (want_out) {
+        peer = sk->peer;
+        if (peer) unix_sock_get(peer);   /* temp ref before dropping lock */
+    }
     spin_unlock(&sk->lock);
+
+    if (want_out) {
+        if (peer) {
+            spin_lock(&peer->lock);
+            if (peer->read_open && peer->state == UNIX_CONNECTED &&
+                peer->count < peer->buf_size) {
+                revents |= UPOLLOUT;
+            } else if (!peer->read_open) {
+                revents |= UPOLLHUP;
+            }
+            spin_unlock(&peer->lock);
+            unix_sock_put(peer);
+        } else {
+            revents |= UPOLLERR;
+        }
+    }
+
     return revents;
 }
 
 /* ================================================================
- * unix_getsockname                                             
+ * unix_getsockname
  * ================================================================ */
 int unix_getsockname(struct unix_sock *sk, struct sockaddr_un *addr,
                      int *addrlen) {
@@ -898,5 +1085,3 @@ int unix_getsockname(struct unix_sock *sk, struct sockaddr_un *addr,
     spin_unlock(&sk->lock);
     return 0;
 }
-
-#pragma GCC diagnostic pop

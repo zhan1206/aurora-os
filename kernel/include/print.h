@@ -4,10 +4,12 @@
 #ifndef PRINT_H
 #define PRINT_H
 
-/* Initialize serial port (COM1 at 0x3F8, 38400 8N1) */
+/* Initialize serial port (COM1 at 0x3F8, 115200 8N1) */
 void serial_init(void);
 
-/* Print a null-terminated string to both serial and VGA */
+/* Print a null-terminated string to serial (early boot) or console.
+ * FIXED (v4.6.0): RPT-§15.2 — while the console is not up yet, newlines
+ * are translated to CRLF for the serial terminal. */
 void printk(const char *s);
 
 /* Signal that the console is ready for VGA output */

@@ -1,9 +1,24 @@
 #!/usr/bin/env python3
 """验证修复后的算法（网络字节序累加 + 结果转存表示）能否产生正确线上校验和。
-数据直接取自 netcap.pcap 中的真实 DISCOVER。"""
-import struct
+数据取自一个 pcap 文件中的真实 DISCOVER 帧。
 
-data = open("/mnt/d/自制操作系统/netcap.pcap", "rb").read()
+Usage: python3 tools/verify_fix.py [capture.pcap]
+       (default: <repo>/net.pcap; the file is a local capture, not tracked)
+"""
+import struct
+import sys
+from pathlib import Path
+
+# FIXED (v4.6.0): RPT-§16.3 — the old script hardcoded the author's
+# /mnt/d/.../netcap.pcap.  Take the capture path from the CLI and default to
+# this repository's net.pcap.
+ROOT = Path(__file__).resolve().parent.parent
+pcap_path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "net.pcap"
+if not pcap_path.is_file():
+    raise SystemExit(f"verify_fix: capture not found: {pcap_path}\n"
+                     "usage: python3 tools/verify_fix.py <capture.pcap>")
+
+data = pcap_path.read_bytes()
 # 找第一个 0x0800 帧
 off = 24
 frame = None
@@ -15,6 +30,9 @@ while off + 16 <= len(data):
     if len(f) > 14 and struct.unpack_from(">H", f, 12)[0] == 0x0800:
         frame = f
         break
+
+if frame is None:
+    raise SystemExit(f"verify_fix: no IPv4 frame found in {pcap_path}")
 
 ip = frame[14:]
 ihl = (ip[0] & 0xF) * 4

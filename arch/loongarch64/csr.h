@@ -140,18 +140,28 @@ static inline void csr_write(uint32_t csr_num, uint64_t val) {
     asm volatile ("csrwr %0, %1" : "+r"(val) : "i"(csr_num) : "memory");
 }
 
-/* CSR exchange (read-modify-write)
- * csrxchg rd, rj, csr_num:
- *   rd = old CSR value, CSR = rj
- * FIXED: operand order was swapped — %1 (old_val) was output-only
- * but was being written to the CSR, causing garbage CSR writes. */
-static inline uint64_t csr_xchg(uint32_t csr_num, uint64_t new_val) {
-    uint64_t old_val;
+/*
+ * CSR exchange (read-modify-write)
+ *
+ * LoongArch:  csrxchg rd, rj, csr_num
+ *   GR[rd] (old value) = CSR
+ *   CSR = (CSR & ~GR[rj]) | (GR[rd] & GR[rj])
+ * i.e. rj is the MASK and rd carries the new bits.
+ *
+ * FIXED (v4.6.0): RPT-§13.1 — the old helper passed the new value as rj
+ * (the mask operand) and an uninitialised output register as rd (the
+ * value operand).  Nothing calls it today, but any use would have written
+ * garbage selected by a garbage mask.  The signature now takes the mask
+ * explicitly, and the value register is read-write ("+r") because csrxchg
+ * writes the old CSR value back into it.
+ */
+static inline uint64_t csr_xchg(uint32_t csr_num, uint64_t mask, uint64_t value) {
+    uint64_t val = value;
     asm volatile ("csrxchg %0, %1, %2"
-        : "=r"(old_val)
-        : "r"(new_val), "i"(csr_num)
+        : "+r"(val)
+        : "r"(mask), "i"(csr_num)
         : "memory");
-    return old_val;
+    return val;   /* old CSR value */
 }
 
 /* TLB invalidation helpers */

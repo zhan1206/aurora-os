@@ -8,33 +8,23 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# Build userspace
+# FIXED (v4.6.0): RPT-§16.2 — this script used to drive the legacy
+# userspace/Makefile.user + ld-so/Makefile pair, a third divergent copy of
+# the user-space rules.  The root Makefile is the single authoritative
+# entry point (same targets CI/release use), so delegate to it.
 echo "Building userspace..."
-cd userspace
-make -f Makefile.user all
-# FIXED (v4.5.1): P0-6-LDSO — build the dynamic linker as well.
-make -C ld-so -f Makefile all
-cd ..
+make userspace
 
-# Embed hello, shell, the dynamic-link test chain (dynhello + libdyn.so
-# + ld.so) into the kernel.
-# FIXED (v4.5.1): P1-EMBED — one single multi-input call: the second
-# invocation previously REGENERATED embedded_files.c from scratch and
-# dropped /hello from the embedded set.
 echo "Embedding userspace binaries into kernel..."
-python3 scripts/embed_binary.py userspace/hello userspace/shell \
-    userspace/syscall_test userspace/dynhello userspace/libdyn.so \
-    userspace/ld-so/ld.so \
-    kernel/embedded_files.c
+make embed
 
 # Build kernel + ISO.
-# FIXED (v4.5.1): P0-ISO-STALE — this ran plain `make` (default goal
-# = kernel.elf only, and before the .DEFAULT_GOAL fix it could even be
-# a silent no-op).  os.iso was NEVER regenerated here, so every QEMU
+# FIXED (v4.5.1): P0-ISO-STALE — this ran plain `make` (default goal =
+# kernel.elf only), so os.iso was NEVER regenerated here and every QEMU
 # test silently booted the previous ISO.  Build the iso target so the
 # bootable image always reflects the current sources.
-echo "Building kernel..."
-make -j1 iso
+echo "Building kernel and ISO..."
+make iso
 
 # Done
 echo "Build complete. Generated os.iso"

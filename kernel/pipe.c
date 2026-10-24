@@ -68,6 +68,7 @@ static inline void pipe_spin_unlock(volatile uint32_t *lock) {
 struct pipe_blocked_node {
     struct task_struct *task;
     struct pipe_blocked_node *next;
+    int on_list;   /* FIXED (v4.6.0): RPT-§4.8 — 1 while linked in a waiter list */
 };
 
 /* Pipe ring buffer */
@@ -78,14 +79,59 @@ struct pipe_ring {
     uint32_t count;       /* bytes in buffer */
     int      read_open;   /* read end still open? */
     int      write_open;  /* write end still open? */
-    /* FIXED (v4.2.7): BUG-PIPE-CLOSE-WAKE */
-    int      closed;      /* set to 1 when pipe is closed */
+    /* FIXED (v4.6.0): RPT-§7.1 — `closed` is now only set when BOTH ends are
+     * closed (the ring is about to be freed).  It used to be set when either
+     * end closed, which made read() return EPIPE instead of draining the
+     * buffered data and returning EOF. */
+    int      closed;
     volatile uint32_t lock;  /* spinlock for SMP safety */
     struct pipe_blocked_node *blocked_readers;  /* linked list of blocked readers */
     struct pipe_blocked_node *blocked_writers;  /* linked list of blocked writers */
     struct inode *read_inode;   /* FIXED (v4.2.0): back-pointer to read inode */
     struct inode *write_inode;  /* FIXED (v4.2.0): back-pointer to write inode */
 };
+
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§4.8 — waiter-list helpers.
+ *
+ * The old wakeup loops only wrote `state = TASK_READY`.  A BLOCKED task has
+ * already been unlinked from the scheduler's ready tree, so it was never
+ * runnable again: every real blocking pipe operation hung forever.  All
+ * wakeups now go through task_wakeup(), and each waiter node is unlinked
+ * from the list *before* the task is woken so the stack-allocated node
+ * cannot be followed after its owner returns.  Callers hold ring->lock.
+ * ================================================================ */
+static void pipe_enqueue_waiter(struct pipe_blocked_node **list,
+                                struct pipe_blocked_node *node) {
+    node->task = current;
+    node->next = *list;
+    node->on_list = 1;
+    *list = node;
+}
+
+static void pipe_dequeue_waiter(struct pipe_blocked_node **list,
+                                struct pipe_blocked_node *node) {
+    if (!node->on_list) return;   /* waker already unlinked us */
+    struct pipe_blocked_node **pp = list;
+    while (*pp) {
+        if (*pp == node) { *pp = node->next; break; }
+        pp = &(*pp)->next;
+    }
+    node->on_list = 0;
+    node->next = NULL;
+}
+
+static void pipe_wake_all(struct pipe_blocked_node **list) {
+    struct pipe_blocked_node **pp = list;
+    while (*pp) {
+        struct pipe_blocked_node *n = *pp;
+        *pp = n->next;
+        n->next = NULL;
+        n->on_list = 0;
+        task_wakeup(n->task);
+    }
+}
+
 
 /* ================================================================
  * Pipe file operations
@@ -104,115 +150,85 @@ static ssize_t pipe_read(struct file *filp, void *buf, size_t count,
     if (!ring) return -1;
 
     /*
-     * FIXED (v4.4.5): P3-02 — pipe: check ring->closed to reject
-     * reads on closed pipes.  The ring->closed flag was set in
-     * pipe_close() but never checked, allowing reads/writes on
-     * a pipe whose other end was already closed.
+     * FIXED (v4.6.0): RPT-§7.1 — EOF/EPIPE semantics.
+     *
+     * Old behaviour: pipe_close() set ring->closed on *either* end closing,
+     * and this function returned EPIPE as soon as that flag was set — so a
+     * writer closing its end (the normal EOF case!) made the reader lose
+     * all buffered data and fail with EPIPE.  POSIX: read on a pipe whose
+     * write end is closed returns the buffered data first, then 0 (EOF).
+     * The EPIPE check is therefore gone from the read path entirely; EOF is
+     * detected at the point where the buffer is empty and write_open == 0.
      */
-    if (ring->closed) { current->t_errno = EPIPE; return -1; }
+    if (count == 0) return 0;
 
     /*
-     * FIXED (v4.2.7): BUG-PIPE-ADDR-VALIDATE
-     * Validate user buffer address before copying data.  Without this
-     * check, a malicious process could pass a kernel address and use
-     * pipe_read to read arbitrary kernel memory via the memcpy after
-     * stac() (which disables SMAP).
+     * FIXED (v4.6.0): RPT-§4.1/§7.1 — VFS staging contract: read()/write()
+     * callbacks always receive a KERNEL buffer (vfs_read/vfs_write copy user
+     * data through a staging buffer first).  The old user_addr_range_ok /
+     * user_pages_mapped checks therefore rejected every kernel-side pipe
+     * user (selftest, kernel shell) and the stac/memcpy pair was dead
+     * weight.  A plain memcpy is correct here.
      */
-    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
 
-    /*
-     * FIXED (v4.1.4): Stack-allocated node for the blocked-readers list.
-     * Replaces single blocked_reader pointer.  Multiple readers can now
-     * block simultaneously; all are woken when data arrives.  (BUG-009)
-     */
     struct pipe_blocked_node node;
     node.task = current;
     node.next = NULL;
+    node.on_list = 0;
 
-    /* Block until data available, write end closed, or signal.
-     * Use spinlock for SMP safety: protect ring buffer state checks
-     * and modifications from concurrent access by pipe_write/pipe_close. */
     for (;;) {
+        char tmp[256];
+        size_t chunk;
+
         pipe_spin_lock(&ring->lock);
 
-        if (ring->count > 0) break;  /* data available */
+        if (ring->count > 0) {
+            chunk = count;
+            if (chunk > ring->count) chunk = ring->count;
+            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+
+            /* Move bytes from the ring into a kernel bounce buffer while
+             * the lock is held, then copy to the (kernel) destination with
+             * the lock released. */
+            size_t first = PIPE_BUF_SIZE - ring->head;
+            if (first > chunk) first = chunk;
+            memcpy(tmp, ring->buf + ring->head, first);
+            if (chunk > first) memcpy(tmp + first, ring->buf, chunk - first);
+            ring->head = (ring->head + (uint32_t)chunk) % PIPE_BUF_SIZE;
+            ring->count -= (uint32_t)chunk;
+
+            /* Wake ALL blocked writers now that space is available. */
+            pipe_wake_all(&ring->blocked_writers);
+            pipe_spin_unlock(&ring->lock);
+
+            memcpy(buf, tmp, chunk);
+            return (ssize_t)chunk;
+        }
+
         if (!ring->write_open) {
             pipe_spin_unlock(&ring->lock);
-            return 0;  /* EOF */
+            return 0;  /* EOF: no data buffered and no writer left */
         }
-        /*
-         * FIXED (v4.1.8): Set state to TASK_BLOCKED BEFORE unlocking.
-         * Previously, the state was set AFTER unlock, creating a race:
-         * the writer could wake us (set state=TASK_READY) between our
-         * unlock and state=TASK_BLOCKED, then we overwrite it with
-         * TASK_BLOCKED and call schedule() — permanent hang.
-         * (BUG C-1 / P0-4)
-         */
-        current->state = TASK_BLOCKED;
-        /* Add to blocked readers linked list (head insertion) */
-        node.next = ring->blocked_readers;
-        ring->blocked_readers = &node;
+
+        /* Block: enqueue ourselves and atomically leave the ready tree.
+         * The state transition happens while ring->lock is held so a
+         * concurrent writer's wakeup can never be lost. */
+        pipe_enqueue_waiter(&ring->blocked_readers, &node);
+        task_block_current();
         pipe_spin_unlock(&ring->lock);
 
-        if (!current) return -1;
-        if (current->sig && current->sig->pending) {
-            /* Remove ourselves from the blocked list on signal */
-            pipe_spin_lock(&ring->lock);
-            struct pipe_blocked_node **prev = &ring->blocked_readers;
-            while (*prev) {
-                if (*prev == &node) {
-                    *prev = node.next;
-                    break;
-                }
-                prev = &(*prev)->next;
-            }
-            pipe_spin_unlock(&ring->lock);
-            current->state = TASK_READY;
-            current->t_errno = EINTR; return -1;
-        }
         schedule();
-        /* After wakeup, re-acquire lock and re-check */
-    }
 
-    /* Read from ring buffer (lock still held) */
-    size_t toread = count;
-    if (toread > ring->count) toread = ring->count;
+        /* Resumed: unlink (the Waker may already have) and re-check. */
+        pipe_spin_lock(&ring->lock);
+        pipe_dequeue_waiter(&ring->blocked_readers, &node);
+        pipe_spin_unlock(&ring->lock);
 
-    /*
-     * Copy from ring buffer. First copy from head to end of buffer,
-     * then wrap around and copy from start if needed.
-     */
-    size_t first_chunk = PIPE_BUF_SIZE - ring->head;
-    if (first_chunk > toread) first_chunk = toread;
-
-    /*
-     * FIXED (v4.2.5): BUG-PIPE-SMAP
-     * Wrap user-space access with stac()/clac() to allow SMAP-
-     * protected kernels to copy data to the user buffer.  Without
-     * this, memcpy to a user-space address would cause a page fault
-     * when SMAP is enabled.
-     */
-    stac();
-    memcpy((char *)buf, ring->buf + ring->head, first_chunk);
-    if (toread > first_chunk) {
-        memcpy((char *)buf + first_chunk, ring->buf, toread - first_chunk);
-    }
-    clac();
-    ring->head = (ring->head + toread) % PIPE_BUF_SIZE;
-    ring->count -= (uint32_t)toread;
-
-    /* Wake ALL blocked writers now that we've freed some space */
-    struct pipe_blocked_node *wn = ring->blocked_writers;
-    ring->blocked_writers = NULL;
-    while (wn) {
-        if (wn->task->state == TASK_BLOCKED) {
-            wn->task->state = TASK_READY;
+        if (signal_would_deliver(current)) {
+            current->t_errno = EINTR;
+            return -1;
         }
-        wn = wn->next;
     }
-
-    pipe_spin_unlock(&ring->lock);
-    return (ssize_t)toread;
 }
 
 static ssize_t pipe_write(struct file *filp, const void *buf, size_t count,
@@ -223,122 +239,160 @@ static ssize_t pipe_write(struct file *filp, const void *buf, size_t count,
     if (!ring) return -1;
 
     /*
-     * FIXED (v4.4.5): P3-02 — pipe: check ring->closed to reject
-     * writes on closed pipes.  The ring->closed flag was set in
-     * pipe_close() but never checked, allowing writes on a pipe
-     * whose other end was already closed.
+     * FIXED (v4.6.0): RPT-§7.1 — the blanket ring->closed check is gone:
+     * a write to a pipe whose read end was closed must report EPIPE (and
+     * raise SIGPIPE) from the loop below, while a pipe whose WRITE end was
+     * closed is the normal EOF case for readers and must not affect them.
      */
-    if (ring->closed) { current->t_errno = EPIPE; return -1; }
 
     /*
-     * FIXED (v4.2.7): BUG-PIPE-ADDR-VALIDATE
-     * Validate user buffer address before reading from it.  Without
-     * this check, a malicious process could pass a kernel address
-     * and use pipe_write to leak kernel memory via the memcpy from
-     * the user buffer after stac() (which disables SMAP).
+     * FIXED (v4.6.0): RPT-§4.1/§7.1 — VFS staging contract (see pipe_read):
+     * the buffer is always a kernel pointer here; the old user-address
+     * validation rejected kernel-side writers.
      */
-    if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
+    if (count == 0) return 0;
 
-    pipe_spin_lock(&ring->lock);
-    if (!ring->read_open) {
-        pipe_spin_unlock(&ring->lock);
-        return -1;  /* Reader closed → SIGPIPE */
+    /*
+     * FIXED (v4.6.0): RPT-§7.1 — POSIX PIPE_BUF atomicity: writes of up to
+     * PIPE_BUF bytes must not interleave with other writers.  Stage the
+     * whole write in a kernel buffer and commit it in ONE locked section
+     * (the generic path below commits in <=256-byte chunks to keep user
+     * copies out of the lock, which is fine for large writes).
+     */
+    if (count <= PIPE_BUF_SIZE) {
+        uint8_t *kbuf = (uint8_t *)kmalloc(count);
+        if (kbuf) {
+            struct pipe_blocked_node wnode;
+            wnode.task = current;
+            wnode.next = NULL;
+            wnode.on_list = 0;
+
+            stac();
+            memcpy(kbuf, buf, count);
+            clac();
+            pipe_spin_lock(&ring->lock);
+            while (ring->count + (uint32_t)count > PIPE_BUF_SIZE) {
+                if (!ring->read_open) {
+                    pipe_spin_unlock(&ring->lock);
+                    kfree(kbuf);
+                    current->t_errno = EPIPE;
+                    /* Queue SIGPIPE; it is delivered by check_signals() on
+                     * the way back to user mode (delivering here would run a
+                     * user handler / do_exit inside the VFS write path). */
+                    do_sys_kill(current->pid, SIGPIPE);
+                    return -1;
+                }
+                pipe_enqueue_waiter(&ring->blocked_writers, &wnode);
+                task_block_current();
+                pipe_spin_unlock(&ring->lock);
+
+                schedule();
+
+                pipe_spin_lock(&ring->lock);
+                pipe_dequeue_waiter(&ring->blocked_writers, &wnode);
+                int interrupted = signal_would_deliver(current);
+                if (interrupted) {
+                    pipe_spin_unlock(&ring->lock);
+                    kfree(kbuf);
+                    current->t_errno = EINTR;
+                    return -1;
+                }
+            }
+
+            size_t first = PIPE_BUF_SIZE - ring->tail;
+            if (first > count) first = count;
+            memcpy(ring->buf + ring->tail, kbuf, first);
+            if (count > first) memcpy(ring->buf, kbuf + first, count - first);
+            ring->tail = (ring->tail + (uint32_t)count) % PIPE_BUF_SIZE;
+            ring->count += (uint32_t)count;
+            pipe_wake_all(&ring->blocked_readers);
+            pipe_spin_unlock(&ring->lock);
+
+            kfree(kbuf);
+            return (ssize_t)count;
+        }
     }
-    pipe_spin_unlock(&ring->lock);
 
     /*
      * FIXED (v4.1.4): Stack-allocated node for the blocked-writers list.
-     * Replaces single blocked_writer pointer.  Multiple writers can now
-     * block simultaneously; all are woken when space becomes available.
-     * (BUG-009 / 2.6)
+     * FIXED (v4.6.0): RPT-§4.8 — wakeups go through task_wakeup() and the
+     * node is unlinked by the waker before the task is made runnable.
      */
     struct pipe_blocked_node node;
     node.task = current;
     node.next = NULL;
+    node.on_list = 0;
 
     size_t total = 0;
-    const char *src = (const char *)buf;
+    uint8_t tmp[256];
+    size_t tmp_off = 0, tmp_len = 0;
 
     while (total < count) {
-        /* Block if buffer is full (with SMP-safe spinlock) */
+        /* Refill the bounce buffer outside the spinlock (RPT-§7.1). */
+        if (tmp_off == tmp_len) {
+            size_t chunk = count - total;
+            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+            memcpy(tmp, (const char *)buf + total, chunk);
+            tmp_off = 0;
+            tmp_len = chunk;
+        }
+
+        pipe_spin_lock(&ring->lock);
+
         for (;;) {
-            pipe_spin_lock(&ring->lock);
-            if (ring->count < PIPE_BUF_SIZE) break;  /* space available */
             if (!ring->read_open) {
+                /* Reader closed: no space will ever appear again. */
                 pipe_spin_unlock(&ring->lock);
-                current->t_errno = EPIPE; return -1;
+                if (total > 0) return (ssize_t)total;   /* partial write */
+                current->t_errno = EPIPE;
+                /* FIXED (v4.6.0): RPT-§7.1 — POSIX: writing to a pipe with
+                 * no reader raises SIGPIPE (and EPIPE).  The old code just
+                 * returned -1 without errno or signal.  Queue it; the syscall
+                 * return path delivers it via check_signals(). */
+                do_sys_kill(current->pid, SIGPIPE);
+                return -1;
             }
-            /*
-             * FIXED (v4.1.8): Same race condition as reader side.
-             * Set state to TASK_BLOCKED BEFORE unlocking to prevent
-             * the reader from waking us between unlock and state set.
-             * (BUG C-1 / P0-4)
-             */
-            current->state = TASK_BLOCKED;
-            /* Add to blocked writers linked list (head insertion) */
-            node.next = ring->blocked_writers;
-            ring->blocked_writers = &node;
+            if (ring->count < PIPE_BUF_SIZE) break;  /* space available */
+
+            pipe_enqueue_waiter(&ring->blocked_writers, &node);
+            task_block_current();
             pipe_spin_unlock(&ring->lock);
 
-            if (!current) return -1;
-            if (current->sig && current->sig->pending) {
-                /* Remove ourselves from the blocked list on signal */
-                pipe_spin_lock(&ring->lock);
-                struct pipe_blocked_node **prev = &ring->blocked_writers;
-                while (*prev) {
-                    if (*prev == &node) {
-                        *prev = node.next;
-                        break;
-                    }
-                    prev = &(*prev)->next;
-                }
-                pipe_spin_unlock(&ring->lock);
-                current->state = TASK_READY;
-                current->t_errno = EINTR; return -1;
-            }
             schedule();
-        }
 
-        /* lock still held: write to ring buffer */
-        size_t space = PIPE_BUF_SIZE - ring->count;
-        size_t towrite = count - total;
-        if (towrite > space) towrite = space;
-
-        /*
-         * Copy to ring buffer. First copy from tail to end of buffer,
-         * then wrap around and copy from start if needed.
-         */
-        size_t first_chunk = PIPE_BUF_SIZE - ring->tail;
-        if (first_chunk > towrite) first_chunk = towrite;
-
-        /*
-         * FIXED (v4.2.5): BUG-PIPE-SMAP
-         * Wrap user-space access with stac()/clac() to allow SMAP-
-         * protected kernels to read from the user buffer.  Without
-         * this, memcpy from a user-space address would cause a page
-         * fault when SMAP is enabled.
-         */
-        stac();
-        memcpy(ring->buf + ring->tail, src + total, first_chunk);
-        if (towrite > first_chunk) {
-            memcpy(ring->buf, src + total + first_chunk, towrite - first_chunk);
-        }
-        clac();
-        ring->tail = (ring->tail + towrite) % PIPE_BUF_SIZE;
-        ring->count += (uint32_t)towrite;
-
-        /* Wake ALL blocked readers now that we've written some data */
-        struct pipe_blocked_node *rn = ring->blocked_readers;
-        ring->blocked_readers = NULL;
-        while (rn) {
-            if (rn->task->state == TASK_BLOCKED) {
-                rn->task->state = TASK_READY;
+            pipe_spin_lock(&ring->lock);
+            pipe_dequeue_waiter(&ring->blocked_writers, &node);
+            int interrupted = signal_would_deliver(current);
+            if (interrupted) {
+                pipe_spin_unlock(&ring->lock);
+                if (total > 0) return (ssize_t)total;
+                current->t_errno = EINTR;
+                return -1;
             }
-            rn = rn->next;
         }
+
+        /* Ring space is available and the lock is held. */
+        size_t space = PIPE_BUF_SIZE - ring->count;
+        size_t n = tmp_len - tmp_off;
+        if (n > space) n = space;
+        if (n == 0) {  /* defensive: cannot happen after the space check */
+            pipe_spin_unlock(&ring->lock);
+            continue;
+        }
+
+        size_t first = PIPE_BUF_SIZE - ring->tail;
+        if (first > n) first = n;
+        memcpy(ring->buf + ring->tail, tmp + tmp_off, first);
+        if (n > first) memcpy(ring->buf, tmp + tmp_off + first, n - first);
+        ring->tail = (ring->tail + (uint32_t)n) % PIPE_BUF_SIZE;
+        ring->count += (uint32_t)n;
+        tmp_off += n;
+        total += n;
+
+        /* Wake ALL blocked readers now that data is available. */
+        pipe_wake_all(&ring->blocked_readers);
 
         pipe_spin_unlock(&ring->lock);
-        total += towrite;
     }
 
     return (ssize_t)total;
@@ -361,30 +415,26 @@ static int pipe_close(struct inode *inode, struct file *filp) {
 
     /*
      * FIXED (v4.2.7): BUG-PIPE-CLOSE-WAKE
-     * When a pipe end is closed, wake up any tasks blocked on the
-     * opposite end.  Readers blocked on an empty pipe should get
-     * EOF (0), and writers blocked on a full pipe should get EPIPE.
-     * Without this, blocked tasks hang forever when the other end
-     * is closed.
+     * FIXED (v4.6.0): RPT-§7.1/§4.8 — close only its OWN side and wake the
+     * side that can now make progress (writers when the read end goes away
+     * → EPIPE, readers when the write end goes away → EOF).  The old code
+     * set a blanket ring->closed flag on either close (making readers lose
+     * buffered data with EPIPE) and woke tasks with a raw `state = READY`,
+     * which never re-inserted them into the ready tree (permanent hang).
      */
-    ring->closed = 1;
-    /* Wake all blocked readers */
-    struct pipe_blocked_node *rn = ring->blocked_readers;
-    ring->blocked_readers = NULL;
-    while (rn) {
-        if (rn->task->state == TASK_BLOCKED) {
-            rn->task->state = TASK_READY;
-        }
-        rn = rn->next;
+    int read_end = (inode->ops == &pipe_read_ops);
+    if (read_end) {
+        ring->read_open = 0;
+        pipe_wake_all(&ring->blocked_writers);   /* writers must see EPIPE */
+    } else {
+        ring->write_open = 0;
+        pipe_wake_all(&ring->blocked_readers);   /* readers drain then EOF */
     }
-    /* Wake all blocked writers */
-    struct pipe_blocked_node *wn = ring->blocked_writers;
-    ring->blocked_writers = NULL;
-    while (wn) {
-        if (wn->task->state == TASK_BLOCKED) {
-            wn->task->state = TASK_READY;
-        }
-        wn = wn->next;
+    if (!ring->read_open && !ring->write_open) {
+        /* Both ends gone: nothing can use the ring any more. */
+        ring->closed = 1;
+        pipe_wake_all(&ring->blocked_readers);
+        pipe_wake_all(&ring->blocked_writers);
     }
 
     /* If both ends closed, free the ring.
@@ -420,15 +470,24 @@ static struct file_ops pipe_write_ops = {
 };
 
 /* ================================================================
- * sys_pipe: Create a pipe, return two fds
+ * pipe_create_internal: kernel-internal pipe creation entry.
  *
- * @fds: user-space array of 2 ints → fds[0]=read, fds[1]=write.
- * Returns 0 on success, -1 on error.
+ * FIXED (v4.6.0): RPT-§4.1 integration — after the strict user-pointer
+ * validation change, calling sys_pipe() from inside the kernel (selftest,
+ * shell) fails with EFAULT because it validates/writes the caller's "user"
+ * buffer.  This entry does exactly what sys_pipe used to do, but takes a
+ * KERNEL pointer and never touches user memory:
+ *   - creates the ring/inodes/file objects, allocates two fds;
+ *   - writes the two integer fds to *kfds (must be kernel memory);
+ *   - returns 0 on success, -1 on failure (no errno side effects).
+ * sys_pipe() is now a thin wrapper: validate user range → call this with a
+ * stack array → copy_to_user.
  * ================================================================ */
 
-int sys_pipe(int *fds) {
-    if (!fds) return -1;
-    if (!user_addr_range_ok(fds, 2 * sizeof(int))) return -1;
+int pipe_create_internal(int *kfds) {
+    if (!kfds) return -1;
+    kfds[0] = -1;
+    kfds[1] = -1;
 
     /* Allocate ring buffer */
     struct pipe_ring *ring = (struct pipe_ring *)kmalloc(sizeof(*ring));
@@ -491,8 +550,33 @@ int sys_pipe(int *fds) {
         return -1;
     }
 
-    /* Write fds to user space */
-    int kfds[2] = { rfd, wfd };
+    kfds[0] = rfd;
+    kfds[1] = wfd;
+    log_printf(LOG_LEVEL_DEBUG, "pipe: created fds [%d, %d]\n", rfd, wfd);
+    return 0;
+}
+
+/* ================================================================
+ * sys_pipe: Create a pipe, return two fds
+ *
+ * @fds: user-space array of 2 ints → fds[0]=read, fds[1]=write.
+ * Returns 0 on success, -1 on error (t_errno = EFAULT on bad user pointer).
+ * ================================================================ */
+int sys_pipe(int *fds) {
+    if (!fds) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(fds, 2 * sizeof(int))) {
+        current->t_errno = EFAULT;
+        return -1;
+    }
+
+    int kfds[2] = { -1, -1 };
+    if (pipe_create_internal(kfds) != 0) return -1;
+
+    struct file *rf = (struct file *)fd_get(current, kfds[0]);
+    struct file *wf = (struct file *)fd_get(current, kfds[1]);
+    struct inode *ri = rf ? rf->inode : NULL;
+    struct inode *wi = wf ? wf->inode : NULL;
+
     if (copy_to_user(fds, kfds, sizeof(kfds)) != 0) {
         /*
          * FIXED (v4.2.0): fd_close may free the ring buffer via
@@ -501,14 +585,15 @@ int sys_pipe(int *fds) {
          * ring may be freed.  We must free the remaining inodes
          * to prevent memory leaks.  (BUG-FS-H1 / Top 10 #5)
          */
-        fd_close(current, rfd);
-        fd_close(current, wfd);
+        fd_close(current, kfds[0]);
+        fd_close(current, kfds[1]);
         /* ring may have been freed by pipe_close; check before freeing */
-        if (rinode->priv) kfree(rinode->priv);
-        kfree(rinode); kfree(winode);
+        if (ri && ri->priv) kfree(ri->priv);
+        if (ri) kfree(ri);
+        if (wi) kfree(wi);
+        current->t_errno = EFAULT;
         return -1;
     }
 
-    log_printf(LOG_LEVEL_DEBUG, "pipe: created fds [%d, %d]\n", rfd, wfd);
     return 0;
 }

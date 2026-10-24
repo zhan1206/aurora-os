@@ -5,7 +5,13 @@
  * (vfs_lock) internally. Callers do not need to hold locks.
  *
  * Dentry cache: LRU-based eviction to prevent unbounded memory growth.
- * Maximum dentry count is configurable via MAX_DENTRIES (default 256).
+ * Maximum dentry count is configurable via MAX_DENTRIES (default 512).
+ *
+ * FIXED (v4.6.0): RPT-§4.9 / RPT-§10.1 — inode lifetime is owned by
+ * struct inode::refcount, not by a parallel (dev,ino) cache array.  The
+ * old MAX_INODE_CACHE dummy-entry cache (which tracked (0,0) entries and
+ * still let vfs_iput() free inodes that dentries referenced) is gone.
+ * See the protocol comment above struct inode in fs.h.
  */
 #ifndef VFS_H
 #define VFS_H
@@ -14,9 +20,6 @@
 
 /* Maximum number of cached dentries before LRU eviction */
 #define MAX_DENTRIES  512
-
-/* FIXED (v4.2.2): Maximum number of cached inodes in the inode cache */
-#define MAX_INODE_CACHE  64
 
 void vfs_init(void);
 int vfs_mount_root(struct super_block *sb);
@@ -29,7 +32,35 @@ int vfs_mount_root(struct super_block *sb);
  */
 int vfs_mount(const char *path, struct super_block *sb);
 
+/*
+ * vfs_lookup: Resolve an absolute path to an inode (dentry-cached).
+ *
+ * Returns a BORROWED inode pointer: the dentry binding owns the reference
+ * that keeps it alive, so callers may use it only while the dentry remains
+ * cached.  Callers that need to hold an inode across an arbitrary window
+ * must use vfs_lookup_ref() and release with vfs_iput().
+ *
+ * Symbolic links in the path (including the final component) are followed,
+ * with a bounded depth; loops/over-depth fail with NULL.
+ */
 struct inode *vfs_lookup(const char *path);
+
+/*
+ * FIXED (v4.6.0): RPT-§10.1 — vfs_lookup_ref: like vfs_lookup() but the
+ * returned inode carries one additional reference owned by the caller
+ * (release with vfs_iput()).  Used by vfs_open()/vfs_mkdir()/... so the
+ * inode cannot be evicted between path resolution and use, which was the
+ * TOCTOU window of the old code.
+ */
+struct inode *vfs_lookup_ref(const char *path);
+
+/*
+ * FIXED (v4.6.0): RPT-§10.1 — vfs_lookup_nofollow: resolve a path WITHOUT
+ * following a symbolic link in the final component (intermediate links are
+ * still followed).  This is the readlink()/lstat() resolution mode.
+ */
+struct inode *vfs_lookup_nofollow(const char *path);
+
 struct file *vfs_open(const char *path, int flags);
 ssize_t vfs_read(struct file *filp, void *buf, size_t count);
 ssize_t vfs_write(struct file *filp, const void *buf, size_t count);
@@ -67,7 +98,9 @@ int vfs_rename(const char *oldpath, const char *newpath);
  * FIXED (v4.5.1): P0-AT — reconstruct the absolute path of a dentry by
  * walking its parent chain up to the root.  Used by the *at syscall
  * family to resolve dirfd-relative paths.  Returns 0 on success, -1 if
- * the dentry is not reachable from the root.
+ * the dentry is not reachable from the root or the path does not fit.
+ * FIXED (v4.6.0): RPT-§10.1 — a path deeper than the supported component
+ * count now fails instead of being silently truncated.
  */
 int vfs_dentry_path(struct dentry *d, char *buf, size_t size);
 
@@ -87,8 +120,9 @@ int vfs_ioctl(struct file *filp, int request, void *arg);
  * vfs_dentry_evict: Evict unreferenced dentries from the cache.
  * vfs_dentry_evict_locked: Same but caller must hold vfs_lock (BUG-002 fix).
  * Automatically called when the dentry count exceeds MAX_DENTRIES.
- * Evicts LRU dentries (least recently used) first, skipping
- * dentries with active references (refcount > 1).
+ * Evicts LRU dentries (least recently used) first, skipping dentries with
+ * active references (refcount > 1) and parents that still have cached
+ * children.  Dropping a dentry also drops the inode reference it held.
  */
 void vfs_dentry_evict(void);
 void vfs_dentry_evict_locked(void);
@@ -97,15 +131,16 @@ void vfs_dentry_evict_locked(void);
 void vfs_dentry_stats(int *total, int *evicted);
 
 /*
- * FIXED (v4.2.2): Inode cache API
+ * FIXED (v4.2.2): Inode reference helpers (reworked v4.6.0, RPT-§4.9)
  *
- * vfs_inode_cache_init: Initialize the inode cache (called from vfs_init).
- * vfs_iget: Get or create a cached inode by (device, inode_number) key.
- *           Increments the inode's reference count. Returns the inode.
- * vfs_iput: Release an inode reference (decrements refcount).
- *           When refcount reaches 0, the cache entry is eligible for LRU eviction.
+ * vfs_iget: Allocate a new VFS-owned inode with refcount == 1 and the
+ *           given (dev,ino) identity.  The caller owns the reference and
+ *           must release it with vfs_iput().  Filesystems that kmalloc
+ *           their own inodes may keep doing so; the important part is
+ *           refcount == 1 at creation (see fs.h).
+ * vfs_iput: Release one inode reference.  The inode is destroyed when the
+ *           count reaches zero and no dentry binding remains.
  */
-void vfs_inode_cache_init(void);
 struct inode *vfs_iget(uint32_t dev, uint32_t ino);
 void vfs_iput(struct inode *inode);
 

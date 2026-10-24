@@ -31,6 +31,12 @@ permissions:
   contents: write
   packages: read
 
+# FIXED (v4.6.0): RPT-§16.1 — pin the actions used here to immutable
+# commits; actions/checkout v4.2.2.  The GitHub Release itself is created
+# with the preinstalled `gh` CLI instead of a third-party action, which
+# removes the softprops/action-gh-release dependency entirely (no
+# unpinned third-party code runs with a write-scoped token).
+
 # ── Jobs ──────────────────────────────────────────────────────────────
 
 jobs:
@@ -45,32 +51,35 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           fetch-depth: 0  # Full history for changelog parsing
 
       # ── Determine tag ────────────────────────────────────────────
+      # FIXED (v4.6.0): RPT-§16.1 — a workflow_dispatch tag was interpolated
+      # straight into shell and awk; it is now passed through env and
+      # validated against a strict release-tag pattern first.
       - name: Set release tag
         id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          if ! printf '%s' "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.]+)?$'; then
+            echo "::error::invalid release tag '$TAG' (expected e.g. v4.6.0)"
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Release tag: ${TAG}"
 
       # ── Install dependencies ─────────────────────────────────────
-      - name: Cache APT packages
-        uses: actions/cache@v4
-        id: cache-apt
-        with:
-          path: /var/cache/apt/archives
-          key: apt-release-${{ runner.os }}-${{ hashFiles('.github/workflows/release.yml') }}
-          restore-keys: |
-            apt-release-${{ runner.os }}-
-
+      # FIXED (v4.6.0): RPT-§16.1 — the apt-cache action was removed: it
+      # cached /var/cache/apt/archives behind a workflow-file hash and
+      # saved nothing reproducible, while adding a third-party action.
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
@@ -78,23 +87,27 @@ jobs:
             build-essential \
             xorriso \
             grub-pc-bin \
+            grub-efi-amd64-bin \
             mtools \
             qemu-system-x86 \
             qemu-utils \
             python3
 
       # ── Build Userspace ──────────────────────────────────────────
+      # FIXED (v4.6.0): RPT-§4.22 — the pipeline invoked the divergent
+      # userspace/Makefile and a two-argument embed_binary.py, which can
+      # never produce a valid embedded_files.c.  Use the root Makefile
+      # (same entry point as local builds and the build workflow).
       - name: Build userspace programs
         run: |
           echo "::group::Build userspace"
-          make -C userspace -f Makefile
+          make userspace
           echo "::endgroup::"
 
       - name: Embed userspace binaries
         run: |
           echo "::group::Embed binaries"
-          python3 scripts/embed_binary.py userspace/hello kernel/embedded_files.c
-          python3 scripts/embed_binary.py userspace/shell kernel/embedded_files.c
+          make embed
           echo "::endgroup::"
 
       # ── Build Release Kernel ─────────────────────────────────────
@@ -126,82 +139,57 @@ jobs:
           ls -lh os.iso
           ls -lh build/kernel.elf
           ls -lh iso/EFI/BOOT/BOOTX64.EFI 2>/dev/null || echo "UEFI not in ISO dir"
-          ls -lh build/modules/mod_sample.ko 2>/dev/null || echo "Module not built"
+          ls -lh build/modules/mod_hello.ko 2>/dev/null || echo "Module not built"
           echo "::endgroup::"
 
       # ── Verify artifacts exist ───────────────────────────────────
+      # FIXED (v4.6.0): RPT-§4.22 — missing artifacts only produced a
+      # warning, so a release with no ISO/UEFI/module could still be
+      # published.  Required artifacts now fail the job.
       - name: Verify artifacts
         run: |
           echo "::group::Artifact verification"
           FAIL=0
-          for f in os.iso iso/EFI/BOOT/BOOTX64.EFI build/modules/mod_sample.ko; do
+          for f in os.iso iso/EFI/BOOT/BOOTX64.EFI build/modules/mod_hello.ko; do
             if [ -f "$f" ]; then
               echo "  [OK] $f ($(du -h "$f" | cut -f1))"
             else
-              echo "  [WARN] $f not found"
-              FAIL=1
+              echo "  [MISSING] $f"
+              FAIL=$((FAIL + 1))
             fi
           done
-          if [ "$FAIL" -ne 0 ]; then
-            echo "::warning::Some artifacts are missing"
-          fi
           echo "::endgroup::"
-
-      # ── Upload Build Artifacts ───────────────────────────────────
-      - name: Upload ISO
-        uses: actions/upload-artifact@v4
-        with:
-          name: os.iso
-          path: os.iso
-          retention-days: 30
-
-      - name: Upload UEFI bootloader
-        uses: actions/upload-artifact@v4
-        with:
-          name: BOOTX64.EFI
-          path: iso/EFI/BOOT/BOOTX64.EFI
-          retention-days: 30
-
-      - name: Upload kernel module
-        uses: actions/upload-artifact@v4
-        with:
-          name: mod_sample.ko
-          path: build/modules/mod_sample.ko
-          retention-days: 30
-
-      - name: Upload kernel ELF
-        uses: actions/upload-artifact@v4
-        with:
-          name: kernel.elf
-          path: build/kernel.elf
-          retention-days: 30
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::$FAIL required release artifact(s) missing"
+            exit 1
+          fi
 
       # ── Generate Release Notes from CHANGELOG.md ─────────────────
+      # FIXED (v4.6.0): RPT-§16.1 — the quoted heredoc wrote the literal
+      # string "$RELEASE_NOTES" into the release body; the second awk
+      # fallback spliced the tag into the program text (injection).  The
+      # tag is validated above and passed through the environment.
       - name: Extract release notes
         id: notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          VERSION="${TAG#v}"  # Strip 'v' prefix
+          VERSION="${TAG#v}"
 
-          # Extract the section for this version from CHANGELOG.md
-          # Format: ## vX.Y.Z ... up to the next ## or ---
-          RELEASE_NOTES=$(awk -v ver="${VERSION}" '
+          RELEASE_NOTES=$(awk -v ver="$VERSION" '
             BEGIN { found=0; }
             /^## v/ {
               if (found) exit;
-              if ($0 ~ "^## v" ver " ") { found=1; next; }
+              if ($0 ~ "^## v" ver "([[:space:]]|$)") { found=1; next; }
             }
             found { print; }
           ' CHANGELOG.md 2>/dev/null || true)
 
           if [ -z "$RELEASE_NOTES" ]; then
-            # Fallback: try matching the exact tag
-            RELEASE_NOTES=$(awk -v tag="${TAG}" '
+            RELEASE_NOTES=$(awk -v tag="$TAG" '
               BEGIN { found=0; }
-              /^## '"${TAG}"'/ {
-                if (found) exit;
-                if ($0 ~ "^## '"${TAG}"' ") { found=1; next; }
-              }
+              $0 ~ ("^## " tag "([[:space:]]|$)") { found=1; next; }
+              found && /^## / { exit; }
               found { print; }
             ' CHANGELOG.md 2>/dev/null || true)
           fi
@@ -210,12 +198,11 @@ jobs:
             RELEASE_NOTES="Release ${TAG} — see CHANGELOG.md for details."
           fi
 
-          # Write to file (multiline output for GitHub Actions)
-          cat << 'RELEASE_NOTES_EOF' > release_notes.md
-          $RELEASE_NOTES
-          RELEASE_NOTES_EOF
+          {
+            printf '# AuroraOS %s\n\n' "$TAG"
+            printf '%s\n' "$RELEASE_NOTES"
+          } > release_notes.md
 
-          # Escape special characters for GitHub Actions output
           {
             echo 'notes<<RELEASE_NOTES_DELIMITER'
             cat release_notes.md
@@ -225,27 +212,38 @@ jobs:
           echo "Release notes generated for ${TAG}"
 
       # ── Create GitHub Release ────────────────────────────────────
+      # FIXED (v4.6.0): RPT-§16.1 — replaced the unpinned third-party
+      # softprops/action-gh-release action with the `gh` CLI that is
+      # preinstalled on GitHub-hosted runners.  The previous four
+      # actions/upload-artifact steps were redundant (every asset below is
+      # attached to the release), so this workflow now runs no unpinned
+      # third-party action at all.  Assets were verified above, so a
+      # missing file fails the step (gh exits non-zero) instead of being
+      # silently skipped.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: 'AuroraOS ${{ steps.tag.outputs.tag }}'
-          body_path: release_notes.md
-          draft: false
-          prerelease: ${{ contains(steps.tag.outputs.tag, '-alpha') || contains(steps.tag.outputs.tag, '-beta') || contains(steps.tag.outputs.tag, '-rc') || contains(steps.tag.outputs.tag, '-pre') }}
-          files: |
-            os.iso
-            iso/EFI/BOOT/BOOTX64.EFI
-            build/modules/mod_sample.ko
-          fail_on_unmatched_files: false
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          PRERELEASE_FLAG=""
+          case "$TAG" in
+            *-alpha*|*-beta*|*-rc*|*-pre*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
+          gh release create "$TAG" \
+            --title "AuroraOS $TAG" \
+            --notes-file release_notes.md \
+            $PRERELEASE_FLAG \
+            os.iso \
+            iso/EFI/BOOT/BOOTX64.EFI \
+            build/modules/mod_hello.ko
+          echo "Release ${TAG} created with 3 asset(s)."
 
       # ── Release Summary ──────────────────────────────────────────
       - name: Release summary
         if: always()
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
           echo "## Release: AuroraOS ${TAG}" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "| Asset | Status |" >> "$GITHUB_STEP_SUMMARY"
@@ -263,10 +261,10 @@ jobs:
             echo "| BOOTX64.EFI | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          if [ -f build/modules/mod_sample.ko ]; then
-            echo "| mod_sample.ko | :white_check_mark: $(du -h build/modules/mod_sample.ko | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f build/modules/mod_hello.ko ]; then
+            echo "| mod_hello.ko | :white_check_mark: $(du -h build/modules/mod_hello.ko | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "| mod_sample.ko | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| mod_hello.ko | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           echo "" >> "$GITHUB_STEP_SUMMARY"

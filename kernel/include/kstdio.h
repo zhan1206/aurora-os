@@ -10,23 +10,34 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Convert unsigned integer to decimal string. Returns length. */
+/*
+ * FIXED (v4.6.0): RPT-§15.1 — uitoa() wrote a terminating NUL even when
+ * bufsz == 0 (`buf[n] = '\0'` at n == 0), i.e. one byte past a zero-sized
+ * buffer.  Every conversion now proves the destination before writing and
+ * returns 0 for a zero-size/NULL buffer.  The digit buffer is also
+ * unconditionally NUL-terminated, which the old tail-shift loop left
+ * undefined when it stopped early.
+ */
 static inline int uitoa(uint64_t val, char *buf, size_t bufsz) {
-    int n = 0;
-    if (val == 0) { if (n < (int)bufsz-1) buf[n++] = '0'; }
+    if (!buf || bufsz == 0) return 0;
     char tmp[21];
     int tn = 0;
-    while (val > 0 && tn < 20) { tmp[tn++] = '0' + (int)(val % 10); val /= 10; }
-    for (int i = tn - 1; i >= 0 && n < (int)bufsz-1; i--) buf[n++] = tmp[i];
+    do {
+        tmp[tn++] = (char)('0' + (int)(val % 10));
+        val /= 10;
+    } while (val > 0 && tn < 20);
+    int n = 0;
+    while (tn > 0 && (size_t)n + 1 < bufsz) buf[n++] = tmp[--tn];
     buf[n] = '\0';
     return n;
 }
 
 /* Convert signed integer to decimal string. Returns length. */
 static inline int itoa(int val, char *buf, size_t bufsz) {
+    if (!buf || bufsz == 0) return 0;
     int n = 0;
     if (val < 0) {
-        if (n < (int)bufsz-1) buf[n++] = '-';
+        buf[n++] = '-';
         /* Avoid undefined behavior: -INT_MIN overflows.
          * Use unsigned arithmetic: -(v+1)+1 is safe even for INT_MIN. */
         unsigned int uv = (unsigned int)(-(val + 1)) + 1U;

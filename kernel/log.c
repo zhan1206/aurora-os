@@ -8,46 +8,71 @@
  *     (Report §10.2, issue #4)
  */
 #include "include/log.h"
+/* FIXED (v4.6.0): RPT-§15.2 — the log ring needs a real lock; the MCS
+ * header is self-contained (spinlock_t + irqsave helpers) and does not
+ * drag the scheduler into this very early-boot translation unit. */
+#include "mcs_lock.h"
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-
 /* Low-level output */
 extern void printk(const char *s);
 
+/* Per-CPU state, used only by the serial-only trace path below. */
+extern int smp_sched_ready;
+
 /* ================================================================
  * Ring buffer for kernel log
+ *
+ * FIXED (v4.6.0): RPT-§15.2 — log_wpos and the ring bytes were updated
+ * with plain non-atomic read-modify-write from any context (task, IRQ,
+ * both CPUs), so concurrent writers overwrote each other's records and
+ * /proc/kmsg could read a torn, half-updated ring.  Every write and read
+ * now runs under log_ring_lock taken with interrupts disabled; the
+ * console/serial output happens after the lock is dropped so the ring
+ * lock never nests inside console locks.
  * ================================================================ */
 #define LOG_BUF_SIZE 4096
 static char log_ring[LOG_BUF_SIZE];
 static unsigned log_wpos = 0;  /* write position */
+static spinlock_t log_ring_lock = {0};
 
 static void log_ring_write(const char *s, int len) {
+    uint64_t irq = spin_lock_irqsave_ex(&log_ring_lock);
     for (int i = 0; i < len; ++i) {
         log_ring[log_wpos % LOG_BUF_SIZE] = s[i];
         log_wpos++;
     }
     /* Ensure null termination at current position */
     log_ring[log_wpos % LOG_BUF_SIZE] = '\0';
+    spin_unlock_irqrestore_ex(&log_ring_lock, irq);
 }
 
 /* Read the ring buffer from oldest to newest */
 void log_ring_dump(void (*emit)(char c)) {
     if (!emit) return;
-    unsigned start = (log_wpos >= LOG_BUF_SIZE) ? log_wpos % LOG_BUF_SIZE : 0;
-    unsigned end   = log_wpos % LOG_BUF_SIZE;
 
-    if (log_wpos < LOG_BUF_SIZE) {
-        /* Buffer hasn't wrapped */
-        for (unsigned i = 0; i < log_wpos; ++i)
-            emit(log_ring[i]);
-    } else {
-        /* Buffer has wrapped: print [start..end) then [0..end) */
-        for (unsigned i = start; i < LOG_BUF_SIZE; ++i)
-            emit(log_ring[i]);
-        for (unsigned i = 0; i < end; ++i)
-            emit(log_ring[i]);
+    /* Snapshot in bounded chunks: the emit callback may itself log (and
+     * therefore take the ring lock), so the lock must not be held across
+     * a callback. */
+    char chunk[128];
+    uint64_t irq = spin_lock_irqsave_ex(&log_ring_lock);
+    unsigned wpos = log_wpos;
+    spin_unlock_irqrestore_ex(&log_ring_lock, irq);
+
+    unsigned total = (wpos < LOG_BUF_SIZE) ? wpos : LOG_BUF_SIZE;
+    unsigned start = (wpos >= LOG_BUF_SIZE) ? wpos % LOG_BUF_SIZE : 0;
+
+    for (unsigned done = 0; done < total; ) {
+        unsigned take = total - done;
+        if (take > sizeof(chunk)) take = sizeof(chunk);
+        irq = spin_lock_irqsave_ex(&log_ring_lock);
+        for (unsigned j = 0; j < take; j++)
+            chunk[j] = log_ring[(start + done + j) % LOG_BUF_SIZE];
+        spin_unlock_irqrestore_ex(&log_ring_lock, irq);
+        for (unsigned j = 0; j < take; j++) emit(chunk[j]);
+        done += take;
     }
 }
 
@@ -58,15 +83,18 @@ void log_ring_dump(void (*emit)(char c)) {
  */
 int log_ring_read(char *buf, size_t size) {
     if (!buf || size < 2) return 0;
+    uint64_t irq = spin_lock_irqsave_ex(&log_ring_lock);
     int len = 0;
-    unsigned total = (log_wpos < LOG_BUF_SIZE) ? log_wpos : LOG_BUF_SIZE;
-    unsigned start = (log_wpos >= LOG_BUF_SIZE) ? log_wpos % LOG_BUF_SIZE : 0;
+    unsigned wpos = log_wpos;
+    unsigned total = (wpos < LOG_BUF_SIZE) ? wpos : LOG_BUF_SIZE;
+    unsigned start = (wpos >= LOG_BUF_SIZE) ? wpos % LOG_BUF_SIZE : 0;
 
     for (unsigned i = 0; i < total && len < (int)size - 1; i++) {
         unsigned idx = (start + i) % LOG_BUF_SIZE;
         buf[len++] = log_ring[idx];
     }
     buf[len] = '\0';
+    spin_unlock_irqrestore_ex(&log_ring_lock, irq);
     return len;
 }
 
@@ -117,9 +145,15 @@ void log_vprintf(int level, const char *fmt, va_list ap) {
             p++;
             if (*p == '\0') break;
 
-            /* Parse flags: '0' = zero-pad */
+            /* Parse flags: '0' = zero-pad, '-' = left align */
             int zero_pad = 0;
-            if (*p == '0') { zero_pad = 1; p++; }
+            int left_align = 0;
+            while (*p == '0' || *p == '-') {
+                if (*p == '0') zero_pad = 1;
+                else left_align = 1;
+                p++;
+            }
+            if (left_align) zero_pad = 0;
 
             /* Parse width */
             int width = 0;
@@ -149,55 +183,68 @@ void log_vprintf(int level, const char *fmt, va_list ap) {
                 char tmp[32]; int tn = 0; int neg = v < 0;
                 uint64_t uv = neg ? (uint64_t)(-(v + 1)) + 1ULL : (uint64_t)v;
                 if (uv == 0) tmp[tn++] = '0';
-                while (uv && tn < (int)sizeof(tmp)) { tmp[tn++] = '0' + (uv % 10); uv /= 10; }
-                if (neg) tmp[tn++] = '-';
-                /* Zero-padding for decimal */
-                while (zero_pad && tn < width && n < (int)sizeof(buf) - 1) {
-                    buf[n++] = (neg && tn == width - 1) ? '-' : '0';
-                    if (neg) { neg = 0; width--; }
-                    width--;
+                while (uv && tn < (int)sizeof(tmp) - 1) {
+                    tmp[tn++] = (char)('0' + (uv % 10));
+                    uv /= 10;
                 }
+                /* FIXED (v4.6.0): RPT-§15.2 — the old zero-padding loop
+                 * treated the '-' as one of the digits, so a negative
+                 * value with a width printed "0-42" instead of "-0042".
+                 * Sign first, then zeros, then digits. */
+                int total = tn + (neg ? 1 : 0);
+                int pad = width - total;
+                if (pad < 0) pad = 0;
+                if (!zero_pad) for (int k = 0; k < pad; k++) LPUT(' ');
+                if (neg) LPUT('-');
+                if (zero_pad) for (int k = 0; k < pad; k++) LPUT('0');
                 for (int i = tn - 1; i >= 0; --i) LPUT(tmp[i]);
+                if (left_align) for (int k = 0; k < pad; k++) LPUT(' ');
             } else if (*p == 'u') {
                 uint64_t v;
                 if (long_mod == 2)      v = va_arg(ap, uint64_t);
                 else if (long_mod == 1) v = va_arg(ap, unsigned long);
+                /* FIXED (v4.6.0): RPT-§15.2 — no modifier means the
+                 * argument was promoted from unsigned int; fetching an
+                 * unsigned long read a wider slot than the caller passed. */
                 else                    v = va_arg(ap, unsigned int);
                 char tmp[32]; int tn = 0;
                 if (v == 0) tmp[tn++] = '0';
-                while (v && tn < (int)sizeof(tmp)) {
-                    tmp[tn++] = '0' + (v % 10);
+                while (v && tn < (int)sizeof(tmp) - 1) {
+                    tmp[tn++] = (char)('0' + (v % 10));
                     v /= 10;
                 }
-                /* Zero-padding for unsigned decimal */
-                while (zero_pad && tn < width && n < (int)sizeof(buf) - 1) {
-                    buf[n++] = '0';
-                    width--;
-                }
+                int pad = width - tn;
+                if (pad < 0) pad = 0;
+                if (!zero_pad) for (int k = 0; k < pad; k++) LPUT(' ');
+                if (zero_pad) for (int k = 0; k < pad; k++) LPUT('0');
                 for (int i = tn - 1; i >= 0; --i) LPUT(tmp[i]);
+                if (left_align) for (int k = 0; k < pad; k++) LPUT(' ');
             } else if (*p == 'x' || *p == 'p') {
                 uint64_t v;
                 if (long_mod == 2)      v = va_arg(ap, uint64_t);
                 else if (long_mod == 1) v = va_arg(ap, unsigned long);
-                else                    v = va_arg(ap, unsigned long);
+                /* FIXED (v4.6.0): RPT-§15.2 — default %x argument is
+                 * unsigned int, not unsigned long (same promotion bug). */
+                else                    v = va_arg(ap, unsigned int);
                 char tmp[32]; int tn = 0;
                 if (v == 0) tmp[tn++] = '0';
-                while (v && tn < (int)sizeof(tmp)) {
+                while (v && tn < (int)sizeof(tmp) - 1) {
                     const char *hex = "0123456789abcdef";
                     tmp[tn++] = hex[v & 0xF]; v >>= 4;
                 }
+                int plen = (*p == 'p') ? 2 : 0;
+                int pad = width - (tn + plen);
+                if (pad < 0) pad = 0;
+                if (!zero_pad) for (int k = 0; k < pad; k++) LPUT(' ');
                 if (*p == 'p') { LPUT('0'); LPUT('x'); }
-                /* Zero-padding for hex */
-                while (zero_pad && tn < width && n < (int)sizeof(buf) - 1) {
-                    buf[n++] = '0';
-                    width--;
-                }
+                if (zero_pad) for (int k = 0; k < pad; k++) LPUT('0');
                 for (int i = tn - 1; i >= 0; --i) LPUT(tmp[i]);
+                if (left_align) for (int k = 0; k < pad; k++) LPUT(' ');
             } else {
                 /* Unknown format specifier: output literal */
                 LPUT('%');
+                if (left_align) LPUT('-');
                 if (zero_pad) LPUT('0');
-                /* width digits already consumed by parser, output them back */
                 if (*p) LPUT(*p);
             }
             if (*p) p++;
@@ -220,4 +267,93 @@ void log_printf(int level, const char *fmt, ...) {
     va_start(ap, fmt);
     log_vprintf(level, fmt, ap);
     va_end(ap);
+}
+
+/*
+ * log_trace: serial-only, lock-free diagnostics.
+ *
+ * Deliberately does NOT go through printk(): printk() routes to
+ * console_putc() once the console is up, and console_putc() takes
+ * console_out_lock.  A trace emitted from inside a lock (or from a
+ * lock's own panic handler) would then block forever on a lock the
+ * interrupted frame already holds — observed as a storm of interleaved
+ * "MCS LOCK PANIC" lines during a 2-CPU boot.  serial_trace() writes
+ * straight to the UART, so this is safe from any context.
+ */
+#define LOG_TRACE_MAX_CPU 8
+static char log_trace_buf[LOG_TRACE_MAX_CPU][256];
+static unsigned log_trace_cpu = 0;
+
+static void log_trace_put(char *b, int *n, char c) {
+    if (*n < 255) b[(*n)++] = c;
+}
+
+void log_trace(const char *fmt, ...) {
+    /* One buffer per CPU keeps a nested IRQ, or a concurrent AP, from
+     * overwriting a message that is still being formatted.
+     *
+     * V-08 in the v3 audit: this used to select buffer 0 unless
+     * smp_sched_ready was set, and that flag only goes up after every AP
+     * is online — so the BSP and an AP starting up shared buffer 0 and
+     * truncated each other's lines.  Select by CPU whenever the kernel
+     * owns GS (gs_bases_live), which happens long before
+     * smp_sched_ready.  Do NOT touch %gs:0 before that: UEFI firmware
+     * leaves a non-zero GS base behind. */
+    extern volatile int gs_bases_live;
+    unsigned cpu = log_trace_cpu;
+    if (gs_bases_live) {
+        const void *self;
+        asm volatile ("mov %%gs:0, %0" : "=r"(self));
+        if (self) {
+            int id = *(const int *)((const char *)self + sizeof(void *));
+            if (id >= 0 && id < LOG_TRACE_MAX_CPU) cpu = (unsigned)id;
+        }
+    }
+    char *b = log_trace_buf[cpu];
+    int n = 0;
+    const char *p = fmt;
+    va_list ap;
+
+    va_start(ap, fmt);
+    while (*p && n < 255) {
+        if (*p != '%') { b[n++] = *p++; continue; }
+        p++;
+        if (*p == 's') {
+            const char *s = va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            while (*s && n < 255) b[n++] = *s++;
+            p++;
+        } else if (*p == 'd') {
+            int v = va_arg(ap, int);
+            char tmp[16]; int tn = 0; int neg = v < 0;
+            unsigned uv = neg ? (unsigned)(-(v + 1)) + 1U : (unsigned)v;
+            if (uv == 0) tmp[tn++] = '0';
+            while (uv && tn < (int)sizeof(tmp)) { tmp[tn++] = (char)('0' + uv % 10); uv /= 10; }
+            if (neg) log_trace_put(b, &n, '-');
+            while (tn > 0) log_trace_put(b, &n, tmp[--tn]);
+            p++;
+        } else if (*p == 'u') {
+            unsigned v = va_arg(ap, unsigned);
+            char tmp[16]; int tn = 0;
+            if (v == 0) tmp[tn++] = '0';
+            while (v && tn < (int)sizeof(tmp)) { tmp[tn++] = (char)('0' + v % 10); v /= 10; }
+            while (tn > 0) log_trace_put(b, &n, tmp[--tn]);
+            p++;
+        } else if (*p == 'x') {
+            unsigned long v = va_arg(ap, unsigned long);
+            char tmp[16]; int tn = 0;
+            if (v == 0) tmp[tn++] = '0';
+            while (v && tn < (int)sizeof(tmp)) {
+                tmp[tn++] = "0123456789abcdef"[v & 0xF]; v >>= 4;
+            }
+            while (tn > 0) log_trace_put(b, &n, tmp[--tn]);
+            p++;
+        } else {
+            log_trace_put(b, &n, '%');
+            if (*p) log_trace_put(b, &n, *p++);
+        }
+    }
+    va_end(ap);
+    b[n] = '\0';
+    serial_trace(b);
 }

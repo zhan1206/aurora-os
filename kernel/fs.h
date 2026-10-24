@@ -32,6 +32,15 @@ struct file_ops {
                   struct inode *newdir, const char *newname);
     int (*chmod)(struct inode *inode, int mode);
     int (*ioctl)(struct inode *inode, int request, void *arg);
+    /* FIXED (v4.6.0): RPT-§4.9 — container release for filesystems that
+     * embed struct inode in a larger object (ramfs/tmpfs).  Called by
+     * vfs_iput() exactly once, when the last reference is dropped and the
+     * inode is no longer bound to any dentry.  The callback must free the
+     * whole container (node/pages/name/symlink_target).  Heap-allocated
+     * inodes (heap_allocated == 1) whose filesystem leaves this NULL are
+     * released generically by the VFS (name/symlink_target/priv/inode).
+     * See the inode reference protocol below. */
+    void (*release_inode)(struct inode *inode);
 };
 
 /* Inode: filesystem object */
@@ -61,11 +70,55 @@ struct inode {
      * in-memory filesystems initialize it to their truthful constant. */
     uint32_t         nlink;
     /* FIXED (v4.5.0): P1-INODE-LEAK — set by filesystems that kmalloc()
-     * their own inode (ext2/fat32/squashfs/procfs/sysfs/devtmpfs).  When
-     * such an inode is not present in the vfs inode cache, vfs_iput()
-     * frees inode+priv directly instead of leaking them.  Never set for
-     * embedded inodes (ramfs/tmpfs embed struct inode in their node). */
+     * their own inode (ext2/fat32/squashfs/procfs/sysfs/devtmpfs).  Since
+     * v4.6.0 this flag only selects the *release strategy* (see the inode
+     * reference protocol): heap_allocated == 1 means vfs_iput() owns the
+     * inode allocation; 0 means the filesystem's container owns it and the
+     * ops->release_inode callback destroys it. */
     int              heap_allocated;
+    /* FIXED (v4.6.0): RPT-§4.9 — real inode reference count.  v4.5.0's
+     * heap_allocated shortcut freed inodes still referenced by dentries
+     * and pseudofs caches (UAF/double-free).  The protocol below is
+     * mandatory for every filesystem and is implemented by vfs_iput().
+     *
+     * INODE REFERENCE PROTOCOL (v4.6.0)
+     * ---------------------------------
+     *  1. Creation: refcount = 1.  The creator owns that reference.
+     *  2. Dentry binding: every dentry whose ->inode points at the inode
+     *     holds exactly one reference.  The VFS establishes/drops it in
+     *     vfs_lookup()/dentry eviction/invalidation:
+     *       - heap-allocated inode returned by an fs lookup callback
+     *         (heap_allocated == 1): the creator reference in (1) is
+     *         *transferred* to the dentry binding — the VFS does not
+     *         increment it again.  A lookup-created inode must therefore
+     *         leave the callback with refcount == 1 unless the filesystem
+     *         itself keeps an additional reference.
+     *       - embedded inode (heap_allocated == 0, ramfs/tmpfs): the
+     *         creation reference belongs to the filesystem (the inode is
+     *         reachable from its directory tree), so binding a dentry
+     *         takes an ADDITIONAL reference (refcount == 2 while cached).
+     *  3. Open files: vfs_open() takes one reference for the struct file;
+     *     vfs_close() drops exactly that reference (and only after the
+     *     last filp reference is gone).
+     *  4. Filesystem-internal caches that keep an inode pointer must take
+     *     their own reference and drop it when the cache entry dies.
+     *     v4.6.0 removed the sysfs/devtmpfs inode caches for this reason.
+     *  5. vfs_lookup() returns a *borrowed* pointer protected by the dentry
+     *     binding; callers needing it beyond the current lock-free window
+     *     use vfs_lookup_ref() and vfs_iput().  The inode cache array of
+     *     v4.2.2 is gone — inode lifetime is anchored here, not in a
+     *     parallel (dev,ino) table.
+     *  6. Release: vfs_iput() drops one reference; at zero, and only when
+     *     no dentry binding remains, it calls ops->release_inode() if set,
+     *     otherwise frees a heap inode (name/symlink_target/priv/inode).
+     *     Embedded inodes without a release callback are NOT freed by the
+     *     VFS (the container layout is unknown) — every embedded-inode
+     *     filesystem must provide release_inode.
+     *  7. Filesystems should populate dev/ino with truthful values so
+     *     diagnostics and *at() path reconstruction stay meaningful;
+     *     in-memory filesystems use their own device id plus a counter.
+     */
+    int              refcount;
 };
 
 /* Dentry: directory entry cache */
@@ -106,6 +159,13 @@ struct file {
     off_t         offset;
     int           flags;
     int           refcount;     /* reference count for fork/clone sharing */
+    /* FIXED (v4.6.0): RPT-§4.9 — the dentry this file was opened through.
+     * vfs_open() pins it (dentry->refcount++) and vfs_close() releases the
+     * pin.  v4.5.0 looked the dentry up through inode->dentry at close
+     * time; that pointer can be cleared or reused by unlink/dentry
+     * invalidation while the file is still open (UAF write).  NULL for
+     * files that were not opened by path (pipes, internal). */
+    struct dentry *dentry;
 };
 
 /* ============ FS initialization (from ramfs.c, embed.c) ============ */

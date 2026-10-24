@@ -70,7 +70,7 @@
    - 描述：为现有模块添加更多的自测试用例
    - 涉及模块：`kernel/selftest.c`
    - 预计时间：1-3 小时
-   - 参考：现有的 196 项自测试
+   - 参考：现有的自测试（基线 196 项断言，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）
 
 5. **文档翻译与改进** (`good first issue`)
    - 难度：入门
@@ -116,7 +116,8 @@
 
 ### 前置要求
 
-- **操作系统**: Linux (推荐 Ubuntu 22.04+)、WSL2、macOS
+- **操作系统**: Linux（推荐 Ubuntu 22.04+）或 WSL2。**macOS 未验证**：交叉工具链与
+  `grub-mkrescue` 没有仓库验证过的安装路径，不作为受支持环境
 - **编译器**: `x86_64-elf-gcc` 12.0+ 或 `gcc` 12.0+
 - **链接器**: `x86_64-elf-ld` 或 `ld` 2.38+
 - **构建工具**: GNU Make 4.0+
@@ -165,8 +166,9 @@ make clean    # 清理构建产物
   - 结构体: `snake_case` (如 `task_struct`, `super_block`)
   - 宏常量: `UPPER_CASE` (如 `PAGE_SIZE`, `MAX_ORDER`)
   - 全局变量: `g_` 前缀 (如 `g_theme_mode`)
-- **注释**: 使用 `/* */` 风格，每个源文件顶部包含文件说明
-- **头文件保护**: 使用 `#pragma once` 或 `#ifndef` 守卫
+- **注释**: 文件/函数头使用 `/* */` 块注释；行内注释允许 `//`（仓库现状两者并存），
+  但不要嵌套块注释
+- **头文件保护**: 使用 `XXX_H` 风格的 `#ifndef`/`#define` 对（全仓现状），或 `#pragma once`
 
 ### 示例
 
@@ -258,7 +260,8 @@ Closes #42
    make iso && make run
    ```
 
-   确认内核自测试全部通过（196 项）。
+   确认内核自测试达到收尾行 `======== All Tests Passed (N executed, M recorded, 0 failed) ========`
+   （基线 196 项；实际数字以该行与 `/proc/selftest` 为准）。
 
 4. **提交代码** 遵循[提交规范](#提交规范)
 
@@ -290,7 +293,7 @@ Closes #42
 
 ### 内核自测试
 
-所有 PR 必须确保内核自测试（196 项）全部通过：
+所有 PR 必须确保内核自测试通过（基线 196 项，以内核打印的收尾行为准）：
 
 ```
 ======== Kernel Self-Test ========
@@ -309,7 +312,7 @@ Closes #42
   [PASS] current task exists
   [PASS] create_task
   [PASS] waitpid + exit code collection
-======== All Tests Passed ========
+======== All Tests Passed (196 executed, 196 recorded, 0 failed) ========
 ```
 
 ### 添加新测试
@@ -332,7 +335,12 @@ static void test_my_feature(void) {
 
 ### CI 自动化
 
-GitHub Actions 在每次 push 和 PR 时自动执行构建验证。详见 [.github/workflows/build.yml](.github/workflows/build.yml)。
+GitHub Actions 在每次 push 和 PR 时执行真实门禁：checkstyle（制表符/混排/头文件守卫
+硬失败）、逐文件汇编、cppcheck 错误判定、`make WERROR=1` 零告警构建、可复现构建
+（同日字节一致）、QEMU 启动并等待内核自己的 `All Tests Passed (...)` 收尾行、
+JUnit 0 failure。CI 已修复为"失败即失败"，但项目不宣称当前 CI 全绿；详见
+[.github/workflows/build.yml](.github/workflows/build.yml) 与
+[docs/test_report.md](docs/test_report.md)。
 
 ---
 
@@ -340,7 +348,8 @@ GitHub Actions 在每次 push 和 PR 时自动执行构建验证。详见 [.gith
 
 ### 添加新的系统调用
 
-1. 在 `kernel/syscall.h` 中定义系统调用号：
+1. 在 `kernel/include/syscall_numbers.h` 中定义系统调用号（182 个 `SYS_*` 全部在这个
+   头文件里；`kernel/syscall.h` 只是分发接口）：
 
    ```c
    #define SYS_MYFEATURE  100
@@ -391,7 +400,7 @@ GitHub Actions 在每次 push 和 PR 时自动执行构建验证。详见 [.gith
 
 在 GitHub Issues 中提交 Bug 报告时，请包含以下信息：
 
-- **操作系统版本**: 构建环境（Ubuntu 22.04, WSL2, macOS 等）
+- **操作系统版本**: 构建环境（Ubuntu 22.04+/WSL2；macOS 未验证）
 - **编译器版本**: `x86_64-elf-gcc --version` 输出
 - **QEMU 版本**: `qemu-system-x86_64 --version` 输出
 - **复现步骤**: 详细的操作步骤
@@ -421,7 +430,7 @@ GitHub Actions 在每次 push 和 PR 时自动执行构建验证。详见 [.gith
 
 ```
 AuroraOS/
-├── kernel/              # 内核源码（81 个 C 文件 + 76 个头文件）
+├── kernel/              # 内核源码（81 个 C 文件 + 77 个头文件 + 2 个汇编）
 │   ├── include/         # 公共头文件
 │   ├── mem.c/h          # 内存管理（伙伴系统 + Slab）
 │   ├── pagetable.c/h    # 四级页表 + COW

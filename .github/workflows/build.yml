@@ -2,7 +2,11 @@
 #  AuroraOS CI/CD Pipeline
 #  ─────────────────────────────────────────────────────────────────────
 #  Triggers: push (any branch), pull_request, manual dispatch
-#  Jobs:     checkstyle → lint → clang-tidy → build-linux (matrix) + build-macos → compliance
+#  Jobs:     checkstyle → lint → cppcheck → build-linux (matrix) → compliance
+#  NOTE (v4.6.0, RPT-§16.1): the former screenshot-verify and build-macos jobs
+#  were removed — they could never pass (captured an empty Xvfb root window /
+#  hardcoded Homebrew paths and a compiler the runner does not have) and their
+#  failure paths were swallowed by `|| true`, so they verified nothing.
 #  ─────────────────────────────────────────────────────────────────────
 
 name: CI Build & Test
@@ -34,6 +38,18 @@ defaults:
   run:
     shell: bash
 
+# FIXED (v4.6.0): RPT-§16.1 — workflows had no `permissions:` block, so the
+# default token carried more rights than any job needs.  Read-only contents
+# is sufficient for build/test; release.yml asks for contents: write
+# explicitly on the release job only.
+permissions:
+  contents: read
+
+# FIXED (v4.6.0): RPT-§16.1 — pin third-party actions to immutable commits.
+# actions/checkout v4.2.2 (SHA verified against the upstream tag).
+# Other actions are pinned to their vN tag pending SHA resolution (see
+# .review/FIX-build-docs.md "unpinned actions").
+
 # ── Jobs ──────────────────────────────────────────────────────────────
 
 jobs:
@@ -47,7 +63,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
       - name: Run code style checks
         # FIXED (v4.2.9): CI-STYLE - Style checks now block PRs
@@ -56,14 +72,12 @@ jobs:
           chmod +x .github/workflows/checkstyle.sh
           .github/workflows/checkstyle.sh
 
-      # FIXED (v4.4.0): CI-004 — nested comment gate
-      - name: Check for nested comments
-        run: |
-          if grep -rnE '^\s*\*.*/\*.*\*/' kernel/ --include='*.c' --include='*.h'; then
-            echo "ERROR: Nested comments found in kernel source!"
-            exit 1
-          fi
-          echo "No nested comments found."
+      # FIXED (v4.6.0): RPT-§16.1 — the inline nested-comment grep matched
+      # ordinary code lines that start with a multiplication and end in a
+      # block comment (e.g. "*out++ = 0;  /* ... */"), so it failed on
+      # valid sources.  The real state-machine check lives in
+      # scripts/check_nested_comments.sh and runs in the QA step below,
+      # which also detects stray `*/` and unterminated block comments.
 
       # FIXED (v4.4.2): CI-011 — Run all QA scripts
       - name: Run QA scripts
@@ -73,13 +87,14 @@ jobs:
           bash scripts/check_static_vs_header.sh
           bash scripts/audit_changelog.sh
 
-      # FIXED (v4.4.3): P0-0.2 — Selftest count verification
+      # FIXED (v4.6.0): RPT-§16.1 — the count gate only printed a WARN.
       - name: Verify selftest count
         run: |
           TEST_COUNT=$(grep -c 'static void test_' kernel/selftest.c)
           echo "Selftest functions: $TEST_COUNT"
           if [ "$TEST_COUNT" -lt 40 ]; then
-            echo "WARN: Only $TEST_COUNT selftest functions found"
+            echo "::error::expected at least 40 selftest functions, found only $TEST_COUNT"
+            exit 1
           fi
 
   # ────────────────────────────────────────────────────────────────────
@@ -94,62 +109,39 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
-      - name: Check C code style consistency
-        run: |
-          echo "::group::Code Style Checks"
-          ISSUES=0
+      # FIXED (v4.6.0): RPT-§16.1 — the former "Check C code style
+      # consistency" step emitted warnings/notices and always exited 0, so
+      # it could not fail and verified nothing.  Style rules are enforced
+      # by the blocking checkstyle.sh gate (checkstyle job); the fake step
+      # is removed instead of pretending to gate.
 
-          # Check for tabs vs spaces consistency
-          if grep -rlP '\t' kernel/ arch/ 2>/dev/null; then
-            echo "::warning::Tab characters found in source files (consider using spaces)"
-            ISSUES=1
-          fi
-
-          # Check for trailing whitespace
-          if grep -rlP '[ \t]+$' kernel/ arch/ 2>/dev/null; then
-            echo "::notice::Trailing whitespace found in some files"
-          fi
-
-          # Check for missing newline at EOF
-          for f in $(find kernel/ arch/ -type f -name '*.[chS]' 2>/dev/null); do
-            if [ -s "$f" ] && [ "$(tail -c1 "$f" | wc -l)" -eq 0 ]; then
-              echo "::notice::$f: missing newline at end of file"
-            fi
-          done
-
-          if [ "$ISSUES" -eq 1 ]; then
-            echo "::warning::Code style issues found (non-blocking)"
-          fi
-          echo "::endgroup::"
-
+      # FIXED (v4.6.0): RPT-§16.1 — the old "assembly syntax check" matched
+      # any lowercase line and validated nothing.  Assemble every .S for real.
       - name: Validate assembly syntax
         run: |
           echo "::group::Assembly Syntax Validation"
-          for f in $(find kernel/ arch/ -type f -name '*.S' 2>/dev/null); do
-            echo "  Checking: $f"
-            # Check for common ASM issues
-            if grep -q '^\s*[a-z][a-z ]*[^lqwb]$' "$f" 2>/dev/null; then
-              echo "    OK"
-            fi
-          done
-          echo "::endgroup::"
-
-      - name: Check documentation references
-        run: |
-          echo "::group::Documentation Checks"
-          # Verify all docs/ files are referenced in README
-          DOCS=$(find docs/ -name '*.md' -type f 2>/dev/null | sort)
-          for d in $DOCS; do
-            basename=$(basename "$d")
-            if grep -q "$basename" README.md 2>/dev/null; then
-              echo "  [OK] $basename referenced in README"
+          FAILED=0
+          for f in $(find kernel/ arch/ -type f -name '*.S' 2>/dev/null | sort); do
+            if gcc -c "$f" -o /tmp/asm_check.o 2>/tmp/asm_err.txt; then
+              echo "  [OK] $f"
             else
-              echo "  [--] $basename not referenced in README"
+              echo "  [FAIL] $f"
+              cat /tmp/asm_err.txt
+              FAILED=$((FAILED + 1))
             fi
           done
           echo "::endgroup::"
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::$FAILED assembly file(s) failed to assemble"
+            exit 1
+          fi
+
+      # FIXED (v4.6.0): RPT-§16.1 — the former "Check documentation
+      # references" step only echoed whether docs/*.md appeared in README
+      # and always exited 0 (a pure no-op gate); it is removed.  README
+      # links are checked by the docs review, not by a fake CI step.
 
   # ────────────────────────────────────────────────────────────────────
   #  cppcheck — Static analysis (blocks PRs on failure)
@@ -165,7 +157,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
       - name: Install cppcheck
         run: |
@@ -196,6 +188,14 @@ jobs:
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
 
+          # FIXED (v4.6.0): RPT-§16.1 — the workflow promised "cppcheck now
+          # blocks PRs" but the step always succeeded regardless of findings.
+          # Real errors now fail the job; warnings stay advisory.
+          if [ "${ERROR_COUNT:-0}" -gt 0 ]; then
+            echo "::error::cppcheck reported ${ERROR_COUNT} error(s)"
+            exit 1
+          fi
+
   # ────────────────────────────────────────────────────────────────────
   #  Build + Test — Linux (matrix: release + debug)
   # ────────────────────────────────────────────────────────────────────
@@ -206,32 +206,22 @@ jobs:
     needs: lint
     if: ${{ !cancelled() }}
 
-    # FIXED (v4.3.6): CI-001 — Enhanced CI matrix with multi-vCPU, clang-tidy, matrix builds
+    # FIXED (v4.6.0): RPT-§16.1 — matrix `cflags` entries were never
+    # consumed (the Makefile owns the flag set); the build type is passed
+    # through the BUILD_TYPE environment so debug and release use their
+    # separate object trees (build/debug vs build).
+    env:
+      BUILD_TYPE: ${{ matrix.build-type }}
     strategy:
       fail-fast: false
       matrix:
         build-type:
           - debug
           - release
-        include:
-          - build-type: debug
-            cflags: "-g -O0 -fsanitize=undefined"
-          - build-type: release
-            cflags: "-O2 -DNDEBUG"
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      # ── Dependency Cache ────────────────────────────────────────
-      - name: Cache APT packages
-        uses: actions/cache@v4
-        id: cache-apt
-        with:
-          path: /var/cache/apt/archives
-          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
-          restore-keys: |
-            apt-${{ runner.os }}-
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
       - name: Install dependencies
         run: |
@@ -240,80 +230,73 @@ jobs:
             build-essential \
             xorriso \
             grub-pc-bin \
+            grub-efi-amd64-bin \
             mtools \
             qemu-system-x86 \
             qemu-utils \
             python3
 
       # ── Build Userspace ─────────────────────────────────────────
+      # FIXED (v4.6.0): RPT-§4.22/§16.2 — drive the single supported entry
+      # point (the root Makefile) instead of the divergent
+      # userspace/Makefile.user fork; the embed step uses the same
+      # multi-input generator invocation as the Makefile.
       - name: Build userspace programs
         run: |
           echo "::group::Build userspace"
-          # FIXED (v4.5.0): CI-EMBED — build hello AND shell (the embed
-          # step below needs userspace/shell; the old `make -f Makefile`
-          # only produced hello, so the shell embed step failed or was a
-          # no-op).
-          make -C userspace -f Makefile.user all
+          make userspace
           echo "::endgroup::"
 
       - name: Embed userspace binaries
         run: |
           echo "::group::Embed binaries"
-          python3 scripts/embed_binary.py userspace/hello userspace/shell kernel/embedded_files.c
+          make embed
           echo "::endgroup::"
 
       # ── Build Kernel ────────────────────────────────────────────
+      # BUILD_TYPE is inherited from the job environment, so the debug
+      # matrix entry builds into build/debug and the release one into build/.
       - name: Build kernel (${{ matrix.build-type }})
         id: build
         run: |
           echo "::group::Kernel build"
           BUILD_START=$(date +%s)
-          if [ "${{ matrix.build-type }}" = "debug" ]; then
-            make debug
-          else
-            make
-          fi
+          make
           BUILD_END=$(date +%s)
           BUILD_TIME=$((BUILD_END - BUILD_START))
           echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
           echo "Build completed in ${BUILD_TIME}s"
           echo "::endgroup::"
 
-      - name: Create ISO
-        id: iso
-        run: |
-          echo "::group::ISO generation"
-          make iso
-          ls -lh os.iso
-          KERNEL_SIZE=$(stat -c%s build/kernel.elf 2>/dev/null || echo 0)
-          ISO_SIZE=$(stat -c%s os.iso 2>/dev/null || echo 0)
-          echo "kernel_size=${KERNEL_SIZE}" >> "$GITHUB_OUTPUT"
-          echo "iso_size=${ISO_SIZE}" >> "$GITHUB_OUTPUT"
-          echo "::endgroup::"
-
       # ── Zero Warnings Build ──────────────────────────────────────
-      # FIXED (v4.4.0): CI-005 — build with -Werror to ensure zero warnings
+      # FIXED (v4.6.0): RPT-§4.21 — CI used `make CFLAGS="-Werror -Wall -Wextra"`,
+      # which replaced the whole freestanding flag set (-Ikernel/include,
+      # -mno-red-zone, ...) and could never compile.  WERROR=1 appends
+      # -Werror to the real CFLAGS inherited from the Makefile.
       - name: Build with zero warnings
         run: |
           make clean
-          make CFLAGS="-Werror -Wall -Wextra" 2>&1 | tee build.log
-          if grep -i "warning" build.log; then
+          make WERROR=1 2>&1 | tee build.log
+          if grep -E "warning:" build.log; then
             echo "ERROR: Build has warnings!"
             exit 1
           fi
           echo "Build: zero warnings."
 
-      # FIXED (v4.4.1): CI-006 — Reproducible build verification
+      # FIXED (v4.6.0): RPT-§16.1/§16.2 — this step used to run *after*
+      # Create ISO and `make clean` deletes os.iso, so the later QEMU smoke
+      # test booted a missing ISO (or a stale one).  It now runs before the
+      # ISO is produced and reuses the same BUILD_TYPE object tree.
       - name: Reproducible build check
         run: |
+          KERNEL_ELF=build/kernel.elf
+          if [ "${BUILD_TYPE:-release}" = "debug" ]; then KERNEL_ELF=build/debug/kernel.elf; fi
           SOURCE_DATE_EPOCH=0 make clean
-          SOURCE_DATE_EPOCH=0 make -j$(nproc)
-          # FIXED (v4.5.0): CI-REPRO — the kernel ELF lives in build/,
-          # not the repo root (Makefile: KERNEL := build/kernel.elf).
-          cp build/kernel.elf kernel.elf.1
+          SOURCE_DATE_EPOCH=0 make -j"$(nproc)"
+          cp "$KERNEL_ELF" kernel.elf.1
           SOURCE_DATE_EPOCH=0 make clean
-          SOURCE_DATE_EPOCH=0 make -j$(nproc)
-          cp build/kernel.elf kernel.elf.2
+          SOURCE_DATE_EPOCH=0 make -j"$(nproc)"
+          cp "$KERNEL_ELF" kernel.elf.2
           if cmp kernel.elf.1 kernel.elf.2; then
             echo "PASS: Byte-equal reproducible build"
           else
@@ -322,42 +305,122 @@ jobs:
             exit 1
           fi
 
-      # ── Static Analysis (clang-tidy) ────────────────────────────
-      # FIXED (v4.3.6): CI-001 — clang-tidy static analysis for debug builds
-      - name: Static analysis (clang-tidy)
-        if: matrix.build-type == 'debug'
+      - name: Create ISO
+        id: iso
         run: |
-          clang-tidy kernel/*.c -- -Ikernel/include -Iinclude -nostdinc -ffreestanding \
-            -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -fno-omit-frame-pointer \
-            -D__KERNEL__ -DKERNEL 2>&1 | tee clang-tidy.log
+          echo "::group::ISO generation"
+          make iso
+          ls -lh os.iso
+          KERNEL_ELF=build/kernel.elf
+          if [ "${BUILD_TYPE:-release}" = "debug" ]; then KERNEL_ELF=build/debug/kernel.elf; fi
+          KERNEL_SIZE=$(stat -c%s "$KERNEL_ELF" 2>/dev/null || echo 0)
+          ISO_SIZE=$(stat -c%s os.iso 2>/dev/null || echo 0)
+          echo "kernel_size=${KERNEL_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "iso_size=${ISO_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "::endgroup::"
 
+      # FIXED (v4.6.0): RPT-§16.1 — the former clang-tidy step invoked a
+      # tool the dependency step never installed, produced a log that
+      # nothing consumed, and had no failure criterion (advisory-only in
+      # name, broken in practice).  Static analysis is delegated to the
+      # real cppcheck gate above; the dead step is removed.
       # ── QEMU Multi-vCPU Smoke Test ──────────────────────────────
-      # FIXED (v4.3.6): CI-001 — multi-vCPU QEMU smoke test with selftest verification
+      # FIXED (v4.6.0): RPT-§4.21 — the smoke test grepped "selftest: All ",
+      # a string the kernel never prints; the real banner is
+      # "======== All Tests Passed (N executed, M recorded, 0 failed) ========".
       - name: QEMU multi-vCPU smoke test
         run: |
-          qemu-system-x86_64 -cdrom os.iso -m 128M -smp 4 -no-reboot \
-            -serial file:qemu_serial.log -display none \
-            -device isa-debug-exit,iobase=0xf4,iosize=0x04 &
+          test -f os.iso || { echo "::error::os.iso was not produced"; exit 1; }
+          rm -f qemu_serial.log
+          qemu-system-x86_64 -cdrom os.iso -m 256M -smp 4 -cpu max -no-reboot \
+            -serial file:qemu_serial.log -display none &
           QEMU_PID=$!
-          # Wait up to 30 seconds for boot
-          for i in $(seq 1 30); do
-            if grep -q "selftest: All " qemu_serial.log 2>/dev/null; then
-              echo "Boot successful after ${i}s"
+          BOOTED=0
+          for i in $(seq 1 90); do
+            if grep -q "All Tests Passed" qemu_serial.log 2>/dev/null; then
+              echo "Boot + selftest successful after ${i}s"
+              BOOTED=1
+              break
+            fi
+            if grep -qE "KERNEL PANIC|Selftest FAILED|Selftest record INCOMPLETE" qemu_serial.log 2>/dev/null; then
+              echo "::error::kernel reported a panic/failed selftest"
+              break
+            fi
+            if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+              echo "QEMU exited before the selftest summary"
               break
             fi
             sleep 1
           done
-          kill $QEMU_PID 2>/dev/null || true
-          # Check results
-          if grep -q "selftest: All" qemu_serial.log; then
-            echo "PASS: Kernel booted and self-test passed"
-            cat qemu_serial.log
-          else
-            echo "FAIL: Kernel did not boot correctly"
-            cat qemu_serial.log
+          kill "$QEMU_PID" 2>/dev/null || true
+          wait "$QEMU_PID" 2>/dev/null || true
+          cat qemu_serial.log
+          if [ "$BOOTED" -ne 1 ]; then
+            echo "::error::Kernel did not boot to the selftest summary"
             exit 1
           fi
+          echo "PASS: kernel booted and selftest reported all tests passed"
         timeout-minutes: 5
+
+      # FIXED (v4.6.0): RPT-§16.1 — test-results.xml was uploaded but never
+      # generated, so upload/test-reporter always failed.  Derive a real JUnit
+      # report from the kernel's own [PASS]/[FAIL] lines.
+      - name: Generate JUnit report from selftest output
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          import xml.etree.ElementTree as ET
+          try:
+              text = open('qemu_serial.log', errors='replace').read()
+          except OSError:
+              text = ''
+          cases = [(m.group(1) == 'PASS', m.group(2).strip())
+                   for m in re.finditer(r'\[(PASS|FAIL)\]\s+(.+)', text)]
+          summary = re.search(r'All Tests Passed \((\d+) executed, (\d+) recorded, (\d+) failed\)', text)
+          failures = sum(1 for ok, _ in cases if not ok)
+          if not cases:
+              failures = 1
+          suite = ET.Element('testsuite', name='auroraos-selftest',
+                             tests=str(max(len(cases), 1)), failures=str(failures))
+          if not cases:
+              tc = ET.SubElement(suite, 'testcase', classname='boot',
+                                 name='boot-to-selftest-summary')
+              ET.SubElement(tc, 'failure',
+                            message='kernel never reached the selftest summary')
+          for ok, name in cases:
+              tc = ET.SubElement(suite, 'testcase', classname='selftest',
+                                 name=name[:200] or 'unnamed')
+              if not ok:
+                  ET.SubElement(tc, 'failure', message='kernel reported [FAIL]')
+          ET.ElementTree(suite).write('test-results.xml', encoding='utf-8',
+                                      xml_declaration=True)
+          print('wrote test-results.xml: %d cases, %d failures, summary=%s'
+                % (len(cases), failures, bool(summary)))
+          PY
+
+      # FIXED (v4.6.0): RPT-§16.1 — replaces the unpinned
+      # dorny/test-reporter action (which hard-failed on a missing file
+      # and is a third-party dependency) with a real local gate over the
+      # JUnit report this job just generated.
+      - name: Check JUnit report for failures
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          try:
+              root = ET.parse('test-results.xml').getroot()
+          except Exception as exc:  # noqa: BLE001
+              print(f'::error::cannot read test-results.xml: {exc}')
+              sys.exit(1)
+          failures = int(root.get('failures', '0'))
+          tests = int(root.get('tests', '0'))
+          print(f'JUnit: {tests} test(s), {failures} failure(s)')
+          if failures:
+              print(f'::error::{failures} selftest failure(s) in the JUnit report')
+              sys.exit(1)
+          PY
 
       # ── Publish Test Report ─────────────────────────────────────
       - name: Upload test results
@@ -368,27 +431,16 @@ jobs:
           path: test-results.xml
           retention-days: 7
 
-      - name: Publish JUnit report
-        if: always()
-        uses: dorny/test-reporter@v1
-        with:
-          name: 'Kernel Tests (${{ matrix.build-type }})'
-          path: test-results.xml
-          reporter: java-junit
-          fail-on-error: 'true'
-
       # ── Upload Build Artifacts ──────────────────────────────────
-      # FIXED (v4.3.6): CI-001 — include kernel.elf and all logs in artifacts
       - name: Upload build artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.build-type }}
           path: |
-            build/kernel.elf
+            build/**/kernel.elf
             os.iso
             qemu_serial.log
-            clang-tidy.log
 
       # ── Build Summary ───────────────────────────────────────────
       - name: Build summary
@@ -437,244 +489,24 @@ jobs:
           fi
 
   # ────────────────────────────────────────────────────────────────────
-  #  Screenshot Verification — QEMU boot screenshot comparison
-  #  FIXED (v4.3.8): CI-003 — Runs QEMU with VNC, captures screenshot,
-  #  and compares against expected baseline to detect visual regressions.
-  # ────────────────────────────────────────────────────────────────────
-  screenshot-verify:
-    name: 'Screenshot Verification'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: build-linux
-    if: ${{ !cancelled() && !failure() }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            qemu-system-x86 \
-            xvfb \
-            imagemagick
-
-      - name: Download build artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: build-release
-          path: ./build-artifact
-
-      - name: Run QEMU with VNC display
-        run: |
-          # Start virtual X server for screenshots
-          Xvfb :99 -screen 0 1024x768x24 &
-          XVFB_PID=$!
-          export DISPLAY=:99
-          sleep 1
-
-          # Start QEMU with VNC server (no GUI display needed)
-          qemu-system-x86_64 -cdrom build-artifact/os.iso -m 128M \
-            -vga std -vnc :0 -daemonize
-          QEMU_PID=$!
-
-          # Wait for QEMU to start and boot
-          sleep 5
-
-          # Wait for boot to complete (up to 30 seconds)
-          # We check via serial output instead of screen
-          for i in $(seq 1 30); do
-            sleep 1
-          done
-
-          # Capture screenshot using xdotool + import or xwd
-          sleep 2
-          # Use xvfb-run approach: capture framebuffer
-          xwd -display :99 -root -out screenshot.xwd 2>/dev/null && \
-            convert screenshot.xwd screenshot.png 2>/dev/null || \
-            import -display :99 -window root screenshot.png 2>/dev/null || true
-
-          # Verify screenshot was captured
-          if [ -f screenshot.png ]; then
-            echo "Screenshot captured: $(identify screenshot.png 2>/dev/null || echo 'unknown')"
-          else
-            echo "NOTE: Screenshot capture failed (non-fatal, headless CI limitation)"
-          fi
-
-          # Cleanup
-          kill $QEMU_PID 2>/dev/null || true
-          kill $XVFB_PID 2>/dev/null || true
-        timeout-minutes: 5
-
-      - name: Analyze screenshot
-        run: |
-          if [ -f screenshot.png ]; then
-            echo "::group::Screenshot Analysis"
-            # Check screenshot dimensions
-            SIZE=$(identify -format "%wx%h" screenshot.png 2>/dev/null || echo "unknown")
-            echo "Screenshot size: $SIZE"
-
-            # Check if screenshot is mostly black (boot failure indicator)
-            MEAN=$(convert screenshot.png -format "%[mean]" info: 2>/dev/null || echo "0")
-            echo "Mean pixel value: $MEAN"
-
-            if [ "$MEAN" = "0" ] || [ "$MEAN" = "0.0" ]; then
-              echo "::warning::Screenshot is completely black (possible boot failure)"
-            else
-              echo "Screenshot has visible content (boot appears successful)"
-            fi
-
-            # Check for known visual patterns (e.g., "AuroraOS" text in screenshot)
-            # This is a heuristic check — not a strict comparison
-            UNIQUE_COLORS=$(convert screenshot.png -unique-colors -format "%k" info: 2>/dev/null || echo "0")
-            echo "Unique colors: $UNIQUE_COLORS"
-            echo "::endgroup::"
-          else
-            echo "::warning::No screenshot to analyze"
-          fi
-
-      - name: Upload screenshot artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: qemu-screenshot
-          path: screenshot.png
-          retention-days: 7
-
-      - name: Screenshot verification summary
-        if: always()
-        run: |
-          echo "## Screenshot Verification" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f screenshot.png ]; then
-            echo "Screenshot captured successfully." >> "$GITHUB_STEP_SUMMARY"
-            echo "See artifact \`qemu-screenshot\` for the captured image." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo ":warning: Screenshot capture failed." >> "$GITHUB_STEP_SUMMARY"
-          fi
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-
-  # ────────────────────────────────────────────────────────────────────
-  #  Build + Smoke Test — macOS (cross-compile)
-  # ────────────────────────────────────────────────────────────────────
-  build-macos:
-    name: 'macOS (cross-compile)'
-    runs-on: macos-latest
-    timeout-minutes: 15
-    needs: lint
-    if: ${{ !cancelled() }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # ── Dependency Cache ────────────────────────────────────────
-      - name: Cache Homebrew
-        uses: actions/cache@v4
-        id: cache-brew
-        with:
-          path: |
-            ~/Library/Caches/Homebrew
-            /usr/local/Cellar
-          key: brew-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
-          restore-keys: |
-            brew-${{ runner.os }}-
-
-      - name: Install dependencies
-        run: |
-          brew install x86_64-elf-gcc x86_64-elf-binutils xorriso mtools qemu python3
-
-      # ── Build Userspace ─────────────────────────────────────────
-      - name: Build userspace programs
-        run: |
-          echo "::group::Build userspace"
-          # FIXED (v4.5.0): CI-EMBED — build hello AND shell (the embed
-          # step below needs userspace/shell; the old `make -f Makefile`
-          # only produced hello, so the shell embed step failed or was a
-          # no-op).
-          make -C userspace -f Makefile.user all
-          echo "::endgroup::"
-
-      - name: Embed userspace binaries
-        run: |
-          echo "::group::Embed binaries"
-          python3 scripts/embed_binary.py userspace/hello userspace/shell kernel/embedded_files.c
-          echo "::endgroup::"
-
-      # ── Build Kernel + ISO ──────────────────────────────────────
-      - name: Build kernel
-        run: |
-          echo "::group::Build"
-          make
-          echo "::endgroup::"
-
-      - name: Create ISO
-        run: |
-          echo "::group::ISO"
-          make iso
-          ls -lh os.iso
-          echo "::endgroup::"
-
-      # ── QEMU Smoke Test ─────────────────────────────────────────
-      # FIXED (v4.2.8): CI-QEMU-TEST — replaced composite action with inline QEMU steps
-      - name: QEMU smoke test
-        run: |
-          qemu-system-x86_64 -m 256M -cdrom os.iso -nographic -no-reboot 2>&1 | tee qemu_output.log &
-          QEMU_PID=$!
-          for i in $(seq 1 90); do
-            if grep -q "System Ready" qemu_output.log 2>/dev/null; then
-              echo "PASS: Kernel booted successfully"
-              kill $QEMU_PID 2>/dev/null || true
-              exit 0
-            fi
-            if ! kill -0 $QEMU_PID 2>/dev/null; then
-              echo "FAIL: QEMU exited unexpectedly"
-              exit 1
-            fi
-            sleep 1
-          done
-          echo "FAIL: Kernel did not boot within timeout"
-          kill $QEMU_PID 2>/dev/null || true
-          exit 1
-        timeout-minutes: 5
-
-      - name: Upload ISO artifact
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: aurora-os-macos
-          path: os.iso
-          retention-days: 7
-
-      - name: Upload QEMU output
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: qemu-output-macos
-          path: qemu_output.log
-          retention-days: 3
-
-  # ────────────────────────────────────────────────────────────────────
   #  Compliance Gate — Final validation before merge
   # ────────────────────────────────────────────────────────────────────
   compliance:
     name: 'Compliance Gate'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [build-linux, build-macos]
+    needs: build-linux
     if: ${{ !cancelled() && !failure() }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
       - name: Verify build matrix
         run: |
           echo "::group::Build Matrix Verification"
           echo "  - Linux (release):  ${{ needs.build-linux.result }}"
           echo "  - Linux (debug):    ${{ needs.build-linux.result }}"
-          echo "  - macOS:            ${{ needs.build-macos.result }}"
           echo ""
           echo "All builds passed — compliance gate satisfied."
           echo "::endgroup::"
@@ -725,7 +557,6 @@ jobs:
           echo "|-------|--------|" >> "$GITHUB_STEP_SUMMARY"
           echo "| Linux Release Build | ${{ needs.build-linux.result }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Linux Debug Build | ${{ needs.build-linux.result }} |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| macOS Build | ${{ needs.build-macos.result }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Required Files | PASS |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Source Structure | PASS |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"

@@ -13,6 +13,7 @@
 #include "string.h"
 #include "../mem.h"
 #include "../perf.h"
+#include "../aslr.h"   /* FIXED (v4.6.0): RPT-§11.5 — CSPRNG XIDs */
 #include <stdint.h>
 
 /* Byte order conversion (local, same as net.c) */
@@ -55,7 +56,13 @@ enum dhcp_state {
      * premature IP release.  Only goes to INIT/ERROR if REBIND fails. */
     DHCP_REBIND_SENT,    /* REBIND REQUEST broadcast sent */
     DHCP_WAIT_REBIND,    /* Actively waiting for REBIND ACK */
-    DHCP_ERROR           /* Failed, will retry after delay */
+    DHCP_ERROR,          /* Failed, will retry after delay */
+    /* FIXED (v4.5.2): V-06 — terminal state.  Without it a machine with no
+     * DHCP server retried forever, spamming the serial log (77% of the boot
+     * log in the v3 audit) and spinning the poll loop.  Once the bounded
+     * retry budget is exhausted we stop here until something explicitly
+     * restarts the client. */
+    DHCP_GAVE_UP
 };
 
 /* DHCP client state */
@@ -87,6 +94,20 @@ static int  dhcp_timeout_ticks = 0;     /* Poll ticks elapsed in current state *
 #define DHCP_MAX_RETRIES        3
 #define DHCP_ERROR_RETRY_DELAY  2000   /* Wait ~20s before retrying after error */
 
+/* FIXED (v4.5.2): V-06 — bounded overall retry budget.  After this many
+ * full error cycles the client parks in DHCP_GAVE_UP instead of retrying
+ * for the lifetime of the machine. */
+#define DHCP_MAX_ERROR_CYCLES   2
+static int dhcp_error_cycles = 0;
+
+/* FIXED (v4.6.0): RPT-§11.5 — minimum acceptable lease (seconds).
+ * A DHCP server answering with lease time 0 (or an absurdly short lease)
+ * used to make T1/T2/expiry all equal to "now": the client released its
+ * address immediately and restarted DORA in a tight loop, i.e. a remote
+ * self-DoS.  RFC 2131 has no zero-length lease; clamp to a usable value. */
+#define DHCP_MIN_LEASE_SECONDS  60
+#define DHCP_INFINITE_LEASE     0xFFFFFFFFu
+
 /*
  * FIXED (v4.1.9): DHCP lease renewal support.
  * Tracks lease expiry time and automatically renews before expiry.
@@ -115,6 +136,29 @@ static uint64_t dhcp_rebind_time = 0;    /* T2: broadcast rebind time (ticks) */
 #define DHCP_TICKS_PER_SEC  100  /* System tick rate is 100 Hz */
 
 /* ================================================================
+ * FIXED (v4.6.0): RPT-§11.5 — transaction-id generation.
+ *
+ * The XID must be unpredictable (it is the only anti-spoofing token in
+ * DHCP) and fresh for every transaction.  The old code derived it once
+ * from the low TSC at init and reused it for all subsequent DORA cycles,
+ * so an off-path attacker could inject OFFER/ACK for any transaction.
+ * ================================================================ */
+static void dhcp_new_xid(void) {
+    uint32_t xid = 0;
+    if (chacha20_random_bytes((uint8_t *)&xid, sizeof(xid)) != 0 || xid == 0) {
+        uint32_t tsc_low, tsc_high;
+        asm volatile ("rdtsc" : "=a"(tsc_low), "=d"(tsc_high));
+        uint64_t mix = ((uint64_t)tsc_high << 32) | tsc_low;
+        mix ^= mix >> 33;
+        mix *= 0xff51afd7ed558ccdULL;
+        mix ^= mix >> 33;
+        xid = (uint32_t)mix;
+        if (xid == 0) xid = 0xA5A5A5A5u;
+    }
+    dhcp_xid = xid;
+}
+
+/* ================================================================
  * dhcp_init
  * ================================================================ */
 /*
@@ -133,14 +177,11 @@ static uint64_t dhcp_rebind_time = 0;    /* T2: broadcast rebind time (ticks) */
  */
 int dhcp_init(void) {
     /*
-     * FIXED (v4.1.8): Use TSC-based random XID instead of fixed 0x12345678.
-     * A fixed XID makes DHCP transactions easily forgeable.
-     * (M-23: DHCP XID fixed, easy to forge)
+     * FIXED (v4.1.8): Use a random XID instead of fixed 0x12345678.
+     * FIXED (v4.6.0): RPT-§11.5 — CSPRNG-based, and refreshed per
+     * transaction in dhcp_start().
      */
-    uint32_t tsc_low, tsc_high;
-    asm volatile ("rdtsc" : "=a"(tsc_low), "=d"(tsc_high));
-    dhcp_xid = (tsc_low ^ 0x12345678) & 0xFFFFFFFF;
-    if (dhcp_xid == 0) dhcp_xid = 0x12345678;
+    dhcp_new_xid();
     memset(dhcp_offered_ip, 0, 4);
     memset(dhcp_server_ip, 0, 4);
     dhcp_initialized = 1;
@@ -294,6 +335,73 @@ static int dhcp_find_option(const uint8_t *pkt, int pkt_len,
 }
 
 /* ================================================================
+ * FIXED (v4.6.0): RPT-§11.5 — validate a DHCP reply before parsing it.
+ *
+ * The old receive path only checked magic, XID and UDP source port.  It
+ * never checked that the packet was a BOOTREPLY for our hardware address,
+ * nor that yiaddr was a plausible address, nor the server identifier, so
+ * any host that guessed/replayed the XID could hand us an arbitrary
+ * address/gateway/DNS configuration.  Fields checked here:
+ *   - op == BOOTREPLY, Ethernet htype/hlen, our chaddr;
+ *   - magic cookie and our XID;
+ *   - yiaddr is neither 0.0.0.0 nor 255.255.255.255 (for ACK/OFFER);
+ *   - option 54 (server identifier) is unicast and, when present,
+ *     matches the packet source unless the reply was relayed.
+ * ================================================================ */
+static int dhcp_reply_matches(const uint8_t *buf, int len,
+                              const uint8_t src_ip[4],
+                              const uint8_t our_mac[6],
+                              uint8_t *msg_type_out) {
+    if (!buf || len < (int)sizeof(struct dhcp_hdr)) return 0;
+    const struct dhcp_hdr *dhcp = (const struct dhcp_hdr *)buf;
+
+    if (dhcp->op != 2) return 0;                 /* BOOTREPLY */
+    if (dhcp->htype != 1 || dhcp->hlen != 6) return 0;
+    if (ntohl(dhcp->magic) != DHCP_MAGIC_COOKIE) return 0;
+    if (ntohl(dhcp->xid) != dhcp_xid) return 0;
+    if (memcmp(dhcp->chaddr, our_mac, 6) != 0) return 0;
+
+    uint8_t msg_type = 0;
+    if (dhcp_find_option(buf, len, DHCP_OPT_MSG_TYPE, &msg_type, 1) != 1) return 0;
+    if (msg_type != DHCP_OFFER && msg_type != DHCP_ACK &&
+        msg_type != DHCP_NAK) {
+        return 0;
+    }
+
+    /* yiaddr must be plausible for OFFER/ACK. */
+    if (msg_type != DHCP_NAK) {
+        if (dhcp->yiaddr[0] == 0 && dhcp->yiaddr[1] == 0 &&
+            dhcp->yiaddr[2] == 0 && dhcp->yiaddr[3] == 0) {
+            return 0;
+        }
+        if (dhcp->yiaddr[0] == 255 && dhcp->yiaddr[1] == 255 &&
+            dhcp->yiaddr[2] == 255 && dhcp->yiaddr[3] == 255) {
+            return 0;
+        }
+    }
+
+    /* Server identifier, when present, must be a unicast address and (for
+     * a non-relayed reply, source IP != 0) agree with the packet source. */
+    uint8_t server_id[4];
+    if (dhcp_find_option(buf, len, DHCP_OPT_SERVER_ID, server_id, 4) == 4) {
+        if ((server_id[0] & 0xF0) == 0xE0 ||
+            (server_id[0] == 0xFF) ||
+            (server_id[0] == 0 && server_id[1] == 0 &&
+             server_id[2] == 0 && server_id[3] == 0)) {
+            return 0;
+        }
+        if (src_ip && !(src_ip[0] == 0 && src_ip[1] == 0 &&
+                        src_ip[2] == 0 && src_ip[3] == 0) &&
+            memcmp(server_id, src_ip, 4) != 0) {
+            return 0;
+        }
+    }
+
+    if (msg_type_out) *msg_type_out = msg_type;
+    return 1;
+}
+
+/* ================================================================
  * dhcp_send_request - Send DHCP REQUEST
  *
  * FIXED (v4.2.2): Renamed from dhcp_request() to dhcp_send_request().
@@ -345,8 +453,14 @@ static int dhcp_send_request(void) {
     opt[opt_len++] = DHCP_OPT_END;
 
     uint8_t broadcast[4] = { 255, 255, 255, 255 };
+    /* FIXED (v4.5.1): P2-DHCP-SRCIP — an initial REQUEST has no configured
+     * address yet and must source from 0.0.0.0 (RFC 2131 §4.4.1). */
+    uint8_t zero_ip[4] = { 0, 0, 0, 0 };
 
-    int ret = udp_send(DHCP_CLIENT_PORT, broadcast, DHCP_SERVER_PORT,
+    int ret = dhcp_configured
+        ? udp_send(DHCP_CLIENT_PORT, broadcast, DHCP_SERVER_PORT,
+                   pkt, (uint16_t)(sizeof(struct dhcp_hdr) + opt_len))
+        : udp_send_src(zero_ip, DHCP_CLIENT_PORT, broadcast, DHCP_SERVER_PORT,
                        pkt, (uint16_t)(sizeof(struct dhcp_hdr) + opt_len));
     kfree(pkt);
 
@@ -573,6 +687,21 @@ static void dhcp_configure_interface(const uint8_t *buf, int len) {
             dhcp_lease_seconds = 86400;  /* Default: 24 hours */
         }
 
+        /*
+         * FIXED (v4.6.0): RPT-§11.5 — a lease of 0 (or one shorter than a
+         * few seconds) made renew/rebind/expiry all fire immediately, so
+         * the client dropped its address and restarted DORA forever — a
+         * remote self-DoS.  0xFFFFFFFF means "infinite lease" (RFC 2131).
+         */
+        if (dhcp_lease_seconds == DHCP_INFINITE_LEASE) {
+            dhcp_lease_seconds = 0x7FFFFFFFu;   /* effectively no expiry */
+        } else if (dhcp_lease_seconds < DHCP_MIN_LEASE_SECONDS) {
+            log_printf(LOG_LEVEL_WARN,
+                       "dhcp: server offered %u s lease, clamping to %d s\n",
+                       dhcp_lease_seconds, DHCP_MIN_LEASE_SECONDS);
+            dhcp_lease_seconds = DHCP_MIN_LEASE_SECONDS;
+        }
+
         uint64_t lease_ticks = (uint64_t)dhcp_lease_seconds *
                                (uint64_t)DHCP_TICKS_PER_SEC;
         uint64_t now = perf.uptime_ticks;
@@ -644,6 +773,11 @@ void dhcp_start(void) {
 
     log_printf(LOG_LEVEL_INFO, "dhcp: starting async discovery\n");
 
+    /* FIXED (v4.6.0): RPT-§11.5 — fresh unpredictable XID for each new
+     * transaction (a reused XID lets an off-path attacker forge replies). */
+    dhcp_new_xid();
+    memset(dhcp_offered_ip, 0, 4);
+
     /* FIXED (v4.3.5): BUG-NEW-09 — Gracefully handle missing network interface.
      * When no network interface is available (e.g., QEMU without -netdev),
      * DHCP cannot send DISCOVER.  This is not a fatal error — the system
@@ -682,32 +816,31 @@ static int dhcp_try_receive_offer(void) {
     int len = udp_recvfrom(DHCP_CLIENT_PORT, buf, (int)sizeof(buf),
                             src_ip, &src_port);
     if (len <= 0) return -1;
-    if (len < (int)sizeof(struct dhcp_hdr)) return -1;
-
-    struct dhcp_hdr *dhcp = (struct dhcp_hdr *)buf;
-    if (ntohl(dhcp->magic) != DHCP_MAGIC_COOKIE) return -1;
-    if (ntohl(dhcp->xid) != dhcp_xid) return -1;
     /* FIXED (v4.5.0): P1-DHCP-BYTEORDER — udp_recvfrom() returns
      * src_port in HOST byte order (net.c already applied ntohs before
      * enqueueing).  The old ntohs() here double-converted the port,
      * so every OFFER was rejected (audit finding). */
     if (src_port != DHCP_SERVER_PORT) return -1;
 
-    /* Check DHCP message type */
-    /* FIXED (v4.2.8): BUG-DHCP-BYTEORDER — DHCP options are 8-bit values,
-     * no byte-order conversion needed.  msg_type is read directly as a
-     * single byte from the option data. */
+    struct net_if *iface = dhcp_get_interface();
+    if (!iface) return -1;
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.5 — validate op/htype/hlen/chaddr, magic,
+     * XID, yiaddr and the server identifier before trusting an OFFER.
+     */
     uint8_t msg_type = 0;
-    if (dhcp_find_option(buf, len, DHCP_OPT_MSG_TYPE,
-                          &msg_type, 1) != 1) return -1;
+    if (!dhcp_reply_matches(buf, len, src_ip, iface->mac, &msg_type)) return -1;
     if (msg_type != DHCP_OFFER) return -1;
+
+    struct dhcp_hdr *dhcp = (struct dhcp_hdr *)buf;
 
     /* Extract offered IP */
     memcpy(dhcp_offered_ip, dhcp->yiaddr, 4);
 
     /* Extract server IP */
     if (dhcp_find_option(buf, len, DHCP_OPT_SERVER_ID,
-                          dhcp_server_ip, 4) <= 0) {
+                          dhcp_server_ip, 4) != 4) {
         memcpy(dhcp_server_ip, src_ip, 4);
     }
 
@@ -734,20 +867,22 @@ static int dhcp_try_receive_ack(uint8_t *buf_out, int buf_size, int *len_out) {
     int len = udp_recvfrom(DHCP_CLIENT_PORT, buf_out, buf_size,
                             src_ip, &src_port);
     if (len <= 0) return -1;
-    if (len < (int)sizeof(struct dhcp_hdr)) return -1;
-
-    struct dhcp_hdr *dhcp = (struct dhcp_hdr *)buf_out;
-    if (ntohl(dhcp->magic) != DHCP_MAGIC_COOKIE) return -1;
-    if (ntohl(dhcp->xid) != dhcp_xid) return -1;
     /* FIXED (v4.5.0): P1-DHCP-BYTEORDER — same double-conversion fix as
      * dhcp_try_receive_offer(); udp_recvfrom() already returns host order. */
     if (src_port != DHCP_SERVER_PORT) return -1;
 
-    /* FIXED (v4.2.8): BUG-DHCP-BYTEORDER — DHCP options are 8-bit values,
-     * no byte-order conversion needed. */
+    struct net_if *iface = dhcp_get_interface();
+    if (!iface) return -1;
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.5 — same full validation as for OFFER.
+     * A forged ACK with the right XID previously reconfigured the whole
+     * interface (address, gateway, DNS) at the attacker's choosing.
+     */
     uint8_t msg_type = 0;
-    if (dhcp_find_option(buf_out, len, DHCP_OPT_MSG_TYPE,
-                          &msg_type, 1) != 1) return -1;
+    if (!dhcp_reply_matches(buf_out, len, src_ip, iface->mac, &msg_type)) {
+        return -1;
+    }
 
     if (msg_type == DHCP_NAK) {
         log_printf(LOG_LEVEL_ERR, "dhcp: NAK received\n");
@@ -755,6 +890,21 @@ static int dhcp_try_receive_ack(uint8_t *buf_out, int buf_size, int *len_out) {
     }
 
     if (msg_type != DHCP_ACK) return -1;
+
+    /* The ACK must come from the server we are renewing with, except in
+     * REBIND where any server may answer (RFC 2131 §4.4.5). */
+    if (dhcp_state != DHCP_WAIT_REBIND) {
+        uint8_t sid[4];
+        if (dhcp_find_option(buf_out, len, DHCP_OPT_SERVER_ID, sid, 4) == 4 &&
+            !(dhcp_server_ip[0] == 0 && dhcp_server_ip[1] == 0 &&
+              dhcp_server_ip[2] == 0 && dhcp_server_ip[3] == 0) &&
+            memcmp(sid, dhcp_server_ip, 4) != 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "dhcp: ACK from unexpected server, ignored\n");
+            return -1;
+        }
+    }
+
     *len_out = len;
     return 0;
 }
@@ -807,6 +957,13 @@ void dhcp_poll(void) {
      * was incomplete — it skipped RENEW (unicast) entirely.  Now properly
      * transitions through RENEW -> REBIND -> INIT per RFC 2131.
      */
+
+    /* FIXED (v4.5.2): V-06 — terminal state: the bounded retry budget is
+     * exhausted, so stop polling entirely instead of logging forever. */
+    if (dhcp_state == DHCP_GAVE_UP) {
+        return;
+    }
+
     if (dhcp_state == DHCP_BOUND) {
         if (dhcp_configured) {
             /* FIXED (v4.3.3): DHCP-001 — T1 expired: unicast RENEW */
@@ -835,21 +992,20 @@ void dhcp_poll(void) {
                     dhcp_timeout_ticks = 0;
                 }
             }
-            /* FIXED (v4.3.3): DHCP-001 — Lease fully expired: release IP */
+            /* FIXED (v4.3.3): DHCP-001 — Lease fully expired: restart
+             * discovery.  FIXED (v4.6.0): RPT-§11.5 — keep the existing
+             * address/mask/gateway/DNS configuration while re-discovering.
+             * The old code zeroed the interface IP here, so a server that
+             * stopped answering (or answered with short leases) left the
+             * machine with no usable configuration for the whole retry
+             * period instead of continuing on the last valid lease. */
             else if (dhcp_lease_expiry != 0 && perf.uptime_ticks >= dhcp_lease_expiry) {
                 log_printf(LOG_LEVEL_WARN,
-                           "dhcp: lease expired, releasing IP and reinitializing\n");
-                /* Clear IP and restart from scratch */
-                {
-                    struct net_if *iface = dhcp_get_interface();
-                    if (iface) {
-                        memset(iface->ip, 0, 4);
-                    }
-                }
+                           "dhcp: lease expired, restarting discovery "
+                           "(keeping current configuration until renewed)\n");
                 dhcp_lease_expiry = 0;
                 dhcp_renew_time = 0;
                 dhcp_rebind_time = 0;
-                dhcp_configured = 0;
                 dhcp_state = DHCP_ERROR;
                 dhcp_retry_count = 0;
                 dhcp_timeout_ticks = 0;
@@ -860,6 +1016,11 @@ void dhcp_poll(void) {
     switch (dhcp_state) {
     case DHCP_IDLE:
         /* Nothing to do */
+        break;
+
+    case DHCP_GAVE_UP:
+        /* FIXED (v4.5.2): V-06 — unreachable (dhcp_poll returns early),
+         * listed so the switch stays exhaustive. */
         break;
 
     /*
@@ -1124,17 +1285,12 @@ void dhcp_poll(void) {
             } else {
                 log_printf(LOG_LEVEL_ERR,
                            "dhcp: REBIND failed after %d retries, "
-                           "releasing IP and restarting discovery\n",
+                           "restarting discovery (keeping configuration)\n",
                            DHCP_MAX_RETRIES);
-                /* Clear the IP and restart from scratch */
-                {
-                    struct net_if *iface = dhcp_get_interface();
-                    if (iface) {
-                        memset(iface->ip, 0, 4);
-                        memset(iface->netmask, 0, 4);
-                        memset(iface->gateway, 0, 4);
-                    }
-                }
+                /* FIXED (v4.6.0): RPT-§11.5 — do NOT zero the interface
+                 * configuration: the last valid lease stays in use while
+                 * the client re-discovers, instead of dropping the host off
+                 * the network for the whole retry window. */
                 dhcp_state = DHCP_ERROR;
                 dhcp_retry_count = 0;
                 dhcp_timeout_ticks = 0;
@@ -1150,7 +1306,22 @@ void dhcp_poll(void) {
     case DHCP_ERROR:
         dhcp_timeout_ticks++;
         if (dhcp_timeout_ticks >= DHCP_ERROR_RETRY_DELAY) {
-            log_printf(LOG_LEVEL_INFO, "dhcp: retrying after error\n");
+            if (dhcp_error_cycles >= DHCP_MAX_ERROR_CYCLES) {
+                /* FIXED (v4.5.2): V-06 — give up instead of flooding the
+                 * log and spinning forever on a network with no DHCP
+                 * server (e.g. the default QEMU machine with no NIC). */
+                log_printf(LOG_LEVEL_WARN,
+                           "dhcp: no DHCP server after %d attempts, giving up "
+                           "(leaving static/default addressing)\n",
+                           DHCP_MAX_ERROR_CYCLES + 1);
+                dhcp_state = DHCP_GAVE_UP;
+                dhcp_timeout_ticks = 0;
+                dhcp_retry_count = 0;
+                break;
+            }
+            dhcp_error_cycles++;
+            log_printf(LOG_LEVEL_INFO, "dhcp: retrying after error (%d/%d)\n",
+                       dhcp_error_cycles, DHCP_MAX_ERROR_CYCLES);
             /* Reset state and start fresh */
             dhcp_state = DHCP_IDLE;
             dhcp_retry_count = 0;

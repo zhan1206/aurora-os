@@ -19,6 +19,17 @@
 #include "smp.h"
 #include "perf.h"
 #include "rtc.h"
+#include "pagetable.h"   /* FIXED (v4.6.0): RPT-§15.4 — KERNEL_PHYS_MAX */
+
+/* FIXED (v4.6.0): RPT-§15.4 — named bounds for the run-queue pointer
+ * sanity check (was the magic pair 1MB / 1GB inline).  Task structures
+ * live in the identity-mapped kernel image/heap window. */
+#define PIT_TASK_PTR_MIN  0x100000ULL
+#define PIT_TASK_PTR_MAX  KERNEL_PHYS_MAX
+
+/* Maximum number of expired sleepers woken per tick; the rest are
+ * deferred to the next tick so the IRQ handler stays bounded. */
+#define PIT_WAKE_BATCH    16
 
 /* FIXED (v4.2.8): BUG-TCP-RETRANSMIT — TCP retransmit timer */
 extern void tcp_retransmit_timer(void);
@@ -50,12 +61,32 @@ void sleepers_dec(void) { __sync_fetch_and_add(&g_sleeping_tasks, -1); }
 
 void pit_irq_c_handler(void *rsp) {
     (void)rsp;
-    /* Performance counter: count each timer interrupt */
+    /* Performance counter: count each timer interrupt (per-CPU slot). */
     perf_inc(PERF_IRQ_COUNT);
 
-    /* Update uptime ticks */
-    uint64_t tick = __sync_fetch_and_add(&perf.uptime_ticks, 1);
-    (void)tick;
+    /*
+     * FIXED (v4.6.0): RPT-§6.1/§15.4 — the LAPIC timer is armed on every
+     * CPU with LVT vector 32, i.e. the SAME vector as the PIT IRQ0, so
+     * this handler also runs on APs.  `current` is a single global that
+     * points at the BSP's running task, so an AP tick used to:
+     *   - advance perf.uptime_ticks / RTC (wall clock ran N× fast on an
+     *     N-CPU machine),
+     *   - run schedule_tick() against the BSP task from another CPU
+     *     (concurrent time-slice decrement / need_resched cross-talk),
+     *   - re-arm TCP retransmit timers once per CPU.
+     * Until `current` becomes a per-CPU variable (sched-ipc work), only
+     * the BSP owns the global tick; APs acknowledge their timer IRQ
+     * (irq_handler.S sends EOI) and return.
+     */
+    if (current_cpu_id() != 0) {
+        return;
+    }
+
+    /* Update uptime ticks.
+     * FIXED (v4.6.0): RPT-§15.4 — the old code kept the value from BEFORE
+     * the increment, so every `sleep_until <= tick` comparison woke a
+     * task one tick late.  Use the post-increment tick number. */
+    uint64_t tick = __sync_fetch_and_add(&perf.uptime_ticks, 1) + 1;
 
     /* Update RTC uptime counter */
     rtc_tick_update();
@@ -74,73 +105,115 @@ void pit_irq_c_handler(void *rsp) {
          * IRQs to be enabled on our side. */
         extern struct run_queue per_cpu_rq[];
         extern int num_cpus;
-        if (g_sleeping_tasks <= 0) {
-            /* FIXED (v4.5.1): PERF-SLEEP-GUARD — nothing is blocked on a
-             * sleep timeout; skip the walk over every run queue. */
-        } else {
-        for (int cpu = 0; cpu < num_cpus && cpu < MAX_CPUS; cpu++) {
-            struct run_queue *rq = &per_cpu_rq[cpu];
-            spin_lock((spinlock_t*)&rq->lock);  /* FIXED: protect run queue traversal */
-            if (!rq->head || rq->count == 0) {
-                spin_unlock((spinlock_t*)&rq->lock);
-                continue;
+        struct task_struct *wake_list[PIT_WAKE_BATCH];
+        int wake_count = 0;
+        int bad_ptr = 0;
+
+        if (g_sleeping_tasks > 0) {
+            for (int cpu = 0; cpu < num_cpus && cpu < MAX_CPUS; cpu++) {
+                struct run_queue *rq = &per_cpu_rq[cpu];
+                spin_lock((spinlock_t*)&rq->lock);  /* FIXED: protect run queue traversal */
+                if (!rq->head || rq->count == 0) {
+                    spin_unlock((spinlock_t*)&rq->lock);
+                    continue;
+                }
+                struct task_struct *t = rq->head;
+                int scanned = 0;
+                do {
+                    /* FIXED (v4.5.1): P0-RQ-SCAN — validate the node
+                     * pointer before dereferencing.  A corrupted
+                     * next-pointer in the circular list previously took
+                     * the whole tick handler down with a #GP.
+                     * FIXED (v4.6.0): RPT-§15.4 — named bounds instead of
+                     * the magic 1MB/1GB pair. */
+                    if ((uintptr_t)t < PIT_TASK_PTR_MIN ||
+                        (uintptr_t)t >= PIT_TASK_PTR_MAX) {
+                        bad_ptr = 1;
+                        break;
+                    }
+                    if (t->state == TASK_BLOCKED && t->sleep_until > 0 &&
+                        t->sleep_until <= tick) {
+                        /* FIXED (v4.6.0): RPT-§15.4 — the wake itself is
+                         * deferred until the run-queue lock is dropped:
+                         * task_wakeup() is the only legal wakeup entry
+                         * (idempotent, takes rq->lock itself), so the
+                         * old inline rb_insert protocol is gone. */
+                        if (wake_count < PIT_WAKE_BATCH) {
+                            t->sleep_until = 0;
+                            wake_list[wake_count++] = t;
+                        } else {
+                            /* Batch full: retry next tick, count stays. */
+                            t->sleep_until = tick + 1;
+                        }
+                    }
+                    t = t->next;
+                    scanned++;
+                } while (t != rq->head && scanned < rq->count + 1);
+                spin_unlock((spinlock_t*)&rq->lock);  /* FIXED: release run queue lock */
             }
-            struct task_struct *t = rq->head;
-            int scanned = 0;
-            do {
-                /* FIXED (v4.5.1): P0-RQ-SCAN — validate the node pointer
-                 * before dereferencing.  A corrupted next-pointer in the
-                 * circular list previously took the whole tick handler
-                 * down with a #GP.  Task structs live in the identity-
-                 * mapped kernel region (1MB..1GB); anything outside is
-                 * definitively bogus — stop the scan. */
-                if ((uintptr_t)t < 0x100000ULL ||
-                    (uintptr_t)t >= 0x40000000ULL) {
-                    log_printf(LOG_LEVEL_ERR, "pit: rq scan hit bad task pointer %p, stopping\n",
-                               (void *)t);
-                    break;
-                }
-                if (t->state == TASK_BLOCKED && t->sleep_until > 0 &&
-                    t->sleep_until <= tick) {
-                    /* FIXED (v4.5.1): WAKE-REINSERT — schedule() erases a
-                     * BLOCKED task from rq->ready_tree (P2-13), so the wake
-                     * scan must re-insert it or the task never becomes
-                     * pickable again (observed in QEMU: the futex WAIT fell
-                     * asleep forever with the boot CPU spinning in its idle
-                     * loop).  The lock is held and the node is not in the
-                     * tree, so re-key + insert is safe here. */
-                    rb_insert(&rq->ready_tree, &t->rb_node);
-                    t->sleep_until = 0;
-                    t->state = TASK_READY;
-                    sleepers_dec();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
-                    __sync_lock_test_and_set(&need_resched, 1);
-                }
-                t = t->next;
-                scanned++;
-            } while (t != rq->head && scanned < rq->count + 1);
-            spin_unlock((spinlock_t*)&rq->lock);  /* FIXED: release run queue lock */
         }
+
+        /* Log outside the run-queue lock: printf may take console locks. */
+        if (bad_ptr) {
+            log_printf(LOG_LEVEL_ERR, "pit: rq scan hit bad task pointer, stopping\n");
+        }
+        for (int i = 0; i < wake_count; i++) {
+            /* Another CPU (signal delivery / pipe wakeup) may have woken
+             * the task between our unlock and this loop.  In that case
+             * task_wakeup() is a no-op AND the sleepers count must stay
+             * untouched: the pairing decrement belongs to whoever actually
+             * performed the wake.  A stale positive count is harmless (the
+             * scan just runs), while an underflow would disable the sleep
+             * scan entirely. */
+            if (wake_list[i]->state != TASK_BLOCKED) continue;
+            task_wakeup(wake_list[i]);
+            sleepers_dec();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
+            __sync_lock_test_and_set(&need_resched, 1);
         }
     }
+
+    /* FIXED (v4.5.2): SMP-TICK-GUARD — only the CPU that actually runs
+     * the scheduler may do scheduling work from the timer tick.
+     *
+     * With more than one CPU this handler runs on every core, but the
+     * APs currently park after bring-up and never install a `current`
+     * task.  Running schedule_tick()/load balancing there locked a
+     * run queue that has no scheduler owner and panicked:
+     *   MCS LOCK PANIC: stage=7 lock=per_cpu_rq[1].lock caller=smp_schedule
+     * (cpu1, depth=2) — an unbalanced unlock inside smp_schedule's
+     * two-queue acquire path, reached from IRQ context.
+     *
+     * The scheduler core runs on the BSP, so gate all per-task work on
+     * `current` being valid, and restrict load balancing to CPU 0 until
+     * AP scheduling is re-enabled. */
+    extern struct task_struct *current;
+    int sched_cpu = (current != NULL);
 
     /* === Preemptive Scheduling: Time Slice Accounting ===
      * Delegates to schedule_tick() in sched.c which decrements
      * the current task's time_slice and sets need_resched when
      * the time slice is exhausted.
      */
-    schedule_tick();
+    if (sched_cpu) {
+        schedule_tick();
 
-    /* Set flag instead of calling schedule() directly.
-     * The interrupted code will check need_resched at its next
-     * safe point (iretq return path in the IRQ wrapper).
-     * Use atomic store for SMP visibility. */
-    __sync_lock_test_and_set(&need_resched, 1);
+        /* Set flag instead of calling schedule() directly.
+         * The interrupted code will check need_resched at its next
+         * safe point (iretq return path in the IRQ wrapper).
+         * Use atomic store for SMP visibility. */
+        __sync_lock_test_and_set(&need_resched, 1);
 
-    /* Periodically run SMP load balancing */
-    int count = __sync_fetch_and_add(&smp_balance_counter, 1);
-    if (count + 1 >= SMP_BALANCE_INTERVAL) {
-        __sync_lock_test_and_set(&smp_balance_counter, 0);
-        smp_schedule(current_cpu_id());
+        /* Periodically run SMP load balancing (BSP only).
+         * FIXED (v4.6.0): RPT-§15.4 — one atomic read-modify-write instead
+         * of an add-then-overwrite pair: two CPUs could both observe the
+         * threshold, reset the counter and lose each other's increments. */
+        int count = __sync_add_and_fetch(&smp_balance_counter, 1);
+        if (count >= SMP_BALANCE_INTERVAL) {
+            __sync_sub_and_fetch(&smp_balance_counter, SMP_BALANCE_INTERVAL);
+            if (current_cpu_id() == 0) {
+                smp_schedule(0);
+            }
+        }
     }
 
     /* FIXED (v4.2.8): BUG-TCP-RETRANSMIT — Call TCP retransmit timer

@@ -1,19 +1,42 @@
 # Build artifacts
 build/
+build-*/
 iso/
 *.iso
-
-# Git metadata
-.git/
-.gitignore
-
-# Object files
+*.img
+*.fd
+*.pcap
 *.o
 *.bin
 *.elf
-
-# Generated files
+*.ko
 compile_commands.json
+
+# Generated sources (regenerated inside the image by the build).
+# NOTE: kernel/ext2_image.c is *tracked* generated data with no build rule
+# that recreates it, so it must stay in the build context.
+kernel/embedded_files.c
+
+# Logs and local test output
+*.log
+scripts/logs/
+test_report.json
+qemu_output.log
+qemu_serial.log
+test-results.xml
+dbg_*
+*.txt
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Git metadata / local review and assistant state
+.git/
+.gitignore
+.github/
+.review/
+.workbuddy/
 
 # IDE / Editor
 .vscode/

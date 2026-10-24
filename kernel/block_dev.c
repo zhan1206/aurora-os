@@ -2,6 +2,7 @@
  * block_dev.c - Block device abstraction layer implementation
  */
 #include "block_dev.h"
+#include "mcs_lock.h"      /* spinlock_t / spin_lock for the I/O serialization */
 #include "include/log.h"
 #include "include/string.h"
 #include "mem.h"
@@ -12,15 +13,65 @@ static struct block_device *block_dev_list = NULL;
  * No runtime synchronization is needed since all block devices are registered
  * before the scheduler starts and no concurrent lookups occur during init. */
 
+/*
+ * FIXED (v4.6.0): RPT-§10.7 — request/complete paths had zero serialization:
+ * drivers hand the request straight to the transport and busy-poll for the
+ * completion in the caller's context, so two CPUs issuing I/O could race on
+ * the virtqueue (avail->idx++) and consume each other's completions (wrong
+ * data / descriptor corruption).  Serializing the wrapper layer makes one
+ * device transaction atomic for every driver that does not implement its own
+ * locking; the cost is one outstanding request per device, which this kernel
+ * never exceeds anyway (single-request polled transports).
+ */
+static spinlock_t block_dev_io_lock = {0};
+
+/*
+ * FIXED (v4.6.0): RPT-§10.7 — validate the geometry a driver reports before
+ * it enters the device list.  Previously any value (0, 3, 64K+1) was
+ * accepted, so a driver or a corrupted probe could make the wrappers divide
+ * by zero / truncate later.  We only accept power-of-two sector sizes in
+ * [512, 65536] (the set every supported transport can produce) and a
+ * non-zero capacity whose byte size is representable.
+ */
+static int bdev_geometry_valid(const struct block_device *bdev) {
+    if (!bdev) return 0;
+    uint32_t bs = bdev->block_size;
+    if (bs < 512 || bs > 65536) return 0;
+    if ((bs & (bs - 1)) != 0) return 0;
+    if (bdev->total_sectors == 0) return 0;
+    /* byte capacity must fit in 64 bits: total_sectors * block_size */
+    if (bdev->total_sectors > UINT64_MAX / (uint64_t)bs) return 0;
+    return 1;
+}
+
 int block_dev_register(struct block_device *bdev) {
-    if (!bdev) return -1;
+    if (!bdev || !bdev->read) return -1;
+    if (!bdev->name[0]) return -1;
+    if (!bdev_geometry_valid(bdev)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "block: refusing '%s': invalid geometry (block_size=%u sectors=%llu)\n",
+                   bdev->name, bdev->block_size,
+                   (unsigned long long)bdev->total_sectors);
+        return -1;
+    }
+
+    /* FIXED (v4.6.0): RPT-§10.7 — reject duplicate registrations.  A second
+     * device with an existing name would shadow the first in
+     * block_dev_find() and leak/alias its storage. */
+    for (struct block_device *it = block_dev_list; it; it = it->next) {
+        if (strcmp(it->name, bdev->name) == 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "block: refusing duplicate device name '%s'\n", bdev->name);
+            return -1;
+        }
+    }
 
     bdev->next = block_dev_list;
     block_dev_list = bdev;
 
     log_printf(LOG_LEVEL_INFO,
-               "block: registered '%s' (%u sectors of %u bytes)\n",
-               bdev->name, (uint32_t)bdev->total_sectors, bdev->block_size);
+               "block: registered '%s' (%llu sectors of %u bytes)\n",
+               bdev->name, (unsigned long long)bdev->total_sectors, bdev->block_size);
     return 0;
 }
 
@@ -34,23 +85,50 @@ struct block_device *block_dev_find(const char *name) {
     return NULL;
 }
 
-int block_dev_read(struct block_device *bdev, void *buf, uint64_t sector,
-                   int count) {
-    if (!bdev || !bdev->read || !buf) return -1;
+/*
+ * FIXED (v4.6.0): RPT-§10.7 — shared argument validation for the wrapper
+ * layer.  Returns 0 if the request is fully inside the device and the
+ * caller-provided buffer is large enough, otherwise -1.  All arithmetic is
+ * widened to 64 bits so that no caller-supplied product can wrap; this is
+ * exactly the class of bug (§4.11/§10.5) that let a malformed image turn
+ * count*block_size into a small number.
+ */
+static int bdev_check_request(struct block_device *bdev, const void *buf,
+                              int has_cb, uint64_t sector, int count,
+                              size_t len) {
+    if (!bdev || !has_cb || !buf) return -1;
+    if (!bdev_geometry_valid(bdev)) return -1;
     if (count <= 0) return -1;
-    /* Overflow-safe bounds check: sector + count could overflow */
-    if (sector > bdev->total_sectors ||
-        (uint64_t)count > bdev->total_sectors - sector) return -1;
+    if (sector > bdev->total_sectors) return -1;
+    uint64_t n = (uint64_t)count;
+    if (n > bdev->total_sectors - sector) return -1;
+    /* count * block_size must be representable in size_t */
+    if (n > (uint64_t)(SIZE_MAX / (size_t)bdev->block_size)) return -1;
+    size_t need = (size_t)n * (size_t)bdev->block_size;
+    if (len < need) return -1;
+    return 0;
+}
+
+int block_dev_read(struct block_device *bdev, void *buf, uint64_t sector,
+                   int count, size_t len) {
+    if (bdev_check_request(bdev, buf, bdev && bdev->read != NULL,
+                           sector, count, len) < 0) return -1;
     /* FIXED (v4.4.4): P2-12 — pass bdev to driver callback */
-    return bdev->read(bdev, buf, sector, count);
+    /* FIXED (v4.6.0): RPT-§10.7 — serialize the request/complete sequence. */
+    spin_lock(&block_dev_io_lock);
+    int rc = bdev->read(bdev, buf, sector, count);
+    spin_unlock(&block_dev_io_lock);
+    return rc;
 }
 
 int block_dev_write(struct block_device *bdev, const void *buf,
-                    uint64_t sector, int count) {
-    if (!bdev || !bdev->write || !buf) return -1;
-    if (count <= 0) return -1;
-    if (sector > bdev->total_sectors ||
-        (uint64_t)count > bdev->total_sectors - sector) return -1;
+                    uint64_t sector, int count, size_t len) {
+    if (bdev_check_request(bdev, buf, bdev && bdev->write != NULL,
+                           sector, count, len) < 0) return -1;
     /* FIXED (v4.4.4): P2-12 — pass bdev to driver callback */
-    return bdev->write(bdev, buf, sector, count);
+    /* FIXED (v4.6.0): RPT-§10.7 — serialize the request/complete sequence. */
+    spin_lock(&block_dev_io_lock);
+    int rc = bdev->write(bdev, buf, sector, count);
+    spin_unlock(&block_dev_io_lock);
+    return rc;
 }

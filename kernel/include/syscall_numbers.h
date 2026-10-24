@@ -189,4 +189,11 @@
 #define SYS_epoll_ctl    233
 #define SYS_epoll_wait   232
 
+/* FIXED (v4.6.0): RPT-§14.1 — the environment syscalls were only declared in
+ * kernel/syscall.h; user code (userspace/libc.h) needs the numbers too.  These
+ * are AuroraOS custom numbers (no Linux equivalent); keep them in sync with
+ * kernel/syscall.h's internal SYS_* enum. */
+#define SYS_getenv       257
+#define SYS_setenv       325
+
 #endif /* SYSCALL_NUMBERS_H */

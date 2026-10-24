@@ -1,9 +1,11 @@
 /*
  * arch/riscv64/boot.S - RISC-V 64-bit boot entry point
  *
- * Sets up stack and jumps to kernel_main.
- * Assumes machine mode (M-mode) entry with BBL/OpenSBI or
- * supervisor mode (S-mode) entry via SBI.
+ * Sets up the stack and the global pointer, clears BSS and jumps to
+ * arch_early_init()/kmain().
+ *
+ * Bootstrap-only port (see kernel/arch_entry.c for the honest status).
+ * Assumes Supervisor-mode entry via OpenSBI/SBI.
  */
     .section .text.boot
     .global _start
@@ -18,6 +20,19 @@ _start:
     /* Disable interrupts */
     csrw sie, zero
     csrw sip, zero
+
+    /*
+     * FIXED (v4.6.0): RPT-§13.1 — the global pointer was never set.  The
+     * RISC-V psABI reserves gp for the "small data" anchor
+     * (__global_pointer$); compiler-generated gp-relative accesses to
+     * .sdata/.sbss would read through whatever gp happened to contain at
+     * reset.  Relaxation is disabled around the load so `la` itself cannot
+     * be rewritten into a gp-relative access before gp is valid.
+     */
+    .option push
+    .option norelax
+    la gp, __global_pointer$
+    .option pop
 
     /* Set up stack pointer (stack top defined in linker script) */
     la sp, _stack_top

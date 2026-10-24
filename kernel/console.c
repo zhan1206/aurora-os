@@ -272,11 +272,17 @@ void console_init_fb(uint64_t fb_addr, uint32_t width, uint32_t height,
     g_fb_pitch = pitch;
     g_fb_bpp = 32;
 
-    /* Calculate text dimensions */
+    /* Calculate text dimensions.
+     * FIXED (v4.6.0): RPT-§15.1 — the old code forced fb consoles up to
+     * at least 80x25 cells.  On a GOP mode smaller than 640x400 that
+     * claimed more cells than the framebuffer has pixels and the cell
+     * writer wrote past the end of the screen; the true cell count is
+     * the floor of the pixel size divided by the font size (with a
+     * minimum of one so the console is always usable). */
     g_fb_cols = width / FB_FONT_W;
     g_fb_rows = height / FB_FONT_H;
-    if (g_fb_cols < 80) g_fb_cols = 80;
-    if (g_fb_rows < 25) g_fb_rows = 25;
+    if (g_fb_cols == 0) g_fb_cols = 1;
+    if (g_fb_rows == 0) g_fb_rows = 1;
 
     /* Clear screen to black */
     fb_fill_rect(0, 0, width, height, 0x00000000);
@@ -318,23 +324,28 @@ static void update_hw_cursor(void) {
 
 static spinlock_t console_out_lock = {0};
 
-static inline void console_out_lock_acquire(void) {
-    spin_lock(&console_out_lock);
-}
-
-static inline void console_out_lock_release(void) {
-    spin_unlock(&console_out_lock);
-}
+/* Console output is reachable from interrupt context: the timer handler
+ * can emit diagnostics, and any log line printed from an IRQ handler
+ * would otherwise re-enter this lock while the interrupted frame holds
+ * it — a self-deadlock that froze BOTH CPUs on the first cross-core
+ * console write (v3 audit V-03).  put_cell_raw() therefore takes the
+ * lock with interrupts disabled and restores IF before returning. */
 
 /* ================================================================
  * Cell operations
  * ================================================================ */
 static void put_cell_raw(int r, int c, char ch, uint8_t attr) {
     /* FIXED (v4.3.0): NEW-23 VGA-BOUNDS — bounds check cursor position
-     * before writing to VGA buffer to prevent buffer overflow. */
-    if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return;
+     * before writing to VGA buffer to prevent buffer overflow.
+     * FIXED (v4.6.0): RPT-§15.1 — the bound must be the ACTIVE console
+     * geometry: the framebuffer can be 128x48 (old code silently dropped
+     * every cell past column 80) or smaller than 80x25 (old code wrote
+     * past the framebuffer). */
+    int max_rows = g_use_fb ? (int)g_fb_rows : ROWS;
+    int max_cols = g_use_fb ? (int)g_fb_cols : COLS;
+    if (r < 0 || r >= max_rows || c < 0 || c >= max_cols) return;
 
-    console_out_lock_acquire();
+    uint64_t irq = spin_lock_irqsave_ex(&console_out_lock);
     if (g_use_fb) {
         /* Convert VGA attribute to framebuffer colors */
         uint8_t fg_idx = attr & 0x0F;
@@ -364,23 +375,39 @@ static void put_cell_raw(int r, int c, char ch, uint8_t attr) {
         uint32_t bg = vga_palette[bg_idx];
 
         fb_draw_char(c, r, ch, fg, bg);
-        console_out_lock_release();  /* FIXED (v4.3.7): BUG-10a — release lock */
+        spin_unlock_irqrestore_ex(&console_out_lock, irq);
         return;
     }
 
     int idx = r * COLS + c;
     VGA_BUF[idx] = (uint16_t)ch | ((uint16_t)attr << 8);
-    console_out_lock_release();  /* FIXED (v4.3.7): BUG-10a — release lock */
+    spin_unlock_irqrestore_ex(&console_out_lock, irq);
+}
+
+int console_get_rows(void) {
+    return g_use_fb ? (int)g_fb_rows : ROWS;
+}
+
+int console_get_cols(void) {
+    return g_use_fb ? (int)g_fb_cols : COLS;
 }
 
 void console_putc_attr(int row, int col, char c, uint8_t attr) {
-    if (row < 0 || row >= ROWS || col < 0 || col >= COLS) return;
+    if (row < 0 || row >= console_get_rows() || col < 0 || col >= console_get_cols())
+        return;
     put_cell_raw(row, col, c, attr);
 }
 
 static void scroll_up(void) {
+    /* FIXED (v4.6.0): RPT-§15.1 — scrolling rewrote the whole screen
+     * without console_out_lock, so an interrupt that printed a cell in
+     * the middle of the row move could be erased/moved to the wrong row
+     * (visible tearing).  Take the same lock the cell writer takes. */
+    uint64_t irq = spin_lock_irqsave_ex(&console_out_lock);
+
     if (g_use_fb) {
         fb_scroll_up();
+        spin_unlock_irqrestore_ex(&console_out_lock, irq);
         return;
     }
 
@@ -395,6 +422,7 @@ static void scroll_up(void) {
     for (int c = 0; c < COLS; ++c) {
         VGA_BUF[(ROWS-1)*COLS + c] = blank;
     }
+    spin_unlock_irqrestore_ex(&console_out_lock, irq);
 }
 
 /* ================================================================
@@ -548,9 +576,10 @@ void console_putc(char c) {
 static spinlock_t console_write_lock = {0};
 
 void console_write(const char *s) {
-    spin_lock(&console_write_lock);
+    /* IRQ-safe for the same reason as console_out_lock. */
+    uint64_t irq = spin_lock_irqsave_ex(&console_write_lock);
     for (size_t i = 0; s && s[i]; ++i) console_putc(s[i]);
-    spin_unlock(&console_write_lock);
+    spin_unlock_irqrestore_ex(&console_write_lock, irq);
 }
 
 /* ================================================================
@@ -562,15 +591,20 @@ void console_write_itoa(int value) {
         console_putc('0');
         return;
     }
+    /* FIXED (v4.6.0): RPT-§15.1 — `value = -value` for INT_MIN is signed
+     * overflow (UB).  Convert through unsigned arithmetic instead. */
+    uint64_t uv;
     if (value < 0) {
         console_putc('-');
-        value = -value;
+        uv = (uint64_t)(-(value + 1)) + 1ULL;
+    } else {
+        uv = (uint64_t)value;
     }
     char buf[12];
     int i = 0;
-    while (value > 0) {
-        buf[i++] = '0' + (value % 10);
-        value /= 10;
+    while (uv > 0 && i < (int)sizeof(buf)) {
+        buf[i++] = (char)('0' + (int)(uv % 10));
+        uv /= 10;
     }
     while (i > 0) {
         console_putc(buf[--i]);
@@ -749,8 +783,19 @@ void console_init(void) {
 static char inbuf[INBUF_SIZE];
 static int  inbuf_len    = 0;   /* current length of line */
 static int  inbuf_cursor = 0;   /* cursor position within line (0..inbuf_len) */
-static int  line_ready   = 0;
-static int  saved_line_len = 0;  /* saved length when line becomes ready */
+/*
+ * FIXED (v4.6.0): RPT-§15.1 — a completed line used to stay in inbuf
+ * while it awaited console_getline(); the next keystroke (the shell loop
+ * keeps polling serial/keyboard) then overwrote it before the reader
+ * consumed it, losing or mixing commands.  Completed lines now go to a
+ * two-entry FIFO and editing restarts in inbuf, so there is always a
+ * consistent line for the reader and for the next edit.
+ */
+#define READY_QUEUE 2
+static char ready_line[READY_QUEUE][INBUF_SIZE];
+static int  ready_len[READY_QUEUE];
+static int  ready_head  = 0;
+static int  ready_count = 0;
 static int  insert_mode  = 1;   /* 1 = insert, 0 = overwrite */
 
 /* Escape sequence state machine */
@@ -813,6 +858,11 @@ void console_set_tab_complete_callback(void (*cb)(void)) {
 void console_replace_line(const char *new_text) {
     if (!new_text) return;
 
+    /* FIXED (v4.6.0): RPT-§15.1 — the replace path mutated inbuf and the
+     * cursor while keyboard IRQs could enter the editor; the editor lock
+     * is now taken with interrupts disabled (nested-safe, the callbacks
+     * invoked from console_input_char already hold it). */
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
     int max_cols = g_use_fb ? (int)g_fb_cols : COLS;
 
     /* Clear current line visually: move cursor to beginning, clear to end */
@@ -841,23 +891,30 @@ void console_replace_line(const char *new_text) {
     }
     inbuf[inbuf_len] = '\0';
     inbuf_cursor = inbuf_len;
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
 }
 
 /* Get the current input line content (for history save/restore) */
 const char *console_get_current_line(void) {
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
+    if (inbuf_len < 0 || inbuf_len >= INBUF_SIZE) inbuf_len = 0;
     inbuf[inbuf_len] = '\0';
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
     return inbuf;
 }
 
 void console_input_char(char c) {
     int max_cols = g_use_fb ? (int)g_fb_cols : COLS;
 
-    spin_lock(&inbuf_lock);
+    /* FIXED (v4.6.0): RPT-§15.1 — IRQ-safe acquire.  The MCS lock treats
+     * same-CPU re-entry as recursion, so the old plain spin_lock() let a
+     * keyboard IRQ walk into the editor while a task was editing. */
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
 
     /* --- Escape sequence state machine --- */
     if (esc_state == ESC_STATE_NORMAL && c == '\x1b') {
         esc_state = ESC_STATE_ESC;
-        spin_unlock(&inbuf_lock);
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
         return;
     }
     if (esc_state == ESC_STATE_ESC) {
@@ -865,22 +922,22 @@ void console_input_char(char c) {
             esc_state = ESC_STATE_CSI;
             esc_params[0] = esc_params[1] = esc_params[2] = 0;
             esc_param_idx = 0;
-            spin_unlock(&inbuf_lock);
+            spin_unlock_irqrestore_ex(&inbuf_lock, irq);
             return;
         }
         esc_state = ESC_STATE_NORMAL;
-        spin_unlock(&inbuf_lock);
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
         return;
     }
     if (esc_state == ESC_STATE_CSI) {
         if (c >= '0' && c <= '9') {
             esc_params[esc_param_idx] = esc_params[esc_param_idx] * 10 + (c - '0');
-            spin_unlock(&inbuf_lock);
+            spin_unlock_irqrestore_ex(&inbuf_lock, irq);
             return;
         }
         if (c == ';') {
             if (esc_param_idx < 2) esc_param_idx++;
-            spin_unlock(&inbuf_lock);
+            spin_unlock_irqrestore_ex(&inbuf_lock, irq);
             return;
         }
         /* Final character of CSI sequence */
@@ -890,11 +947,11 @@ void console_input_char(char c) {
         switch (c) {
             case 'A': /* Up arrow — history */
                 if (line_history_cb) line_history_cb(-1);
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
             case 'B': /* Down arrow — history */
                 if (line_history_cb) line_history_cb(1);
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
             case 'C': /* Right arrow */
                 if (inbuf_cursor < inbuf_len) {
@@ -905,7 +962,7 @@ void console_input_char(char c) {
                     if (col >= max_cols) { col = 0; row++; }
                     console_set_cursor(row, col);
                 }
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
             case 'D': /* Left arrow */
                 if (inbuf_cursor > 0) {
@@ -916,7 +973,7 @@ void console_input_char(char c) {
                     else if (row > 0) { row--; col = max_cols - 1; }
                     console_set_cursor(row, col);
                 }
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
             case 'H': /* Home */
                 if (inbuf_cursor > 0) {
@@ -931,7 +988,7 @@ void console_input_char(char c) {
                     console_set_cursor(row, col);
                     inbuf_cursor = 0;
                 }
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
             case 'F': /* End */
                 if (inbuf_cursor < inbuf_len) {
@@ -945,7 +1002,7 @@ void console_input_char(char c) {
                     console_set_cursor(row, col);
                     inbuf_cursor = inbuf_len;
                 }
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
             case '~':
                 if (p0 == 3) { /* Delete key */
@@ -957,10 +1014,10 @@ void console_input_char(char c) {
                         line_redraw_from_cursor(old_len);
                     }
                 }
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
             default:
-                spin_unlock(&inbuf_lock);
+                spin_unlock_irqrestore_ex(&inbuf_lock, irq);
                 return;
         }
     }
@@ -968,12 +1025,21 @@ void console_input_char(char c) {
     /* --- Normal character processing --- */
     if (c == '\r' || c == '\n') {
         console_putc('\n');
-        inbuf[inbuf_len] = '\0';
-        saved_line_len = inbuf_len;
-        line_ready = 1;
+        /* FIXED (v4.6.0): RPT-§15.1 — hand the finished line to the
+         * reader FIFO before resetting the editor, so later keystrokes
+         * cannot rewrite a line the consumer has not read yet. */
+        if (ready_count < READY_QUEUE) {
+            int slot = (ready_head + ready_count) % READY_QUEUE;
+            int len = inbuf_len;
+            if (len > INBUF_SIZE - 1) len = INBUF_SIZE - 1;
+            memcpy(ready_line[slot], inbuf, (size_t)len);
+            ready_line[slot][len] = '\0';
+            ready_len[slot] = len;
+            ready_count++;
+        }
         inbuf_len = 0;
         inbuf_cursor = 0;
-        spin_unlock(&inbuf_lock);
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
 
         /* FIXED (v4.5.1): P1-CONSOLE-WAKE — wake the blocked console
          * reader (if any) so sys_read(fd=0) can return the new line. */
@@ -998,11 +1064,11 @@ void console_input_char(char c) {
             int row, col;
             console_get_cursor(&row, &col);
             if (col > 0) col--;
-            else if (row > 0) { row--; col = COLS - 1; }
+            else if (row > 0) { row--; col = max_cols - 1; }
             console_set_cursor(row, col);
             line_redraw_from_cursor(old_len);
         }
-        spin_unlock(&inbuf_lock);
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
         return;
     }
     /* Tab completion: invoke callback if registered, else expand to spaces */
@@ -1035,12 +1101,12 @@ void console_input_char(char c) {
                 }
             }
         }
-        spin_unlock(&inbuf_lock);
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
         return;
     }
     /* Ignore other control characters */
     if (c < ' ') {
-        spin_unlock(&inbuf_lock);
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
         return;
     }
 
@@ -1068,35 +1134,54 @@ void console_input_char(char c) {
             }
         }
     }
-    spin_unlock(&inbuf_lock);
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
 }
 
 int console_getline(char *buf, size_t buflen) {
-    spin_lock(&inbuf_lock);
-    if (!line_ready) {
-        spin_unlock(&inbuf_lock);
+    if (!buf || buflen == 0) return 0;
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
+    if (ready_count == 0) {
+        spin_unlock_irqrestore_ex(&inbuf_lock, irq);
         return 0;
     }
-    size_t tocopy = (size_t)saved_line_len < buflen - 1 ? (size_t)saved_line_len : buflen - 1;
-    if (buf && buflen > 0) {
-        memcpy(buf, inbuf, tocopy);
-        buf[tocopy] = '\0';
-    }
-    line_ready = 0;
-    spin_unlock(&inbuf_lock);
-    return (int)tocopy;
+    int slot = ready_head;
+    size_t len = (size_t)ready_len[slot];
+    if (len > buflen - 1) len = buflen - 1;
+    memcpy(buf, ready_line[slot], len);
+    buf[len] = '\0';
+    ready_head = (ready_head + 1) % READY_QUEUE;
+    ready_count--;
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
+    return (int)len;
 }
 
 int console_has_input(void) {
-    return line_ready;
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
+    int ready = ready_count > 0;
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
+    return ready;
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§15.1 — public IRQ-safe input-lock protocol (see
+ * console.h).  Driver/keyboard code and any multi-step editor operation
+ * must use these so keyboard IRQs cannot re-enter the editor.
+ */
+void console_input_lock_irqsave(unsigned long *flags) {
+    if (!flags) return;
+    *flags = (unsigned long)spin_lock_irqsave_ex(&inbuf_lock);
+}
+
+void console_input_unlock_irqrestore(unsigned long flags) {
+    spin_unlock_irqrestore_ex(&inbuf_lock, (uint64_t)flags);
 }
 
 /* FIXED (v4.5.1): P1-CONSOLE-WAKE — reader registration (see console.h) */
 void console_register_reader(void *task, void (*wake)(void *task)) {
-    spin_lock(&inbuf_lock);
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
     g_console_reader = task;
     g_console_wake = wake;
-    spin_unlock(&inbuf_lock);
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
 }
 
 /* FIXED (v4.5.1): P0-USHELL — feed serial RX bytes into the normal

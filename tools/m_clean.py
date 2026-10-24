@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """去掉 M 刷屏后，展示日志的其余内容，判断是否在 panic 循环"""
 import re, sys
+from pathlib import Path
 
-path = sys.argv[1] if len(sys.argv) > 1 else "/mnt/d/自制操作系统/dbg_run.log"
+# FIXED (v4.6.0): RPT-§16.3 — no hardcoded author path; default to the log
+# in this repository and allow an explicit path argument.
+ROOT = Path(__file__).resolve().parent.parent
+path = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "dbg_run.log")
 data = open(path, "rb").read().decode("utf-8", "replace")
 
 print("=== PANIC 出现次数 ===")

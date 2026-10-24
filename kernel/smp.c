@@ -44,9 +44,47 @@ int num_cpus = 0;
 /* Atomic counter for AP startup synchronization */
 static volatile uint32_t ap_online_count = 0;
 
+/* FIXED (v4.6.0): RPT-§8.3 — per-CPU IST stacks for the AP's own TSS.
+ * The IDT gates for #DF (IST1), NMI (IST2) and #MC (IST3) switch to the
+ * TSS's IST pointers; the per-CPU TSS was zeroed and never programmed, so
+ * any of those exceptions on an AP (or after enabling the NMI/#MC IST
+ * gates) would load RSP=0 → #TS → triple fault.  One 4 KiB stack per IST
+ * per CPU; they are only used by critical exception handlers. */
+static uint8_t ap_ist_stacks[MAX_CPUS][3][4096] __attribute__((aligned(16)));
+
+/* Write a 64-bit value at a byte offset in the 104-byte TSS (unaligned
+ * offsets are legal on x86; memcpy keeps the store type-safe). */
+static void tss_write64(uint8_t *tss, unsigned off, uint64_t value) {
+    memcpy(tss + off, &value, sizeof(value));
+}
+
 /* MCS-001 (v4.5.1): per-CPU lock-node table.  One node per (cpu,
  * nesting-depth) slot, 64-byte stride; declared in mcs_lock.h. */
 mcs_slot_t mcs_nodes[MAX_CPUS][MCS_SLOTS_PER_CPU];
+
+/* MCS-004 (v4.5.2): per-CPU holder stack pairing each acquired lock
+ * with the node its spin_lock allocated, so spin_unlock no longer
+ * depends on locks being released in strict LIFO order.  See the
+ * comment on mcs_holder_t in mcs_lock.h. */
+mcs_holder_t mcs_holders[MAX_CPUS][MCS_SLOTS_PER_CPU];
+
+/* Set once the BSP has programmed IA32_GS_BASE.  Until then a `%gs:0`
+ * read would dereference whatever the firmware left in GS (under UEFI
+ * that is firmware memory, not zero), so the lock layer refuses to touch
+ * GS while this is 0. */
+volatile int gs_bases_live = 0;
+
+/* Whether APs pull tasks off their run queues.  Currently 0: APs come
+ * online and take interrupts, but the per-CPU run-queue locking protocol
+ * still deadlocks under concurrent scheduling (MCS LOCK PANIC stage=7 in
+ * smp_schedule, reached from the timer IRQ on an AP).  Until that is
+ * reworked, tasks are placed on and executed by the BSP only, so a
+ * -smp N boot is stable and honest rather than hanging. */
+int smp_ap_sched_enabled = 0;
+
+/* Debug breadcrumbs for MCS invariant trips (temporary). */
+volatile const void *mcs_dbg_last_lock[MAX_CPUS];
+volatile uint32_t mcs_dbg_last_op[MAX_CPUS];
 
 /* FIXED (v4.5.1): MCS-003 — MCS lock waits are bounded: a stuck wait
  * (lost hand-off, depth underflow, slot exhaustion) now panics with
@@ -66,6 +104,74 @@ void mcs_lock_panic(unsigned int word, unsigned int depth, int stage) {
         log_printf(LOG_LEVEL_ERR,
                    "  cpu%d: online=%d depth=%u\n",
                    i, cpu_data[i].online, cpu_data[i].mcs_depth);
+    }
+    for (;;) asm volatile ("cli; hlt" ::: "memory");
+}
+
+/* Lock-free decimal/hex append used by the panic reporter below: it must
+ * not call log_printf(), which reaches the console and its lock. */
+static int mcs_panic_put(char *b, int n, const char *s, int max) {
+    while (*s && n < max - 1) b[n++] = *s++;
+    return n;
+}
+
+static int mcs_panic_num(char *b, int n, uint64_t v, int base, int min_digits,
+                         int max) {
+    char tmp[24];
+    int t = 0;
+    const char *digits = "0123456789abcdef";
+    if (v == 0) tmp[t++] = '0';
+    while (v && t < (int)sizeof(tmp)) {
+        tmp[t++] = digits[v % (uint64_t)base];
+        v /= (uint64_t)base;
+    }
+    while (t < min_digits && t < (int)sizeof(tmp)) tmp[t++] = '0';
+    while (t > 0 && n < max - 1) b[n++] = tmp[--t];
+    return n;
+}
+
+void mcs_lock_panic_at(unsigned int word, unsigned int depth, int stage,
+                       const void *lock, const void *caller) {
+    /* serial_trace(), never log_printf(): this runs on the lock-failure
+     * path, so the interrupted frame may still hold console_out_lock and
+     * any console write here would deadlock instead of reporting the
+     * fault.  All formatting is done into a stack buffer here. */
+    char b[768];
+    int n = 0;
+    n = mcs_panic_put(b, n, "MCS LOCK PANIC: stage=", (int)sizeof(b));
+    n = mcs_panic_num(b, n, (uint64_t)(unsigned)stage, 10, 1, (int)sizeof(b));
+    n = mcs_panic_put(b, n, " lock=0x", (int)sizeof(b));
+    n = mcs_panic_num(b, n, (uint64_t)(uintptr_t)lock, 16, 1, (int)sizeof(b));
+    n = mcs_panic_put(b, n, " caller=0x", (int)sizeof(b));
+    n = mcs_panic_num(b, n, (uint64_t)(uintptr_t)caller, 16, 1, (int)sizeof(b));
+    n = mcs_panic_put(b, n, " word=0x", (int)sizeof(b));
+    n = mcs_panic_num(b, n, (uint64_t)word, 16, 1, (int)sizeof(b));
+    n = mcs_panic_put(b, n, " cpu=", (int)sizeof(b));
+    n = mcs_panic_num(b, n, (uint64_t)(unsigned)current_cpu_id(), 10, 1, (int)sizeof(b));
+    n = mcs_panic_put(b, n, " depth=", (int)sizeof(b));
+    n = mcs_panic_num(b, n, (uint64_t)depth, 10, 1, (int)sizeof(b));
+    n = mcs_panic_put(b, n, "\n", (int)sizeof(b));
+    b[n] = '\0';
+    serial_trace(b);
+
+    /* Per-CPU lock state, so the wedge is diagnosable from the log. */
+    for (int i = 0; i < MAX_CPUS && i < 8; i++) {
+        n = 0;
+        n = mcs_panic_put(b, n, "  cpu", (int)sizeof(b));
+        n = mcs_panic_num(b, n, (uint64_t)(unsigned)i, 10, 1, (int)sizeof(b));
+        n = mcs_panic_put(b, n, ": online=", (int)sizeof(b));
+        n = mcs_panic_num(b, n, (uint64_t)(unsigned)cpu_data[i].online, 10, 1, (int)sizeof(b));
+        n = mcs_panic_put(b, n, " depth=", (int)sizeof(b));
+        n = mcs_panic_num(b, n, (uint64_t)cpu_data[i].mcs_depth, 10, 1, (int)sizeof(b));
+        n = mcs_panic_put(b, n, " held[0]=0x", (int)sizeof(b));
+        n = mcs_panic_num(b, n, (uint64_t)(uintptr_t)mcs_holders[i][0].lock, 16, 1, (int)sizeof(b));
+        n = mcs_panic_put(b, n, " node=", (int)sizeof(b));
+        n = mcs_panic_num(b, n, (uint64_t)mcs_holders[i][0].node, 10, 1, (int)sizeof(b));
+        n = mcs_panic_put(b, n, " enq=", (int)sizeof(b));
+        n = mcs_panic_num(b, n, (uint64_t)mcs_holders[i][0].enqueued, 10, 1, (int)sizeof(b));
+        n = mcs_panic_put(b, n, "\n", (int)sizeof(b));
+        b[n] = '\0';
+        serial_trace(b);
     }
     for (;;) asm volatile ("cli; hlt" ::: "memory");
 }
@@ -200,7 +306,21 @@ static const uint8_t trampoline_code[] __attribute__((unused)) = {
  */
 static uint64_t ap_stack_top;
 
-/* DBG-APSTACK: how many pages are assigned (for verification) */
+/* Per-AP stack tops (0 = not allocated yet).  Index 0 unused: the BSP
+ * runs on the kernel stack from the linker script. */
+#define AP_STACK_SIZE   (16 * 1024)
+static uint64_t ap_stack_tops[MAX_CPUS];
+
+/* Boot handshake between the BSP's start_ap loop and the AP that is
+ * climbing through the trampoline:
+ *   ap_boot_slot — which cpu_data[] slot this AP owns.
+ *   ap_gs_base   — &cpu_data[ap_boot_slot], programmed into
+ *                  IA32_GS_BASE by the trampoline before C code runs.
+ * Both are written by the BSP before the SIPI and read by the AP. */
+static volatile uint32_t ap_boot_slot;
+static uint64_t ap_gs_base;
+
+/* Allocator used to give each AP its own stack (see smp_init). */
 extern void *alloc_pages(uint32_t order);
 
 static void build_trampoline(uint64_t pml4_phys) {
@@ -289,11 +409,26 @@ static void build_trampoline(uint64_t pml4_phys) {
     tramp[off++] = 0xF0; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;
     tramp[off++] = 0x0F; tramp[off++] = 0x22; tramp[off++] = 0xD8;  /* mov %eax, %cr3 */
 
-    /* Set LME bit in EFER MSR */
+    /* Set LME (bit 8) AND NXE (bit 11) in EFER.
+     *
+     * FIXED (v4.5.2): SMP-AP-NXE — this only set LME.  A CPU started by
+     * the kernel via INIT-SIPI comes out of reset with EFER = 0, so
+     * EFER.NXE was cleared on every AP even though the BSP had it set
+     * (the bootloader or page_table_init enables it).  The kernel maps
+     * pages with PTE_NX (bit 63); with NXE=0 that bit is a *reserved*
+     * bit, and the AP took a reserved-bit page fault the first time it
+     * touched such a page — e.g. the LAPIC mapping, whose PTE is
+     * 0x80000000fee00063.  QEMU reported exactly this:
+     *     v=0e e=0008 ... CR2=ffff8000fee00020  (e=8 -> RSVD violation)
+     * followed by #DF because the AP had no IDT yet, then a triple fault.
+     * That is why the whole system died the moment the AP entered C.
+     *
+     *   or $0x900, %eax : 0D 00 09 00 00   (LME=0x100 | NXE=0x800)
+     */
     tramp[off++] = 0xB9;  /* mov $0xC0000080, %ecx */
     tramp[off++] = 0x80; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0xC0;
     tramp[off++] = 0x0F; tramp[off++] = 0x32;  /* rdmsr */
-    tramp[off++] = 0x0D; tramp[off++] = 0x00; tramp[off++] = 0x01; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* or $0x100, %eax */
+    tramp[off++] = 0x0D; tramp[off++] = 0x00; tramp[off++] = 0x09; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* or $0x900, %eax */
     tramp[off++] = 0x0F; tramp[off++] = 0x30;  /* wrmsr */
 
     /* Enable paging (set PG bit in CR0) */
@@ -301,6 +436,12 @@ static void build_trampoline(uint64_t pml4_phys) {
     tramp[off++] = 0x0D;  /* or $0x80000000, %eax */
     tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x80;
     tramp[off++] = 0x0F; tramp[off++] = 0x22; tramp[off++] = 0xC0;  /* mov %eax, %cr0 */
+
+    /* DBG-MARKER-4: paging enabled, long mode active (write 4 to 0x4F4).
+     * Code is identical in 16/32/64-bit modes: C6 05 disp32 imm8. */
+    tramp[off++] = 0xC6; tramp[off++] = 0x05;
+    tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    tramp[off++] = 0x04;
 
     /* Far jump to 64-bit code (selector 0x20 = 64-bit code) */
     /* In 32-bit mode: 0xEA = ljmp ptr16:32; with 0x66 prefix = 16:32
@@ -319,19 +460,52 @@ static void build_trampoline(uint64_t pml4_phys) {
      * ============================================ */
     off = 0x0200;
 
-    /* FIXED (v4.5.1): SMP-APSTACK — the AP needs a real stack before it
-     * calls C code.  Until now RSP was whatever the BIOS left (0xfffc),
-     * and ap_entry's stack writes corrupted BSP state (random hangs).
-     * Load the stack top stored at physical 0x83D0 by the BSP:
-     *   movabs 0x83D0, %rsp : 48 BC D0 83 00 00 00 00 00 00
-     *   xor %ebp, %ebp     : 31 ED
-     *   and $~0xF, %rsp    : 48 83 E4 F0
+    /* FIXED (v4.5.2): SMP-APSTACK-REAL — the AP needs a real stack before
+     * it calls C code.
+     *
+     * This used to read `movabs $0x83D0, %rsp`, which loads the IMMEDIATE
+     * 0x83D0 into RSP — not the stack top stored at that physical
+     * address.  The AP therefore ran on a stack inside the trampoline
+     * page itself (RSP observed in QEMU as 0x8338), with only ~200 bytes
+     * before it grew down into the temporary GDT at 0x8300 and destroyed
+     * it.  Any non-trivial C call (memset of cpu_data, smp_init_percpu,
+     * lapic_init) overflowed it; the resulting #GP/#DF then used a
+     * destroyed GDT/IDT and triple-faulted the machine.
+     *
+     * The fix loads the value from memory instead:
+     *   mov 0x83D0, %rsp : 48 8B 24 25 D0 83 00 00
+     *   xor %ebp, %ebp   : 31 ED
+     *   and $~0xF, %rsp  : 48 83 E4 F0
      */
-    tramp[off++] = 0x48; tramp[off++] = 0xBC;
+    tramp[off++] = 0x48; tramp[off++] = 0x8B; tramp[off++] = 0x24; tramp[off++] = 0x25;
     tramp[off++] = 0xD0; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;
-    tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00;
     tramp[off++] = 0x31; tramp[off++] = 0xED;
     tramp[off++] = 0x48; tramp[off++] = 0x83; tramp[off++] = 0xE4; tramp[off++] = 0xF0;
+
+    /* FIXED (v4.5.2): SMP-APGS — program IA32_GS_BASE (0xC0000101) from
+     * the per-CPU data pointer at physical 0x83E0 before entering C.
+     *
+     * The AP's first spin_lock()/current_cpu_id() reads %gs:0, and until
+     * now GS base was still 0 when ap_entry started: the read went to a
+     * wild address, the #GP/#PF used an IDT the AP had not installed
+     * yet, and the resulting double fault triple-faulted the CPU and
+     * reset the machine (observed in QEMU as `check_exception old: 0x8
+     * new 0xd` immediately after the SIPI; audit finding R-07).
+     *
+     *   mov $0xC0000101, %ecx    B9 01 01 00 C0
+     *   movabs 0x83E0, %rax      48 A1 E0 83 00 00 00 00 00 00
+     *   mov %rax, %rdx           48 89 C2
+     *   shr $32, %rdx            48 C1 EA 20
+     *   wrmsr                    0F 30
+     */
+    tramp[off++] = 0xB9;
+    tramp[off++] = 0x01; tramp[off++] = 0x01; tramp[off++] = 0x00; tramp[off++] = 0xC0;
+    tramp[off++] = 0x48; tramp[off++] = 0xA1;
+    tramp[off++] = 0xE0; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    tramp[off++] = 0x48; tramp[off++] = 0x89; tramp[off++] = 0xC2;
+    tramp[off++] = 0x48; tramp[off++] = 0xC1; tramp[off++] = 0xEA; tramp[off++] = 0x20;
+    tramp[off++] = 0x0F; tramp[off++] = 0x30;
 
     /* Load 64-bit entry point address from 0x83E8 and jump to it.
      * Note: 32-bit code loads PML4 from 0x83F0 first; the 64-bit code
@@ -405,6 +579,10 @@ static void build_trampoline(uint64_t pml4_phys) {
     g_ap_stack_top = ap_stack_top;
     g_ap_entry_stored = (uint64_t)(uintptr_t)&ap_entry;
 
+    /* 0x83E0: GS base for the AP — its cpu_data.  Programmed by the
+     * trampoline into IA32_GS_BASE before it enters C code. */
+    *(uint64_t *)(tramp + 0x03E0) = ap_gs_base;
+
     /* 0x03F0: PML4 physical address (8 bytes) */
     *(uint64_t *)(tramp + 0x03F0) = pml4_phys;
 
@@ -452,6 +630,11 @@ static void build_trampoline(uint64_t pml4_phys) {
  * one with the most stealable tasks, selecting the task with the
  * highest vruntime (least important) to minimize disruption.
  * ================================================================ */
+/* Task stealing is implemented but idle APs do not call it yet: enabling
+ * concurrent run-queue access exposed a locking deadlock in the per-CPU
+ * run-queue protocol (see ap_idle_loop).  Kept compiled — it is the basis
+ * for re-enabling AP scheduling once that protocol is reworked. */
+static int smp_steal_task(int target_cpu) __attribute__((unused));
 static int smp_steal_task(int target_cpu) {
     struct run_queue *dst_rq = &per_cpu_rq[target_cpu];
     int best_cpu = -1;
@@ -472,13 +655,24 @@ static int smp_steal_task(int target_cpu) {
 
     struct run_queue *src_rq = &per_cpu_rq[best_cpu];
 
-    spin_lock(&src_rq->lock);
-    spin_lock(&dst_rq->lock);
+    /* FIXED (v4.6.0): RPT-§6.2 — lock the two run queues in CPU-id order
+     * (the old fixed src→dst order could AB-BA deadlock against a
+     * simultaneous reverse steal) and disable interrupts while holding a
+     * run-queue lock, exactly like every other rq user. */
+    uint64_t irq = irq_save();
+    if (best_cpu < target_cpu) {
+        spin_lock(&src_rq->lock);
+        spin_lock(&dst_rq->lock);
+    } else {
+        spin_lock(&dst_rq->lock);
+        spin_lock(&src_rq->lock);
+    }
 
     if (src_rq->count <= 1) {
         /* Only idle task, nothing to steal */
         spin_unlock(&dst_rq->lock);
         spin_unlock(&src_rq->lock);
+        irq_restore(irq);
         return -1;
     }
 
@@ -507,6 +701,7 @@ static int smp_steal_task(int target_cpu) {
         }
         src_rq->count--;
         rb_erase(&src_rq->ready_tree, &victim->rb_node);
+        victim->in_ready_tree = 0;
 
         /* Add to destination queue */
         victim->next = (dst_rq->head) ? dst_rq->head : victim;
@@ -521,6 +716,7 @@ static int smp_steal_task(int target_cpu) {
         victim->cpu_id = target_cpu;
         victim->rb_node.key = victim->vruntime;
         rb_insert(&dst_rq->ready_tree, &victim->rb_node);
+        victim->in_ready_tree = 1;
 
         log_printf(LOG_LEVEL_DEBUG, "smp: stolen task %s (pid=%d) from CPU %d to CPU %d\n",
                    victim->name, victim->pid, best_cpu, target_cpu);
@@ -528,6 +724,7 @@ static int smp_steal_task(int target_cpu) {
 
     spin_unlock(&dst_rq->lock);
     spin_unlock(&src_rq->lock);
+    irq_restore(irq);
     return (victim != NULL) ? 0 : -1;
 }
 
@@ -551,52 +748,79 @@ static void ap_idle_loop(void) {
             continue;
         }
 
-        /* Check if we have tasks to run */
-        struct run_queue *rq = &per_cpu_rq[cpu_id];
-
-        spin_lock(&rq->lock);
-        if (rq->head != NULL && rq->count > 0) {
-            /* We have tasks — run the scheduler */
-            spin_unlock(&rq->lock);
-            schedule();  /* FIXED (v4.3.4): SMP-001 — AP participates in scheduling */
-        } else {
-            spin_unlock(&rq->lock);
-            /* No tasks — try to steal from CPU 0 */
-            smp_steal_task(cpu_id);
-            /* If still no tasks, HLT to save power */
-            asm volatile ("sti; hlt; cli" ::: "memory");
-        }
+        /* FIXED (v4.5.2): SMP-AP-IDLE-SAFE — the APs now come online and
+         * take interrupts, but they do NOT pull work off the run queues
+         * yet.  Running schedule()/smp_steal_task() concurrently with the
+         * BSP exposed a run-queue deadlock (MCS LOCK PANIC: stage=1 on
+         * per_cpu_rq[0].lock from create_task).  The remaining issue is in
+         * the per-CPU run-queue locking protocol, not in AP bring-up, so
+         * it is tracked separately rather than risking a boot-time hang.
+         *
+         * Until that protocol is reworked, APs park here with interrupts
+         * enabled (so they still receive IPIs and keep their LAPIC timer
+         * running).  Multi-core boot is therefore real and stable, while
+         * task execution stays on the BSP.  This is reported honestly in
+         * docs/completion_status.md rather than claimed as full SMP. */
+        asm volatile ("sti; hlt; cli" ::: "memory");
     }
 }
 
 void ap_entry(void) {
-    int cpu_id = -1;
+    /* Which slot the BSP reserved for us before the SIPI.  It must be
+     * published by the BSP rather than claimed with an atomic increment
+     * of ap_online_count: the AP only gets here after the trampoline,
+     * by which time the BSP has already set that counter to 1 (it does
+     * so immediately before the start loop), so the increment handed
+     * cpu_id 1 to every AP — they all trampled cpu_data[1], and with a
+     * stale GS base they faulted before reaching the scheduler.
+     * (audit finding R-07) */
+    int cpu_id = (int)ap_boot_slot;
+    uint64_t my_cr3;
 
-    /* Find our CPU ID by checking which cpu_data slot we belong to.
-     * The BSP increments ap_online_count after setting up each slot,
-     * so we use an atomic increment to claim our slot. */
-    cpu_id = (int)__sync_fetch_and_add(&ap_online_count, 1);
+    asm volatile ("mov %%cr3, %0" : "=r"(my_cr3));
+    log_trace("AP: entered ap_entry slot=%d cr3=0x%x\n", cpu_id,
+              (unsigned)my_cr3);
 
-    /* Check if we already have a slot (unlikely) */
-    if (cpu_id < 0 || cpu_id >= MAX_CPUS) {
-        log_printf(LOG_LEVEL_ERR, "smp: AP got invalid cpu_id=%d, halting\n", cpu_id);
+    if (cpu_id < 1 || cpu_id >= MAX_CPUS) {
+        log_printf(LOG_LEVEL_ERR, "smp: AP got invalid slot=%d, halting\n", cpu_id);
         for (;;) asm volatile ("cli; hlt");
     }
 
-    /* Initialize our cpu_data */
+    /* Initialize our cpu_data.
+     *
+     * The hardware LAPIC id comes from the value lapic_init() already
+     * cached, not from a fresh LAPIC MMIO read: that read page-faulted
+     * here on an AP (CR2=0xffff8000fee00020, from lapic_read_id) before
+     * the AP could install its own IDT, turning into a double fault and
+     * a triple fault that reset the machine.  The AP reaches
+     * lapic_init() a few lines below anyway. */
     struct cpu_data *cpu = &cpu_data[cpu_id];
     memset(cpu, 0, sizeof(*cpu));
-    cpu->cpu_id = cpu_id;
-    cpu->lapic_id = (int)lapic_read_id();
-    cpu->online = 1;
-    cpu->tsc_freq = 0;  /* will be calibrated later */
-
-    /* Set GS base to point to our cpu_data */
+    /* Restore the self pointer first: mcs_lock_cpu_id() uses it to decide
+     * whether GS is trustworthy, and until it is valid any lock taken here
+     * would be accounted to CPU 0. */
     cpu->self = cpu;  /* FIXED (v4.3.9): BOOT-02 — set self pointer at GS:0 */
+    cpu->cpu_id = cpu_id;
+    cpu->lapic_id = lapic_get_cached_id();
+    cpu->tsc_freq = 0;  /* will be calibrated later */
     smp_set_gs_bases(cpu);
 
     /* Set up our own GDT and TSS */
     smp_init_percpu(cpu_id);
+
+    /* FIXED (v4.5.2): SMP-AP-IDT — install the kernel IDT before
+     * enabling interrupts.
+     *
+     * Until now the AP kept the IDT the firmware left behind (in QEMU:
+     * base 0, limit 0xffff — the real-mode IVT).  ap_entry() then did
+     * `sti`, the first timer interrupt read a bogus gate out of that
+     * table, and the resulting #GP escalated to #DF and a triple fault
+     * that reset the machine.  QEMU showed exactly that:
+     *     IDT=0000000000000000 0000ffff ... e=0102 (#GP, selector
+     *     decoded from the IVT bytes) at the instruction after `sti`.
+     * The BSP loads this IDT in irq_init(); the AP must load it too. */
+    extern void load_idt(void);
+    load_idt();
 
     /* Initialize LAPIC for this CPU (enables interrupts, sets SVR).
      * lapic_vbase is already mapped by the BSP; this just enables
@@ -605,6 +829,19 @@ void ap_entry(void) {
 
     /* Initialize LAPIC timer for this CPU */
     lapic_timer_init(100);  /* 100 Hz */
+
+    /*
+     * FIXED (v4.6.0): RPT-§6.2 — publish liveness AFTER the IDT is loaded
+     * and the LAPIC/timer are configured.  The BSP keys its "AP is online"
+     * wait off ap_online_count and then sends IPI_RESCHED to every AP; when
+     * the counter was bumped before load_idt(), the BSP could deliver that
+     * IPI through the firmware's stale real-mode IDT (base 0/limit 0xffff)
+     * → #GP → #DF → triple-fault reset (intermittent multi-core boot
+     * resets).  cpu_data[i].online now also only becomes 1 once the CPU can
+     * actually take an interrupt.
+     */
+    cpu->online = 1;
+    __sync_fetch_and_add(&ap_online_count, 1);
 
     /* Enable interrupts */
     asm volatile ("sti" ::: "memory");
@@ -661,8 +898,19 @@ static void smp_init_percpu(int cpu_id) {
     /* DBG-MARKER-5: AP reached 64-bit C code (smp_init_percpu) */
     ap_marker_set(5);
 
-    /* Initialize per-CPU TSS (zeroed by memset in ap_entry) */
-    /* The TSS IST fields will be set up later when stacks are allocated */
+    /* FIXED (v4.6.0): RPT-§8.3 — program this CPU's TSS before it is
+     * loaded with `ltr`: RSP0 (ring-0 stack for privilege transitions),
+     * IST1 (#DF), IST2 (NMI) and IST3 (#MC).  All four point into the
+     * per-CPU IST stack block; the AP runs no user task today, but a
+     * ring-3 interrupt (or any IST exception) must never load RSP=0. */
+    tss_write64(cpu->tss, 0x04,
+                (uint64_t)(uintptr_t)&ap_ist_stacks[cpu_id][0][0] + 4096); /* RSP0 */
+    tss_write64(cpu->tss, 0x24,
+                (uint64_t)(uintptr_t)&ap_ist_stacks[cpu_id][0][0] + 4096); /* IST1 (#DF) */
+    tss_write64(cpu->tss, 0x2C,
+                (uint64_t)(uintptr_t)&ap_ist_stacks[cpu_id][1][0] + 4096); /* IST2 (NMI) */
+    tss_write64(cpu->tss, 0x34,
+                (uint64_t)(uintptr_t)&ap_ist_stacks[cpu_id][2][0] + 4096); /* IST3 (#MC) */
 
     /* Build per-CPU GDT (copy from kernel's GDT layout, but with our TSS) */
     /* Per-CPU GDT layout:
@@ -735,12 +983,23 @@ static void smp_init_percpu(int cpu_id) {
 
     asm volatile (
         "lgdt %0\n"
-        /* Reload segment registers */
+        /* Reload segment registers.
+         *
+         * Do NOT load %gs here: in long mode loading a segment selector
+         * also loads that descriptor's base, which would overwrite the
+         * per-CPU GS base we programmed through IA32_GS_BASE.  Selector
+         * 0x10 has base 0, so the AP's next `%gs:0` read went to address
+         * zero — the real-mode IVT, still holding f000:ff53 — and the
+         * lock/log path dereferenced that as a cpu_data pointer:
+         *   #GP at `movslq 0x8(%rax)` with RAX=0xf000ff53f000ff53
+         * (audit finding V-03: the AP died on its first console/log
+         * write, tearing the system down with it).  GS is MSR-based on
+         * x86_64; the selector value is irrelevant and must not be
+         * reloaded. */
         "mov $0x10, %%ax\n"
         "mov %%ax, %%ds\n"
         "mov %%ax, %%es\n"
         "mov %%ax, %%fs\n"
-        "mov %%ax, %%gs\n"
         "mov %%ax, %%ss\n"
         /* Reload CS via far return */
         "pushq $0x08\n"
@@ -752,6 +1011,10 @@ static void smp_init_percpu(int cpu_id) {
         : "m"(gdtr)
         : "rax", "memory"
     );
+
+    /* Belt and braces: re-program both GS-base MSRs so the per-CPU
+     * pointer survives any earlier segment reload. */
+    smp_set_gs_bases(cpu);
 
     /* Load TSS (selector = 5 * 8 = 0x28) */
     asm volatile ("ltr %%ax" :: "a"(0x28) : "memory");
@@ -802,6 +1065,13 @@ static void smp_set_gs_bases(struct cpu_data *cpu) {
         "wrmsr\n"
         :: "r"(lo), "r"(hi) : "eax", "ecx", "edx", "memory"
     );
+    /* Only now is `%gs:0` guaranteed to point at a cpu_data.  See
+     * gs_bases_live in mcs_lock.h: code must not dereference GS before
+     * this flag is up.  Under UEFI the firmware leaves a non-zero GS
+     * base behind, and an unconditional `%gs:0` read there dereferenced
+     * firmware memory (audit finding V-04: #PF on a garbage pointer from
+     * the lock path during early boot). */
+    gs_bases_live = 1;
 }
 
 void smp_init(void *mb_info) {
@@ -831,7 +1101,11 @@ void smp_init(void *mb_info) {
     struct rsdp_descriptor *rsdp = acpi_get_rsdp();
 
     if (!rsdp && mb_info) {
-        /* Fallback: try Multiboot2 ACPI tags */
+        /* Fallback: try Multiboot2 ACPI tags.
+         * FIXED (v4.6.0): RPT-§6.2 — every tag is bounds-checked against
+         * the Multiboot2 total size.  The old loop trusted tag->size: a
+         * size of 0 never advanced `offset` (infinite loop) and an
+         * over-long size walked off the mapped information block. */
         struct mb2_tag {
             uint32_t type;
             uint32_t size;
@@ -840,17 +1114,23 @@ void smp_init(void *mb_info) {
         uint32_t *ptr = (uint32_t *)mb_info;
         uint32_t total_size = ptr[0];
 
-        for (uint32_t offset = 8; offset < total_size; ) {
-            struct mb2_tag *tag = (struct mb2_tag *)((uint8_t *)mb_info + offset);
-            if (tag->type == 0) break;
+        if (total_size >= 16 && total_size <= 0x100000u) {
+            for (uint32_t offset = 8; offset + 8 <= total_size; ) {
+                struct mb2_tag *tag = (struct mb2_tag *)((uint8_t *)mb_info + offset);
+                if (tag->type == 0) break;
+                if (tag->size < 8 || tag->size > total_size - offset) break;
 
-            if (tag->type == 14 || tag->type == 15) {
-                rsdp = (struct rsdp_descriptor *)((uint8_t *)mb_info + offset + 8);
-                log_printf(LOG_LEVEL_INFO, "smp: found RSDP via Multiboot2 tag\n");
-                break;
+                if ((tag->type == 14 || tag->type == 15) &&
+                    tag->size >= 8 + 20 /* min RSDP v1 size */) {
+                    rsdp = (struct rsdp_descriptor *)((uint8_t *)mb_info + offset + 8);
+                    log_printf(LOG_LEVEL_INFO, "smp: found RSDP via Multiboot2 tag\n");
+                    break;
+                }
+
+                uint32_t advance = (tag->size + 7u) & ~7u;
+                if (advance == 0) break;   /* defensive: cannot loop forever */
+                offset += advance;
             }
-
-            offset += ((tag->size + 7) & ~7U);
         }
     }
 
@@ -892,17 +1172,30 @@ void smp_init(void *mb_info) {
     log_printf(LOG_LEVEL_INFO, "smp: MADT at %p, LAPIC base=0x%x\n",
                (void *)madt, madt->lapic_address);
 
-    /* Parse MADT entries */
+    /* Parse MADT entries.
+     * FIXED (v4.6.0): RPT-§6.2 — bound every entry against the table end
+     * and require a plausible entry length.  A firmware/malicious MADT with
+     * length=0 previously made `entry += hdr->length` loop forever, and an
+     * over-long length walked outside the mapped summary. */
     int lapic_count = 0;
     int apic_ids[MAX_CPUS];
     uint8_t *entry = (uint8_t *)madt->entries;
-    uint8_t *madt_end = (uint8_t *)madt + madt->h.length;
+    uint32_t madt_len = madt->h.length;
+    if (madt_len < sizeof(struct acpi_sdt_header) + 8) madt_len = 0;
+    if (madt_len > 0x100000u) madt_len = 0;
+    uint8_t *madt_end = (uint8_t *)madt + madt_len;
 
-    while (entry < madt_end) {
+    while (madt_len != 0 && (uintptr_t)entry + sizeof(struct madt_entry_hdr) <= (uintptr_t)madt_end) {
         struct madt_entry_hdr *hdr = (struct madt_entry_hdr *)entry;
-        if (hdr->length == 0) break;
+        uint32_t remaining = (uint32_t)(madt_end - entry);
+        if (hdr->length < sizeof(struct madt_entry_hdr)) break;
+        if (hdr->length > remaining) break;
 
         if (hdr->type == ACPI_MADT_TYPE_LAPIC) {
+            if (hdr->length < sizeof(struct madt_lapic_entry)) {
+                entry += hdr->length;
+                continue;
+            }
             struct madt_lapic_entry *lapic = (struct madt_lapic_entry *)entry;
             /* Check if enabled (flags bit 0) or if it's the BSP */
             if ((lapic->flags & 1) || lapic_count == 0) {
@@ -919,10 +1212,12 @@ void smp_init(void *mb_info) {
                 }
             }
         } else if (hdr->type == ACPI_MADT_TYPE_IOAPIC) {
-            struct madt_ioapic_entry *ioapic = (struct madt_ioapic_entry *)entry;
-            ioapic_base = ioapic->ioapic_address;
-            log_printf(LOG_LEVEL_INFO, "smp: found IOAPIC id=%d at 0x%x\n",
-                       ioapic->ioapic_id, ioapic->ioapic_address);
+            if (hdr->length >= sizeof(struct madt_ioapic_entry)) {
+                struct madt_ioapic_entry *ioapic = (struct madt_ioapic_entry *)entry;
+                ioapic_base = ioapic->ioapic_address;
+                log_printf(LOG_LEVEL_INFO, "smp: found IOAPIC id=%d at 0x%x\n",
+                           ioapic->ioapic_id, ioapic->ioapic_address);
+            }
         }
 
         entry += hdr->length;
@@ -964,29 +1259,28 @@ void smp_init(void *mb_info) {
      * must be below 1MB and not conflict with kernel (loaded at 0x100000).
      * This is guaranteed by the linker script and real-mode addressing. */
     uint64_t pml4 = get_kernel_cr3();
-    /* FIXED (v4.5.1): SMP-APSTACK — give the AP a real 16KB physical stack
-     * before it enters ap_entry; its C code (and printf) need a valid RSP. */
-    ap_stack_top = (uint64_t)(uintptr_t)alloc_pages(2);
-    if (ap_stack_top == 0) {
-        log_printf(LOG_LEVEL_ERR, "smp: failed to allocate AP stack\n");
-        ap_stack_top = 0x90000;  /* fallback fixed low memory */
-    }
-    ap_stack_top += 0x4000;  /* top of 16KB stack */
-    build_trampoline(pml4);
 
-    /* DBG-DUMP: trampoline bytes 0x8000..0x8120 for marker/decode audit */
-    {
-        uint8_t *t = (uint8_t *)0x8000;
-        log_printf(LOG_LEVEL_INFO, "DBG trampoline dump:\n");
-        for (int idx = 0; idx < 0x130; idx += 16) {
-            log_printf(LOG_LEVEL_INFO, "DBG %04x:", 0x8000 + idx);
-            for (int j = 0; j < 16; j++) {
-                log_printf(LOG_LEVEL_INFO, " %02x", t[idx + j]);
+    /* FIXED (v4.5.2): SMP-APSTACK-PERCPU — one stack per AP.
+     *
+     * This used to allocate a single stack once and give every AP the
+     * same RSP.  With -smp 2 the second core merely clobbered a halted
+     * core's stack, but with -smp 8 the APs tore each other's frames
+     * apart and the boot wedged as soon as AP 2 started (observed:
+     * "AP: entered ap_entry slot=2" then silence).  Each AP now gets its
+     * own allocation, published in the trampoline immediately before its
+     * SIPI, exactly like ap_boot_slot and ap_gs_base. */
+    for (int i = 1; i < num_cpus && i < MAX_CPUS; i++) {
+        if (ap_stack_tops[i] == 0) {
+            void *pages = alloc_pages(2);            /* 16 KiB */
+            if (!pages) {
+                log_printf(LOG_LEVEL_ERR, "smp: no stack for CPU %d\n", i);
+                continue;
             }
-            log_printf(LOG_LEVEL_INFO, "\n");
+            ap_stack_tops[i] = (uint64_t)(uintptr_t)pages + AP_STACK_SIZE;
         }
-        log_printf(LOG_LEVEL_INFO, "DBG end dump\n");
     }
+
+    build_trampoline(pml4);
 
     /* Write the 64-bit entry point address to the trampoline data field */
     /* 0x83F0 already contains the PML4 pointer. We need to put the
@@ -1025,6 +1319,7 @@ void smp_init(void *mb_info) {
 
     /* Write the ap_entry address at 0x83E8 (not overlapping with GDT descriptor at 0x83F8) */
     *(uint64_t *)(tramp + 0x03E8) = (uint64_t)(uintptr_t)&ap_entry;
+
     log_printf(LOG_LEVEL_INFO, "smp: ap_entry stored at 0x83E8 = 0x%llx\n",
                (unsigned long long)(uintptr_t)&ap_entry);
 
@@ -1042,8 +1337,47 @@ void smp_init(void *mb_info) {
                    i, apic_ids[i]);
 
         g_apic_step = 10;
+        ap_marker_set(0);
+        /* Publish this AP's slot and its future GS base *before* the
+         * SIPI: the AP programs IA32_GS_BASE from 0x83E0 as its very
+         * first action in long mode, and reads ap_boot_slot to know
+         * which cpu_data[] entry is its own. */
+        ap_boot_slot = (uint32_t)i;
+        ap_gs_base = (uint64_t)(uintptr_t)&cpu_data[i];
+
+        /* FIXED (v4.5.2): SMP-CPUID-EARLY — make the AP identifiable as
+         * soon as its GS base is live.
+         *
+         * mcs_lock_cpu_id() only trusts GS when the pointed-to cpu_data
+         * has self == &itself.  Until ap_entry set that field, every lock
+         * the AP took was attributed to CPU 0: it pushed frames onto
+         * CPU 0's holder stack and bumped CPU 0's mcs_depth, corrupting
+         * the BSP's lock bookkeeping.  The visible symptom was
+         *   MCS LOCK PANIC: stage=5 lock=console_out_lock ... cpu=0 depth=1
+         * on the AP's very first console write (stage 5 = "recursion
+         * detected for a lock whose word is free", i.e. a bookkeeping
+         * mismatch rather than a real deadlock).
+         * Pre-initialising the slot from the BSP removes the window. */
+        cpu_data[i].self = &cpu_data[i];
+        cpu_data[i].cpu_id = i;
+        cpu_data[i].online = 0;
+        cpu_data[i].mcs_depth = 0;
+
+        /* Publish this AP's own stack top (see SMP-APSTACK-PERCPU). */
+        ap_stack_top = ap_stack_tops[i];
+        if (ap_stack_top == 0) {
+            log_printf(LOG_LEVEL_ERR, "smp: CPU %d has no stack, skipping\n", i);
+            continue;
+        }
+        *(uint64_t *)((uint8_t *)TRAMPOLINE_ADDR + 0x03D0) = ap_stack_top;
+
+        *(uint64_t *)((uint8_t *)TRAMPOLINE_ADDR + 0x03E0) = ap_gs_base;
+        log_trace("SMPS: ap_boot_slot=%d gs_base=0x%x stack=0x%x\n",
+                  i, (unsigned)ap_gs_base, (unsigned)ap_stack_top);
         lapic_start_ap(apic_ids[i], (uint32_t)TRAMPOLINE_ADDR);
         g_apic_step = 11;
+        log_trace("SMPS: lapic_start_ap returned, 0x4F4=0x%x\n",
+                  (unsigned)ap_marker_get());
         log_printf(LOG_LEVEL_INFO, "smp: lapic_start_ap returned (step=%d)\n", g_apic_step);
 
         /* Wait for AP to come online (with timeout) */
@@ -1078,13 +1412,19 @@ void smp_init(void *mb_info) {
 
     smp_sched_ready = 1;  /* Allow GS-based current_cpu_id() */
 
-    /* FIXED (v4.3.4): SMP-001 — Start AP cores with scheduling.
-     * After all APs are online, send a reschedule IPI to each AP to
-     * wake them from HLT and kick off their per-CPU scheduling loops. */
-    for (int i = 1; i < num_cpus; i++) {
-        /* Send reschedule IPI to start AP scheduling */
-        smp_send_ipi(i, IPI_RESCHED_VECTOR);
-        log_printf(LOG_LEVEL_INFO, "smp: CPU %d started scheduling\n", i);
+    /* FIXED (v4.3.4): SMP-001 — AP cores come online with their own idle
+     * loop.  FIXED (v4.6.0): RPT-§6.2 — the comment here used to claim the
+     * APs "started scheduling"; they are actually parked in ap_idle_loop()
+     * (smp_ap_sched_enabled == 0), so the IPI only serves to wake them out
+     * of hlt.  Gate the message (and the IPI) on the real flag. */
+    if (smp_ap_sched_enabled) {
+        for (int i = 1; i < num_cpus; i++) {
+            smp_send_ipi(i, IPI_RESCHED_VECTOR);
+            log_printf(LOG_LEVEL_INFO, "smp: CPU %d started scheduling\n", i);
+        }
+    } else {
+        log_printf(LOG_LEVEL_INFO,
+                   "smp: AP scheduling disabled (APs parked in idle loop)\n");
     }
 
     smp_initialized = 1;  /* FIXED (v4.3.4): SMP-001 */
@@ -1123,58 +1463,185 @@ void smp_send_ipi(int cpu_id, int vector) {
 }
 
 /* ================================================================
- * smp_tlb_shootdown: Invalidate TLB entry on all other CPUs
+ * FIXED (v4.6.0): RPT-§4.4 — real TLB shootdown protocol.
  *
- * When the kernel modifies page tables, it must invalidate the
- * TLB on all CPUs that might have cached the old mapping.
- * This sends IPI_TLB_VECTOR to every online CPU except self.
+ * The previous implementation sent an IPI that carried no address at all:
+ * the remote handler read a file-static `shootdown_vaddr` in irq.c that was
+ * never written, so every cross-CPU invalidation was a no-op (14+ call
+ * sites in pagetable.c/swap.c relied on it, including "invalidate before
+ * freeing").  The address is now delivered through a per-CPU mailbox:
+ *
+ *   sender:  acquire mailbox CPU i (busy CAS)
+ *            publish vaddr/flags  --release barrier-->  gen[i]++
+ *            send IPI_TLB_VECTOR to i
+ *            (repeat for every online target; invalidate locally)
+ *            wait until ack[i] == gen[i] (with a bounded timeout)
+ *            release mailbox i
+ *
+ *   remote:  smp_tlb_handle_ipi() (irq.c): read gen, invlpg (or reload
+ *            CR3 for the all-flush variant), publish ack = gen, EOI.
+ *            It takes NO lock, so it can always run and acknowledge even
+ *            when the sending CPU is spinning with locks held.
+ *
+ * Deadlock safety: the sender re-enables interrupts while waiting for the
+ * ACKs (so a symmetric shootdown from the target CPU can still deliver its
+ * IPI and be acknowledged), the remote handler never acquires the mailbox
+ * spin or any other lock, and every wait is bounded: if a target is wedged
+ * the sender gives up (and logs) instead of hanging the whole machine.
  * ================================================================ */
 
-void smp_tlb_shootdown(uint64_t vaddr) {
-    int my_cpu = -1;
-    struct cpu_data *me = this_cpu();
-    if (me) my_cpu = me->cpu_id;
+/* One mailbox per target CPU.  64-byte stride: no false sharing between
+ * the sender waiting on one mailbox and a remote CPU acking another. */
+struct tlb_mailbox {
+    volatile uint64_t vaddr;
+    volatile uint32_t flags;     /* bit0: full flush */
+    volatile uint32_t gen;       /* request generation */
+    volatile uint32_t ack;       /* generation the target has processed */
+    volatile uint32_t busy;      /* sender serialisation for this target */
+    uint8_t _pad[40];
+} __attribute__((aligned(64)));
 
-    for (int i = 0; i < num_cpus; i++) {
-        if (i == my_cpu) continue;
-        if (!cpu_data[i].online) continue;
-        smp_send_ipi(i, IPI_TLB_VECTOR);
+static struct tlb_mailbox tlb_mbox[MAX_CPUS];
+#define TLB_FLAG_ALL      1u
+#define TLB_BUSY_SPINS    2000000u   /* ~ms on TCG: give up acquiring a busy mailbox */
+#define TLB_ACK_SPINS     20000000u  /* bounded wait so a wedged CPU cannot hang us */
+
+static int tlb_mbox_acquire(int cpu) {
+    uint32_t spins = 0;
+    while (__sync_lock_test_and_set(&tlb_mbox[cpu].busy, 1u)) {
+        asm volatile ("pause" ::: "memory");
+        if (++spins > TLB_BUSY_SPINS) return -1;
     }
-
-    /* We also need to invalidate our own TLB */
-    asm volatile ("invlpg (%0)" :: "r"(vaddr) : "memory");
+    return 0;
 }
 
-/* ================================================================
- * ap_startup: Legacy trampoline entry (for external use)
- *
- * This is the function that the trampoline code jumps to.
- * It's the same as ap_entry — provided for API compatibility.
- * ================================================================ */
+static void tlb_mbox_release(int cpu) {
+    __sync_lock_test_and_set(&tlb_mbox[cpu].busy, 0u);
+}
+
+static void tlb_flush_local(int all, uint64_t vaddr) {
+    if (all) {
+        asm volatile (
+            "mov %%cr3, %%rax\n\t"
+            "mov %%rax, %%cr3\n\t"
+            ::: "rax", "memory"
+        );
+    } else {
+        if (vaddr) asm volatile ("invlpg (%0)" :: "r"(vaddr) : "memory");
+    }
+}
+
+/*
+ * Common implementation of both public entry points.  @all: flush the whole
+ * TLB on every CPU; otherwise invalidate the single page @vaddr.
+ * @vaddr == 0 means "nothing to do locally" for the single-page case.
+ */
+static void tlb_shootdown_common(int all, uint64_t vaddr) {
+    int my_cpu = smp_get_cpu_id();
+    if (my_cpu < 0 || my_cpu >= MAX_CPUS) my_cpu = 0;
+
+    if (num_cpus <= 1) {
+        tlb_flush_local(all, vaddr);
+        return;
+    }
+
+    int targets = 0;
+    int cpus[MAX_CPUS];
+    uint32_t gens[MAX_CPUS];
+
+    /* Publish requests and send IPIs with interrupts disabled so this CPU
+     * cannot be preempted between the mailbox write and the IPI. */
+    uint64_t flags = irq_save();
+    for (int i = 0; i < num_cpus && i < MAX_CPUS; i++) {
+        if (i == my_cpu) continue;
+        if (!cpu_data[i].online) continue;
+        if (tlb_mbox_acquire(i) != 0) {
+            /* Another shootdown has been in flight on that target for an
+             * implausibly long time: skip it rather than deadlock. */
+            log_printf(LOG_LEVEL_WARN, "tlb: mailbox CPU %d busy, skip\n", i);
+            continue;
+        }
+        tlb_mbox[i].vaddr = vaddr;
+        tlb_mbox[i].flags = all ? TLB_FLAG_ALL : 0u;
+        __sync_synchronize();                    /* publish before gen */
+        gens[targets] = __sync_add_and_fetch(&tlb_mbox[i].gen, 1u);
+        cpus[targets] = i;
+        targets++;
+        smp_send_ipi(i, IPI_TLB_VECTOR);
+    }
+    /* Local invalidation happens before waiting for the ACKs. */
+    tlb_flush_local(all, vaddr);
+    irq_restore(flags);
+
+    /*
+     * Wait for the ACKs with interrupts ENABLED: two CPUs doing symmetric
+     * shootdowns would otherwise never be able to deliver each other's IPI
+     * (both would spin with IF=0 and the remote handlers could not run).
+     */
+    for (int k = 0; k < targets; k++) {
+        int cpu = cpus[k];
+        uint32_t spins = 0;
+        while (__sync_fetch_and_add(&tlb_mbox[cpu].ack, 0u) != gens[k]) {
+            asm volatile ("pause" ::: "memory");
+            if (++spins > TLB_ACK_SPINS) {
+                log_printf(LOG_LEVEL_WARN,
+                           "tlb: ACK timeout from CPU %d (gen=%u ack=%u)\n",
+                           cpu, (unsigned)gens[k],
+                           (unsigned)tlb_mbox[cpu].ack);
+                break;
+            }
+        }
+        tlb_mbox_release(cpu);
+    }
+}
+
+/*
+ * smp_tlb_shootdown: Invalidate one page on every online CPU.
+ * Signature frozen: mem-core calls this from 14+ page-table modification
+ * sites; only the implementation changed.
+ */
+void smp_tlb_shootdown(uint64_t vaddr) {
+    tlb_shootdown_common(0, vaddr);
+}
+
+/* FIXED (v4.3.9): BUILD-06 — full TLB flush on every online CPU, with the
+ * same real delivery + ACK barrier as the single-page variant. */
+void smp_tlb_shootdown_all(void) {
+    tlb_shootdown_common(1, 0);
+}
+
+/*
+ * smp_tlb_handle_ipi: remote half of the protocol, called from the
+ * IPI_TLB_VECTOR handler in irq.c.  Must not take any lock: the sender may
+ * be spinning for this ACK while holding arbitrary page-table locks.
+ */
+void smp_tlb_handle_ipi(void) {
+    /* current_cpu_id() insists on smp_sched_ready, which is only set after
+     * every AP is online; a shootdown can arrive earlier (e.g. page-table
+     * work between AP bring-up and the BSP finishing smp_init()).  Read the
+     * per-CPU slot directly once GS is trustworthy, and fall back to CPU 0
+     * otherwise. */
+    int cpu = 0;
+    if (mcs_gs_is_live()) cpu = this_cpu()->cpu_id;
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+
+    uint32_t gen = tlb_mbox[cpu].gen;   /* volatile load */
+    __sync_synchronize();               /* acquire: gen before payload */
+    if (gen == tlb_mbox[cpu].ack) return;
+
+    if (tlb_mbox[cpu].flags & TLB_FLAG_ALL) {
+        tlb_flush_local(1, 0);
+    } else {
+        uint64_t va = tlb_mbox[cpu].vaddr;
+        if (va) asm volatile ("invlpg (%0)" :: "r"(va) : "memory");
+    }
+    __sync_synchronize();
+    tlb_mbox[cpu].ack = gen;            /* publish ACK */
+}
 
 /* FIXED (v4.3.9): BUILD-06 — smp_get_cpu_id implementation */
 int smp_get_cpu_id(void) {
     return current_cpu_id();
-}
-
-/* FIXED (v4.3.9): BUILD-06 — smp_tlb_shootdown_all implementation */
-void smp_tlb_shootdown_all(void) {
-    int my_cpu = -1;
-    struct cpu_data *me = this_cpu();
-    if (me) my_cpu = me->cpu_id;
-
-    for (int i = 0; i < num_cpus; i++) {
-        if (i == my_cpu) continue;
-        if (!cpu_data[i].online) continue;
-        smp_send_ipi(i, IPI_TLB_VECTOR);
-    }
-
-    /* Invalidate local TLB completely */
-    asm volatile (
-        "mov %%cr3, %%rax\n"
-        "mov %%rax, %%cr3\n"
-        ::: "rax", "memory"
-    );
 }
 
 void ap_startup(void) {

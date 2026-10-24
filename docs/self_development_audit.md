@@ -1,8 +1,15 @@
 # AuroraOS 自研审计报告与开发规范
 
+> **历史快照声明（v4.6.0 追加）**: 本审计完成于 2026-07-13，当时仓库约有 120+ 个
+> 源文件。此后加入的网络栈（`kernel/net/*`）、自研 UEFI loader（`boot/efi_main.c`）、
+> xHCI/USB 存储扩展（`kernel/usb/xhci*.c`）等文件**不在该次审计范围内**。当前仓库有
+> 196 个 C/H/S 文件（81 个内核 `.c`、77 个 `.h`、2 个 `.S`）。本文件是**当时**的血统
+> 证明，不能当作"当前全部源文件已 100% 审计"的现行结论；新增文件需按同一方法复核后
+> 才能声明。
+
 > 审计日期: 2026-07-13  
 > 审计范围: 项目全部源代码、构建系统、文档、配置文件  
-> 审计结论: **通过 — 100% 自研**
+> 审计结论: **通过 — 100% 自研（仅限 2026-07-13 审计范围内的 120+ 文件）**
 
 ---
 
@@ -36,7 +43,7 @@
 |------|---------|------|
 | procfs (`kernel/procfs.c`) | 6 | 设计灵感（`/proc/interrupts`、`/proc/kmsg` 等条目设计） |
 | devtmpfs (`kernel/devtmpfs.c`, `kernel/devtmpfs.h`) | 3 | 设计灵感（设备文件系统概念） |
-| pagetable (`kernel/pagetable.c`) | 2 | 安全加固（SMAP/SMEP 代码已注释，需页表审计后启用） |
+| pagetable (`kernel/pagetable.c`) | 2 | 设计灵感；SMAP/SMEP 自 v4.2.7 起按 CPUID 真实启用（本节旧描述"代码已注释"已过期，v4.6.0 更正） |
 | module_sign (`kernel/module_sign.c`) | 3 | 设计灵感（模块签名验证机制） |
 | perf (`kernel/perf.h`, `kernel/perf.c`) | 3 | 设计灵感（IRQ 跟踪、性能监控） |
 | fs (`kernel/fs.c`) | 2 | 设计灵感（devtmpfs 挂载流程） |
@@ -299,7 +306,7 @@ WSL 全量构建（零告警）或 QEMU 运行断言；"零占位符、零 Mock"
 | P3-22 系统调用测试 | 无端到端 syscall 测试程序 | 新增 /syscall_test（~30 断言：文件/目录/管道/dup/mmap-msync-munmap/fork-waitpid/时间身份） | QEMU：`SYSCALL-TEST: all passed` |
 | P3-23 故障注入接线 | journal/fsck 故障注入实现后从未被调用 | 接入 selftest 套件（fsck.h 补声明） | QEMU：`journal: fault injection test PASSED` / fsck `[PASS]` |
 | P3-24 多架构吞错 | 三架构目标 `2>/dev/null || true` 吞掉全部编译错误且谎报完成 | 逐文件失败报告 + .err 留存 + 非零退出 | WSL：目标输出真实失败清单 |
-| P3-MODKEY | 文档宣称 `make gen-key` 但目标不存在（占位开发密钥为默认） | gen-key/sign-module 目标；keys/ 私钥不进 build/；pubkey.h 自动 `-include` | 主机：`tools/module_sign.py self-test` SELFTEST OK |
+| P3-MODKEY | 文档宣称 `make gen-key` 但目标不存在（占位开发密钥为默认） | **v4.6.0 复核更正**：仓库从未添加 gen-key/sign-module 目标，真实流程是离线工具 `tools/module_sign.py`（gen-key/emit-header/sign）；根 Makefile 目前**不会**自动 `-include build/pubkey.h`，需手工注入宏；默认开发公钥 + fail-closed 是现状 | 主机：`tools/module_sign.py self-test` SELFTEST OK |
 | P4-VERSION | 工作树 v4.5.1 但横幅/uname 报 v4.5.0 | version.h PATCH=1；BUILD_DATE 加 #ifndef 守卫 | QEMU：横幅 `AuroraOS v4.5.1` |
 | P4-DOCS | 配置文档缺失；modules.md 模块签名章节为过时占位描述 | 新增 docs/configuration.md、docs/developer_guide.md；api.md 补 MSYNC；modules.md 改写；README/CHANGELOG 同步 | 文档审阅 |
 
@@ -387,7 +394,7 @@ WSL 全量构建（零告警）或 QEMU 运行断言；"零占位符、零 Mock"
 | 设备驱动 | 85% | PS/2 键盘、VGA/ANSI、COM1、PIT/APIC、RTC/HPET、ACPI、PCI、virtio-blk/net、NVMe、xHCI 初始化；图形合成器为框架 |
 | 系统调用 | 182 编号全实现 | 基础/内存/文件/进程/信号/管道/时间/网络 socket/IPC/epoll 全链路真实；零 ENOSYS 缺口 |
 | libc | 85% | printf(%d/%s/%x/%p/…)/malloc(brk)/文件流(fopen 全模式)/errno/全套 syscall 包装；无 scanf、无 setjmp |
-| Shell | 90% | 内核 Shell 38+ 命令 + 用户态 Shell 24 命令（真实 syscall 支撑，非写死输出） |
+| Shell | 90% | 内核 Shell 42 个命令条目（含 la/ll 别名，v4.6.0 核对）+ 用户态 Shell 24 命令（真实 syscall 支撑，非写死输出） |
 
 ### 7.4 限制与解决方案表（诚实清单）
 

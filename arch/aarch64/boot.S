@@ -25,7 +25,9 @@ _start:
     cmp x4, #3
     b.ne 1f
 
-    /* EL3: set EL2 to be AArch64 */
+    /* EL3: set EL2 to be AArch64.
+     * SCR_EL3.RW (bit 10) = 1 -> EL2 executes AArch64.
+     * Bits [5:4] are RES1 in the current architecture. */
     mov x5, #0x30
     orr x5, x5, #(1 << 10)    /* RW = 1 (AArch64) */
     msr scr_el3, x5
@@ -34,8 +36,16 @@ _start:
     adr x5, 2f
     msr elr_el3, x5
 
-    /* Set SPSR for EL2 (AArch64, DAIF masked) */
-    mov x5, #0x3C5
+    /*
+     * FIXED (v4.6.0): RPT-§13.1 — the EL3 -> EL2 return used SPSR.M = 0b0101
+     * (EL1h, value 0x3C5), so `eret` from EL3 tried to enter EL1 directly
+     * while EL2 was still the target of the transition.  With SCR_EL3.RW=1
+     * that is an illegal exception-level transition (ERET would fault), and
+     * on real firmware that boots at EL3 the kernel died at this
+     * instruction.  SPSR_EL3.M must name EL2h (0b1001) for this eret;
+     * the following EL2 -> EL1 eret keeps M = 0b0101 (EL1h).
+     */
+    mov x5, #0x3C9            /* M=EL2h, DAIF masked, AArch64 */
     msr spsr_el3, x5
     eret
 

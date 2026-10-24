@@ -208,8 +208,11 @@ void rb_insert(struct rb_root *root, struct rb_node *node) {
     /* Fix red-black tree violations */
     rb_insert_fixup(root, node);
 
-    log_printf(LOG_LEVEL_DEBUG, "rbtree: inserted node key=%llu\n",
-               (unsigned long long)node->key);
+    /* FIXED (v4.6.0): RPT-§15.5 — the DEBUG log on the insert hot path was
+     * removed.  Every scheduler wakeup/block goes through rb_insert, and
+     * log_printf on that path formats to the ring and to the UART while
+     * the run-queue lock is held; at 100+ wakeups/s it dominated the
+     * serial line (and is a lock-order hazard under rq->lock). */
 }
 
 /* ================================================================
@@ -377,8 +380,9 @@ void rb_erase(struct rb_root *root, struct rb_node *z) {
         rb_erase_fixup(root, x, x_parent, x_is_left);
     }
 
-    log_printf(LOG_LEVEL_DEBUG, "rbtree: erased node key=%llu\n",
-               (unsigned long long)z->key);
+    /* FIXED (v4.6.0): RPT-§15.5 — hot-path DEBUG log removed (see
+     * rb_insert); erase is called from the same scheduler critical
+     * sections. */
 }
 
 /* ================================================================

@@ -23,6 +23,12 @@
 #define PAGE_FLAG_RESERVED  0x02
 #define PAGE_FLAG_KERNEL    0x04
 #define PAGE_FLAG_SLAB      0x08
+/* FIXED (v4.6.0): RPT-§5.1 — mark the non-head half of a merged buddy block.
+ * The tail's PAGE_FLAG_FREE bit is cleared when the block is coalesced, so a
+ * later bogus free of the tail could not be recognised as a double free and
+ * would corrupt the free lists.  MERGED keeps that tail poisoned until the
+ * containing block is allocated again. */
+#define PAGE_FLAG_MERGED    0x10
 
 /* Slab cache sizes (power of 2) */
 #define SLAB_MIN_SHIFT  5    /* 32 bytes */
@@ -41,6 +47,13 @@ struct page {
     struct page *buddy;       /* buddy pointer for buddy system */
     struct page *next;        /* free list link */
     void *slab_cache;         /* owning slab cache if PAGE_FLAG_SLAB */
+    /* FIXED (v4.6.0): RPT-§5.1 — per-object allocation bitmap for slab pages.
+     * The old "freed magic written into the object" double-free detector was
+     * erased by kmalloc's zero-fill and could be forged by user-controlled
+     * data, so it could neither catch a real double free nor be trusted.
+     * One bit per object; a 4 KiB slab page holds at most 128 x 32-byte
+     * objects, i.e. 128 bits. */
+    uint64_t slab_alloc_bitmap[2];
 };
 
 /* Slab cache descriptor */
@@ -110,6 +123,25 @@ void free_page(void *page);
  * get_page_struct: Get the page descriptor for a physical address.
  */
 struct page *get_page_struct(uint64_t phys_addr);
+
+/*
+ * FIXED (v4.6.0): RPT-§4.5 — unified physical page reference-count API.
+ *
+ * Ownership protocol (one reference per page-table wiring):
+ *   - alloc_page()/alloc_pages() return a page with ref_count == 1;
+ *   - every additional mapping of the same page (fork COW share, SysV
+ *     SHM attach, temporary kernel alias) must call page_ref_inc();
+ *   - every teardown of one mapping (munmap, free_pagetable per PTE,
+ *     shmdt, process exit) must call page_ref_dec();
+ *   - map_page() itself does not change the count: the caller owns the
+ *     accounting, so a freshly allocated page can be mapped without an
+ *     extra bump.
+ * page_ref_dec() frees the page back to the buddy allocator when the
+ * count reaches zero (unless the page is reserved/slab metadata).
+ */
+uint32_t page_ref_count(uint64_t phys);
+int      page_ref_inc(uint64_t phys);
+int      page_ref_dec(uint64_t phys);
 
 /* ============ API: Kernel Heap (Slab) ============ */
 

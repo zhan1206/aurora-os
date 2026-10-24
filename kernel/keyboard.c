@@ -49,6 +49,9 @@ static uint8_t caps_lock_on = 0;
 
 /* E0/E1 prefix state machine */
 static int e0_prefix = 0;  /* 0=normal, 1=E0 seen, 2=E1 seen */
+/* FIXED (v4.6.0): RPT-§11.3 — remaining bytes of the Pause/Break
+ * sequence, which starts with E1 and is six bytes long. */
+static int e1_remaining = 0;
 
 /* E0-prefixed key scancodes (make codes) */
 #define SC_E0_UP      0x48
@@ -126,12 +129,24 @@ void keyboard_c_handler(void *stack) {
     uint8_t sc = inb(0x60);
 
     /* --- Multi-byte prefix handling --- */
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — the Pause/Break key sends the six-byte
+     * sequence E1 1D 45 E1 9D C5.  Only the first byte used to be treated
+     * as a prefix; the remaining bytes leaked into the normal scancode
+     * path, perturbing the prefix state.  Swallow the rest of the sequence.
+     */
+    if (e1_remaining > 0) {
+        e1_remaining--;
+        if (e1_remaining == 0) e0_prefix = 0;
+        return;
+    }
     if (sc == 0xE0) {
         e0_prefix = 1;
         return;
     }
     if (sc == 0xE1) {
-        e0_prefix = 2;  /* Pause/Break sequence, rare */
+        e0_prefix = 2;      /* Pause/Break sequence (E1 1D 45 E1 9D C5) */
+        e1_remaining = 5;
         return;
     }
 
@@ -275,5 +290,6 @@ void keyboard_init(void) {
     modifiers = 0;
     caps_lock_on = 0;
     e0_prefix = 0;
+    e1_remaining = 0;
     log_printf(LOG_LEVEL_INFO, "keyboard: initialized (modifier keys + E0 prefix support)\n");
 }

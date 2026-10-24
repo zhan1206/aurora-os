@@ -1,72 +1,104 @@
 #!/bin/bash
-# FIXED (v4.4.2): CI-010 — Audit CHANGELOG.md against git log
-# Compares CHANGELOG.md entries with actual git log to find discrepancies
+# audit_changelog.sh - consistency audit for version/changelog/README
+#
+# Real checks (the job fails when any of them fails):
+#   1. kernel/include/version.h defines AURORAOS_VERSION as vX.Y.Z;
+#   2. CHANGELOG.md has a matching "## vX.Y.Z" section (version, not just
+#      the number somewhere in the file);
+#   3. README.md's version badge points at the same vX.Y.Z;
+#   4. no source annotation claims a version *newer* than version.h
+#      ("FIXED (vX.Y.Z)" drift is how this tree ended up reporting four
+#      different versions at once).
+#
+# Informational only (never fails the build): git tag count vs the number
+# of released versions recorded in CHANGELOG.md -- tags are a hosting
+# decision and their absence is not a code defect.
+#
+# FIXED (v4.6.0): RPT-§16.4 — the old script compared the number of
+# `static void test_` *functions* with the README test *assertion* badge
+# (two different units) and only did so when the badge was written as
+# "N+", so it either failed wrongly or checked nothing at all.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$PROJECT_ROOT"
 
-echo "=== Auditing CHANGELOG.md ==="
-
-# FIXED (v4.5.0): P3-QA-EXIT — the script always exited 0 even when it
-# printed FAIL/WARN, so CI's "QA gate" enforced nothing.  Track real
-# discrepancies and exit non-zero when any are found.
 ISSUES=0
+VERSION_H="kernel/include/version.h"
+CHANGELOG="CHANGELOG.md"
+README="README.md"
 
-# Check if CHANGELOG exists
-if [ ! -f "$PROJECT_ROOT/CHANGELOG.md" ]; then
-    echo "FAIL: CHANGELOG.md not found!"
+fail() { echo "  FAIL: $*"; ISSUES=$((ISSUES + 1)); }
+ok()   { echo "  OK:   $*"; }
+
+echo "=== Auditing version / CHANGELOG consistency ==="
+
+for f in "$VERSION_H" "$CHANGELOG" "$README"; do
+    if [ ! -f "$f" ]; then
+        echo "FAIL: required file missing: $f"
+        exit 1
+    fi
+done
+
+# 1. Version from the single source of truth.
+VERSION=$(sed -n 's/^#define[[:space:]]\{1,\}AURORAOS_VERSION[[:space:]]\{1,\}"AuroraOS \(v[0-9][0-9.]*\)".*/\1/p' \
+    "$VERSION_H" | head -1)
+if [ -z "$VERSION" ]; then
+    fail "$VERSION_H has no parseable AURORAOS_VERSION \"AuroraOS vX.Y.Z\""
+    echo "FAIL: cannot audit without a version string."
     exit 1
 fi
+ok "version.h version: $VERSION"
 
-# Check changelog mentions current version
-CURRENT_VERSION=$(grep -m1 "v4\." "$PROJECT_ROOT/CHANGELOG.md" | head -1)
-echo "  Current version: $CURRENT_VERSION"
+# 2. CHANGELOG must contain that exact section heading.
+if grep -qE "^## ${VERSION//./\\.}([[:space:]]|$)" "$CHANGELOG"; then
+    ok "CHANGELOG has a '## ${VERSION}' section"
+else
+    fail "CHANGELOG.md has no '## ${VERSION}' section (version drift)"
+fi
 
-# Check if version.h matches
-VERSION_H=$(grep AURORAOS_VERSION "$PROJECT_ROOT/kernel/include/version.h" | head -1)
-echo "  version.h: $VERSION_H"
+# 3. README version badge (if present) must match.
+if grep -qE "badge/version-" "$README"; then
+    BADGE_VERSION=$(grep -oE 'badge/version-v[0-9]+\.[0-9]+\.[0-9]+' "$README" | head -1 \
+        | sed 's|badge/version-||')
+    if [ "$BADGE_VERSION" = "$VERSION" ]; then
+        ok "README version badge: $BADGE_VERSION"
+    else
+        fail "README version badge is $BADGE_VERSION but version.h says $VERSION"
+    fi
+else
+    echo "  NOTE: README has no version badge; skipping badge check"
+fi
 
-# Count git tags vs CHANGELOG versions
-GIT_TAGS=$(cd "$PROJECT_ROOT" && git tag -l 'v4.*' | wc -l)
-CHANGELOG_VERSIONS=$(grep -c "v4\." "$PROJECT_ROOT/CHANGELOG.md" || echo "0")
-echo "  Git tags: $GIT_TAGS, CHANGELOG versions: $CHANGELOG_VERSIONS"
-
-# FIXED (v4.4.3): P0-0.2 — Count selftest functions and verify CHANGELOG accuracy
-SELFTEST_FILE="$PROJECT_ROOT/kernel/selftest.c"
-if [ -f "$SELFTEST_FILE" ]; then
-    TEST_COUNT=$(grep -c 'static void test_' "$SELFTEST_FILE" 2>/dev/null || echo "0")
-    echo "  Selftest functions: $TEST_COUNT"
-    
-    # Check if CHANGELOG mentions the correct test count
-    if grep -q "60+" "$PROJECT_ROOT/CHANGELOG.md" 2>/dev/null; then
-        if [ "$TEST_COUNT" -lt 60 ]; then
-            echo "  FAIL: CHANGELOG claims 60+ tests but only $TEST_COUNT test_ functions found!"
-            ISSUES=1
-        else
-            echo "  OK: CHANGELOG test count claim matches ($TEST_COUNT >= 60)"
-        fi
+# 4. No source annotation may claim a version newer than version.h.
+CURRENT_NUM="${VERSION#v}"
+ANNOTATION_VERSIONS=$(grep -rhoE 'FIXED \(v[0-9]+\.[0-9]+\.[0-9]+\)' \
+    kernel arch boot userspace modules 2>/dev/null \
+    | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -uV || true)
+if [ -z "$ANNOTATION_VERSIONS" ]; then
+    echo "  NOTE: no FIXED (vX.Y.Z) annotations found"
+else
+    NEWEST=$(printf '%s\n' "$ANNOTATION_VERSIONS" | tail -1)
+    if [ "$(printf '%s\n%s\n' "$CURRENT_NUM" "${NEWEST#v}" | sort -V | tail -1)" != "$CURRENT_NUM" ]; then
+        fail "source annotations claim newer version $NEWEST than version.h $VERSION"
+    else
+        ok "newest source annotation: $NEWEST (<= $VERSION)"
     fi
 fi
 
-# Check README.md badge for test count
-README_FILE="$PROJECT_ROOT/README.md"
-if [ -f "$README_FILE" ]; then
-    README_TESTS=$(grep -oP 'tests-\d+\+' "$README_FILE" 2>/dev/null | grep -oP '\d+' || echo "0")
-    if [ -n "$README_TESTS" ] && [ -n "$TEST_COUNT" ]; then
-        echo "  README badge: tests-${README_TESTS}+, actual: $TEST_COUNT"
-        if [ "$TEST_COUNT" -lt "$README_TESTS" ]; then
-            echo "  FAIL: README badge claims ${README_TESTS}+ but only $TEST_COUNT test_ functions found!"
-            ISSUES=1
-        fi
-    fi
+# Informational: tags vs recorded releases.
+if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
+    GIT_TAGS=$(git tag -l 'v4.*' | wc -l | tr -d ' ')
+    CHANGELOG_VERSIONS=$(grep -cE '^## v4\.' "$CHANGELOG" || true)
+    echo "  NOTE: git tags: ${GIT_TAGS}, CHANGELOG release sections: ${CHANGELOG_VERSIONS}"
 fi
 
 if [ "$ISSUES" -ne 0 ]; then
-    echo "FAIL: CHANGELOG audit found discrepancies."
+    echo "FAIL: $ISSUES version/changelog inconsistency(ies) found."
     exit 1
 fi
 
-echo "PASS: CHANGELOG audit complete."
+echo "PASS: version and CHANGELOG are consistent."
 exit 0

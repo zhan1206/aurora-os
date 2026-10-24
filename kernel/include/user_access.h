@@ -1,29 +1,33 @@
 /*
- * user_access.h - Unified user-space access macros
- * FIXED (v4.4.0): USER_ACCESS (v4.2.7)
+ * user_access.h - Unified user-space access helpers
  *
- * Centralizes the scattered stac()/clac() calls in the kernel into
- * unified, safe macros with built-in address validation.  Replaces
- * ad-hoc SMAP toggling with a single, auditable API.
+ * Centralises STAC/CLAC bracketing and address validation for kernel code
+ * that touches user pointers.  All copies go through the single validation
+ * policy defined in userspace.h (canonical user range, >= 1GiB, USER bit in
+ * the page tables) so the three historical variants of "is this a valid user
+ * pointer" can no longer disagree.
  *
- * All kernel code that touches user-space pointers should use these
- * macros instead of directly calling stac()/clac().
+ * FIXED (v4.6.0): RPT-§4.1/§5.6/§9.6 —
+ *  - validate_user_range() had its own copy of the bounds logic and accepted
+ *    addresses in the kernel identity region (physical 0-1GiB := virtual
+ *    0-1GiB, shared into every address space); it now delegates to
+ *    user_addr_range_ok(), which rejects that region for user processes.
+ *  - copy_from_user_safe()/copy_to_user_safe() validated only the address
+ *    RANGE, not the page mappings: a legal but unmapped address reached
+ *    STAC + memcpy and turned into a kernel page fault (panic).  They now
+ *    use copy_from_user()/copy_to_user(), which validate every page.
  */
 #ifndef USER_ACCESS_H
 #define USER_ACCESS_H
 
-/* FIXED (v4.5.0): P1 — __user: sparse-style annotation for user-space
- * pointers.  It was referenced on every function signature below but
- * never defined anywhere, so this header could not compile at all
- * ("expected ';' ... before '*' token").  Defined as empty — annotation
- * only, no codegen.  (Add a real sparse check in the build if desired.) */
+/* sparse-style annotation for user-space pointers (annotation only). */
 #ifndef __user
 #define __user
 #endif
 
-#include "../mem.h"  /* FIXED (v4.5.0): BUILD-INCLUDE — mem.h lives in kernel/,
-                      * one level above kernel/include/; the bare "mem.h" broke
-                      * quoted-include resolution in the real WSL build. */
+#include "../mem.h"        /* FIXED (v4.5.0): BUILD-INCLUDE — mem.h lives one
+                            * level above kernel/include/. */
+#include "userspace.h"     /* one validation policy for all user copies */
 
 /*
  * user_access_begin / user_access_end: Temporarily allow the kernel to
@@ -35,58 +39,42 @@
 
 /*
  * copy_from_user_safe: Copy data from user space into a kernel buffer.
- * Validates the user address range before copying.
+ * Validates the address range AND every page mapping before copying.
  *
  * @dst:  kernel buffer (must be valid kernel memory).
  * @src:  user-space pointer (validated).
  * @len:  number of bytes to copy.
- * Returns 0 on success, -1 if the user range is invalid.
+ * Returns 0 on success, -1 if the user range is invalid or unmapped.
  */
 static inline int copy_from_user_safe(void *dst, const void __user *src, size_t len) {
-    if (!user_addr_range_ok(src, len)) return -1;
-    user_access_begin();
-    memcpy(dst, src, len);
-    user_access_end();
-    return 0;
+    if (len == 0) return 0;
+    if (!dst || !src) return -1;
+    return copy_from_user(dst, src, len);
 }
 
 /*
  * copy_to_user_safe: Copy data from a kernel buffer to user space.
- * Validates the user address range before copying.
+ * Validates the address range AND every page mapping before copying.
  *
  * @dst:  user-space pointer (validated).
  * @src:  kernel buffer.
  * @len:  number of bytes to copy.
- * Returns 0 on success, -1 if the user range is invalid.
+ * Returns 0 on success, -1 if the user range is invalid or unmapped.
  */
 static inline int copy_to_user_safe(void __user *dst, const void *src, size_t len) {
-    if (!user_addr_range_ok(dst, len)) return -1;
-    user_access_begin();
-    memcpy(dst, src, len);
-    user_access_end();
-    return 0;
+    if (len == 0) return 0;
+    if (!dst || !src) return -1;
+    return copy_to_user(dst, src, len);
 }
 
-/* FIXED (v4.3.6): UA-001 — Centralized user memory access validation.
- * All copy_from_user/copy_to_user must go through these wrappers which
- * validate the user pointer range before the copy.  Prevents TOCTOU,
- * NULL pointer dereference, and kernel address space access attacks. */
-
+/*
+ * validate_user_range: single entry point for callers that only need the
+ * address-range decision (NULL/size-0/overflow/identity-region/bounds).
+ * Kept as the historical name; the actual policy lives in userspace.h.
+ */
 static inline int validate_user_range(const void __user *ptr, size_t size) {
-    /* NULL pointer check */
     if (!ptr && size > 0) return -1;
-    /* User space range: 0x0000000000000000 - 0x00007FFFFFFFFFFF
-     * Kernel addresses must not be passed as user pointers */
-    if ((uintptr_t)ptr >= 0x0000800000000000ULL) return -1;
-    /* Overflow check */
-    if ((uintptr_t)ptr + size < (uintptr_t)ptr) return -1;
-    /* FIXED (v4.5.0): P0-18 — Bound against USER_ADDR_MAX, not the
-     * first kernel address.  The old check accepted a range whose
-     * LAST byte was 0x800000000000 (past 0x7FFFFFFFFFFF), letting a
-     * 1-byte over-read/write escape into the kernel half.  An empty
-     * range (size 0) at any user address stays valid. */
-    if (size > 0 && (uintptr_t)ptr + size - 1 > 0x00007FFFFFFFFFFFULL) return -1;
-    return 0;
+    return user_addr_range_ok(ptr, size) ? 0 : -1;
 }
 
 static inline int safe_copy_from_user(void *to, const void __user *from, size_t n) {

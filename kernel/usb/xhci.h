@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include "../pci.h"
+#include "../mcs_lock.h"   /* spinlock_t: FIXED (v4.6.0): RPT-§12.1 */
 
 /* ================================================================
  * xHCI PCI Class Code
@@ -235,13 +236,22 @@ struct xhci_trb {
 
 /* TRB Control flags */
 #define XHCI_TRB_C                           (1U << 0)   /* Cycle bit */
-#define XHCI_TRB_TC                          (1U << 1)   /* Toggle Cycle */
+#define XHCI_TRB_TC                          (1U << 1)   /* Toggle Cycle (Link TRB) */
+#define XHCI_TRB_ENT                         (1U << 1)   /* Evaluate Next TRB */
+#define XHCI_TRB_ISP                         (1U << 2)   /* Interrupt on Short Packet */
 #define XHCI_TRB_CHAIN                       (1U << 4)   /* Chain bit */
-#define XHCI_TRB_ISP                         (1U << 5)   /* Interrupt on Short Packet */
+#define XHCI_TRB_IOC                         (1U << 5)   /* Interrupt on Completion */
+#define XHCI_TRB_IDT                         (1U << 6)   /* Immediate Data */
 #define XHCI_TRB_BSR                         (1U << 9)   /* Block Set Address Request */
-#define XHCI_TRB_TRT_MASK                    0x0000C000U /* Transfer Type */
-#define XHCI_TRB_TRT_SHIFT                   14
-#define XHCI_TRB_DIR_IN                      (1U << 16)  /* Direction: IN (device to host) */
+/*
+ * FIXED (v4.6.0): RPT-§12.1 — the Transfer Type (TRT) field of a Setup Stage
+ * TRB lives in bits 17:16, not bits 15:14.  The old shift (14) overlapped
+ * the TRB Type field (bits 15:10), so every setup stage encoded an invalid
+ * TRB type and compliant controllers rejected it.
+ */
+#define XHCI_TRB_TRT_MASK                    0x00030000U /* Transfer Type */
+#define XHCI_TRB_TRT_SHIFT                   16
+#define XHCI_TRB_DIR_IN                      (1U << 16)  /* Data Stage: direction IN */
 
 /* Transfer Type (TRT) values */
 #define XHCI_TRT_NO_DATA                    0
@@ -462,6 +472,9 @@ struct xhci_transfer_ring {
     uint32_t         enqueue;     /* Enqueue pointer (index) */
     uint32_t         dequeue;     /* Dequeue pointer (index) */
     uint8_t          pcs;         /* Producer Cycle State */
+    /* Interrupt IN: outstanding transfer bookkeeping (v4.6.0, RPT-§12.1) */
+    uint8_t          pending;
+    uint32_t         pending_len;
 };
 
 /* ================================================================
@@ -478,6 +491,28 @@ struct xhci_device_slot {
     struct xhci_device_context *ctx;       /* Device context (output) */
     uint64_t ctx_phys;
     struct xhci_transfer_ring  ep_ring[32]; /* Transfer rings for each endpoint */
+};
+
+/* ================================================================
+ * Routed event record
+ *
+ * FIXED (v4.6.0): RPT-§12.1 — the event ring used to be consumed by
+ * whichever polling loop ran first and non-command events were dropped.
+ * The single consumer now dispatches each event into this small queue,
+ * tagged with its slot/endpoint, so command waiters and interrupt-transfer
+ * waiters each find their own completion and port-status events are
+ * handled as they arrive.
+ * ================================================================ */
+#define XHCI_PENDING_EVENTS 16
+
+struct xhci_event_record {
+    uint8_t  valid;
+    uint8_t  type;       /* XHCI_EVT_* */
+    uint8_t  slot_id;
+    uint8_t  ep_id;      /* Endpoint ID (DCI) for transfer events, 0 otherwise */
+    uint16_t cc;         /* completion code */
+    uint32_t residual;   /* transfer event residual length */
+    uint64_t param;      /* event parameter (command TRB address etc.) */
 };
 
 /* ================================================================
@@ -506,11 +541,18 @@ struct xhci_controller {
     struct xhci_transfer_ring cmd_ring;
 
     /* Event Ring */
-    struct xhci_erst_entry   erst_entry;
+    struct xhci_erst_entry   *erst;              /* 64-byte aligned ERST (v4.6.0) */
+    uint64_t                 erst_phys;
     struct xhci_trb          *event_ring;
     uint64_t                 event_ring_phys;
     uint32_t                 event_ring_dequeue;
     uint8_t                  event_ring_ccs;     /* Consumer Cycle State */
+
+    /* Routed events + serialization (v4.6.0, RPT-§12.1) */
+    struct xhci_event_record pending[XHCI_PENDING_EVENTS];
+    uint32_t                 pending_count;
+    spinlock_t               event_lock;
+    spinlock_t               cmd_lock;
 
     /* Scratchpad buffers */
     uint64_t                 *scratchpad_buf_array;
@@ -552,6 +594,20 @@ int  xhci_get_descriptor(struct xhci_controller *hc, uint8_t slot_id,
 int  xhci_set_configuration(struct xhci_controller *hc, uint8_t slot_id,
                             uint8_t config_value);
 void xhci_interrupt_handler(void *stack);
+
+/*
+ * Interrupt-IN transfer API used by the HID driver.
+ *
+ * FIXED (v4.6.0): RPT-§12.1 — an xHCI interrupt IN endpoint never pushes
+ * data on its own: the host must keep a NORMAL TRB queued and ring the
+ * endpoint doorbell.  These helpers submit/poll one such transfer;
+ * xhci_interrupt_in_poll() returns 1 and the number of bytes the device
+ * returned when the transfer completed, 0 while it is still in flight.
+ */
+int  xhci_interrupt_in_submit(struct xhci_controller *hc, uint8_t slot_id,
+                              uint8_t ep_id, void *buf, uint16_t len);
+int  xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,
+                            uint8_t ep_id, uint32_t *transferred);
 
 /* xHCI controller lookup */
 struct xhci_controller *xhci_get_controller(void);

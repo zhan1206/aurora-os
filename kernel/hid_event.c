@@ -8,6 +8,7 @@
 
 #include "include/types.h"
 #include "mem.h"
+#include "mcs_lock.h"
 #include "include/log.h"
 #include "include/hid_event.h"
 #include <string.h>  /* FIXED (v4.4.2): BUILD-05 — for memcpy */
@@ -20,23 +21,49 @@ static int g_event_head = 0;
 static int g_event_tail = 0;
 static int g_event_count = 0;
 
+/*
+ * FIXED (v4.6.0): RPT-§11.3 — the ring indices were updated without any
+ * synchronization.  Producers (USB HID poll in the idle loop) and
+ * consumers (GUI tasks) run in different contexts, so a concurrent push
+ * and pop could corrupt head/tail/count.  Use an IRQ-safe spinlock so the
+ * queue is safe even if a future producer runs from an interrupt handler.
+ */
+static spinlock_t g_event_lock;
+
 int hid_event_push(struct hid_event *ev) {
-    if (g_event_count >= HID_EVENT_QUEUE_SIZE) return -1;
+    if (!ev) return -1;
+    uint64_t flags = spin_lock_irqsave_ex(&g_event_lock);
+    if (g_event_count >= HID_EVENT_QUEUE_SIZE) {
+        spin_unlock_irqrestore_ex(&g_event_lock, flags);
+        return -1;
+    }
     memcpy(&g_event_queue[g_event_tail], ev, sizeof(*ev));
     g_event_tail = (g_event_tail + 1) % HID_EVENT_QUEUE_SIZE;
     g_event_count++;
+    spin_unlock_irqrestore_ex(&g_event_lock, flags);
     return 0;
 }
 
 int hid_event_pop(struct hid_event *ev) {
-    if (g_event_count == 0) return -1;
+    if (!ev) return -1;
+    uint64_t flags = spin_lock_irqsave_ex(&g_event_lock);
+    if (g_event_count == 0) {
+        spin_unlock_irqrestore_ex(&g_event_lock, flags);
+        return -1;
+    }
     memcpy(ev, &g_event_queue[g_event_head], sizeof(*ev));
     g_event_head = (g_event_head + 1) % HID_EVENT_QUEUE_SIZE;
     g_event_count--;
+    spin_unlock_irqrestore_ex(&g_event_lock, flags);
     return 0;
 }
 
-int hid_event_available(void) { return g_event_count; }
+int hid_event_available(void) {
+    uint64_t flags = spin_lock_irqsave_ex(&g_event_lock);
+    int n = g_event_count;
+    spin_unlock_irqrestore_ex(&g_event_lock, flags);
+    return n;
+}
 
 /* Keyboard helpers */
 void hid_key_down(uint32_t keycode) {

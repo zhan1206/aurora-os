@@ -7,13 +7,28 @@
  *     dentries are evicted when the cache exceeds MAX_DENTRIES.
  *   - vfs_dentry_evict() is called automatically from dentry_alloc()
  *     and can also be called explicitly via the shell's "vfs-evict" command.
+ *
+ * FIXED (v4.6.0): RPT-§4.9 — inode lifetime rewrite.  struct inode now
+ * carries a real reference count (fs.h protocol).  vfs_close() only drops
+ * the file's reference; vfs_iput() drops one reference and destroys the
+ * inode only at zero with no dentry binding attached.  The v4.5.0 shortcut
+ * ("heap_allocated inode not in the inode cache => kfree immediately")
+ * freed inodes that dentries/pseudofs still pointed at (UAF/double-free);
+ * it is gone, together with the fake (0,0)-keyed inode cache array.
+ * FIXED (v4.6.0): RPT-§10.1 — RESOLVING wait path balanced, dentry eviction
+ * checks children, mode 0 no longer means "no permission checks", rename
+ * invalidates the dentry cache, filp->refcount is atomic, path depth over
+ * the limit fails instead of partially resolving, symlinks are followed,
+ * and dentry_path fails on overflow instead of truncating.
  */
 #include "vfs.h"
 #include "fs.h"
 #include "include/log.h"
+#include "include/errno.h"
 #include "include/userspace.h"
 #include "vfs_safe_copy.h"
 #include "mem.h"
+#include "sched.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -31,8 +46,13 @@ static int dentry_evicted = 0;  /* total evictions since boot */
  *
  * MCS queued lock (MCS-001, v4.5.1) via mcs_lock.h; vfs_lock is a
  * thin wrapper so the 37 call sites keep their name.
- * Lock ordering: vfs_lock is always acquired AFTER buddy_lock
- * and slab_lock when both are needed (consistent with mem.c convention).
+ *
+ * FIXED (v4.6.0): RPT-§10.1 — the old comment claimed buddy_lock and
+ * slab_lock are taken BEFORE vfs_lock.  The actual (and valid) order is
+ * the opposite for allocation: the VFS may call kmalloc/kfree while
+ * holding vfs_lock, so the nesting is vfs_lock -> slab_lock -> buddy_lock.
+ * That is safe because neither allocator ever calls into the VFS (the
+ * reverse edge does not exist); the comment now states the real order.
  * ================================================================ */
 #include "mcs_lock.h"
 
@@ -109,8 +129,10 @@ static struct dentry *dentry_alloc(const char *name, struct dentry *parent) {
     d->refcount = 1;
     d->access_count = 1;
 
-    /* Add to LRU and increment counter */
-    lru_add(d);
+    /* Count the new dentry BEFORE inserting it into the LRU: if the cache is
+     * over the limit, eviction runs now and must never be able to pick the
+     * dentry this function is about to return (it has no path reference
+     * yet). */
     dentry_total++;
 
     /* Evict old dentries if cache is too large.
@@ -125,12 +147,16 @@ static struct dentry *dentry_alloc(const char *name, struct dentry *parent) {
         vfs_dentry_evict_locked();
     }
 
+    /* Insert at head (most recently used) after eviction succeeded. */
+    lru_add(d);
+
     return d;
 }
 
 static void dentry_add_child(struct dentry *parent, struct dentry *child) {
     child->next = parent->child;
     parent->child = child;
+    child->parent = parent;
 }
 
 /* Remove child from parent's child linked list. Must be called under vfs_lock. */
@@ -163,160 +189,146 @@ static struct dentry *dentry_lookup_child(struct dentry *parent,
     return NULL;
 }
 
+/* Dentries form a tree: a cached child points at its parent.  Freeing a
+ * parent while children remain leaves their ->parent dangling.  Eviction
+ * therefore never removes a dentry that still has children; the leaves
+ * are evicted first (LRU order eventually reaches them). */
+
 /* ================================================================
- * FIXED (v4.2.2): Inode cache
+ * Inode reference protocol helpers (see fs.h for the full contract)
  *
- * Simple array-based inode cache with LRU eviction.
- * Caches inodes by (device, inode_number) key.
- * Uses a global histogram-like LRU counter for eviction ordering.
- * Protected by vfs_lock.
+ * All helpers below must be called with vfs_lock held.
  * ================================================================ */
 
-struct inode_cache_entry {
-    uint32_t      dev;          /* device number */
-    uint32_t      ino;          /* inode number */
-    struct inode *inode;        /* cached inode pointer */
-    int           refcount;     /* reference count */
-    uint32_t      last_access;  /* LRU timestamp (counter) */
-};
-
-static struct inode_cache_entry inode_cache[MAX_INODE_CACHE];
-static uint32_t ino_lru_counter = 0;  /* global LRU timestamp counter */
-
-void vfs_inode_cache_init(void) {
-    for (int i = 0; i < MAX_INODE_CACHE; i++) {
-        inode_cache[i].dev = 0;
-        inode_cache[i].ino = 0;
-        inode_cache[i].inode = NULL;
-        inode_cache[i].refcount = 0;
-        inode_cache[i].last_access = 0;
-    }
-    ino_lru_counter = 0;
+/* Take one reference (saturating; a negative count is an uninitialised
+ * legacy inode — treat it as zero before incrementing). */
+static void inode_ref_locked(struct inode *inode) {
+    if (!inode) return;
+    if (inode->refcount < 0) inode->refcount = 0;
+    if (inode->refcount < 0x7FFFFFFF) inode->refcount++;
 }
 
+/* Is this inode still the target of a live dentry binding? */
+static int inode_bound_locked(struct inode *inode) {
+    return inode->dentry != NULL && inode->dentry->inode == inode;
+}
+
+/* Destroy an inode whose last reference is gone (called without vfs_lock;
+ * the inode is unreachable by then).  The filesystem container wins: if
+ * ops->release_inode is provided it owns the whole allocation.  Otherwise
+ * a heap_allocated inode is a plain VFS allocation. */
+static void inode_release(struct inode *inode) {
+    if (!inode) return;
+
+    if (inode->ops && inode->ops->release_inode) {
+        inode->ops->release_inode(inode);
+        return;
+    }
+    if (inode->heap_allocated) {
+        if (inode->symlink_target) {
+            kfree(inode->symlink_target);
+            inode->symlink_target = NULL;
+        }
+        if (inode->name) {
+            kfree((void *)inode->name);
+            inode->name = NULL;
+        }
+        if (inode->priv) {
+            kfree(inode->priv);
+            inode->priv = NULL;
+        }
+        kfree(inode);
+        return;
+    }
+    /* Embedded inode without a release callback: the container layout is
+     * unknown to the VFS, so it cannot be freed here.  Every embedded-inode
+     * filesystem must provide release_inode (ramfs/tmpfs do). */
+    log_printf(LOG_LEVEL_DEBUG,
+               "VFS: inode %p reached refcount 0 with no release_inode\n",
+               (void *)inode);
+}
+
+/* Bind a dentry to an inode and take the binding's reference.
+ *
+ * The creation reference of a heap-allocated inode returned by a
+ * filesystem lookup is transferred to the binding (protocol rule 2), so
+ * it is not incremented again.  Embedded inodes keep their filesystem
+ * (directory-tree) reference, hence the binding takes an additional one.
+ *
+ * Also fills in the default permission mode for filesystems that never
+ * set one (the disk filesystems before v4.6.0 left it at 0).
+ */
+static void inode_bind_locked(struct dentry *d, struct inode *inode) {
+    if (!d || !inode) return;
+
+    if (inode->heap_allocated) {
+        /* Transfer the creator reference; if the filesystem did not
+         * initialise it (legacy disk fs), promote the binding reference. */
+        if (inode->refcount <= 0) inode->refcount = 1;
+    } else {
+        inode_ref_locked(inode);
+    }
+
+    d->inode = inode;
+    inode->dentry = d;
+    d->flags &= ~DENTRY_FLAG_NEGATIVE;   /* a bound dentry is positive */
+
+    if (inode->mode == 0) {
+        /* No mode set by the filesystem — apply the POSIX defaults instead
+         * of the old "0 == skip permission checks" sentinel. */
+        inode->mode = inode->is_dir ? 0755 : 0644;
+    }
+}
+
+/* ================================================================
+ * Inode allocation / reference API
+ * ================================================================ */
+
 /*
- * vfs_iget: Get or create a cached inode by (dev, ino) key.
+ * vfs_iget: Allocate a new VFS-owned inode with the given identity.
+ * Returns it with refcount == 1 (the caller's reference).
  *
- * Searches the inode cache for a matching entry. If found, increments
- * the reference count, updates the LRU timestamp, and returns the cached
- * inode. If not found, allocates a new inode, finds a free slot (or evicts
- * the LRU entry with refcount == 0), and returns the new inode.
- *
- * Must be called under vfs_lock.
+ * FIXED (v4.6.0): RPT-§10.1 — the old implementation searched/evicted a
+ * (dev,ino) array whose entries were dummy inodes with (0,0) identity and
+ * whose references were never released by vfs_close/vfs_dentry_evict;
+ * lookups then threw the return value away.  That cache was decorative and
+ * was the structural cause of the §4.9 UAF.  Inode lifetime is now owned by
+ * struct inode::refcount alone; this function just allocates.
  */
 struct inode *vfs_iget(uint32_t dev, uint32_t ino) {
-    int i;
-    int empty_slot = -1;
-    uint32_t oldest_time = 0xFFFFFFFF;
-    int oldest_slot = -1;
-
-    /* Search for an existing entry with matching (dev, ino) */
-    for (i = 0; i < MAX_INODE_CACHE; i++) {
-        if (inode_cache[i].inode != NULL &&
-            inode_cache[i].dev == dev &&
-            inode_cache[i].ino == ino) {
-            /* Cache hit: increment refcount and update LRU */
-            inode_cache[i].refcount++;
-            inode_cache[i].last_access = ++ino_lru_counter;
-            /* Handle counter wrap-around by resetting all timestamps */
-            if (ino_lru_counter == 0) {
-                for (int j = 0; j < MAX_INODE_CACHE; j++) {
-                    inode_cache[j].last_access = 0;
-                }
-                ino_lru_counter = 1;
-                inode_cache[i].last_access = 1;
-            }
-            return inode_cache[i].inode;
-        }
-        /* Track empty slots */
-        if (inode_cache[i].inode == NULL) {
-            if (empty_slot < 0) empty_slot = i;
-        }
-        /* Track LRU candidate for eviction (only entries with refcount == 0) */
-        if (inode_cache[i].inode != NULL &&
-            inode_cache[i].refcount == 0 &&
-            inode_cache[i].last_access < oldest_time) {
-            oldest_time = inode_cache[i].last_access;
-            oldest_slot = i;
-        }
-    }
-
-    /* Cache miss: need to allocate a new inode and find a slot */
-    struct inode *new_inode = (struct inode *)kmalloc(sizeof(*new_inode));
-    if (!new_inode) return NULL;
-    memset(new_inode, 0, sizeof(*new_inode));
-    new_inode->dev = dev;
-    new_inode->ino = ino;
-    /* FIXED (v4.2.8): BUG-FILE-PERM — set default permissions (0644 for files, 0755 for dirs) */
-    new_inode->mode = 0644;
-
-    /* Determine which slot to use */
-    int slot = empty_slot;
-    if (slot < 0) {
-        /* No empty slot: evict the LRU entry with refcount == 0 */
-        if (oldest_slot < 0) {
-            /* All entries are referenced — cannot evict */
-            kfree(new_inode);
-            return NULL;
-        }
-        /* Free the evicted inode */
-        struct inode *old = inode_cache[oldest_slot].inode;
-        if (old) {
-            if (old->name) kfree((void *)old->name);
-            if (old->priv) kfree(old->priv);
-            kfree(old);
-        }
-        slot = oldest_slot;
-    }
-
-    /* Fill the cache entry */
-    inode_cache[slot].dev = dev;
-    inode_cache[slot].ino = ino;
-    inode_cache[slot].inode = new_inode;
-    inode_cache[slot].refcount = 1;
-    inode_cache[slot].last_access = ++ino_lru_counter;
-    /* Handle counter wrap-around */
-    if (ino_lru_counter == 0) {
-        for (int j = 0; j < MAX_INODE_CACHE; j++) {
-            inode_cache[j].last_access = 0;
-        }
-        ino_lru_counter = 1;
-        inode_cache[slot].last_access = 1;
-    }
-
-    return new_inode;
+    struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
+    if (!inode) return NULL;
+    memset(inode, 0, sizeof(*inode));
+    inode->dev             = dev;
+    inode->ino             = ino;
+    inode->mode            = 0644;
+    inode->heap_allocated  = 1;
+    inode->refcount        = 1;
+    return inode;
 }
 
 /*
- * vfs_iput: Release an inode reference.
+ * vfs_iput: Release one inode reference.
  *
- * Decrements the reference count of the cached inode. When the refcount
- * reaches 0, the cache entry becomes eligible for LRU eviction (the inode
- * itself is not freed until evicted by a subsequent vfs_iget allocation).
- *
- * Must be called under vfs_lock.
+ * The inode is destroyed only when the count reaches zero AND no dentry
+ * binding remains (protocol rule 6).  Destruction happens outside vfs_lock
+ * so filesystem release callbacks may take their own locks.
  */
 void vfs_iput(struct inode *inode) {
     if (!inode) return;
 
-    for (int i = 0; i < MAX_INODE_CACHE; i++) {
-        if (inode_cache[i].inode == inode) {
-            if (inode_cache[i].refcount > 0) {
-                inode_cache[i].refcount--;
-            }
-            return;
-        }
+    int release = 0;
+    vfs_lock();
+    if (inode->refcount > 0) {
+        inode->refcount--;
     }
+    if (inode->refcount <= 0 && !inode_bound_locked(inode)) {
+        release = 1;
+    }
+    vfs_unlock();
 
-    /* FIXED (v4.5.0): P1-INODE-LEAK — the old code silently dropped
-     * references to inodes that were never inserted in the inode cache.
-     * Filesystems that kmalloc their own inode (ext2/fat32/squashfs/
-     * procfs/sysfs/devtmpfs) mark it heap_allocated; free it here so
-     * dentry eviction cannot leak inode+priv.  Embedded inodes (ramfs/
-     * tmpfs) never set the flag and are untouched. */
-    if (inode->heap_allocated) {
-        if (inode->priv) kfree(inode->priv);
-        kfree(inode);
+    if (release) {
+        inode_release(inode);
     }
 }
 
@@ -324,11 +336,16 @@ void vfs_iput(struct inode *inode) {
  * VFS init
  * ================================================================ */
 
+static void dentry_stats_reset(void);
+
 void vfs_init(void) {
     root_sb    = NULL;
     root_dentry = NULL;
     lru_init();
-    vfs_inode_cache_init();
+    dentry_stats_reset();
+}
+
+static void dentry_stats_reset(void) {
     dentry_total = 0;
     dentry_evicted = 0;
 }
@@ -343,8 +360,13 @@ int vfs_mount_root(struct super_block *sb) {
 
     /* Create root dentry */
     root_dentry = dentry_alloc("/", NULL);
-    if (!root_dentry) return -1;
-    root_dentry->inode = sb->root;
+    if (!root_dentry) {
+        root_sb = NULL;
+        return -1;
+    }
+    vfs_lock();
+    inode_bind_locked(root_dentry, sb->root);
+    vfs_unlock();
     sb->root->dentry = root_dentry;
     sb->root_dentry  = root_dentry;
 
@@ -375,7 +397,7 @@ int vfs_mount(const char *path, struct super_block *sb) {
     /* Since path[0] == '/', last_slash is always at least path */
 
     const char *mount_name;
-    struct dentry *parent_dentry;
+    struct inode *parent_inode;
 
     /* FIXED (v4.4.5): P2-07 — vfs_mount: support nested mount points
      * Previously only root-level mounts (e.g., /proc, /tmp) were supported.
@@ -394,62 +416,81 @@ int vfs_mount(const char *path, struct super_block *sb) {
         mount_name = last_slash + 1;
         if (*mount_name == '\0') return -1;
 
-        /* Resolve the parent directory via vfs_lookup */
-        struct inode *parent_inode = vfs_lookup(parent_path);
+        /* FIXED (v4.6.0): RPT-§4.9 — hold a reference on the parent while
+         * the mount works on it (vfs_lookup alone is a borrowed pointer). */
+        parent_inode = vfs_lookup_ref(parent_path);
         if (!parent_inode) {
             log_printf(LOG_LEVEL_WARN, "VFS: mount parent '%s' not found\n", parent_path);
             return -1;
         }
-        if (!parent_inode->dentry) {
-            log_printf(LOG_LEVEL_WARN, "VFS: mount parent '%s' has no dentry\n", parent_path);
-            return -1;
-        }
-        parent_dentry = parent_inode->dentry;
     } else {
-        /* Root-level mount: /proc, /dev — parent is root dentry */
+        /* Root-level mount: /proc, /dev — parent is the root inode */
         mount_name = path + 1;
         if (*mount_name == '\0') return -1;
-        parent_dentry = root_dentry;
+        parent_inode = vfs_lookup_ref("/");
+        if (!parent_inode) return -1;
     }
 
-    /* Check if already mounted */
     vfs_lock();
-    struct dentry *existing = dentry_lookup_child(parent_dentry, mount_name);
-    if (existing) {  /* FIXED: reject any existing dentry, including negative ones */
+
+    if (!parent_inode->dentry || parent_inode->dentry->inode != parent_inode) {
         vfs_unlock();
-        log_printf(LOG_LEVEL_WARN, "VFS: mount point '%s' already exists\n", path);
+        vfs_iput(parent_inode);
+        log_printf(LOG_LEVEL_WARN, "VFS: mount parent lost its dentry\n");
         return -1;
+    }
+    struct dentry *parent_dentry = parent_inode->dentry;
+
+    /* Check if already mounted.  A stale NEGATIVE dentry (a cached lookup
+     * miss from before the filesystem was mounted) must not block the
+     * mount forever: drop it and create the real mount point.  Anything
+     * positive or in active use still rejects the mount. */
+    struct dentry *existing = dentry_lookup_child(parent_dentry, mount_name);
+    if (existing) {
+        int evictable = (!existing->inode &&
+                         !(existing->flags & DENTRY_FLAG_RESOLVING) &&
+                         existing->refcount <= 1 &&
+                         !(existing->flags & DENTRY_FLAG_MOUNT));
+        if (!evictable) {
+            vfs_unlock();
+            vfs_iput(parent_inode);
+            log_printf(LOG_LEVEL_WARN, "VFS: mount point '%s' already exists\n", path);
+            return -1;
+        }
+        /* FIXED (v4.6.0): RPT-§10.1 — negative dentry no longer blocks mount */
+        lru_del(existing);
+        dentry_remove_child(existing);
+        if (existing->name) kfree((void *)existing->name);
+        kfree(existing);
+        dentry_total--;
+        dentry_evicted++;
     }
 
     /* Create dentry for the mount point */
     struct dentry *mount_dentry = dentry_alloc(mount_name, parent_dentry);
-    if (!mount_dentry) { vfs_unlock(); return -1; }
+    if (!mount_dentry) {
+        vfs_unlock();
+        vfs_iput(parent_inode);
+        return -1;
+    }
 
-    /* Associate with the superblock's root inode */
-    mount_dentry->inode = sb->root;
+    /* Associate with the superblock's root inode.  For heap-allocated
+     * filesystem roots the creation reference becomes the mount binding's
+     * reference; embedded roots gain one (see fs.h protocol). */
+    inode_bind_locked(mount_dentry, sb->root);
     sb->root->dentry = mount_dentry;
     sb->root_dentry = mount_dentry;
 
-    /*
-     * BUGFIX: Mark this dentry as a mount point so vfs_dentry_evict()
-     * does not free the inode.  The inode is the super_block's root
-     * inode — freeing it would leave a dangling pointer in sb->root.
-     */
+    /* Mark this dentry as a mount point so vfs_dentry_evict() never frees
+     * it: the inode is the super_block's root inode and freeing it would
+     * leave a dangling pointer in sb->root. */
     mount_dentry->flags |= DENTRY_FLAG_MOUNT;
-
-    /*
-     * NOTE: Inode reference counting for mount points is not yet
-     * implemented.  When a filesystem is mounted, the root inode's
-     * refcount should be incremented to prevent it from being freed
-     * while the mount is active.  Currently, the DENTRY_FLAG_MOUNT
-     * flag protects the inode from eviction, but a proper refcount
-     * would also protect against explicit inode free operations.
-     * vfs_umount() should decrement the refcount when unmounting.
-     */
 
     /* Add to parent's children */
     dentry_add_child(parent_dentry, mount_dentry);
     vfs_unlock();
+
+    vfs_iput(parent_inode);
 
     log_printf(LOG_LEVEL_INFO, "VFS: mounted '%s' at '%s'\n", sb->fs_name, path);
     return 0;
@@ -458,9 +499,9 @@ int vfs_mount(const char *path, struct super_block *sb) {
 /* ================================================================
  * vfs_dentry_evict: LRU-based dentry eviction
  *
- * Evicts unreferenced (refcount <= 1) dentries from the tail of
- * the LRU list. Evicted dentries are freed along with their
- * associated inode if the inode is not referenced elsewhere.
+ * Evicts unreferenced dentries from the tail of the LRU list.
+ * Evicted dentries are freed and the inode reference held by the binding
+ * is dropped (the inode is destroyed only if that was its last reference).
  * Evicts at most 16 dentries per call to avoid long lock hold times.
  * ================================================================ */
 void vfs_dentry_evict(void) {
@@ -483,46 +524,48 @@ void vfs_dentry_evict_locked(void) {
     while (d != &lru_head && evicted_this_round < max_evict) {
         struct dentry *prev = d->lru_prev;
 
-        /*
-         * Skip root dentry, mount dentries, and dentries with active references.
-         * FIXED (v4.1.4): Also evict negative dentries (lookup misses) that have
-         * refcount == 0, even if they don't have active references.  Negative
-         * dentries without any references are stale and should be removed to
-         * prevent memory leaks.  (BUG 4.12)
-         */
         if (d == root_dentry || (d->flags & DENTRY_FLAG_MOUNT)) {
             d = prev;
             continue;
         }
+
+        /* FIXED (v4.6.0): RPT-§10.1 — never evict a dentry that still has
+         * cached children: the children's ->parent would dangle and a later
+         * ".." walk (or the eviction of the child itself) would UAF. */
+        if (d->child != NULL) {
+            d = prev;
+            continue;
+        }
+
+        /* A dentry currently being resolved by another CPU must not be
+         * freed under that lookup's feet. */
+        if (d->flags & DENTRY_FLAG_RESOLVING) {
+            d = prev;
+            continue;
+        }
+
+        /* refcount > 1 means an open file (or an in-flight path walk) holds
+         * the dentry; refcount == 1 is the plain cache reference and is
+         * evictable.  Negative dentries are cache entries too and are
+         * reclaimed the same way. */
         if (d->refcount > 1) {
             d = prev;
             continue;
         }
-        /* Evict negative dentries with refcount == 0 (stale lookup misses) */
-        if (d->refcount == 0 && !(d->flags & DENTRY_FLAG_NEGATIVE)) {
-            d = prev;
-            continue;
-        }
 
-        /* Remove from LRU list */
+        /* Remove from LRU list and from the parent's child list. */
         lru_del(d);
-
-        /* Remove from parent's child linked list to prevent use-after-free
-         * when parent's dentry is later traversed via dentry_lookup_child. */
         dentry_remove_child(d);
 
-        /* FIXED (v4.2.2): Release the inode reference via vfs_iput
-         * instead of directly freeing the inode. The inode cache
-         * tracks the reference count and will free the inode when
-         * its refcount reaches 0 and the cache needs space for a
-         * new entry (LRU eviction in vfs_iget). */
-        if (d->inode && !(d->flags & DENTRY_FLAG_MOUNT)) {
-            /* Only release the inode if its dentry back-pointer still
-             * points to this dentry. If two dentries share the same
-             * inode, evicting one must not release the inode. */
-            if (d->inode->dentry == d) {
-                vfs_iput(d->inode);
-            }
+        /* FIXED (v4.6.0): RPT-§4.9 — drop the inode reference that this
+         * dentry binding held.  Clear the back-pointer first so the iput
+         * really is the last owner (the old code kept inode->dentry and
+         * then freed the inode). */
+        if (d->inode) {
+            struct inode *inode = d->inode;
+            d->inode = NULL;
+            if (inode->dentry == d) inode->dentry = NULL;
+            vfs_iput(inode);
         }
 
         /* Free the name */
@@ -550,19 +593,29 @@ void vfs_dentry_stats(int *total, int *evicted) {
 }
 
 /* ================================================================
- * vfs_lookup: Multi-level path resolution with dentry cache
+ * Path resolution
  *
- * Path components are separated by '/'.
- * Walks the dentry tree from root, creating new dentries as needed.
- * For each component, asks the parent inode's lookup() op to
- * resolve the child (if not already cached in dentry).
- *
- * Security: Rejects path traversal attempts (".." components).
- * Paths must be absolute (start with '/').
- * Component names are limited to 255 bytes.
- *
- * Returns the inode for the final component, or NULL.
+ * FIXED (v4.6.0): RPT-§10.1 — rewritten:
+ *   - depth over the limit returns NULL (with ENAMETOOLONG), never a
+ *     partially resolved inode;
+ *   - the RESOLVING spin-wait is lock-balanced (the extra vfs_unlock()
+ *     that panicked the MCS lock is gone) and retries no longer bump the
+ *     component depth twice;
+ *   - symbolic links are followed with a bounded depth, both final and
+ *     intermediate;
+ *   - ".." navigation takes references so the parent cannot be evicted,
+ *     and non-directory intermediates fail with ENOTDIR;
+ *   - the final inode keeps a path reference through the last component,
+ *     so vfs_lookup_ref() has no eviction window (the old vfs_open TOCTOU).
  * ================================================================ */
+
+/* Maximum number of components accepted in one path */
+#define VFS_MAX_COMPONENTS   64
+/* Maximum number of symlinks followed while resolving one lookup */
+#define VFS_MAX_SYMLINKS     8
+/* Path buffer used for symlink expansion (kernel paths are <= 255 bytes
+ * through the syscall layer; internal callers stay well below this). */
+#define VFS_PATHBUF_SIZE     512
 
 /* Check if a path component is ".." (parent directory navigation).
  * Returns 1 for "..", 2 for ".", 0 for normal names. */
@@ -575,288 +628,389 @@ static int is_special_component(const char *name, size_t len) {
     return 0;
 }
 
-/* FIXED (v4.2.2): Global inode number counter for assigning unique inode numbers */
-static uint32_t next_ino = 1;
+/* Set the per-task errno when there is a current task (VFS is also called
+ * from the early boot path before the first task exists). */
+static void vfs_set_errno(int err) {
+    if (current) current->t_errno = err;
+}
 
-struct inode *vfs_lookup(const char *path) {
+/*
+ * vfs_lookup_common:
+ * @path:        absolute path to resolve
+ * @follow_final: follow a symlink in the final component
+ * @take_ref:    return the inode with one extra reference for the caller
+ *
+ * Returns the final inode (borrowed unless take_ref), or NULL.
+ */
+static struct inode *vfs_lookup_common(const char *path_in, int follow_final,
+                                       int take_ref) {
     if (!root_sb || !root_dentry) return NULL;
-    if (!path || path[0] != '/') return NULL;
-
-    /* Reject paths that are too long (security: prevent buffer overflow) */
-    size_t path_len = 0;
-    for (const char *q = path; *q; q++) path_len++;
-    if (path_len > 4096) {
-        log_printf(LOG_LEVEL_WARN, "VFS: path too long (%zu bytes)\n", path_len);
+    if (!path_in || path_in[0] != '/') {
+        vfs_set_errno(ENOENT);
         return NULL;
     }
 
-    struct dentry *cur = root_dentry;
-    const char *p = path + 1;  /* skip leading '/' */
-
-    /* Handle root path "/" */
-    /* FIXED (v4.2.2): Use vfs_iget to track root inode reference */
-    if (*p == '\0') {
-        if (cur->inode) {
-            vfs_lock();
-            vfs_iget(cur->inode->dev, cur->inode->ino);
-            vfs_unlock();
-        }
-        return cur->inode;
+    char pathbuf[VFS_PATHBUF_SIZE];
+    char newbuf[VFS_PATHBUF_SIZE];
+    size_t plen = strlen(path_in);
+    if (plen >= sizeof(pathbuf)) {
+        log_printf(LOG_LEVEL_WARN, "VFS: path too long (%zu bytes)\n", plen);
+        vfs_set_errno(ENAMETOOLONG);
+        return NULL;
     }
+    memcpy(pathbuf, path_in, plen + 1);
+    char *path = pathbuf;
 
-    /*
-     * FIXED (v4.1.8): Path depth counter to prevent stack overflow
-     * from deeply nested or circular paths. (M-11)
-     */
-    int max_depth = 64;
-    int depth = 0;
+    int symlinks = 0;
 
-    while (*p && depth < max_depth) {
-retry_component:  /* FIXED (v4.5.0): P1-LOOKUP-RACE — retry point for the
-                   * resolving-dentry spin-wait in the cache-hit path. */
-        depth++;
-        /* Extract next component name */
-        const char *start = p;
-        while (*p && *p != '/') p++;
-        size_t len = (size_t)(p - start);
-        if (len == 0) { p++; continue; }  /* skip "//" */
-        if (len > 255) return NULL;        /* component too long */
+restart_path:
+    {
+        struct dentry *cur = root_dentry;
+        int cur_ref_held = 0;      /* is `cur` pinned by our path reference? */
+        int depth = 0;
+        const char *p = path + 1;  /* skip leading '/' */
 
-        /* FIXED (v4.3.8): VFS-001 — Handle ".." and "." components.
-         * ".." navigates to the parent dentry.  If already at root,
-         * ".." stays at root (POSIX behavior). */
-        int special = is_special_component(start, len);
-        if (special == 1) {
-            /* ".." — navigate to parent dentry */
-            if (cur->parent) {
-                cur = cur->parent;
+        while (*p) {
+            while (*p == '/') p++;
+            if (!*p) break;
+
+            /* Extract next component name */
+            const char *start = p;
+            while (*p && *p != '/') p++;
+            size_t len = (size_t)(p - start);
+            if (len == 0) continue;
+            if (len > 255) {
+                vfs_set_errno(ENAMETOOLONG);
+                goto fail;
             }
-            /* If at root, ".." stays at root */
-            if (*p == '/') p++;
-            continue;
-        }
-        if (special == 2) {
-            /* "." — skip, stay in current directory */
-            if (*p == '/') p++;
-            continue;
-        }
+            if (++depth > VFS_MAX_COMPONENTS) {
+                /* FIXED (v4.6.0): RPT-§10.1 — no partial resolution */
+                log_printf(LOG_LEVEL_WARN, "VFS: path has more than %d components\n",
+                           VFS_MAX_COMPONENTS);
+                vfs_set_errno(ENAMETOOLONG);
+                goto fail;
+            }
 
-        /* Use stack buffer to avoid kmalloc for temporary name */
-        char name[256];
-        memcpy(name, start, len);
-        name[len] = '\0';
-
-        /* Look up in dentry cache (under vfs_lock) */
-        vfs_lock();
-        struct dentry *child = dentry_lookup_child(cur, name);
-
-        if (child && child->inode && (child->flags & DENTRY_FLAG_RESOLVING)) {
-            /* FIXED (v4.5.0): P1-LOOKUP-RACE — another task is inside the
-             * filesystem lookup callback for this dentry; handing out the
-             * half-initialized inode (ops/priv not yet filled) is a
-             * use-after-init bug.  Bounded spin-wait for the resolution
-             * to finish; if it does not (pathological case), fail the
-             * lookup rather than return a broken inode. */
-            vfs_unlock();
-            for (int spin = 0; spin < 1000; spin++) {
-                asm volatile ("pause");
+            /* FIXED (v4.3.8): VFS-001 — Handle ".." and "." components.
+             * ".." navigates to the parent dentry.  If already at root,
+             * ".." stays at root (POSIX behavior). */
+            int special = is_special_component(start, len);
+            if (special == 1) {
                 vfs_lock();
-                if (!(child->flags & DENTRY_FLAG_RESOLVING)) {
-                    vfs_unlock();
-                    goto retry_component;
+                struct dentry *par = cur->parent;
+                if (par) {
+                    /* The root dentry is immortal (never evicted), so it
+                     * needs no path reference; incrementing it would leak
+                     * a reference on every ".." that lands on the root. */
+                    int track_parent = (par != root_dentry);
+                    if (track_parent && par->refcount < 0x7FFFFFFF)
+                        par->refcount++;
+                    if (cur_ref_held && cur->refcount > 0) cur->refcount--;
+                    cur = par;
+                    cur_ref_held = track_parent;
                 }
                 vfs_unlock();
-            }
-            vfs_unlock();
-            return NULL;
-        }
-
-        if (child && child->inode) {
-            /*
-             * FIXED (v4.2.2): Cache hit — increment inode refcount
-             * via vfs_iget and mark dentry as recently used.
-             */
-            child->access_count++;
-            lru_touch(child);
-            vfs_iget(child->inode->dev, child->inode->ino);
-            vfs_unlock();
-            cur = child;
-        } else {
-            /*
-             * FIXED (v4.2.2): Cache miss — pre-allocate an inode via
-             * vfs_iget before calling the filesystem's lookup. This
-             * ensures the inode is tracked in the inode cache with a
-             * proper reference count from the start.
-             */
-            if (!child) {
-                child = dentry_alloc(name, cur);
-                if (!child) { vfs_unlock(); return NULL; }
-                dentry_add_child(cur, child);
-            }
-
-            /* Pre-allocate an inode from the cache */
-            struct inode *pre_inode = vfs_iget(0, ++next_ino);
-            if (!pre_inode) {
-                /* Cache full and all entries referenced — fall back */
-                child->flags |= DENTRY_FLAG_RESOLVING;
-                vfs_unlock();
-                if (cur->inode && cur->inode->ops && cur->inode->ops->lookup) {
-                    cur->inode->ops->lookup(cur->inode, child);
-                }
-                vfs_lock();
-                child->flags &= ~DENTRY_FLAG_RESOLVING;
-                if (!child->inode) {
-                    child->flags |= DENTRY_FLAG_NEGATIVE;
-                    vfs_unlock();
-                    return NULL;
-                }
-                child->inode->dentry = child;
-                vfs_unlock();
-                cur = child;
-                if (*p == '/') p++;
                 continue;
             }
-            child->inode = pre_inode;
-
-            /* Increment parent dentry refcount to prevent eviction
-             * while the lock is released for the filesystem callback.
-             * FIXED (v4.1.8): Prevent overflow of refcount. (L-5) */
-            if (cur->refcount < 0x7FFFFFFF) cur->refcount++;
-            /* FIXED (v4.5.0): P1-LOOKUP-RACE — mark the dentry as under
-             * resolution before releasing the lock so concurrent lookups
-             * of the same name cannot grab the half-initialized inode. */
-            child->flags |= DENTRY_FLAG_RESOLVING;
-            vfs_unlock();
-
-            /* Ask parent inode to resolve this component (outside lock).
-             * The filesystem's lookup op fills in the pre-allocated inode
-             * (sets ops, priv, name, is_dir, size, etc.). */
-            int lookup_ret = -1;
-            if (cur->inode && cur->inode->ops && cur->inode->ops->lookup) {
-                lookup_ret = cur->inode->ops->lookup(cur->inode, child);
+            if (special == 2) {
+                continue;  /* "." — stay in the current directory */
             }
 
+            char name[256];
+            memcpy(name, start, len);
+            name[len] = '\0';
+
+            const char *q = p;
+            while (*q == '/') q++;
+            int is_final = (*q == '\0');
+
+            int retry = 0;
+        retry_component:
             vfs_lock();
-            child->flags &= ~DENTRY_FLAG_RESOLVING;
-            /* Decrement parent refcount now that we hold the lock again */
-            if (cur->refcount > 0) cur->refcount--;
+            struct dentry *child = dentry_lookup_child(cur, name);
 
-            /*
-             * FIXED (v4.3.7): BUG-2A — Check the filesystem lookup return value.
-             * If lookup fails (returns < 0), the filesystem may not have set
-             * child->inode to NULL, leaving the pre-allocated inode as a "ghost"
-             * that doesn't correspond to any actual file.  Explicitly set
-             * child->inode to NULL so the negative-dentry path below cleans up
-             * the pre-allocated inode and marks the dentry as negative.
-             */
-            if (lookup_ret < 0) {
-                child->inode = NULL;
-            }
-
-            /*
-             * FIXED (v4.2.2): If the filesystem allocated its own inode
-             * (overwriting child->inode), release our pre-allocated inode
-             * and use the filesystem's one instead.
-             */
-            if (child->inode != pre_inode) {
-                vfs_iput(pre_inode);
-            }
-
-            if (!child->inode) {
-                /*
-                 * Negative dentry: component not found.
-                 * FIXED (v4.1.4): Mark as negative so it can be evicted
-                 * by vfs_dentry_evict.  Negative dentries speed up
-                 * repeated lookups of non-existent paths but must be
-                 * evictable to prevent memory leaks.  (BUG 4.12)
+            if (child && child->inode && (child->flags & DENTRY_FLAG_RESOLVING)) {
+                /* FIXED (v4.5.0): P1-LOOKUP-RACE — another task is inside the
+                 * filesystem lookup callback for this dentry; handing out the
+                 * half-initialized inode is a use-after-init bug.  Bounded
+                 * spin-wait; fail the lookup rather than return a broken
+                 * inode.  FIXED (v4.6.0): RPT-§10.1 — every iteration of the
+                 * old loop was already balanced; the unconditional
+                 * vfs_unlock() after the loop released a lock this path did
+                 * not hold and panic'd the MCS lock.  One balanced wait only.
                  */
-                child->flags |= DENTRY_FLAG_NEGATIVE;
                 vfs_unlock();
-                return NULL;
+                if (++retry > VFS_MAX_COMPONENTS) {
+                    vfs_set_errno(EAGAIN);
+                    goto fail;
+                }
+                int resolved = 0;
+                for (int spin = 0; spin < 1000; spin++) {
+                    asm volatile ("pause");
+                    vfs_lock();
+                    resolved = !(child->flags & DENTRY_FLAG_RESOLVING);
+                    vfs_unlock();
+                    if (resolved) break;
+                }
+                if (!resolved) {
+                    vfs_set_errno(EAGAIN);
+                    goto fail;
+                }
+                goto retry_component;   /* depth counted once per component */
             }
 
-            /* Set the inode->dentry back-pointer so file operations
-             * can reference the dentry for refcount tracking. */
-            child->inode->dentry = child;
-            vfs_unlock();
+            struct inode *resolved_inode;
+            if (child && child->inode) {
+                /* Cache hit: take a path reference (protects the inode
+                 * through an unlocked symlink walk / final return), replace
+                 * the previous path reference and mark the dentry hot. */
+                child->access_count++;
+                lru_touch(child);
+                if (child->refcount < 0x7FFFFFFF) child->refcount++;
+                if (cur_ref_held && cur->refcount > 0) cur->refcount--;
+                resolved_inode = child->inode;
+                vfs_unlock();
+                cur = child;
+                cur_ref_held = 1;
+            } else {
+                /* Cache miss.  Reuse the (possibly negative) dentry. */
+                if (!child) {
+                    child = dentry_alloc(name, cur);
+                    if (!child) {
+                        vfs_unlock();
+                        vfs_set_errno(ENOMEM);
+                        goto fail;
+                    }
+                    dentry_add_child(cur, child);
+                }
 
-            cur = child;
+                /* Pin the dentry while the fs lookup callback runs without
+                 * the VFS lock, and publish RESOLVING so concurrent lookups
+                 * of the same name wait instead of using a ghost inode. */
+                if (child->refcount < 0x7FFFFFFF) child->refcount++;
+                child->flags |= DENTRY_FLAG_RESOLVING;
+                vfs_unlock();
+
+                int lookup_ret = -1;
+                if (cur->inode && cur->inode->is_dir && cur->inode->ops &&
+                    cur->inode->ops->lookup) {
+                    lookup_ret = cur->inode->ops->lookup(cur->inode, child);
+                }
+
+                vfs_lock();
+                child->flags &= ~DENTRY_FLAG_RESOLVING;
+                if (lookup_ret < 0 || !child->inode) {
+                    /* FIXED (v4.3.7): BUG-2A — check the filesystem lookup
+                     * return value; a failed lookup with a ghost inode is a
+                     * negative dentry. */
+                    if (child->inode) {
+                        struct inode *ghost = child->inode;
+                        child->inode = NULL;
+                        if (ghost->dentry == child) ghost->dentry = NULL;
+                        if (ghost->heap_allocated) vfs_iput(ghost);
+                    }
+                    child->flags |= DENTRY_FLAG_NEGATIVE;
+                    if (child->refcount > 0) child->refcount--;
+                    if (cur_ref_held && cur->refcount > 0) cur->refcount--;
+                    cur_ref_held = 0;   /* fail path must not drop it again */
+                    vfs_unlock();
+                    vfs_set_errno(ENOENT);
+                    goto fail;
+                }
+
+                struct inode *ino = child->inode;
+                inode_bind_locked(child, ino);
+                if (cur_ref_held && cur->refcount > 0) cur->refcount--;
+                resolved_inode = ino;
+                vfs_unlock();
+                cur = child;
+                cur_ref_held = 1;
+            }
+
+            /* --- symbolic link handling --- */
+            if (resolved_inode && resolved_inode->symlink_target &&
+                !(is_final && !follow_final)) {
+                if (++symlinks > VFS_MAX_SYMLINKS) {
+                    vfs_set_errno(ENAMETOOLONG);   /* ELOOP equivalent */
+                    goto fail;
+                }
+                const char *target = resolved_inode->symlink_target;
+                size_t tlen = strlen(target);
+                const char *rest = p;   /* '/' or '\0' */
+                size_t rest_len = strlen(rest);
+                size_t nlen;
+
+                if (tlen == 0) {
+                    vfs_set_errno(ENOENT);
+                    goto fail;
+                }
+
+                if (target[0] == '/') {
+                    nlen = tlen + rest_len;
+                    if (nlen >= sizeof(newbuf)) {
+                        vfs_set_errno(ENAMETOOLONG);
+                        goto fail;
+                    }
+                    memcpy(newbuf, target, tlen);
+                    memcpy(newbuf + tlen, rest, rest_len + 1);
+                } else {
+                    /* Relative target: resolve from the symlink's directory,
+                     * i.e. the path prefix up to (and including) the slash
+                     * before this component. */
+                    size_t prefix_len = (size_t)(start - path);
+                    nlen = prefix_len + tlen + rest_len;
+                    if (nlen >= sizeof(newbuf)) {
+                        vfs_set_errno(ENAMETOOLONG);
+                        goto fail;
+                    }
+                    memcpy(newbuf, path, prefix_len);
+                    memcpy(newbuf + prefix_len, target, tlen);
+                    memcpy(newbuf + prefix_len + tlen, rest, rest_len + 1);
+                }
+
+                /* Drop the path reference before restarting the walk; the
+                 * resolved path bytes are already in newbuf. */
+                if (cur_ref_held) {
+                    vfs_lock();
+                    if (cur->refcount > 0) cur->refcount--;
+                    vfs_unlock();
+                    cur_ref_held = 0;
+                }
+                memcpy(pathbuf, newbuf, nlen + 1);
+                path = pathbuf;
+                goto restart_path;
+            }
+
+            if (!is_final && !resolved_inode->is_dir) {
+                vfs_set_errno(ENOTDIR);
+                goto fail;
+            }
         }
 
-        if (*p == '/') p++;
-    }
+        /* End of path: `cur` is the final dentry. */
+        struct inode *result = cur->inode;
+        if (result && take_ref) {
+            vfs_lock();
+            inode_ref_locked(result);
+            vfs_unlock();
+        }
+        if (cur_ref_held) {
+            vfs_lock();
+            if (cur->refcount > 0) cur->refcount--;
+            vfs_unlock();
+        }
+        return result;
 
-    return cur->inode;
+    fail:
+        if (cur_ref_held) {
+            vfs_lock();
+            if (cur->refcount > 0) cur->refcount--;
+            vfs_unlock();
+        }
+        return NULL;
+    }
+}
+
+struct inode *vfs_lookup(const char *path) {
+    return vfs_lookup_common(path, 1, 0);
+}
+
+struct inode *vfs_lookup_ref(const char *path) {
+    return vfs_lookup_common(path, 1, 1);
+}
+
+struct inode *vfs_lookup_nofollow(const char *path) {
+    return vfs_lookup_common(path, 0, 0);
 }
 
 /* ================================================================
- * vfs_open / vfs_read / vfs_close (unchanged API)
+ * vfs_open / vfs_read / vfs_write / vfs_close
  * ================================================================ */
 
 struct file *vfs_open(const char *path, int flags) {
-    struct inode *inode = vfs_lookup(path);
+    /* FIXED (v4.6.0): RPT-§10.1 — resolve with a held inode reference.  The
+     * old code did vfs_lookup() (borrowed) and only later touched
+     * inode->dentry/refcount; in between another CPU could evict the dentry
+     * and free the inode (UAF write).  The reference makes the window safe. */
+    struct inode *inode = vfs_lookup_ref(path);
     if (!inode) return NULL;
 
-    /* FIXED (v4.2.8): SEC-CHMOD — check file permissions before opening.
-     * Only enforce when mode != 0 (i.e., chmod has been called or the
-     * filesystem set a non-zero mode).  mode == 0 means "no permission
-     * restrictions" (backward compatibility with files that predate
-     * permission support). */
-    if (inode->mode) {
-        int access_mode = (flags & O_RDWR) ? 2 : ((flags & O_WRONLY) ? 1 : 0);
-        if ((inode->mode & 0444) == 0 && access_mode == 0) {
-            return NULL; /* read not allowed */
+    /* FIXED (v4.6.0): RPT-§10.1 — mode is no longer a 0-sentinel.  Every
+     * inode has a real mode (filesystems set it at creation; the VFS
+     * applies 0644/0755 defaults at bind time for disk filesystems).
+     * Therefore chmod(path, 0000) really denies access instead of
+     * re-opening the file to everyone.  O_ACCMODE decoding was wrong for
+     * O_RDWR (it tested the value as a bitmask and skipped the read bit). */
+    {
+        int access_mode = flags & 3;   /* O_ACCMODE */
+        int mode = inode->mode;
+        if ((access_mode == O_RDONLY || access_mode == O_RDWR) &&
+            (mode & 0444) == 0) {
+            vfs_iput(inode);
+            vfs_set_errno(EACCES);
+            return NULL;
         }
-        if ((inode->mode & 0222) == 0 && access_mode == 1) {
-            return NULL; /* write not allowed */
-        }
-        if ((inode->mode & 0222) == 0 && access_mode == 2) {
-            return NULL; /* read+write: write permission required */
+        if ((access_mode == O_WRONLY || access_mode == O_RDWR) &&
+            (mode & 0222) == 0) {
+            vfs_iput(inode);
+            vfs_set_errno(EACCES);
+            return NULL;
         }
     }
 
     struct file *filp = (struct file *)kmalloc(sizeof(*filp));
-    if (!filp) return NULL;
+    if (!filp) {
+        vfs_iput(inode);
+        return NULL;
+    }
     memset(filp, 0, sizeof(*filp));
     filp->inode    = inode;
     filp->flags    = flags;
     filp->refcount = 1;
 
-    /* Call filesystem-specific open() if available.
-     * NOTE: refcount increment is deferred until after open() succeeds,
-     * to avoid leaking refcount on open() failure (H1 fix). */
+    /* Pin the dentry this file was opened through (see struct file::dentry).
+     * vfs_close() releases this pin regardless of what happens to
+     * inode->dentry later (unlink invalidation, rename, eviction). */
+    vfs_lock();
+    if (inode->dentry && inode->dentry->inode == inode) {
+        if (inode->dentry->refcount < 0x7FFFFFFF) inode->dentry->refcount++;
+        filp->dentry = inode->dentry;
+    }
+    vfs_unlock();
+
+    /* Call filesystem-specific open() if available.  The inode is already
+     * referenced, so the callback may block/lock freely. */
     if (inode->ops && inode->ops->open) {
         if (inode->ops->open(inode, filp) < 0) {
+            if (filp->dentry) {
+                vfs_lock();
+                if (filp->dentry->refcount > 0) filp->dentry->refcount--;
+                vfs_unlock();
+            }
+            vfs_iput(inode);
             kfree(filp);
             return NULL;
         }
     }
 
-    /* Increment dentry refcount to prevent eviction while this file
-     * is open. Each vfs_open increments refcount by 1; vfs_close
-     * decrements it when the last file reference is dropped. This
-     * ensures dentry stays in cache while any file is open.
-     * FIXED: reverted incorrect condition (refcount==0 is never true
-     * since dentry_alloc initializes to 1). The original simple
-     * increment was correct — each open/close pair balances. */
-    vfs_lock();
-    if (inode->dentry) {
-        /* FIXED (v4.1.8): Prevent overflow of refcount. (L-5) */
-        if (inode->dentry->refcount < 0x7FFFFFFF)
-            inode->dentry->refcount++;
-    }
-    vfs_unlock();
-
     return filp;
 }
 
-/* VFS-SMAP (v4.2.6) */
 /*
  * vfs_is_user_addr: Returns 1 if ptr is in user space, 0 otherwise.
- * User space is defined as addresses below 0x0000800000000000ULL.
+ *
+ * FIXED (v4.6.0): RPT-§4.1 — the kernel identity-maps physical 0-1GiB and
+ * keeps its own stacks/heap there, so "below 0x800000000000" is NOT a user
+ * pointer.  With the hardened user-copy path (>=1GiB + PTE_USER) treating a
+ * kernel buffer as a user pointer made exec/read/write fail (ELF segment
+ * reads, sysfs callbacks, shell buffers).  User VAs on this kernel live in
+ * the low half *above* the identity map.
  */
 static int vfs_is_user_addr(const void *ptr) {
-    return ((uint64_t)(uintptr_t)ptr < 0x0000800000000000ULL);
+    uint64_t a = (uint64_t)(uintptr_t)ptr;
+    if (a >= 0x0000800000000000ULL) return 0;   /* kernel high half */
+    if (a <  0x0000000040000000ULL) return 0;   /* kernel identity map (0-1GiB) */
+    return 1;                                   /* >=1GiB low half = user VA */
 }
 
 ssize_t vfs_read(struct file *filp, void *buf, size_t count) {
@@ -962,28 +1116,37 @@ ssize_t vfs_write(struct file *filp, const void *buf, size_t count) {
 
 int vfs_close(struct file *filp) {
     if (!filp) return -1;
-    if (filp->refcount <= 0) return -1;
 
-    /* Only actually close when last reference is dropped */
-    if (--filp->refcount > 0) return 0;
+    /* FIXED (v4.6.0): RPT-§10.1 — the reference count was decremented with
+     * a plain --, while vfs_file_dup() incremented it atomically; two CPUs
+     * closing shared fds could both see "last reference" and double-free.
+     * Fetch-and-subtract makes the last-close determination atomic.
+     * old <= 1 means this call owns the last reference (old == 0 is a file
+     * created outside vfs_open by legacy callers such as pipe.c, which do
+     * not initialise the field). */
+    int old = __sync_fetch_and_sub(&filp->refcount, 1);
+    if (old > 1) return 0;
 
     if (filp->inode && filp->inode->ops && filp->inode->ops->close)
         filp->inode->ops->close(filp->inode, filp);
 
-    /* Decrement dentry refcount to allow eviction when no files
-     * reference this dentry. */
-    vfs_lock();
-    if (filp->inode && filp->inode->dentry) {
-        if (filp->inode->dentry->refcount > 0)
-            filp->inode->dentry->refcount--;
+    /* Release the dentry pin taken by vfs_open().  FIXED (v4.6.0): RPT-§4.9
+     * — this used to go through filp->inode->dentry, which unlink/rename
+     * invalidation may have cleared or repointed (UAF write). */
+    if (filp->dentry) {
+        vfs_lock();
+        if (filp->dentry->refcount > 0) filp->dentry->refcount--;
+        vfs_unlock();
+        filp->dentry = NULL;
     }
-    /* FIXED (v4.2.5): BUG-VFS-REFCOUNT — release the inode cache reference
-     * that was acquired by vfs_iget() in vfs_lookup(). Without this, the
-     * inode refcount never drops to zero and the inode is never evicted. */
+
+    /* FIXED (v4.2.5): BUG-VFS-REFCOUNT — release the reference held by the
+     * struct file.  This is exactly the reference vfs_open() took; the
+     * inode is destroyed only if this was the last one (vfs_iput). */
     if (filp->inode) {
         vfs_iput(filp->inode);
+        filp->inode = NULL;
     }
-    vfs_unlock();
 
     kfree(filp);
     return 0;
@@ -992,12 +1155,73 @@ int vfs_close(struct file *filp) {
 /*
  * vfs_file_dup: Increment refcount for fork/clone fd sharing.
  * Returns 0 on success, -1 if filp is NULL.
+ *
+ * FIXED (v4.6.0): RPT-§10.1 — a legacy file with refcount <= 0 is promoted
+ * to 2 (the two owners that now exist) instead of being incremented from 0,
+ * which made the first close look like the last one.
  */
 int vfs_file_dup(struct file *filp) {
     if (!filp) return -1;
-    if (filp->refcount <= 0) return -1;
-    __sync_fetch_and_add(&filp->refcount, 1);
+    for (;;) {
+        int old = filp->refcount;
+        int next = (old <= 0) ? 2 : (old + 1);
+        if (__sync_bool_compare_and_swap(&filp->refcount, old, next)) break;
+    }
     return 0;
+}
+
+/* ================================================================
+ * Path splitting helpers for the create/remove operations
+ * ================================================================ */
+
+/* Split an absolute path into parent path + final component name.
+ * Returns 0 on success; the caller supplies both buffers. */
+static int vfs_split_path(const char *path, char *parent_path,
+                          size_t parent_size, const char **name_out) {
+    if (!path || path[0] != '/') return -1;
+    const char *last_slash = NULL;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/') last_slash = p;
+    }
+    if (!last_slash) return -1;
+
+    size_t parent_len = (size_t)(last_slash - path);
+    if (parent_len == 0) parent_len = 1; /* parent is "/" */
+
+    if (parent_len >= parent_size) return -1;
+    memcpy(parent_path, path, parent_len);
+    parent_path[parent_len] = '\0';
+    if (parent_len == 1) parent_path[0] = '/';
+
+    const char *name = last_slash + 1;
+    if (*name == '\0') return -1;
+    *name_out = name;
+    return 0;
+}
+
+/* Drop the cached dentry binding for `name` in `dir_inode` after the
+ * filesystem removed or renamed the entry.  Takes vfs_lock itself.
+ * The inode reference held by the binding is released; an open file keeps
+ * the inode alive through its own reference (POSIX unlink-while-open). */
+static void vfs_invalidate_dentry(struct inode *dir_inode, const char *name) {
+    if (!dir_inode || !name) return;
+    vfs_lock();
+    struct dentry *pd = dir_inode->dentry;
+    if (pd && pd->inode == dir_inode) {
+        struct dentry *child = dentry_lookup_child(pd, name);
+        if (child && child->inode) {
+            struct inode *inode = child->inode;
+            child->inode = NULL;
+            child->flags |= DENTRY_FLAG_NEGATIVE;
+            /* FIXED (v4.6.0): RPT-§4.9 — clear the back-pointer before the
+             * iput so the inode can be reclaimed when this was its last
+             * reference (the old code left inode->dentry pointing at a
+             * dentry that no longer bound it, and later crashed or leaked). */
+            if (inode->dentry == child) inode->dentry = NULL;
+            vfs_iput(inode);
+        }
+    }
+    vfs_unlock();
 }
 
 /* ================================================================
@@ -1006,38 +1230,33 @@ int vfs_file_dup(struct file *filp) {
 int vfs_mkdir(const char *path) {
     if (!root_sb || !root_dentry || !path || path[0] != '/') return -1;
 
-    /* Find the parent directory and the new directory name */
-    const char *last_slash = NULL;
-    for (const char *p = path; *p; p++) {
-        if (*p == '/') last_slash = p;
-    }
-    /* FIXED (v4.5.1): P1-MKDIR-ROOT — `last_slash == path` was rejected,
-     * which made EVERY single-component absolute path ("/syctestdir")
-     * fail: for such paths the only slash is the leading one.  The
-     * parent_len==1 ("/" parent) case below already handles it. */
-    if (!last_slash) return -1;
-
-    /* Extract parent path */
-    size_t parent_len = (size_t)(last_slash - path);
-    if (parent_len == 0) parent_len = 1; /* parent is "/" */
-
     char parent_path[256];
-    if (parent_len >= sizeof(parent_path)) return -1;
-    memcpy(parent_path, path, parent_len);
-    parent_path[parent_len] = '\0';
-    if (parent_len == 1) parent_path[0] = '/';
+    const char *name = NULL;
+    if (vfs_split_path(path, parent_path, sizeof(parent_path), &name) != 0) {
+        vfs_set_errno(ENAMETOOLONG);
+        return -1;
+    }
 
-    const char *name = last_slash + 1;
-    if (*name == '\0') return -1;
+    /* FIXED (v4.6.0): RPT-§10.1 — call the filesystem op without holding
+     * vfs_lock (it may do disk I/O and would otherwise stall every path
+     * lookup on the system).  The parent reference keeps the inode alive. */
+    struct inode *parent = vfs_lookup_ref(parent_path);
+    if (!parent) {
+        vfs_set_errno(ENOENT);
+        return -1;
+    }
 
-    struct inode *parent = vfs_lookup(parent_path);
-    if (!parent) return -1;
-    if (!parent->is_dir) return -1;
-    if (!parent->ops || !parent->ops->mkdir) return -1;
+    int ret = -1;
+    if (!parent->is_dir) {
+        vfs_set_errno(ENOTDIR);
+    } else if (!parent->ops || !parent->ops->mkdir) {
+        vfs_set_errno(EROFS);
+    } else {
+        ret = parent->ops->mkdir(parent, name);
+        if (ret < 0) vfs_set_errno(EACCES);
+    }
 
-    vfs_lock();
-    int ret = parent->ops->mkdir(parent, name);
-    vfs_unlock();
+    vfs_iput(parent);
     return ret;
 }
 
@@ -1047,52 +1266,37 @@ int vfs_mkdir(const char *path) {
 int vfs_rmdir(const char *path) {
     if (!root_sb || !root_dentry || !path || path[0] != '/') return -1;
 
-    /* Find the parent directory and the directory name */
-    const char *last_slash = NULL;
-    for (const char *p = path; *p; p++) {
-        if (*p == '/') last_slash = p;
-    }
-    /* P1-MKDIR-ROOT: single-component absolute paths ("/syctestdir") have
-     * only the leading slash — do not reject them here; the parent_len==1
-     * ("/" parent) case below handles them correctly. */
-    if (!last_slash) return -1;
-
-    size_t parent_len = (size_t)(last_slash - path);
-    if (parent_len == 0) parent_len = 1;
-
     char parent_path[256];
-    if (parent_len >= sizeof(parent_path)) return -1;
-    memcpy(parent_path, path, parent_len);
-    parent_path[parent_len] = '\0';
-    if (parent_len == 1) parent_path[0] = '/';
+    const char *name = NULL;
+    if (vfs_split_path(path, parent_path, sizeof(parent_path), &name) != 0) {
+        vfs_set_errno(ENAMETOOLONG);
+        return -1;
+    }
 
-    const char *name = last_slash + 1;
-    if (*name == '\0') return -1;
+    struct inode *parent = vfs_lookup_ref(parent_path);
+    if (!parent) {
+        vfs_set_errno(ENOENT);
+        return -1;
+    }
 
-    struct inode *parent = vfs_lookup(parent_path);
-    if (!parent) return -1;
-    if (!parent->is_dir) return -1;
-    if (!parent->ops || !parent->ops->rmdir) return -1;
-
-    vfs_lock();
-    int ret = parent->ops->rmdir(parent, name);
-    /* FIXED (v4.3.7): BUG-2E/2H — Invalidate dentry cache entry after
-     * removing the directory.  Without this, subsequent lookups return
-     * the stale cached dentry instead of re-querying the filesystem. */
-    if (ret == 0) {
-        struct dentry *child = parent->dentry ?
-            dentry_lookup_child(parent->dentry, name) : NULL;
-        if (child) {
-            if (child->inode) {
-                if (child->inode->dentry == child) {
-                    vfs_iput(child->inode);
-                }
-                child->inode = NULL;
-            }
-            child->flags |= DENTRY_FLAG_NEGATIVE;
+    int ret = -1;
+    if (!parent->is_dir) {
+        vfs_set_errno(ENOTDIR);
+    } else if (!parent->ops || !parent->ops->rmdir) {
+        vfs_set_errno(EROFS);
+    } else {
+        ret = parent->ops->rmdir(parent, name);
+        if (ret < 0) {
+            vfs_set_errno(ENOTEMPTY);
+        } else {
+            /* FIXED (v4.3.7): BUG-2E/2H — invalidate the dentry cache entry
+             * after removing the directory (FIXED v4.6.0: done atomically
+             * after the fs op, still before the inode is released). */
+            vfs_invalidate_dentry(parent, name);
         }
     }
-    vfs_unlock();
+
+    vfs_iput(parent);
     return ret;
 }
 
@@ -1102,50 +1306,36 @@ int vfs_rmdir(const char *path) {
 int vfs_unlink(const char *path) {
     if (!root_sb || !root_dentry || !path || path[0] != '/') return -1;
 
-    const char *last_slash = NULL;
-    for (const char *p = path; *p; p++) {
-        if (*p == '/') last_slash = p;
-    }
-    /* P1-MKDIR-ROOT: single-component absolute paths have only the
-     * leading slash — the parent_len==1 handling below covers them. */
-    if (!last_slash) return -1;
-
-    size_t parent_len = (size_t)(last_slash - path);
-    if (parent_len == 0) parent_len = 1;
-
     char parent_path[256];
-    if (parent_len >= sizeof(parent_path)) return -1;
-    memcpy(parent_path, path, parent_len);
-    parent_path[parent_len] = '\0';
-    if (parent_len == 1) parent_path[0] = '/';
+    const char *name = NULL;
+    if (vfs_split_path(path, parent_path, sizeof(parent_path), &name) != 0) {
+        vfs_set_errno(ENAMETOOLONG);
+        return -1;
+    }
 
-    const char *name = last_slash + 1;
-    if (*name == '\0') return -1;
+    struct inode *parent = vfs_lookup_ref(parent_path);
+    if (!parent) {
+        vfs_set_errno(ENOENT);
+        return -1;
+    }
 
-    struct inode *parent = vfs_lookup(parent_path);
-    if (!parent) return -1;
-    if (!parent->is_dir) return -1;
-    if (!parent->ops || !parent->ops->unlink) return -1;
-
-    vfs_lock();
-    int ret = parent->ops->unlink(parent, name);
-    /* FIXED (v4.3.7): BUG-2E — Invalidate dentry cache entry after
-     * removing the file.  Without this, subsequent lookups return
-     * the stale cached dentry instead of re-querying the filesystem. */
-    if (ret == 0) {
-        struct dentry *child = parent->dentry ?
-            dentry_lookup_child(parent->dentry, name) : NULL;
-        if (child) {
-            if (child->inode) {
-                if (child->inode->dentry == child) {
-                    vfs_iput(child->inode);
-                }
-                child->inode = NULL;
-            }
-            child->flags |= DENTRY_FLAG_NEGATIVE;
+    int ret = -1;
+    if (!parent->is_dir) {
+        vfs_set_errno(ENOTDIR);
+    } else if (!parent->ops || !parent->ops->unlink) {
+        vfs_set_errno(EROFS);
+    } else {
+        ret = parent->ops->unlink(parent, name);
+        if (ret < 0) {
+            vfs_set_errno(ENOENT);
+        } else {
+            /* FIXED (v4.3.7): BUG-2E — invalidate the dentry cache entry
+             * after removing the file (FIXED v4.6.0: release semantics). */
+            vfs_invalidate_dentry(parent, name);
         }
     }
-    vfs_unlock();
+
+    vfs_iput(parent);
     return ret;
 }
 
@@ -1157,26 +1347,50 @@ int vfs_unlink(const char *path) {
 int vfs_dentry_path(struct dentry *d, char *buf, size_t size) {
     if (!d || !buf || size < 2) return -1;
 
+    if (d == root_dentry) {
+        buf[0] = '/';
+        buf[1] = '\0';
+        return 0;
+    }
+
+    vfs_lock();
+
     /* Collect component names from leaf up to the root (bounded). */
     const char *comps[64];
     int n = 0;
     struct dentry *cur = d;
-    while (cur && cur != root_dentry && n < 64) {
+    while (cur && cur != root_dentry) {
+        /* FIXED (v4.6.0): RPT-§10.1 — a path deeper than the supported
+         * component count must fail; the old code silently truncated it
+         * and still returned success. */
+        if (n >= (int)(sizeof(comps) / sizeof(comps[0]))) {
+            vfs_unlock();
+            vfs_set_errno(ENAMETOOLONG);
+            return -1;
+        }
         if (cur->name) comps[n++] = cur->name;
         cur = cur->parent;
     }
-    if (!cur) return -1;  /* detached from the root — cannot reconstruct */
+    if (!cur) {   /* detached from the root — cannot reconstruct */
+        vfs_unlock();
+        return -1;
+    }
 
     size_t pos = 0;
     buf[pos++] = '/';
     for (int i = n - 1; i >= 0; i--) {
         size_t clen = strlen(comps[i]);
-        if (pos + clen + 1 >= size) return -1;
+        if (pos + clen + 1 >= size) {
+            vfs_unlock();
+            vfs_set_errno(ENAMETOOLONG);
+            return -1;
+        }
         memcpy(buf + pos, comps[i], clen);
         pos += clen;
         if (i > 0) buf[pos++] = '/';
     }
     buf[pos] = '\0';
+    vfs_unlock();
     return 0;
 }
 
@@ -1187,49 +1401,41 @@ int vfs_rename(const char *oldpath, const char *newpath) {
     if (!root_sb || !root_dentry || !oldpath || !newpath) return -1;
     if (oldpath[0] != '/' || newpath[0] != '/') return -1;
 
-    /* Parse old path */
-    const char *old_slash = NULL;
-    for (const char *p = oldpath; *p; p++) {
-        if (*p == '/') old_slash = p;
-    }
-    if (!old_slash || old_slash == oldpath) return -1;
-
-    size_t old_parent_len = (size_t)(old_slash - oldpath);
-    if (old_parent_len == 0) old_parent_len = 1;
     char old_parent_path[256];
-    if (old_parent_len >= sizeof(old_parent_path)) return -1;
-    memcpy(old_parent_path, oldpath, old_parent_len);
-    old_parent_path[old_parent_len] = '\0';
-    if (old_parent_len == 1) old_parent_path[0] = '/';
-    const char *oldname = old_slash + 1;
-    if (*oldname == '\0') return -1;  /* FIXED (v4.2.0): reject empty filename (BUG-FS-M2) */
-
-    /* Parse new path */
-    const char *new_slash = NULL;
-    for (const char *p = newpath; *p; p++) {
-        if (*p == '/') new_slash = p;
-    }
-    if (!new_slash || new_slash == newpath) return -1;
-
-    size_t new_parent_len = (size_t)(new_slash - newpath);
-    if (new_parent_len == 0) new_parent_len = 1;
     char new_parent_path[256];
-    if (new_parent_len >= sizeof(new_parent_path)) return -1;
-    memcpy(new_parent_path, newpath, new_parent_len);
-    new_parent_path[new_parent_len] = '\0';
-    if (new_parent_len == 1) new_parent_path[0] = '/';
-    const char *newname = new_slash + 1;
-    if (*newname == '\0') return -1;  /* FIXED (v4.2.0): reject empty filename (BUG-FS-M2) */
+    const char *oldname = NULL;
+    const char *newname = NULL;
+    if (vfs_split_path(oldpath, old_parent_path, sizeof(old_parent_path), &oldname) != 0)
+        return -1;
+    if (vfs_split_path(newpath, new_parent_path, sizeof(new_parent_path), &newname) != 0)
+        return -1;
 
-    struct inode *olddir = vfs_lookup(old_parent_path);
-    struct inode *newdir = vfs_lookup(new_parent_path);
-    if (!olddir || !newdir) return -1;
-    if (!olddir->is_dir || !newdir->is_dir) return -1;
-    if (!olddir->ops || !olddir->ops->rename) return -1;
+    struct inode *olddir = vfs_lookup_ref(old_parent_path);
+    if (!olddir) { vfs_set_errno(ENOENT); return -1; }
+    struct inode *newdir = vfs_lookup_ref(new_parent_path);
+    if (!newdir) { vfs_iput(olddir); vfs_set_errno(ENOENT); return -1; }
 
-    vfs_lock();
-    int ret = olddir->ops->rename(olddir, oldname, newdir, newname);
-    vfs_unlock();
+    int ret = -1;
+    if (!olddir->is_dir || !newdir->is_dir) {
+        vfs_set_errno(ENOTDIR);
+    } else if (!olddir->ops || !olddir->ops->rename) {
+        vfs_set_errno(EROFS);
+    } else {
+        ret = olddir->ops->rename(olddir, oldname, newdir, newname);
+        if (ret == 0) {
+            /* FIXED (v4.6.0): RPT-§10.1 — vfs_rename did not invalidate the
+             * dentry cache (unlink/rmdir did, rename was missed): the old
+             * path kept resolving to the moved inode and the same inode
+             * could end up with two dentries.  Invalidate both ends. */
+            vfs_invalidate_dentry(olddir, oldname);
+            vfs_invalidate_dentry(newdir, newname);
+        } else {
+            vfs_set_errno(EACCES);
+        }
+    }
+
+    vfs_iput(newdir);
+    vfs_iput(olddir);
     return ret;
 }
 
@@ -1239,17 +1445,27 @@ int vfs_rename(const char *oldpath, const char *newpath) {
 int vfs_chmod(const char *path, int mode) {
     if (!root_sb || !root_dentry || !path || path[0] != '/') return -1;
 
-    struct inode *inode = vfs_lookup(path);
-    if (!inode) return -1;
+    struct inode *inode = vfs_lookup_ref(path);
+    if (!inode) {
+        vfs_set_errno(ENOENT);
+        return -1;
+    }
 
-    /* FIXED (v4.2.8): SEC-CHMOD — store the permission mode to the inode */
+    /* FIXED (v4.6.0): RPT-§10.1 — store exactly the requested permission
+     * bits.  chmod(0000) therefore really means "no access"; it is no
+     * longer indistinguishable from the old "mode not initialised"
+     * sentinel that disabled the permission check entirely. */
+    vfs_lock();
     inode->mode = (inode->mode & ~0777) | (mode & 0777);
+    vfs_unlock();
 
     /* Also delegate to filesystem-specific chmod if available */
+    int ret = 0;
     if (inode->ops && inode->ops->chmod) {
-        return inode->ops->chmod(inode, mode);
+        ret = inode->ops->chmod(inode, mode);
     }
-    return 0;
+    vfs_iput(inode);
+    return ret;
 }
 
 /* ================================================================

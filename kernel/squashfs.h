@@ -97,6 +97,12 @@ struct squashfs_reg_inode {
 
 /* ================================================================
  * Extended regular file inode (for large files)
+ *
+ * FIXED (v4.6.0): RPT-§10.6 — match the Squashfs 4.0 on-disk layout:
+ * start_block/file_size/sparse are 64-bit and xattr is a 32-bit index.
+ * The old struct used a 32-bit `sparse` and a 64-bit `xattr`, shifting
+ * nlink/fragment/offset four bytes early: parsed fragment index and offset
+ * were garbage on every real mksquashfs image.
  * ================================================================ */
 struct squashfs_lreg_inode {
     uint16_t inode_type;
@@ -105,13 +111,13 @@ struct squashfs_lreg_inode {
     uint16_t gid;
     uint32_t mtime;
     uint32_t inode_number;
-    uint64_t start_block;
-    uint64_t file_size;
-    uint32_t sparse;        /* Number of sparse bytes */
+    uint64_t start_block;   /* Offset from start of archive */
+    uint64_t file_size;     /* Uncompressed file size */
+    uint64_t sparse;        /* Number of sparse bytes */
     uint32_t nlink;         /* Number of hard links */
-    uint32_t fragment;
-    uint32_t offset;
-    uint64_t xattr;
+    uint32_t fragment;      /* Fragment index (0xFFFFFFFF = none) */
+    uint32_t offset;        /* Offset within fragment */
+    uint32_t xattr;         /* Extended attribute table index */
     /* Followed by block_list[]: uint32_t block_sizes[] */
 } __attribute__((packed));
 
@@ -148,7 +154,8 @@ struct squashfs_ldir_inode {
     uint32_t parent_inode;
     uint16_t i_count;           /* Directory index count */
     uint16_t offset;
-    uint64_t xattr;
+    uint32_t xattr;             /* FIXED (v4.6.0): RPT-§10.6 — 32-bit index
+                                 * per Squashfs 4.0 (was wrongly 64-bit) */
     /* Followed by directory index */
 } __attribute__((packed));
 
@@ -173,6 +180,15 @@ struct squashfs_dir_entry {
 } __attribute__((packed));
 
 /* ================================================================
+ * Fragment table entry (16 bytes, stored in metadata blocks)
+ * ================================================================ */
+struct squashfs_fragment_entry {
+    uint64_t start_block;   /* Offset of the fragment data block */
+    uint32_t size;          /* Compressed size + compressed flag (24-bit size) */
+    uint32_t unused;
+} __attribute__((packed));
+
+/* ================================================================
  * Block list entry for compressed data
  * Bit 24 (0x01000000) set = uncompressed block
  * Lower 24 bits = block size (0 = sparse block, 4K zeros)
@@ -180,6 +196,7 @@ struct squashfs_dir_entry {
 #define SQUASHFS_COMPRESSED_BIT     (1 << 24)
 #define SQUASHFS_COMPRESSED_BIT_BLOCK (1 << 24)
 #define SQUASHFS_COMPRESSED_SIZE(A)  ((A) & 0x00FFFFFF)
+#define SQUASHFS_FRAGMENT_INDEX_NONE 0xFFFFFFFFu
 
 /* ================================================================
  * FS-private data structures
@@ -200,6 +217,11 @@ struct squashfs_inode_info {
     uint32_t inode_number;
     uint32_t start_block;           /* Block offset in archive */
     uint32_t file_size;             /* Uncompressed file size */
+    /* FIXED (v4.6.0): RPT-§10.6 — full 64-bit inode reference
+     * ((metadata block offset relative to inode_table_start) << 16 |
+     *  offset within the uncompressed block).  Needed to re-read the inode
+     * from a directory entry the way mksquashfs lays it out. */
+    uint64_t inode_ref;
     uint16_t inode_type;
     uint16_t mode;
     int      is_dir;

@@ -4,8 +4,14 @@ set -e
 echo "Updating apt..."
 sudo apt update
 
+# FIXED (v4.6.0): RPT-§16.2 — the install list lacked mtools, which
+# grub-mkrescue needs to build the ISO, so a fresh environment created by
+# this script failed at `make iso`.  qemu-utils provides qemu-img for the
+# NVMe/disk test images.
 echo "Installing build tools and utilities..."
-sudo apt install -y build-essential binutils make gcc g++ nasm grub-pc-bin xorriso qemu-system-x86 python3 python3-pip
+sudo apt install -y build-essential binutils make gcc g++ nasm grub-pc-bin \
+    grub-efi-amd64-bin \
+    xorriso mtools qemu-system-x86 qemu-utils python3 python3-pip python3-yaml
 
 # FIXED (v4.5.1): P2-17 — derive the repository path from the script
 # location instead of hardcoding /mnt/d/自制操作系统.

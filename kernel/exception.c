@@ -1,15 +1,30 @@
 /*
- * exception.c - CPU exception handlers (NEW)
+ * exception.c - CPU exception handlers
  *
  * Handles critical x86_64 exceptions that previously had no handler,
- * causing triple faults. Each handler logs the exception type and
- * error code, then panics.
+ * causing triple faults.  Each exception funnels through
+ * arch/x86_64/exception_handlers.S exc_common and ends up here, where we
+ * freeze the complete fault context, hand it to the panic dumper and halt.
  *
  * (Report §5.1, issue #2: most exceptions unhandled)
  * (Report §11.1: no panic for unrecoverable exceptions)
+ *
+ * FIXED (v4.5.3): audit V-07 — the old handler dumped via log_printf()
+ * (which reaches the console lock and can deadlock in fault context) and
+ * panic() then walked a non-existent frame-pointer chain.  The handler now
+ *   (a) runs as a naked trampoline that saves the callee-saved registers
+ *       exc_common does not spill,
+ *   (b) freezes CS/RIP/RSP/RFLAGS/SS + all 16 GPRs + CR2/CR3 into a
+ *       struct panic_frame and publishes it for the panic dumper, and
+ *   (c) emits no output itself until panic()'s lock-free serial dump runs.
  */
 #include "include/log.h"
 #include "include/assert.h"
+#include "include/panic.h"
+#include "include/trapframe.h"
+#include "sched.h"
+#include "signal.h"
+#include "pagetable.h"
 #include <stdint.h>
 
 /* Exception names for logging — all 32 entries explicitly initialized */
@@ -48,26 +63,436 @@ static const char * const exception_names[32] = {
     [31] = "(Reserved #31)",
 };
 
+/* ================================================================
+ * V-07: frozen exception-frame layout
+ *
+ * arch/x86_64/exception_handlers.S exc_common pushes, from high to low
+ * address: r15 r14 r13 r12 r11 r10 r9 r8 rdi rsi rdx rcx rax, then the
+ * vector, the error code and finally the CPU frame (RIP/CS/RFLAGS and,
+ * only for a privilege change, RSP/SS).  It never spills RBX or RBP.
+ *
+ * The naked trampoline below runs before any compiler prologue and saves
+ * the complete callee-saved set (RBX/RBP — the two exc_common misses —
+ * plus R12-R15 again, which costs two instructions and keeps the frozen
+ * frame layout self-describing); the C half then reads the whole frame by
+ * offset.
+ * ================================================================ */
+enum {
+    EXC_RAW_TS_R15 = 0, EXC_RAW_TS_R14, EXC_RAW_TS_R13, EXC_RAW_TS_R12,
+    EXC_RAW_TS_RBP, EXC_RAW_TS_RBX,     /* trampoline-pushed callee-saved */
+    EXC_RAW_CALLER_RET,          /* return address into exc_common */
+    EXC_RAW_RAX, EXC_RAW_RCX, EXC_RAW_RDX, EXC_RAW_RSI, EXC_RAW_RDI,
+    EXC_RAW_R8, EXC_RAW_R9, EXC_RAW_R10, EXC_RAW_R11,
+    EXC_RAW_R12, EXC_RAW_R13, EXC_RAW_R14, EXC_RAW_R15,
+    EXC_RAW_VECTOR, EXC_RAW_ERROR, EXC_RAW_RIP, EXC_RAW_CS,
+    EXC_RAW_RFLAGS,
+    EXC_RAW_RSP,                 /* pushed only for a user-mode fault */
+    EXC_RAW_SS,
+};
+
 /*
- * generic_exception_handler: Default handler for all unhandled exceptions.
- * @vector:  exception vector number (0-31).
- * @error_code: error code pushed by CPU (0 if exception doesn't push one).
- * @rip:       instruction pointer at fault.
+ * generic_exception_handler_c: C half of the generic exception handler.
+ * Rebuilds the fault-time context from the frozen raw frame and panics.
+ * Never returns.
  */
-void generic_exception_handler(int vector, uint64_t error_code, uint64_t rip) {
-    const char *name = (vector < 32 && exception_names[vector])
-                       ? exception_names[vector] : "Unknown Exception";
+static __attribute__((used, noreturn)) void
+generic_exception_handler_c(uint64_t *raw) {
+    struct panic_frame f;
 
-    log_printf(LOG_LEVEL_ERR, "\n!!! EXCEPTION: %s (vector %d)\n", name, vector);
-    log_printf(LOG_LEVEL_ERR, "    Error code: 0x%llx\n", (unsigned long long)error_code);
-    log_printf(LOG_LEVEL_ERR, "    RIP:        0x%llx\n", (unsigned long long)rip);
-
-    /* Read CR2 for page faults */
-    if (vector == 14) {
-        uint64_t cr2;
-        asm volatile ("mov %%cr2, %0" : "=r"(cr2));
-        log_printf(LOG_LEVEL_ERR, "    CR2:        0x%llx\n", (unsigned long long)cr2);
+    if (!raw) {
+        panic("Unhandled CPU exception: entry frame unavailable\n");
     }
 
-    panic("Unhandled exception %d at RIP=0x%llx\n", vector, (unsigned long long)rip);
+    f.r15 = raw[EXC_RAW_TS_R15];
+    f.r14 = raw[EXC_RAW_TS_R14];
+    f.r13 = raw[EXC_RAW_TS_R13];
+    f.r12 = raw[EXC_RAW_TS_R12];
+    f.rbp = raw[EXC_RAW_TS_RBP];
+    f.rbx = raw[EXC_RAW_TS_RBX];
+    f.rax = raw[EXC_RAW_RAX];
+    f.rcx = raw[EXC_RAW_RCX];
+    f.rdx = raw[EXC_RAW_RDX];
+    f.rsi = raw[EXC_RAW_RSI];
+    f.rdi = raw[EXC_RAW_RDI];
+    f.r8  = raw[EXC_RAW_R8];
+    f.r9  = raw[EXC_RAW_R9];
+    f.r10 = raw[EXC_RAW_R10];
+    f.r11 = raw[EXC_RAW_R11];
+
+    f.vector     = raw[EXC_RAW_VECTOR];
+    f.error_code = raw[EXC_RAW_ERROR];
+    f.rip        = raw[EXC_RAW_RIP];
+    f.cs         = raw[EXC_RAW_CS];
+    f.rflags     = raw[EXC_RAW_RFLAGS];
+
+    if ((f.cs & 3) == 3) {
+        /* Privilege change: the CPU also pushed the faulting RSP and SS. */
+        f.rsp = raw[EXC_RAW_RSP];
+        f.ss  = raw[EXC_RAW_SS];
+    } else {
+        /* Same-privilege exception: no RSP/SS on the stack.  The
+         * fault-time RSP is the address just above the pushed RFLAGS. */
+        f.rsp = (uint64_t)(uintptr_t)&raw[EXC_RAW_RFLAGS + 1];
+        f.ss  = 0;
+    }
+
+    asm volatile ("mov %%cr2, %0" : "=r"(f.cr2));
+    asm volatile ("mov %%cr3, %0" : "=r"(f.cr3));
+
+    /* Publish the frame BEFORE any output: even if everything below
+     * fails, a later panic (including the nested-panic guard) still has
+     * the complete fault context. */
+    panic_set_frame(&f);
+
+    int vec = (int)f.vector;
+    if (vec < 0 || vec >= 32) vec = 31;
+    const char *name = exception_names[vec];
+    if (!name) name = "Unknown Exception";
+
+    if (vec == 14) {
+        /* NOTE: panic()'s formatter prints the "0x" prefix for %x itself
+         * (same convention as %p), so the format strings must not add it. */
+        panic("Unhandled page fault at RIP=%llx error=%llx CR2=%llx\n",
+              (unsigned long long)f.rip, (unsigned long long)f.error_code,
+              (unsigned long long)f.cr2);
+    } else {
+        panic("Unhandled exception %d (%s) at RIP=%llx error=%llx\n",
+              vec, name, (unsigned long long)f.rip,
+              (unsigned long long)f.error_code);
+    }
+    /* panic() never returns; keep the compiler honest. */
+    for (;;) asm volatile ("cli; hlt");
+}
+
+/*
+ * generic_exception_handler: IDT entry point used by exc_common.
+ *
+ * Naked on purpose: the compiler prologue would clobber RBP (and the
+ * faulting RBX/R12-R15 would only survive by accident).  This trampoline
+ * saves the complete callee-saved register set, passes a pointer to the
+ * frozen frame in RDI and enters the C half.  It never returns because
+ * the C half panics.
+ */
+__attribute__((naked, noreturn, used))
+void generic_exception_handler(void) {
+    __asm__ __volatile__(
+        "pushq %rbx\n\t"
+        "pushq %rbp\n\t"
+        "pushq %r12\n\t"
+        "pushq %r13\n\t"
+        "pushq %r14\n\t"
+        "pushq %r15\n\t"
+        "movq %rsp, %rdi\n\t"      /* rdi = &frozen raw frame */
+        "andq $-16, %rsp\n\t"      /* SysV stack alignment for the C call */
+        "call generic_exception_handler_c\n\t"
+        "1:\n\t"
+        "cli\n\t"
+        "hlt\n\t"
+        "jmp 1b\n\t");
+}
+
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§8.2 — ring-3 exception -> POSIX signal dispatch
+ *
+ * Before this function existed, every exception except #PF went straight
+ * to generic_exception_handler_c() and panicked the machine, so an
+ * ordinary user program executing `div $0` or `ud2` took the whole system
+ * down (and with panic=reboot it produced a reboot storm).
+ *
+ * arch/x86_64/exception_handlers.S calls this only when the CPU-pushed
+ * CS.RPL is 3, i.e. the faulting instruction ran in user mode.  The raw
+ * frame layout is documented in that file; indices below are in 8-byte
+ * slots:
+ *      0 rax   1 rcx   2 rdx   3 rsi   4 rdi   5 r8   6 r9   7 r10
+ *      8 r11   9 r12  10 r13  11 r14  12 r15  13 vector 14 error
+ *     15 rip  16 cs   17 rflags 18 rsp  19 ss
+ *
+ * Delivery strategy:
+ *   - A synthetic `struct trapframe` is built from the fault-time user
+ *     context and published as current->current_tf while the signal is
+ *     queued.  That lets the existing signal machinery deliver a
+ *     user-installed handler exactly as it does from the syscall path
+ *     (sigframe on the user stack, handler RIP/RSP written back, RCX/RIP
+ *     SYSRET contract honoured for a later sigreturn).
+ *   - If a handler was installed, the (possibly redirected) frame is
+ *     copied back into the exception frame and the stub iretq's to the
+ *     handler with the fault-time register set.  This is the POSIX
+ *     behaviour: the handler runs and, if it returns, sigreturn resumes
+ *     at the faulting instruction.
+ *   - Otherwise (SIG_DFL, SIG_IGN, blocked, no handler memory, or a
+ *     kernel context) the task is terminated.  Retrying the faulting
+ *     instruction would fault forever, exactly like the #PF tail hook in
+ *     this file documents for unrecoverable page faults.
+ *
+ * Vectors that are never survivable in user context (#DF, #NMI, #TS,
+ * #MC, #VE, #SX) return 1 so the caller falls through to the existing
+ * panic path with a complete frame.
+ * ================================================================ */
+enum {
+    UEXC_RAW_RAX = 0, UEXC_RAW_RCX, UEXC_RAW_RDX, UEXC_RAW_RSI, UEXC_RAW_RDI,
+    UEXC_RAW_R8, UEXC_RAW_R9, UEXC_RAW_R10, UEXC_RAW_R11, UEXC_RAW_R12,
+    UEXC_RAW_R13, UEXC_RAW_R14, UEXC_RAW_R15,
+    UEXC_RAW_VECTOR, UEXC_RAW_ERROR, UEXC_RAW_RIP, UEXC_RAW_CS,
+    UEXC_RAW_RFLAGS, UEXC_RAW_RSP, UEXC_RAW_SS,
+};
+
+/* Vector -> POSIX signal.  0 means "no user-space signal exists for this
+ * vector": the fault is a kernel-level failure and must panic. */
+static int exception_signal_for_vector(uint64_t vector) {
+    switch (vector) {
+        case 0:  return SIGFPE;   /* #DE divide error            */
+        case 16: return SIGFPE;   /* #MF x87 floating point      */
+        case 19: return SIGFPE;   /* #XM SIMD floating point     */
+        case 6:  return SIGILL;   /* #UD invalid opcode          */
+        case 4:  return SIGSEGV;  /* #OF overflow (INT0)         */
+        case 5:  return SIGSEGV;  /* #BR bound range exceeded    */
+        case 11: return SIGSEGV;  /* #NP segment not present     */
+        case 12: return SIGSEGV;  /* #SS stack-segment fault     */
+        case 13: return SIGSEGV;  /* #GP general protection      */
+        case 17: return SIGSEGV;  /* #AC alignment check         */
+        case 1:  return SIGTRAP;  /* #DB (kgdb owns the gate, kept for safety) */
+        case 3:  return SIGTRAP;  /* #BP (kgdb owns the gate, kept for safety) */
+        default: return 0;
+    }
+}
+
+/*
+ * exception_user_dispatch: called by exc_common for a ring-3 exception.
+ * Returns 0 when the caller must iretq through @raw (the frame was
+ * updated for handler delivery), 1 when the exception must take the
+ * kernel panic path.  It may terminate the current task and never return.
+ */
+uint64_t exception_user_dispatch(uint64_t vector, uint64_t error_code,
+                                 uint64_t *raw) {
+    int sig = exception_signal_for_vector(vector);
+
+    if (!raw) return 1;
+    if (sig == 0) return 1;                 /* kernel-class vector */
+    if (!current || current->pid == 0) return 1;  /* no user task */
+
+    uint64_t fault_rip = raw[UEXC_RAW_RIP];
+    uint64_t fault_rsp = raw[UEXC_RAW_RSP];
+    uint64_t fault_rfl = raw[UEXC_RAW_RFLAGS];
+
+    /*
+     * Build the synthetic trapframe.  Fields that signal delivery reads
+     * must describe the faulting user context: rip is where sigreturn
+     * resumes, rsp is where the sigframe is placed, r11 is the user
+     * RFLAGS saved into the sigframe, and the GPRs are preserved for the
+     * handler's sigreturn.
+     */
+    struct trapframe tf;
+    tf.rsp  = fault_rsp;
+    tf.rip  = fault_rip;
+    tf.rax  = raw[UEXC_RAW_RAX];
+    tf.rcx  = fault_rip;          /* SYSRET contract if sigreturn runs later */
+    tf.rdx  = raw[UEXC_RAW_RDX];
+    tf.rdi  = raw[UEXC_RAW_RDI];
+    tf.rsi  = raw[UEXC_RAW_RSI];
+    tf.r8   = raw[UEXC_RAW_R8];
+    tf.r9   = raw[UEXC_RAW_R9];
+    tf.r10  = raw[UEXC_RAW_R10];
+    tf.r11  = fault_rfl;
+    tf.r12  = raw[UEXC_RAW_R12];
+    tf.r13  = raw[UEXC_RAW_R13];
+    tf.r14  = raw[UEXC_RAW_R14];
+    tf.r15  = raw[UEXC_RAW_R15];
+
+    /* The signal machinery is only allowed to see this frame for the
+     * duration of the call; the task may have a real syscall frame
+     * published on another code path, so restore it afterwards. */
+    struct trapframe *saved_tf = current->current_tf;
+    current->current_tf = &tf;
+
+    int rc = signal_raise_current(sig);
+
+    current->current_tf = saved_tf;
+
+    if (rc == 0 && tf.rip != fault_rip && tf.rsp != 0) {
+        /* A user handler was installed.  Copy the redirected context back
+         * into the CPU exception frame: the stub restores the GPRs and
+         * iretq's to rip/rsp, and the sigframe keeps the fault-time
+         * context for sigreturn. */
+        raw[UEXC_RAW_RAX] = tf.rax;
+        raw[UEXC_RAW_RCX] = tf.rcx;
+        raw[UEXC_RAW_RDX] = tf.rdx;
+        raw[UEXC_RAW_RSI] = tf.rsi;
+        raw[UEXC_RAW_RDI] = tf.rdi;
+        raw[UEXC_RAW_R8]  = tf.r8;
+        raw[UEXC_RAW_R9]  = tf.r9;
+        raw[UEXC_RAW_R10] = tf.r10;
+        raw[UEXC_RAW_R11] = tf.r11;
+        raw[UEXC_RAW_R12] = tf.r12;
+        raw[UEXC_RAW_R13] = tf.r13;
+        raw[UEXC_RAW_R14] = tf.r14;
+        raw[UEXC_RAW_R15] = tf.r15;
+        raw[UEXC_RAW_RIP] = tf.rip;
+        raw[UEXC_RAW_RFLAGS] = tf.r11;      /* trapframe keeps RFLAGS in r11 */
+        raw[UEXC_RAW_RSP] = tf.rsp;
+
+        log_trace("exc: user vector %d err=%llx -> sig %d handled at rip=%llx\n",
+                  (int)vector, (unsigned long long)error_code, sig,
+                  (unsigned long long)tf.rip);
+        return 0;
+    }
+
+    /*
+     * The signal cannot be delivered to user space (default action,
+     * ignored, blocked, or no room for a sigframe).  A hardware fault
+     * cannot be retried, so terminate the task here.  This mirrors the
+     * #PF tail hook above (pf_handler_tail -> do_signal_default).
+     * Serial-only output: this runs on a fault path and must not take
+     * the console lock.
+     */
+    log_trace("exc: user vector %d (sig %d) undeliverable, terminating pid=%d\n",
+              (int)vector, sig, current->pid);
+    do_exit_current(128 + sig);
+
+    /* do_exit_current() schedules away and never returns; be defensive. */
+    return 1;
+}
+
+/* ================================================================
+ * V-02: make an unrecoverable #PF terminate the faulting task
+ *
+ * pf_handler_c() (kernel/pagetable.c) converts faults it cannot resolve
+ * into a SIGSEGV for the current task and then RETURNS.  Signal delivery
+ * only happens on the syscall return path (syscall_trap() -> check_signals()),
+ * so the old #PF wrapper iretq'd straight back to the faulting instruction,
+ * which faulted again — forever.  That is exactly the observed "SMAP
+ * violation ... sending SIGSEGV" storm for `exec /shell; exec /hello`:
+ * the process was signalled but never died.
+ *
+ * This hook runs on the return path of arch/x86_64/pf_handler.S, after
+ * pf_handler_c() has returned and before the wrapper iretq's:
+ *   - a same-privilege (kernel-mode) fault on a page that is still
+ *     present means the kernel touched a user page without STAC/SMAP
+ *     (pf_handler_c's "SMAP violation" branch).  It cannot succeed on
+ *     retry, so terminate the faulting task.
+ *   - a user-mode fault whose address is still unmapped means the handler
+ *     could not resolve it (SIGSEGV was raised: no VMA, out of memory,
+ *     guard page, ...).  Terminate instead of retrying.
+ *   - anything else (COW resolved, lazy allocation, swap-in) returns
+ *     normally to the faulting instruction as before.
+ *
+ * Delivering a *user-installed* SIGSEGV handler from #PF context is not
+ * possible without a trapframe, and the kernel has no userspace SIGSEGV
+ * handlers; default-action termination is the only correct outcome here.
+ * ================================================================ */
+/*
+ * pf_pt_virt: translate a page-table physical address, failing safely
+ * instead of panicking.  pf_user_page_mapped() runs on every user #PF
+ * return path; a concurrent unmap could transiently expose a garbage
+ * address, and the fault path must never panic on that.
+ */
+static uint64_t *pf_pt_virt(uint64_t pa) {
+    if (pa >= KERNEL_PHYS_MAX) return NULL;
+    return phys_to_virt(pa);
+}
+
+/*
+ * pf_user_page_mapped: true if @vaddr is mapped in the current address
+ * space AND the leaf PTE grants user access.
+ *
+ * Deliberately stricter than user_page_present(): the kernel identity map
+ * covers 0..1GB with supervisor pages, and user_page_present() would report
+ * those as "present", which would make the tail hook believe a failed user
+ * fault had been resolved.  Every access here is to page-table pages that
+ * are physical memory below KERNEL_PHYS_MAX, i.e. guaranteed mapped.
+ */
+static int pf_user_page_mapped(uint64_t vaddr) {
+    if (vaddr > 0x00007FFFFFFFFFFFULL) return 0;
+
+    uint64_t cr3;
+    asm volatile ("mov %%cr3, %0" : "=r"(cr3));
+    uint64_t *pml4 = pf_pt_virt(cr3 & PTE_ADDR_MASK);
+    if (!pml4) return 0;
+    uint64_t i4 = (vaddr >> 39) & 0x1FF;
+    if (!(pml4[i4] & PTE_PRESENT)) return 0;
+
+    uint64_t *pdpt = pf_pt_virt(pml4[i4] & PTE_ADDR_MASK);
+    if (!pdpt) return 0;
+    uint64_t i3 = (vaddr >> 30) & 0x1FF;
+    if (!(pdpt[i3] & PTE_PRESENT)) return 0;
+    if (pdpt[i3] & PTE_PS) return (pdpt[i3] & PTE_USER) ? 1 : 0;
+
+    uint64_t *pd = pf_pt_virt(pdpt[i3] & PTE_ADDR_MASK);
+    if (!pd) return 0;
+    uint64_t i2 = (vaddr >> 21) & 0x1FF;
+    if (!(pd[i2] & PTE_PRESENT)) return 0;
+    if (pd[i2] & PTE_PS) return (pd[i2] & PTE_USER) ? 1 : 0;
+
+    uint64_t *pt = pf_pt_virt(pd[i2] & PTE_ADDR_MASK);
+    if (!pt) return 0;
+    uint64_t i1 = (vaddr >> 12) & 0x1FF;
+    if (!(pt[i1] & PTE_PRESENT)) return 0;
+    return (pt[i1] & PTE_USER) ? 1 : 0;
+}
+
+void pf_handler_tail(uint64_t error_code) {
+    int present = (int)(error_code & 1);
+    int user    = (int)(error_code & 4);
+
+    if (!current) {
+        panic_clear_frame();
+        return;
+    }
+
+    if (current->pid == 0) {
+        /* The idle task must never be killed.  A same-privilege fault on a
+         * present user page in idle context is a kernel bug that can never
+         * resolve on retry, so report it instead of looping forever.  The
+         * V-07 frame is still published here, so the dump shows the fault. */
+        if (!user && present) {
+            uint64_t cr2;
+            asm volatile ("mov %%cr2, %0" : "=r"(cr2));
+            /* panic()'s formatter already emits the "0x" prefix. */
+            panic("pf: SMAP violation in idle context at CR2=%llx code=%llx\n",
+                  (unsigned long long)cr2, (unsigned long long)error_code);
+        }
+        panic_clear_frame();
+        return;
+    }
+
+    int fatal = 0;
+
+    if (!user) {
+        /* Kernel-mode fault that returned from pf_handler_c: the only
+         * path that returns is the SMAP-violation branch (a present user
+         * page accessed by the kernel without STAC), or a swap-in that
+         * resolved the fault.  P=1 means it is the SMAP case. */
+        if (present) fatal = 1;
+    } else {
+        /* User-mode fault: if the page is mapped now, the handler fixed
+         * it (COW/lazy allocation/swap-in) and the instruction can be
+         * safely retried.  If it is still unmapped, the handler raised
+         * SIGSEGV and returning would re-fault forever. */
+        uint64_t cr2;
+        asm volatile ("mov %%cr2, %0" : "=r"(cr2));
+        if (!pf_user_page_mapped(cr2)) fatal = 1;
+    }
+
+    if (!fatal) {
+        /* Fault resolved (COW/lazy allocation/swap-in): drop the V-07
+         * frame and return to the faulting instruction. */
+        panic_clear_frame();
+        return;
+    }
+
+    /* Never leave a stale frame behind for an unrelated later panic. */
+    panic_clear_frame();
+
+    int sig = SIGSEGV;
+    if (current->sig && (current->sig->pending & (1ULL << SIGKILL))) sig = SIGKILL;
+
+    /* Serial-only: this runs in fault context and must not take the
+     * console lock. */
+    log_trace("pf: unrecoverable fault pid=%d code=0x%x -> delivering signal %d\n",
+              current->pid, (unsigned long)error_code, sig);
+
+    do_signal_default(sig);        /* default action terminates the task */
+    /* Defensive: do_signal_default() must not return for these signals.
+     * Never retry an unrecoverable fault.  (panic() adds the 0x prefix.) */
+    panic("pf: failed to terminate pid=%d after unrecoverable fault (code=%llx)\n",
+          current->pid, (unsigned long long)error_code);
 }

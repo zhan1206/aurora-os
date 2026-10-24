@@ -1,13 +1,12 @@
 /*
- * FIXED (v4.1.8): Removed <stdio.h> and standard printf().
- * Freestanding environments do not have the standard C library.
- * Now uses the kernel's built-in printf() available via libc.h.
- * (BUG C-18 / H-5)
+ * hello.c - minimal AuroraOS user program.
+ *
+ * FIXED (v4.6.0): RPT-S14.3 - the old comment claimed this links the
+ * kernel's printf(); it has always linked userspace/libc.c's user-mode
+ * printf().  Say what is true and include the public libc header instead of
+ * hand-written externs.
  */
-#include <stddef.h>
-
-/* Declare kernel printf (provided by libc/kernel) */
-extern int printf(const char *fmt, ...);
+#include "libc.h"
 
 int main(void) {
     printf("Hello from userspace!\n");

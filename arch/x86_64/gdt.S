@@ -1,13 +1,22 @@
 /*
- * gdt.S - Global Descriptor Table with TSS entry (FIXED)
+ * gdt.S - Global Descriptor Table with TSS entry
  *
- * GDT layout (x86_64, 8-byte entries):
+ * GDT layout (x86_64, 8-byte entries), as it actually exists after the
+ * v4.5.1 SYSRET selector swap:
  *   0: null descriptor
- *   1: kernel code (DPL=0, 64-bit)
- *   2: kernel data (DPL=0)
- *   3: user code (DPL=3, 64-bit)
- *   4: user data (DPL=3)
- *   5: TSS (system segment, 16 bytes in long mode)
+ *   1: kernel code (0x08, DPL=0, 64-bit)
+ *   2: kernel data (0x10, DPL=0)
+ *   3: user data   (0x18 -> selector 0x1B, DPL=3)   <- SS for SYSRET/iretq
+ *   4: user code   (0x20 -> selector 0x23, DPL=3)   <- CS for SYSRET/iretq
+ *   5+6: TSS (system segment, 16 bytes = two 8-byte slots in long mode)
+ *
+ * FIXED (v4.6.0): RPT-§8.3 (Low) — this header used to claim entry 3 was
+ * user code and entry 4 user data, which is the reverse of the table
+ * below.  SYSRET derives SS=(STAR[63:48]+8)|3 and CS=(STAR[63:48]+16)|3,
+ * so with STAR[63:48]=0x10 user DATA must be the lower entry (0x18) and
+ * user CODE the higher one (0x20).  kernel/smp.c's per-CPU GDT copies the
+ * same order; see also kernel/include/gdt.h for the selector constants
+ * that kernel/gdt.c statically verifies.
  *
  * TSS descriptor (16 bytes in long mode, split into low 8 + high 8):
  *   Low 8:  limit[15:0] | base[23:0] | type[3:0] | 0 | DPL[1:0] | P | limit[19:16] | AVL | 0 | 0 | G | base[31:24]

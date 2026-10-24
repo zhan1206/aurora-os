@@ -1,28 +1,51 @@
-/* Userspace libc with syscall wrappers, malloc/free, and formatting */
+/*
+ * userspace/libc.c - AuroraOS user-space C library.
+ *
+ * Self-contained: syscall wrappers, string/number helpers, a bounded
+ * formatter, a brk()-backed malloc and a tiny stdio.  No code is taken from
+ * any existing C library; every routine is written from the syscall ABI and
+ * the C/POSIX specifications.
+ *
+ * FIXED (v4.6.0): RPT-S14.1 - the whole formatting/malloc/CRT layer was
+ * rewritten around the audit findings (bounded output, naked _start, real
+ * brk-backed heap); see the per-function FIXED markers below.
+ */
+#include "libc.h"
 
-/* FIXED (v4.5.1): P0-USHELL — NULL needs <stddef.h>; the freestanding
- * userspace build had never actually compiled (v4.5.0 tree). */
-#include <stddef.h>
-
-/* FIXED (v4.5.0): P1-ERRNO — userspace-visible errno.  The kernel now
- * returns -errno from the syscall path (syscall_trap converts the
- * handler convention of -1 + t_errno).  sys_call() below converts that
- * back to the POSIX wrapper convention: return -1 and set errno. */
 int errno = 0;
 
-/* FIXED (v4.5.1): P0-CRT-START — the freestanding binaries had no
- * _start, so the linker made main() itself the ELF entry point.  After
- * main() returned, `ret` popped argc (0) off the initial stack and the
- * CPU jumped to RIP=0, faulting on the supervisor identity map (PF
- * code 0x15 at CR2=0).  Provide the standard CRT entry: call main with
- * the SysV args on the initial stack, then exit() with its return
- * code. */
+/* ================================================================
+ * CRT entry
+ *
+ * FIXED (v4.6.0): RPT-S14.1 - _start used to be compiled as an ordinary C
+ * function taking (argc, argv) in rdi/rsi.  The kernel enters user mode with
+ * rdi = entry point and rsi = user stack (see arch/x86_64/syscall.S), so
+ * main() always received rdi=entry, rsi=stack: argc was a kernel address and
+ * argv pointed at the initial stack instead of the argv array (every program
+ * using argv misbehaved).  The initial stack is the only ABI-defined place
+ * for argc/argv:
+ *
+ *     [rsp]       argc
+ *     [rsp + 8]   argv[0] ... argv[argc-1], NULL
+ *     ...         envp[], auxv[]
+ *
+ * Read them there in a naked entry, then call main() with the normal SysV
+ * argument registers and exit() with its return value.
+ * ================================================================ */
 int main(int argc, char **argv);
 void exit(int code);
 
-void _start(int argc, char **argv) {
-    int code = main(argc, argv);
-    exit(code);
+__attribute__((naked, noreturn, used)) void _start(void) {
+    __asm__ volatile(
+        "xor %%rbp, %%rbp\n\t"      /* terminate the frame-pointer chain */
+        "mov (%%rsp), %%rdi\n\t"    /* argc = [initial rsp] */
+        "lea 8(%%rsp), %%rsi\n\t"   /* argv = &argv[0] */
+        "and $-16, %%rsp\n\t"       /* SysV: 16-byte align before the call */
+        "call main\n\t"
+        "mov %%eax, %%edi\n\t"      /* exit(main(...)) */
+        "call exit\n\t"
+        "hlt\n\t"
+        ::: "memory");
 }
 
 /* ================================================================
@@ -30,18 +53,15 @@ void _start(int argc, char **argv) {
  * ================================================================ */
 static inline long sys_call(long num, long a1, long a2, long a3) {
     long ret;
-    asm volatile (
-        "mov %1, %%rax\n\t"
-        "mov %2, %%rdi\n\t"
-        "mov %3, %%rsi\n\t"
-        "mov %4, %%rdx\n\t"
-        "syscall\n\t"
-        "mov %%rax, %0\n\t"
-        : "=r" (ret)
-        : "r" (num), "r" (a1), "r" (a2), "r" (a3)
-        : "rax", "rdi", "rsi", "rdx", "rcx", "r11", "memory"
-    );
-    /* FIXED (v4.5.0): P1-ERRNO — POSIX wrapper semantics. */
+    /* Explicit register constraints: the previous "r" operands plus a
+     * mov-into-%%rax/%%rdi/... sequence could alias an input with a
+     * destination and corrupt an argument. */
+    __asm__ volatile ("syscall"
+                      : "=a"(ret)
+                      : "a"(num), "D"(a1), "S"(a2), "d"(a3)
+                      : "rcx", "r11", "memory");
+    /* FIXED (v4.5.0): P1-ERRNO - kernel returns -errno; POSIX wrappers
+     * return -1 and store errno. */
     if (ret < 0 && ret >= -4095) {
         errno = (int)-ret;
         return -1;
@@ -49,11 +69,7 @@ static inline long sys_call(long num, long a1, long a2, long a3) {
     return ret;
 }
 
-/* FIXED (v4.5.1): P1-SYSCALL6 — 6-argument syscall path (r10, r8, r9
- * carry arguments 4-6 per the x86-64 SysV syscall convention).  Needed
- * by mmap().  Uses explicit register variables (the glibc pattern): a
- * plain "r" for every operand is unsatisfiable because rax/rdi/rsi/
- * rdx/r10/r8/r9/rcx/r11 are all clobbered. */
+/* FIXED (v4.5.1): P1-SYSCALL6 - 6-argument path (r10/r8/r9 carry 4-6). */
 static inline long sys_call6(long num, long a1, long a2, long a3,
                              long a4, long a5, long a6) {
     register long r10 __asm__("r10") = a4;
@@ -72,185 +88,157 @@ static inline long sys_call6(long num, long a1, long a2, long a3,
     return ret;
 }
 
-int write(int fd, const void *buf, unsigned long count) {
-    return (int)sys_call(1, fd, (long)buf, (long)count);
+ssize_t write(int fd, const void *buf, unsigned long count) {
+    return (ssize_t)sys_call(SYS_write, fd, (long)buf, (long)count);
 }
 
-int read(int fd, void *buf, unsigned long count) {
-    return (int)sys_call(0, fd, (long)buf, (long)count);
+ssize_t read(int fd, void *buf, unsigned long count) {
+    return (ssize_t)sys_call(SYS_read, fd, (long)buf, (long)count);
 }
 
 int execve(const char *path, char *const argv[], char *const envp[]) {
-    return (int)sys_call(59, (long)path, (long)argv, (long)envp);
+    return (int)sys_call(SYS_execve, (long)path, (long)argv, (long)envp);
 }
 
 int getpid(void) {
-    return (int)sys_call(39, 0, 0, 0);
+    return (int)sys_call(SYS_getpid, 0, 0, 0);
 }
 
 void exit(int code) {
-    sys_call(60, code, 0, 0);
-    for (;;) ;  /* unreachable */
+    sys_call(SYS_exit, code, 0, 0);
+    /* The kernel must not return from exit(2).  If it ever does (bad fd /
+     * seccomp denial), spin with PAUSE instead of burning the core with a
+     * tight branch loop. */
+    for (;;) __asm__ volatile ("pause");
 }
 
 int fork(void) {
-    return (int)sys_call(57, 0, 0, 0);
+    return (int)sys_call(SYS_fork, 0, 0, 0);
 }
 
 int waitpid(int pid, int *status, int options) {
-    return (int)sys_call(61, pid, (long)status, options);
+    return (int)sys_call(SYS_wait4, pid, (long)status, options);
 }
 
 /* ================================================================
- * FIXED (v4.5.1): P0-USHELL — additional wrappers for the userspace
- * shell.  Syscall numbers match kernel/syscall.h.
+ * File / directory wrappers
  * ================================================================ */
 int open(const char *path, int flags) {
-    return (int)sys_call(2, (long)path, (long)flags, 0);
+    return (int)sys_call(SYS_open, (long)path, (long)flags, 0);
 }
 
 int close(int fd) {
-    return (int)sys_call(3, (long)fd, 0, 0);
+    return (int)sys_call(SYS_close, (long)fd, 0, 0);
 }
 
-int getdents(unsigned int fd, void *dirp, unsigned int count) {
-    /* FIXED (v4.5.1): P2-RAMFS-GETDENTS — use SYS_GETDENTS64 (217):
-     * the kernel converts raw ext2_dir_entry records into
-     * linux_dirent64 layout, which is what the shell's dirent64
-     * parser expects.  The old SYS_GETDENTS (78) passed raw
-     * filesystem records through unformatted. */
-    return (int)sys_call(217, (long)fd, (long)dirp, (long)count);
+ssize_t getdents(unsigned int fd, void *dirp, unsigned int count) {
+    /* SYS_GETDENTS64 (217): the kernel converts raw filesystem records to
+     * linux_dirent64, which is what the directory walkers parse. */
+    return sys_call(SYS_getdents64, (long)fd, (long)dirp, (long)count);
 }
 
 int getcwd(char *buf, unsigned long size) {
-    return (int)sys_call(79, (long)buf, (long)size, 0);
+    return (int)sys_call(SYS_getcwd, (long)buf, (long)size, 0);
 }
 
 int chdir(const char *path) {
-    return (int)sys_call(80, (long)path, 0, 0);
+    return (int)sys_call(SYS_chdir, (long)path, 0, 0);
 }
 
 int mkdir(const char *path, int mode) {
-    return (int)sys_call(83, (long)path, (long)mode, 0);
+    return (int)sys_call(SYS_mkdir, (long)path, (long)mode, 0);
 }
 
 int rmdir(const char *path) {
-    return (int)sys_call(84, (long)path, 0, 0);
+    return (int)sys_call(SYS_rmdir, (long)path, 0, 0);
 }
 
 int unlink(const char *path) {
-    return (int)sys_call(87, (long)path, 0, 0);
+    return (int)sys_call(SYS_unlink, (long)path, 0, 0);
 }
 
 int kill(int pid, int sig) {
-    return (int)sys_call(62, (long)pid, (long)sig, 0);
+    return (int)sys_call(SYS_kill, (long)pid, (long)sig, 0);
 }
 
 int getppid(void) {
-    return (int)sys_call(110, 0, 0, 0);
+    return (int)sys_call(SYS_getppid, 0, 0, 0);
 }
 
 int getpgid(int pid) {
-    return (int)sys_call(121, (long)pid, 0, 0);
+    return (int)sys_call(SYS_getpgid, (long)pid, 0, 0);
 }
 
 int sched_yield(void) {
-    return (int)sys_call(24, 0, 0, 0);
+    return (int)sys_call(SYS_sched_yield, 0, 0, 0);
 }
 
-/* FIXED (v4.5.1): P3-22 — additional wrappers for the syscall test
- * program.  Numbers match kernel/syscall.h. */
-int lseek(int fd, long offset, int whence) {
-    return (int)sys_call(8, fd, offset, whence);
+long lseek(int fd, long offset, int whence) {
+    return sys_call(SYS_lseek, fd, offset, whence);
 }
 
 void *mmap(void *addr, unsigned long len, int prot, int flags, int fd,
            long offset) {
-    return (void *)sys_call6(9, (long)addr, (long)len, prot, flags, fd, offset);
+    long ret = sys_call6(SYS_mmap, (long)addr, (long)len, prot, flags, fd,
+                         offset);
+    return (void *)ret;
 }
 
 int munmap(void *addr, unsigned long len) {
-    return (int)sys_call(11, (long)addr, (long)len, 0);
+    return (int)sys_call(SYS_munmap, (long)addr, (long)len, 0);
 }
 
 int msync(void *addr, unsigned long len, int flags) {
-    return (int)sys_call(26, (long)addr, (long)len, flags);
+    return (int)sys_call(SYS_msync, (long)addr, (long)len, flags);
 }
 
 int pipe(int fds[2]) {
-    return (int)sys_call(22, (long)fds, 0, 0);
+    return (int)sys_call(SYS_pipe, (long)fds, 0, 0);
 }
 
 int dup(int fd) {
-    return (int)sys_call(32, fd, 0, 0);
+    return (int)sys_call(SYS_dup, fd, 0, 0);
 }
 
 int getuid(void) {
-    return (int)sys_call(102, 0, 0, 0);
+    return (int)sys_call(SYS_getuid, 0, 0, 0);
 }
 
 int geteuid(void) {
-    return (int)sys_call(107, 0, 0, 0);
+    return (int)sys_call(SYS_geteuid, 0, 0, 0);
 }
 
 int access(const char *path, int mode) {
-    return (int)sys_call(21, (long)path, mode, 0);
+    return (int)sys_call(SYS_access, (long)path, mode, 0);
 }
 
 int fstat(int fd, void *st) {
-    return (int)sys_call(5, fd, (long)st, 0);
+    return (int)sys_call(SYS_fstat, fd, (long)st, 0);
 }
 
 long times(void *tms) {
-    return (int)sys_call(100, (long)tms, 0, 0);
+    return sys_call(SYS_times, (long)tms, 0, 0);
 }
-
-/* struct utsname must match kernel/syscall.h (65-byte fields). */
-struct utsname {
-    char sysname[65];
-    char nodename[65];
-    char release[65];
-    char version[65];
-    char machine[65];
-};
 
 int uname(struct utsname *buf) {
-    return (int)sys_call(63, (long)buf, 0, 0);
+    return (int)sys_call(SYS_uname, (long)buf, 0, 0);
 }
-
-/* struct sysinfo must match kernel/syscall.c (8+8*3+8*8+2+2 = 76 bytes). */
-struct sysinfo_u {
-    unsigned long long uptime;
-    unsigned long long loads[3];
-    unsigned long long totalram;
-    unsigned long long freeram;
-    unsigned long long sharedram;
-    unsigned long long bufferram;
-    unsigned long long totalswap;
-    unsigned long long freeswap;
-    unsigned short procs;
-    unsigned short pad;
-};
 
 long sysinfo(struct sysinfo_u *buf) {
-    return sys_call(99, (long)buf, 0, 0);
+    return sys_call(SYS_sysinfo, (long)buf, 0, 0);
 }
 
-/* struct timeval must match kernel/syscall.h (two u64). */
-struct timeval_u {
-    unsigned long long tv_sec;
-    unsigned long long tv_usec;
-};
-
 int gettimeofday(struct timeval_u *tv, void *tz) {
-    return (int)sys_call(96, (long)tv, (long)tz, 0);
+    return (int)sys_call(SYS_gettimeofday, (long)tv, (long)tz, 0);
 }
 
 /* ================================================================
  * String utilities
  * ================================================================ */
 unsigned long strlen(const char *s) {
-    unsigned long n = 0; while (s[n]) ++n; return n;
+    unsigned long n = 0;
+    while (s[n]) ++n;
+    return n;
 }
 
 int strcmp(const char *a, const char *b) {
@@ -277,9 +265,18 @@ void *memcpy(void *dst, const void *src, unsigned long n) {
     return dst;
 }
 
-/* ================================================================
- * Number formatting
- * ================================================================ */
+char *strcpy(char *dst, const char *src) {
+    char *d = dst;
+    while ((*d++ = *src++)) { }
+    return dst;
+}
+
+char *strncpy(char *dst, const char *src, unsigned long n) {
+    unsigned long i;
+    for (i = 0; i < n && src[i]; i++) dst[i] = src[i];
+    for (; i < n; i++) dst[i] = '\0';
+    return dst;
+}
 
 int atoi(const char *s) {
     int v = 0, sign = 1;
@@ -301,35 +298,36 @@ int puts(const char *s) {
     return 0;
 }
 
-/* ================================================================
- * FIXED (v4.5.1): P2-PRINTF — shared formatting core.
+/*
+ * FIXED (v4.6.0): RPT-S14.1 - the formatter now records the FULL required
+ * length while copying at most `cap` characters.  The old code indexed
+ * buf[ctx.n] with the *unbounded* length (printf("%s", 600-char-string)
+ * wrote past a 512-byte stack buffer and printed uninitialised stack bytes;
+ * snprintf(buf,16,...) wrote hundreds of bytes past the caller's buffer).
  *
- * The three previous formatters (printf/snprintf/sprintf) were three
- * hand-rolled copies that only understood %s %d %i %u %c %x — so the
- * userspace shell's `date`/`sysinfo` printed "uptime=%llu s" literally
- * and %02d/%04lld were never zero-padded.  One core now supports:
- *   %[0][width][l|ll][diuxXcs%p]
- * with proper zero-padding, width, 64-bit values and signed min-value
- * safety (via unsigned modular negation).
- * ================================================================ */
+ * snprintf() now returns the required length (C99), and printf() streams its
+ * output through a small fixed buffer instead of ever truncating or walking
+ * past a stack buffer.  No copy of an existing libc formatter is used.
+ */
 typedef int (*fmt_emit_fn)(void *ctx, char c);
 
 struct fmt_buf {
-    char *buf;
-    int   cap;
-    int   n;
+    char         *buf;
+    unsigned long cap;   /* maximum characters that may be stored */
+    unsigned long n;     /* required length (saturating not needed: 64-bit) */
 };
 
-static int fmt_putc_counted(void *ctx, char c) {
+static int fmt_putc_bounded(void *ctx, char c) {
     struct fmt_buf *b = (struct fmt_buf *)ctx;
-    if (b->n < b->cap) b->buf[b->n] = c;
+    if (b->buf && b->n < b->cap) b->buf[b->n] = c;
     b->n++;
     return 1;
 }
 
 static int fmt_emit_repeat(fmt_emit_fn emit, void *ctx, char c, int count) {
-    while (count-- > 0) emit(ctx, c);
-    return 1;
+    int n = 0;
+    while (count-- > 0) { emit(ctx, c); ++n; }
+    return n;
 }
 
 /*
@@ -339,13 +337,13 @@ static int fmt_emit_repeat(fmt_emit_fn emit, void *ctx, char c, int count) {
  * base     : 2..16
  * upper    : uppercase hex letters
  * prefix   : non-zero to print "0x" before the digits
- * pad_zero : '0' flag — zeros go after sign/prefix, before digits
+ * pad_zero : '0' flag - zeros go after sign/prefix, before digits
  * width    : minimum field width (0 = none)
  */
-static void fmt_number(fmt_emit_fn emit, void *ctx,
-                       unsigned long long v, int negative,
-                       int base, int upper, int prefix,
-                       int pad_zero, int width) {
+static int fmt_number(fmt_emit_fn emit, void *ctx,
+                      unsigned long long v, int negative,
+                      int base, int upper, int prefix,
+                      int pad_zero, int width) {
     char digits[24];
     int nd = 0;
     do {
@@ -356,21 +354,24 @@ static void fmt_number(fmt_emit_fn emit, void *ctx,
     } while (v > 0 && nd < (int)sizeof(digits) - 1);
     /* digits[] is reversed: least-significant first */
     int total = (negative ? 1 : 0) + (prefix ? 2 : 0) + nd;
-    if (!pad_zero) fmt_emit_repeat(emit, ctx, ' ', width - total);
-    if (negative) emit(ctx, '-');
-    if (prefix) { emit(ctx, '0'); emit(ctx, 'x'); }
-    if (pad_zero) fmt_emit_repeat(emit, ctx, '0', width - total);
-    for (int i = nd - 1; i >= 0; i--) emit(ctx, digits[i]);
+    int n = 0;
+    if (!pad_zero) n += fmt_emit_repeat(emit, ctx, ' ', width - total);
+    if (negative) { emit(ctx, '-'); ++n; }
+    if (prefix) { emit(ctx, '0'); emit(ctx, 'x'); n += 2; }
+    if (pad_zero) n += fmt_emit_repeat(emit, ctx, '0', width - total);
+    for (int i = nd - 1; i >= 0; i--) { emit(ctx, digits[i]); ++n; }
+    return n;
 }
 
-/* Core: format fmt+ap through the emit callback. */
-static int vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
-                   __builtin_va_list ap) {
+/* Core: format fmt+ap through the emit callback; returns required length. */
+static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
+                             __builtin_va_list ap) {
+    unsigned long total = 0;
     const char *p = fmt;
     while (*p) {
-        if (*p != '%') { emit(ctx, *p++); continue; }
+        if (*p != '%') { emit(ctx, *p++); ++total; continue; }
         p++;
-        if (*p == '%') { emit(ctx, '%'); p++; continue; }
+        if (*p == '%') { emit(ctx, '%'); p++; ++total; continue; }
 
         int pad_zero = 0, width = 0, is_long = 0, is_llong = 0;
         if (*p == '0') { pad_zero = 1; p++; }
@@ -382,11 +383,12 @@ static int vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
         case 's': {
             const char *s = __builtin_va_arg(ap, const char *);
             if (!s) s = "(null)";
-            while (*s) emit(ctx, *s++);
+            while (*s) { emit(ctx, *s++); ++total; }
             break;
         }
         case 'c':
             emit(ctx, (char)__builtin_va_arg(ap, int));
+            ++total;
             break;
         case 'd':
         case 'i': {
@@ -395,13 +397,15 @@ static int vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                 unsigned long long uv = (unsigned long long)sv;
                 int neg = sv < 0;
                 if (neg) uv = 0ULL - uv;
-                fmt_number(emit, ctx, uv, neg, 10, 0, 0, pad_zero, width);
+                total += (unsigned long)fmt_number(emit, ctx, uv, neg, 10, 0,
+                                                  0, pad_zero, width);
             } else {
                 int sv = __builtin_va_arg(ap, int);
                 unsigned long long uv = (unsigned long long)(unsigned int)sv;
                 int neg = sv < 0;
                 if (neg) uv = 0ULL - uv;
-                fmt_number(emit, ctx, uv, neg, 10, 0, 0, pad_zero, width);
+                total += (unsigned long)fmt_number(emit, ctx, uv, neg, 10, 0,
+                                                  0, pad_zero, width);
             }
             break;
         }
@@ -409,7 +413,8 @@ static int vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
             unsigned long long uv = (is_llong || is_long)
                 ? __builtin_va_arg(ap, unsigned long long)
                 : (unsigned long long)__builtin_va_arg(ap, unsigned int);
-            fmt_number(emit, ctx, uv, 0, 10, 0, 0, pad_zero, width);
+            total += (unsigned long)fmt_number(emit, ctx, uv, 0, 10, 0, 0,
+                                               pad_zero, width);
             break;
         }
         case 'x':
@@ -418,121 +423,199 @@ static int vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                 ? __builtin_va_arg(ap, unsigned long long)
                 : (unsigned long long)__builtin_va_arg(ap, unsigned int);
             prefix = 1;
-            fmt_number(emit, ctx, uv, 0, 16, (*p == 'X'), prefix, pad_zero, width);
+            total += (unsigned long)fmt_number(emit, ctx, uv, 0, 16,
+                                               (*p == 'X'), prefix,
+                                               pad_zero, width);
             break;
         }
         case 'p': {
             unsigned long long uv = (unsigned long long)
                 __builtin_va_arg(ap, void *);
-            fmt_number(emit, ctx, uv, 0, 16, 0, 1, pad_zero, width);
+            total += (unsigned long)fmt_number(emit, ctx, uv, 0, 16, 0, 1,
+                                               pad_zero, width);
             break;
         }
         default:
-            /* Unknown specifier: emit it literally (same as before). */
+            /* Unknown specifier: emit it literally. */
             emit(ctx, '%');
-            if (*p) emit(ctx, *p);
+            ++total;
+            if (*p) { emit(ctx, *p); ++total; }
             break;
         }
         if (*p) p++;
     }
+    return total;
+}
+
+/* Streamed output: fixed 128-byte staging buffer, never a 512-byte stack
+ * buffer holding an unbounded conversion. */
+struct fmt_stream {
+    char buf[128];
+    int  len;
+};
+
+static int fmt_putc_stream(void *ctx, char c) {
+    struct fmt_stream *s = (struct fmt_stream *)ctx;
+    s->buf[s->len++] = c;
+    if (s->len == (int)sizeof(s->buf)) {
+        write(1, s->buf, (unsigned long)s->len);
+        s->len = 0;
+    }
     return 1;
 }
 
-/* -- printf: buffer up to 500 chars, then one write() -- */
 int printf(const char *fmt, ...) {
+    struct fmt_stream s;
+    s.len = 0;
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
-    char buf[512];
-    struct fmt_buf ctx = { buf, 500, 0 };
-    vformat(fmt_putc_counted, &ctx, fmt, ap);
+    unsigned long need = vformat(fmt_putc_stream, &s, fmt, ap);
     __builtin_va_end(ap);
-    buf[ctx.n] = '\0';
-    if (ctx.n > 0) write(1, buf, (unsigned long)ctx.n);
-    return ctx.n;
+    if (s.len > 0) write(1, s.buf, (unsigned long)s.len);
+    return (need > 0x7FFFFFFFUL) ? 0x7FFFFFFF : (int)need;
 }
 
-/* -- snprintf: bounded write with null termination -- */
+/* -- snprintf: bounded write, returns the length that WOULD be needed -- */
 int snprintf(char *buf, size_t size, const char *fmt, ...) {
-    if (!buf || size == 0) return 0;
+    struct fmt_buf ctx;
+    ctx.buf = buf;
+    ctx.cap = (buf && size > 0) ? (unsigned long)size - 1 : 0;
+    ctx.n   = 0;
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
-    struct fmt_buf ctx = { buf, (int)size - 1, 0 };
-    vformat(fmt_putc_counted, &ctx, fmt, ap);
+    unsigned long need = vformat(fmt_putc_bounded, &ctx, fmt, ap);
     __builtin_va_end(ap);
-    buf[ctx.n] = '\0';
-    return ctx.n;
+    if (buf && size > 0)
+        buf[ctx.n < ctx.cap ? ctx.n : ctx.cap] = '\0';
+    return (need > 0x7FFFFFFFUL) ? 0x7FFFFFFF : (int)need;
 }
 
-/* -- sprintf: legacy unbounded variant, capped at 500 -- */
+/* -- sprintf: legacy unbounded API.  The destination must hold at least
+ * 501 bytes; the NUL now goes to buf[min(n,500)] instead of buf[n] for an
+ * unbounded n. -- */
 int sprintf(char *buf, const char *fmt, ...) {
     if (!buf) return 0;
+    struct fmt_buf ctx = { buf, 500, 0 };
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
-    struct fmt_buf ctx = { buf, 500, 0 };
-    vformat(fmt_putc_counted, &ctx, fmt, ap);
+    unsigned long need = vformat(fmt_putc_bounded, &ctx, fmt, ap);
     __builtin_va_end(ap);
-    buf[ctx.n] = '\0';
-    return ctx.n;
+    buf[ctx.n < ctx.cap ? ctx.n : ctx.cap] = '\0';
+    return (need > 0x7FFFFFFFUL) ? 0x7FFFFFFF : (int)need;
 }
 
 /* ================================================================
- * Simple malloc/free using sbrk (bump allocator for user space)
+ * Heap: SYS_brk-backed bump/coalescing allocator
+ *
+ * FIXED (v4.6.0): RPT-S14.1 - the old sbrk() bumped a hard-coded window
+ * 0x600000..0x700000 that nothing ever mapped, so the first malloc() took a
+ * user-mode page fault.  The heap now grows through the real SYS_brk(12)
+ * syscall: brk(0) queries the current break, brk(new) registers the VMA and
+ * the kernel page-fault path demand-maps the pages.  A failed brk leaves the
+ * old break in place and sbrk() returns (void*)-1.
+ *
+ * free() additionally validates the block header against the heap list, so a
+ * double free or a foreign pointer can no longer make free() write through
+ * attacker-controlled "next/prev" words (RPT-S14.1 Medium).
  * ================================================================ */
-#define HEAP_CHUNK_SIZE 4096
+#define HEAP_CHUNK_SIZE 4096UL
+#define HEAP_MAGIC      0x4155524F48454150ULL  /* "AUROHEAP" */
+
+/* Kernel/user ABI: the initial program break is 0x70000000 (sched.c), and
+ * sys_brk() rejects anything lower. */
+#define USER_HEAP_MIN   0x70000000UL
 
 typedef struct heap_block {
-    unsigned long size;     /* total block size including header */
-    int           free;     /* 1 if free, 0 if used */
-    struct heap_block *next;
-    struct heap_block *prev;
+    unsigned long long   magic;   /* HEAP_MAGIC while the block is live */
+    unsigned long        size;    /* total block size including this header */
+    int                  free;    /* 1 if free */
+    int                  pad;
+    struct heap_block   *next;
+    struct heap_block   *prev;
 } heap_block_t;
 
 static heap_block_t *heap_head = NULL;
-static int heap_initialized = 0;
+static int           heap_initialized = 0;
+static char         *heap_brk = NULL;   /* break as last confirmed by SYS_brk */
 
-/* Minimal sbrk: use a fixed user-space heap area */
-#define USER_HEAP_START  ((char *)0x600000)
-#define USER_HEAP_END    ((char *)0x700000)
-static char *heap_brk = USER_HEAP_START;
-
+/* Grow/shrink the program break.  Returns the PREVIOUS break on success and
+ * (void*)-1 on failure (POSIX sbrk semantics). */
 static void *sbrk(long increment) {
-    char *old = heap_brk;
-    if (heap_brk + increment > USER_HEAP_END) return (void *)-1;
-    heap_brk += increment;
-    return old;
+    if (!heap_brk) {
+        long cur = sys_call(SYS_brk, 0, 0, 0);
+        if (cur < 0) return (void *)-1;
+        unsigned long v = (unsigned long)cur;
+        if (v < USER_HEAP_MIN) {
+            long r = sys_call(SYS_brk, (long)USER_HEAP_MIN, 0, 0);
+            if (r < 0) return (void *)-1;
+            v = (unsigned long)r;
+        }
+        heap_brk = (char *)v;
+    }
+    if (increment == 0) return heap_brk;
+
+    unsigned long old = (unsigned long)heap_brk;
+    unsigned long neu;
+    if (increment < 0) {
+        unsigned long dec = (unsigned long)(-(increment + 1)) + 1UL;
+        if (dec > old - USER_HEAP_MIN) return (void *)-1;
+        neu = old - dec;
+    } else {
+        if ((unsigned long)increment > ~0UL - old) return (void *)-1;
+        neu = old + (unsigned long)increment;
+    }
+    long r = sys_call(SYS_brk, (long)neu, 0, 0);
+    if (r < 0 || (unsigned long)r != neu) return (void *)-1;
+    heap_brk = (char *)neu;
+    return (void *)old;
+}
+
+static int heap_block_linked(const heap_block_t *want) {
+    for (const heap_block_t *b = heap_head; b; b = b->next)
+        if (b == want) return 1;
+    return 0;
 }
 
 static void heap_init(void) {
     if (heap_initialized) return;
     heap_initialized = 1;
-    void *mem = sbrk(HEAP_CHUNK_SIZE);
-    if (mem == (void *)-1) return;
+    void *mem = sbrk((long)HEAP_CHUNK_SIZE);
+    if (mem == (void *)-1) {
+        heap_initialized = 0;   /* allow a later malloc() to retry */
+        return;
+    }
     heap_block_t *block = (heap_block_t *)mem;
-    block->size = HEAP_CHUNK_SIZE;
-    block->free = 1;
-    block->next = NULL;
-    block->prev = NULL;
+    block->magic = HEAP_MAGIC;
+    block->size  = HEAP_CHUNK_SIZE;
+    block->free  = 1;
+    block->pad   = 0;
+    block->next  = NULL;
+    block->prev  = NULL;
     heap_head = block;
 }
 
 void *malloc(unsigned long size) {
     if (!heap_initialized) heap_init();
     if (!heap_head || size == 0) return NULL;
+    if (size > ~0UL - sizeof(heap_block_t) - 16) return NULL;
 
-    /* Align size to 8 bytes */
+    /* Align the payload to 8 bytes. */
     size = (size + 7) & ~7UL;
     unsigned long needed = size + sizeof(heap_block_t);
 
     heap_block_t *block = heap_head;
     while (block) {
         if (block->free && block->size >= needed) {
-            /* Split if large enough */
+            /* Split when the remainder can hold a header plus 16 bytes. */
             if (block->size >= needed + sizeof(heap_block_t) + 16) {
-                heap_block_t *new_block = (heap_block_t *)((char *)block + needed);
-                new_block->size = block->size - needed;
-                new_block->free = 1;
-                new_block->next = block->next;
-                new_block->prev = block;
+                heap_block_t *new_block =
+                    (heap_block_t *)((char *)block + needed);
+                new_block->magic = HEAP_MAGIC;
+                new_block->size  = block->size - needed;
+                new_block->free  = 1;
+                new_block->pad   = 0;
+                new_block->next  = block->next;
+                new_block->prev  = block;
                 if (block->next) block->next->prev = new_block;
                 block->next = new_block;
                 block->size = needed;
@@ -543,17 +626,18 @@ void *malloc(unsigned long size) {
         block = block->next;
     }
 
-    /* No suitable block, expand heap */
+    /* No suitable block: expand the break. */
     unsigned long expand = needed > HEAP_CHUNK_SIZE ? needed : HEAP_CHUNK_SIZE;
     void *mem = sbrk((long)expand);
     if (mem == (void *)-1) return NULL;
 
     heap_block_t *new_block = (heap_block_t *)mem;
-    new_block->size = expand;
-    new_block->free = 0;
-    new_block->next = NULL;
+    new_block->magic = HEAP_MAGIC;
+    new_block->size  = expand;
+    new_block->free  = 0;
+    new_block->pad   = 0;
+    new_block->next  = NULL;
 
-    /* Append to list */
     if (!heap_head) {
         new_block->prev = NULL;
         heap_head = new_block;
@@ -563,24 +647,30 @@ void *malloc(unsigned long size) {
         tail->next = new_block;
         new_block->prev = tail;
     }
-
     return (void *)((char *)new_block + sizeof(heap_block_t));
 }
 
 void free(void *ptr) {
     if (!ptr || !heap_head) return;
-    heap_block_t *block = (heap_block_t *)((char *)ptr - sizeof(heap_block_t));
+    if ((unsigned long)ptr & 7UL) return;              /* misaligned */
+    heap_block_t *block =
+        (heap_block_t *)((char *)ptr - sizeof(heap_block_t));
+    if (block->magic != HEAP_MAGIC) return;            /* not ours */
+    if (!heap_block_linked(block)) return;             /* foreign pointer */
+    if (block->free) return;                           /* double free */
+
     block->free = 1;
 
-    /* Coalesce with next block */
-    if (block->next && block->next->free) {
+    /* Coalesce with next block. */
+    if (block->next && block->next->free &&
+        block->next->magic == HEAP_MAGIC) {
         block->size += block->next->size;
         block->next = block->next->next;
         if (block->next) block->next->prev = block;
     }
-
-    /* Coalesce with previous block */
-    if (block->prev && block->prev->free) {
+    /* Coalesce with previous block. */
+    if (block->prev && block->prev->free &&
+        block->prev->magic == HEAP_MAGIC) {
         block->prev->size += block->size;
         block->prev->next = block->next;
         if (block->next) block->next->prev = block->prev;
@@ -588,9 +678,9 @@ void free(void *ptr) {
 }
 
 void *calloc(unsigned long nmemb, unsigned long size) {
-    /* Bug #41: nmemb * size can overflow, leading to a small allocation
-     * and a memset that writes past the buffer. Check for overflow. */
-    if (nmemb != 0 && size > (~0UL) / nmemb) return NULL;
+    /* nmemb * size can overflow, leading to a small allocation and a memset
+     * that writes past the buffer. */
+    if (nmemb != 0 && size > ~0UL / nmemb) return NULL;
     unsigned long total = nmemb * size;
     void *ptr = malloc(total);
     if (ptr) memset(ptr, 0, total);
@@ -600,7 +690,10 @@ void *calloc(unsigned long nmemb, unsigned long size) {
 void *realloc(void *ptr, unsigned long size) {
     if (!ptr) return malloc(size);
     if (size == 0) { free(ptr); return NULL; }
-    heap_block_t *block = (heap_block_t *)((char *)ptr - sizeof(heap_block_t));
+    heap_block_t *block =
+        (heap_block_t *)((char *)ptr - sizeof(heap_block_t));
+    if (block->magic != HEAP_MAGIC || !heap_block_linked(block) || block->free)
+        return NULL;
     unsigned long old_size = block->size - sizeof(heap_block_t);
     if (size <= old_size) return ptr;
     void *new_ptr = malloc(size);
@@ -611,19 +704,18 @@ void *realloc(void *ptr, unsigned long size) {
 }
 
 /* ================================================================
- * FIXED (v4.3.8): LIBC-001 — Standard I/O: FILE, fopen/fclose/fread/fwrite
+ * Standard I/O: FILE, fopen/fclose/fread/fwrite
  * ================================================================ */
-typedef struct {
-    int   fd;
-    int   eof;
-    int   error;
-    char *buf;
+struct __aurora_FILE {
+    int           fd;
+    int           eof;
+    int           error;
+    char         *buf;
     unsigned long buf_size;
     unsigned long buf_pos;
     unsigned long buf_len;
-} FILE;
+};
 
-#define EOF (-1)
 #define BUFSIZ 4096
 
 static FILE _stdin  = {0, 0, 0, NULL, 0, 0, 0};
@@ -634,22 +726,9 @@ FILE *stdin  = &_stdin;
 FILE *stdout = &_stdout;
 FILE *stderr = &_stderr;
 
-/* Open flags (match kernel/fs.h) */
-#define O_RDONLY  0
-#define O_WRONLY  1
-#define O_RDWR    2
-#define O_CREAT   0100
-#define O_TRUNC   01000
-#define O_APPEND  02000
-
 FILE *fopen(const char *path, const char *mode) {
-    /* FIXED (v4.5.1): P2-FOPEN-MODE — every mode collapsed to flags=0
-     * (O_RDONLY), so fopen("x","w") opened an EXISTING file read-only
-     * and never created anything.  Real POSIX mode mapping:
-     *   r → O_RDONLY            r+ → O_RDWR
-     *   w → O_WRONLY|CREAT|TRUNC  w+ → O_RDWR|CREAT|TRUNC
-     *   a → O_WRONLY|CREAT|APPEND a+ → O_RDWR|CREAT|APPEND
-     * (O_APPEND is honoured by the kernel's sys_write offset handling.) */
+    /* Real POSIX mode mapping (the old code collapsed every mode to
+     * O_RDONLY, so fopen("x","w") never created or truncated anything). */
     int flags;
     switch (mode[0]) {
     case 'r': flags = (mode[1] == '+') ? O_RDWR : O_RDONLY; break;
@@ -660,11 +739,11 @@ FILE *fopen(const char *path, const char *mode) {
     default: return NULL;
     }
 
-    int fd = (int)sys_call(2, (long)path, (long)flags, 0);  /* SYS_OPEN */
+    int fd = open(path, flags);
     if (fd < 0) return NULL;
 
     FILE *fp = (FILE *)malloc(sizeof(FILE));
-    if (!fp) { sys_call(3, fd, 0, 0); return NULL; }  /* SYS_CLOSE */
+    if (!fp) { close(fd); return NULL; }
     fp->fd = fd;
     fp->eof = 0;
     fp->error = 0;
@@ -677,7 +756,7 @@ FILE *fopen(const char *path, const char *mode) {
 
 int fclose(FILE *fp) {
     if (!fp) return EOF;
-    int ret = (int)sys_call(3, fp->fd, 0, 0);  /* SYS_CLOSE */
+    int ret = close(fp->fd);
     if (fp->buf) free(fp->buf);
     free(fp);
     return ret;
@@ -685,13 +764,14 @@ int fclose(FILE *fp) {
 
 unsigned long fread(void *ptr, unsigned long size, unsigned long nmemb, FILE *fp) {
     if (!fp || !ptr || size == 0 || nmemb == 0) return 0;
+    if (nmemb > ~0UL / size) return 0;
     unsigned long total = size * nmemb;
     unsigned long read_total = 0;
     char *dst = (char *)ptr;
 
     while (read_total < total) {
-        /* Read directly from fd */
-        long n = sys_call(0, fp->fd, (long)(dst + read_total), (long)(total - read_total));
+        ssize_t n = read(fp->fd, dst + read_total,
+                         total - read_total);
         if (n <= 0) { fp->eof = (n == 0); fp->error = (n < 0); break; }
         read_total += (unsigned long)n;
     }
@@ -700,12 +780,13 @@ unsigned long fread(void *ptr, unsigned long size, unsigned long nmemb, FILE *fp
 
 unsigned long fwrite(const void *ptr, unsigned long size, unsigned long nmemb, FILE *fp) {
     if (!fp || !ptr || size == 0 || nmemb == 0) return 0;
+    if (nmemb > ~0UL / size) return 0;
     unsigned long total = size * nmemb;
     unsigned long written = 0;
     const char *src = (const char *)ptr;
 
     while (written < total) {
-        long n = sys_call(1, fp->fd, (long)(src + written), (long)(total - written));
+        ssize_t n = write(fp->fd, src + written, total - written);
         if (n <= 0) { fp->error = 1; break; }
         written += (unsigned long)n;
     }
@@ -725,22 +806,34 @@ int fputc(int c, FILE *fp) {
 }
 
 /* ================================================================
- * FIXED (v4.3.8): LIBC-002 — getenv/setenv using syscalls
+ * getenv/setenv
+ *
+ * FIXED (v4.6.0): RPT-S14.1 - the old getenv() passed only the name to
+ * SYS_getenv, but the kernel API is getenv(name, value, size) and returned
+ * EINVAL for the missing buffer.  The wrapper now supplies a static buffer,
+ * pre-zeroes it (the kernel copies the bytes but historically did not write
+ * a terminator - kernel/syscall.c is being fixed by sys-abi) and returns it.
  * ================================================================ */
 char *getenv(const char *name) {
-    /* SYS_GETENV: returns a pointer to a static buffer with the value */
-    long ret = sys_call(257, (long)name, 0, 0);  /* SYS_GETENV */
-    if (ret <= 0) return NULL;
-    return (char *)ret;
+    static char value[256];
+    if (!name) return NULL;
+    for (unsigned long i = 0; i < sizeof(value); i++) value[i] = '\0';
+    long ret = sys_call(SYS_getenv, (long)name, (long)value,
+                        (long)sizeof(value));
+    if (ret < 0) return NULL;
+    value[sizeof(value) - 1] = '\0';
+    return value;
 }
 
 int setenv(const char *name, const char *value, int overwrite) {
-    /* SYS_SETENV */
-    return (int)sys_call(325, (long)name, (long)value, (long)overwrite);
+    /* The kernel always updates an existing variable; `overwrite` is
+     * accepted for POSIX source compatibility. */
+    (void)overwrite;
+    return (int)sys_call(SYS_setenv, (long)name, (long)value, 0);
 }
 
 /* ================================================================
- * FIXED (v4.3.8): LIBC-003 — strtok: tokenize string by delimiters
+ * strtok: tokenize string by delimiters
  * ================================================================ */
 char *strtok(char *str, const char *delim) {
     static char *saved = NULL;
@@ -775,20 +868,4 @@ char *strtok(char *str, const char *delim) {
     /* End of string: last token, no more calls */
     saved = NULL;
     return token;
-}
-
-/* ================================================================
- * FIXED (v4.3.8): LIBC-004 — strcpy/strncpy string copy functions
- * ================================================================ */
-char *strcpy(char *dst, const char *src) {
-    char *d = dst;
-    while ((*d++ = *src++));
-    return dst;
-}
-
-char *strncpy(char *dst, const char *src, unsigned long n) {
-    unsigned long i;
-    for (i = 0; i < n && src[i]; i++) dst[i] = src[i];
-    for (; i < n; i++) dst[i] = '\0';
-    return dst;
 }

@@ -1,23 +1,24 @@
 /*
  * arch/riscv64/arch_init.c - RISC-V 64-bit early initialization
  *
- * Sets up SBI console, Sv39 page tables, and enables the MMU.
- * Called from boot.S before kmain().
+ * Sets up an Sv39 identity map (1 GiB at 0x80000000) and enables the MMU.
+ * The SBI console needs no setup (ecall).
+ *
+ * Bootstrap-only port: memory management, scheduling and filesystem
+ * initialization are NOT implemented for this architecture.  Only x86_64 is
+ * fully functional; see kernel/arch_entry.c for the honest status banner.
+ *
+ * FIXED (v4.6.0): RPT-§13.1 — this file used to contain an x86
+ * instruction sequence (`cli; hlt` inline asm inside arch_init(), which is
+ * not even declared anywhere and could never be reached) and referenced
+ * ARCH_NAME without including the header that defines it.  The x86 asm is
+ * gone (arch_halt() is the architecture-correct halt), ARCH_NAME now comes
+ * from kernel/include/arch.h, and the halt loop is honest about the port
+ * being a skeleton.
  */
-
-/* FIXED (v4.3.4): ARCH-001 — Multi-architecture support status.
- * Currently only x86_64 is fully functional.  Other architectures
- * (RISC-V64, ARM64/AArch64, LoongArch64) have boot stubs that halt
- * immediately after entering kmain.  Full porting requires:
- *   - Architecture-specific MMU initialization (Sv39/Sv48, VMSAv8, LA64)
- *   - Interrupt controller setup (PLIC, GICv3, LS7A)
- *   - TLB shootdown protocol
- *   - Architecture-specific syscall ABI
- *   - Device tree parsing (for non-ACPI architectures)
- *   - Per-architecture linker scripts and boot sequences
- * These are planned for future releases.  The arch/ directory contains
- * the foundation (linker scripts, boot.S, early init) for each target. */
 #include <stdint.h>
+#include "arch.h"
+#include "log.h"
 #include "sbi.h"
 #include "pagetable.h"
 
@@ -98,12 +99,17 @@ void arch_page_table_unmap(uint64_t root_phys, uint64_t vaddr, uint64_t size)
  * (MMU/interrupt/driver stack) is not implemented.  This is an honest,
  * loud degradation, not a hidden one: the build reports per-file
  * failures (P3-24) and the runtime halts with this message.
- * See docs/self_development_audit.md §6.4 and LIMITATIONS.md. */
+ * See docs/self_development_audit.md §6.4 and LIMITATIONS.md.
+ *
+ * FIXED (v4.6.0): RPT-§13.1 — the previous body ended in x86 inline asm
+ * (`cli; hlt`), which is not even valid RISC-V.  It now halts through
+ * arch_halt() (wfi) and logs the real status. */
 void arch_init(void) {
     log_printf(LOG_LEVEL_INFO, "arch: %s bootstrap-only port - halting\n", ARCH_NAME);
-    log_printf(LOG_LEVEL_INFO, "arch: full port requires MMU/interrupt/driver stack\n");
-    /* Future work: call arch-specific init once the port exists */
-    asm volatile("cli; 1: hlt; jmp 1b");
+    log_printf(LOG_LEVEL_INFO, "arch: full port requires scheduler/timer/driver stack\n");
+    for (;;) {
+        arch_halt();
+    }
 }
 
 #endif /* __riscv */

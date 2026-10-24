@@ -1,12 +1,24 @@
 /*
  * arch/aarch64/context.S - AArch64 context switch
  *
- * Saves and restores the full register set for context switching.
- * For user tasks, also saves/restores ELR_EL1 and SPSR_EL1.
+ * Saves and restores the general-purpose register set.  For user tasks,
+ * also saves/restores ELR_EL1 and SPSR_EL1.
  *
  * Register layout on stack (top to bottom):
- *   x0-x30, sp, elr_el1, spsr_el1
- *   (34 registers × 8 bytes = 272 bytes)
+ *   x0-x30, elr_el1, spsr_el1
+ *   (33 slots = 264 bytes used of a 272-byte, 16-byte aligned frame; the
+ *    slot at #248 is padding.  There is no saved sp field: AArch64 keeps
+ *    the stack pointer out of the general register file, so the frame base
+ *    itself is what gets stored on behalf of the caller.)
+ *
+ * FIXED (v4.6.0): RPT-§13.1 — the frame size is already 16-byte aligned
+ * (272), so the aarch64 file did not have the riscv64/loongarch64 sp%16==8
+ * defect; the misleading "34 registers" count is corrected here.
+ *
+ * HONEST STATUS: there is no scheduler integration for this architecture,
+ * so this routine has no agreed frame contract with a task creator (the
+ * x86_64 create_task()/schedule() frame is architecture-specific).  It is a
+ * self-consistent save/restore pair, not a runnable switch.
  *
  * context_switch(old_sp_ptr, new_sp):
  *   x0 = pointer to uint64_t where old SP is stored

@@ -97,12 +97,37 @@ static uint64_t elf_resolve_va(uint64_t pml4_phys, uint64_t va) {
 }
 
 /*
+ * FIXED (v4.6.0): RPT-§10.8 — a relocation may only write into a WRITABLE
+ * user page.  elf_poke64/elf_poke32 used to write through any PRESENT
+ * mapping, so a malformed .rela.dyn could modify read-only text/rodata.
+ */
+static int elf_page_writable(uint64_t pml4_phys, uint64_t va) {
+    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    uint64_t idx = (va >> 39) & 0x1FF;
+    if (!(pml4[idx] & PTE_PRESENT) || !(pml4[idx] & PTE_RW)) return 0;
+
+    uint64_t *pdpt = phys_to_virt(pml4[idx] & PTE_ADDR_MASK);
+    idx = (va >> 30) & 0x1FF;
+    if (!(pdpt[idx] & PTE_PRESENT) || !(pdpt[idx] & PTE_RW)) return 0;
+
+    uint64_t *pd = phys_to_virt(pdpt[idx] & PTE_ADDR_MASK);
+    idx = (va >> 21) & 0x1FF;
+    if (!(pd[idx] & PTE_PRESENT) || !(pd[idx] & PTE_RW)) return 0;
+    if (pd[idx] & PTE_PS) return 1;
+
+    uint64_t *pt = phys_to_virt(pd[idx] & PTE_ADDR_MASK);
+    idx = (va >> 12) & 0x1FF;
+    return (pt[idx] & PTE_PRESENT) && (pt[idx] & PTE_RW);
+}
+
+/*
  * elf_poke64: Write a 64-bit value to a virtual address in a given
  * page table. Returns 0 on success, -1 if the address is not mapped.
  */
 static int elf_poke64(uint64_t pml4_phys, uint64_t va, uint64_t val) {
     uint64_t phys = elf_resolve_va(pml4_phys, va);
     if (!phys) return -1;
+    if (!elf_page_writable(pml4_phys, va)) return -1;
     *(uint64_t *)(uintptr_t)phys = val;
     return 0;
 }
@@ -114,6 +139,7 @@ static int elf_poke64(uint64_t pml4_phys, uint64_t va, uint64_t val) {
 static int elf_poke32(uint64_t pml4_phys, uint64_t va, uint32_t val) {
     uint64_t phys = elf_resolve_va(pml4_phys, va);
     if (!phys) return -1;
+    if (!elf_page_writable(pml4_phys, va)) return -1;
     *(uint32_t *)(uintptr_t)phys = val;
     return 0;
 }
@@ -413,15 +439,17 @@ static int elf_apply_jmprel(uint64_t pml4, uint64_t base,
  * elf_apply_relocations: Apply ELF RELA relocations for a PIE executable.
  *
  * Handles: R_X86_64_RELATIVE, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT,
- *          R_X86_64_64, R_X86_64_PC32, R_X86_64_IRELATIVE
+ *          R_X86_64_64, R_X86_64_PC32.
+ * R_X86_64_IRELATIVE is deliberately NOT applied by the kernel (RPT-§4.14);
+ * see the case below and @ifunc_userspace.
  *
- * For symbol-based relocations, reads the symbol table from the
- * already-loaded segments via the page table.
+ * @ifunc_userspace: non-zero when a user-space dynamic loader will process
+ * this object's ifunc relocations (PT_INTERP present / this is ld.so).
  */
 static int elf_apply_relocations(uint64_t pml4, uint64_t base,
                                   struct elf_dyn_info *dyn,
                                   Elf64_Phdr *phdrs, int phnum,
-                                  struct file *f) {
+                                  struct file *f, int ifunc_userspace) {
     if (!dyn->has_rela || dyn->rela_size == 0) {
         log_printf(LOG_LEVEL_INFO, "elf_apply_relocations: no RELA, skipping\n");
         return 0;
@@ -514,11 +542,28 @@ static int elf_apply_relocations(uint64_t pml4, uint64_t base,
         uint64_t target_va = base + r_offset;
         uint64_t sym_val   = 0;
 
-        /* Resolve symbol value if needed */
+        /* Resolve symbol value if needed.  FIXED (v4.6.0): RPT-§10.8 — only
+         * symbols DEFINED in this object are resolved by the kernel; imported
+         * (SHN_UNDEF) symbols belong to the user-space dynamic loader.  The
+         * old code wrote 0 for them, corrupting the GOT slot. */
+        int sym_defined = 0;
         if (r_type == R_X86_64_GLOB_DAT || r_type == R_X86_64_JUMP_SLOT ||
             r_type == R_X86_64_64) {
-            if (symtab && r_sym < sym_count) {
+            if (symtab && r_sym < sym_count &&
+                symtab[r_sym].st_shndx != 0 /* SHN_UNDEF */) {
                 sym_val = base + symtab[r_sym].st_value;
+                sym_defined = 1;
+            }
+            if (!sym_defined) {
+                if (ifunc_userspace) {
+                    /* Leave for ld.so. */
+                    continue;
+                }
+                log_printf(LOG_LEVEL_ERR,
+                           "elf_apply_relocations: unresolved symbol %u in static object\n",
+                           r_sym);
+                ++errors;
+                continue;
             }
         }
 
@@ -576,38 +621,30 @@ static int elf_apply_relocations(uint64_t pml4, uint64_t base,
             break;
 
         case R_X86_64_IRELATIVE: {
-            /* *loc = ((uint64_t(*)()) (base + addend))()
-             * FIXED (v4.2.4): The resolver function is in user-space memory.
-             * With SMEP enabled, the kernel cannot execute user-space code.
-             * We temporarily disable SMEP in CR4, call the resolver, and
-             * re-enable it.  This is safe because we control the resolver
-             * address and the result is immediately validated.
-             * (BUG-IRELATIVE-SMEP)
-             * FIXED (v4.3.0): NEW-11 SMEP-IRELATIVE — ensure SMEP is
-             * re-enabled even if the resolver faults. */
-            uint64_t resolver_addr = base + (uint64_t)r_addend;
-            uint64_t resolver_phys = elf_resolve_va(pml4, resolver_addr);
-            if (!resolver_phys) {
-                log_printf(LOG_LEVEL_WARN,
-                           "elf_apply_relocations: R_IRELATIVE resolver not mapped at %p\n",
-                           (void *)(uintptr_t)resolver_addr);
-                ++errors;
-                break;
-            }
-            uint64_t (*resolver)(void) = (uint64_t (*)(void))(uintptr_t)resolver_phys;
-            /* Temporarily clear SMEP (CR4 bit 20) to execute user-space code.
-             * NOTE: SMEP must be momentarily disabled for this, but ONLY for the
-             * duration of the function call. CR4.SMEP is restored immediately after. */
-            uint64_t cr4;
-            asm volatile ("mov %%cr4, %0" : "=r"(cr4));
-            asm volatile ("mov %0, %%cr4" :: "r"(cr4 & ~(1ULL << 20)));
-            uint64_t resolved = resolver();
-            asm volatile ("mov %0, %%cr4" :: "r"(cr4));
-            if (elf_poke64(pml4, target_va, resolved) != 0) {
-                log_printf(LOG_LEVEL_WARN,
-                           "elf_apply_relocations: R_IRELATIVE poke failed at %p\n",
+            /* FIXED (v4.6.0): RPT-§4.14 — the kernel MUST NOT execute code
+             * supplied by the loaded file.  The old implementation resolved
+             * the resolver address from the untrusted ELF and called it in
+             * ring 0 with SMEP temporarily disabled — a one-relocation
+             * privilege-escalation primitive.
+             *
+             * New semantics (user-space ifunc handoff):
+             *   - @ifunc_userspace != 0 (the object is loaded together with a
+             *     user-space dynamic loader, i.e. it has PT_INTERP or IS the
+             *     interpreter): the slot is left untouched; ld.so performs
+             *     the R_X86_64_IRELATIVE relocation itself, in user mode.
+             *   - static program (no PT_INTERP): nobody can resolve an ifunc;
+             *     fail the load with an error so exec() reports failure
+             *     instead of running with an unresolved GOT slot. */
+            if (!ifunc_userspace) {
+                log_printf(LOG_LEVEL_ERR,
+                           "elf: R_IRELATIVE in statically linked ELF at %p "
+                           "(no user-space ld.so available); refusing exec\n",
                            (void *)(uintptr_t)target_va);
                 ++errors;
+            } else {
+                log_printf(LOG_LEVEL_INFO,
+                           "elf: R_IRELATIVE at %p deferred to user-space ld.so\n",
+                           (void *)(uintptr_t)target_va);
             }
             break;
         }
@@ -630,10 +667,40 @@ static int elf_apply_relocations(uint64_t pml4, uint64_t base,
     kfree(rela);
 
     if (errors > 0) {
-        log_printf(LOG_LEVEL_WARN, "elf_apply_relocations: %d errors\n", errors);
+        /* FIXED (v4.6.0): RPT-§4.14 — a failed/refused relocation must abort
+         * the load (a static IRELATIVE leaves an unresolved GOT slot). */
+        log_printf(LOG_LEVEL_ERR, "elf_apply_relocations: %d errors\n", errors);
+        return -1;
     } else {
         log_printf(LOG_LEVEL_INFO, "elf_apply_relocations: %zu relocations applied\n",
                    num_rela);
+    }
+    return 0;
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§10.8 — copy @len bytes of user stack memory starting
+ * at virtual address @va, translating each physical page separately.  The
+ * old stack-string loop resolved only the first physical page and then
+ * memcpy'd the whole string into physical memory contiguously: any string
+ * crossing a 4 KiB boundary (roughly one per 4 KiB of argv/envp) wrote the
+ * tail into whatever unrelated physical frame followed the first page.
+ * Returns 0 on success, -1 if a page is not mapped.
+ */
+static int elf_write_user(uint64_t pml4, uint64_t va, const void *src,
+                          size_t len) {
+    const uint8_t *s = (const uint8_t *)src;
+    while (len > 0) {
+        uint64_t page_va = va & ~0xFFFULL;
+        uint64_t inner = va & 0xFFFULL;
+        size_t chunk = (size_t)(4096 - inner);
+        if (chunk > len) chunk = len;
+        uint64_t phys = elf_resolve_va(pml4, page_va);  /* page base */
+        if (!phys) return -1;
+        memcpy((void *)(uintptr_t)(phys + inner), s, chunk);
+        va += chunk;
+        s += chunk;
+        len -= chunk;
     }
     return 0;
 }
@@ -756,9 +823,9 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
         if (!envp[i]) continue;
         size_t len = strlen(envp[i]) + 1;
         write_pos -= len;
-        uint64_t phys = elf_resolve_va(pml4, write_pos);
-        if (!phys) { goto free_stack_and_data; }
-        memcpy((void *)(uintptr_t)phys, envp[i], len);
+        if (write_pos < stack_bottom) goto free_stack_and_data;
+        if (elf_write_user(pml4, write_pos, envp[i], len) != 0)
+            goto free_stack_and_data;
         str_ptrs[str_idx++] = write_pos;
     }
     int envp_start_idx = 0;       /* first envp string in str_ptrs */
@@ -769,9 +836,9 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
         if (!argv[i]) continue;
         size_t len = strlen(argv[i]) + 1;
         write_pos -= len;
-        uint64_t phys = elf_resolve_va(pml4, write_pos);
-        if (!phys) { goto free_stack_and_data; }
-        memcpy((void *)(uintptr_t)phys, argv[i], len);
+        if (write_pos < stack_bottom) goto free_stack_and_data;
+        if (elf_write_user(pml4, write_pos, argv[i], len) != 0)
+            goto free_stack_and_data;
         str_ptrs[str_idx++] = write_pos;
     }
 
@@ -980,6 +1047,20 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
         uint64_t seg_memsz  = phdrs[i].p_memsz;
         uint64_t file_offset = phdrs[i].p_offset;
 
+        /* FIXED (v4.6.0): RPT-§10.8 — a program header is untrusted input:
+         * p_filesz must not exceed p_memsz (the old code sized the mapped
+         * range from p_memsz but read p_filesz bytes into it), and the file
+         * range must not wrap. */
+        if (seg_filesz > seg_memsz || file_offset + seg_filesz < file_offset) {
+            kfree(phdrs); vfs_close(f);
+            free_pagetable(new_pml4);
+            log_printf(LOG_LEVEL_ERR,
+                       "elf_load: segment %d has filesz=%llu > memsz=%llu\n",
+                       i, (unsigned long long)seg_filesz,
+                       (unsigned long long)seg_memsz);
+            return NULL;
+        }
+
         /* Security: Validate segment bounds are within user address space */
         if (seg_vstart > USER_ADDR_MAX || seg_vstart + seg_memsz < seg_vstart ||
             seg_vstart + seg_memsz > USER_ADDR_MAX) {
@@ -1110,6 +1191,17 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
             remaining -= (uint64_t)got;
         }
 
+        /* FIXED (v4.6.0): RPT-§10.8 — a short read used to be accepted
+         * silently, executing a half-initialised image. */
+        if (remaining != 0) {
+            kfree(phdrs); vfs_close(f);
+            free_pagetable(new_pml4);
+            log_printf(LOG_LEVEL_ERR,
+                       "elf_load: short read in segment %d (%llu bytes missing)\n",
+                       i, (unsigned long long)remaining);
+            return NULL;
+        }
+
         /* zero BSS beyond filesz up to memsz (already zeroed by memset on pages) */
 
         /* FIXED (v4.1.4): Register VMA for this PT_LOAD segment so the
@@ -1131,9 +1223,22 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
 
     /* Apply relocations for PIE executables */
     if (is_pie) {
+        /* FIXED (v4.6.0): RPT-§4.14 — whether a user-space dynamic loader
+         * will handle this object's R_X86_64_IRELATIVE relocations. */
+        int has_interp = 0;
+        for (int i = 0; i < phnum; i++) {
+            if (phdrs[i].p_type == PT_INTERP) { has_interp = 1; break; }
+        }
         struct elf_dyn_info dyn;
         if (elf_load_dynamic(f, phdrs, phnum, base, &dyn) == 0) {
-            elf_apply_relocations(new_pml4, base, &dyn, phdrs, phnum, f);
+            if (elf_apply_relocations(new_pml4, base, &dyn, phdrs, phnum, f,
+                                      has_interp) < 0) {
+                kfree(phdrs); vfs_close(f);
+                free_pagetable(new_pml4);
+                log_printf(LOG_LEVEL_ERR,
+                           "elf_load: relocation failure for %s\n", path);
+                return NULL;
+            }
         }
     }
 
@@ -1164,9 +1269,16 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
                 break;
             }
         }
-        /* Fallback: if not found in a segment, use the file offset as-is */
-        if (at_phdr == 0) {
-            at_phdr = base + ehdr.e_phoff;
+        /* FIXED (v4.6.0): RPT-§10.8 — do not hand ld.so an AT_PHDR pointing
+         * at unmapped memory: a forged e_phoff used to fall back to
+         * base + e_phoff without any mapping check. */
+        if (at_phdr < min_vaddr || at_phdr >= max_vaddr) {
+            kfree(phdrs); vfs_close(f);
+            free_pagetable(new_pml4);
+            log_printf(LOG_LEVEL_ERR,
+                       "elf_load: program headers not backed by a mapped segment (at_phdr=%p)\n",
+                       (void *)(uintptr_t)at_phdr);
+            return NULL;
         }
     }
 
@@ -1315,12 +1427,23 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
 
     /* 4. Find interpreter loadable segment bounds */
     uint64_t interp_min_vaddr = UINT64_MAX;
+    uint64_t interp_max_vaddr = 0;
     for (int i = 0; i < interp_phnum; ++i) {
         if (interp_phdrs[i].p_type != PT_LOAD) continue;
         uint64_t s = interp_phdrs[i].p_vaddr;
+        uint64_t e = s + interp_phdrs[i].p_memsz;
+        if (interp_phdrs[i].p_filesz > interp_phdrs[i].p_memsz ||
+            e < s || e > USER_ADDR_MAX - INTERP_BASE) {
+            log_printf(LOG_LEVEL_ERR,
+                       "exec_elf_interp: interpreter segment %d out of bounds\n",
+                       i);
+            kfree(interp_phdrs); vfs_close(interp_f);
+            return NULL;
+        }
         if (s < interp_min_vaddr) interp_min_vaddr = s;
+        if (e > interp_max_vaddr) interp_max_vaddr = e;
     }
-    if (interp_min_vaddr == UINT64_MAX) {
+    if (interp_min_vaddr == UINT64_MAX || interp_max_vaddr <= interp_min_vaddr) {
         kfree(interp_phdrs); vfs_close(interp_f);
         return NULL;
     }
@@ -1353,6 +1476,21 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
         uint64_t seg_filesz = interp_phdrs[i].p_filesz;
         uint64_t seg_memsz  = interp_phdrs[i].p_memsz;
         uint64_t file_offset = interp_phdrs[i].p_offset;
+
+        /* FIXED (v4.6.0): RPT-§10.8 — the interpreter's PT_LOAD segments had
+         * NO address validation at all, while the main program's did: a
+         * forged ld.so could map user pages into kernel address space.  Apply
+         * the same user-address-range and sizing checks here. */
+        if (seg_filesz > seg_memsz ||
+            seg_vstart > USER_ADDR_MAX ||
+            seg_memsz > USER_ADDR_MAX - seg_vstart ||
+            file_offset + seg_filesz < file_offset) {
+            log_printf(LOG_LEVEL_ERR,
+                       "exec_elf_interp: invalid interpreter segment %d\n", i);
+            kfree(interp_phdrs); vfs_close(interp_f);
+            free_pagetable(new_pml4);
+            return NULL;
+        }
 
         uint64_t page_base   = seg_vstart & ~0xFFFULL;
         uint64_t page_offset = seg_vstart & 0xFFFULL;
@@ -1397,19 +1535,39 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
             read_off += (uint64_t)got;
             remaining -= (uint64_t)got;
         }
+        /* FIXED (v4.6.0): RPT-§10.8 — reject a short read of the interpreter
+         * instead of running with a partially mapped ld.so. */
+        if (remaining != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "exec_elf_interp: short read in segment %d\n", i);
+            kfree(interp_phdrs); vfs_close(interp_f);
+            free_pagetable(new_pml4);
+            return NULL;
+        }
     }
 
-    /* 7. Apply relocations for the interpreter */
+    /* 7. Apply relocations for the interpreter.  The interpreter is the
+     * user-space dynamic loader itself: pass ifunc_userspace=1 so the kernel
+     * leaves R_X86_64_IRELATIVE to ld.so (RPT-§4.14). */
     {
         struct elf_dyn_info interp_dyn;
         if (elf_load_dynamic(interp_f, interp_phdrs, interp_phnum,
                               interp_base, &interp_dyn) == 0) {
-            elf_apply_relocations(new_pml4, interp_base, &interp_dyn,
-                                   interp_phdrs, interp_phnum, interp_f);
+            if (elf_apply_relocations(new_pml4, interp_base, &interp_dyn,
+                                      interp_phdrs, interp_phnum, interp_f,
+                                      1) < 0) {
+                kfree(interp_phdrs); vfs_close(interp_f);
+                free_pagetable(new_pml4);
+                return NULL;
+            }
             /* P0-LDSO-JMPREL: the interpreter's OWN .rela.plt entries
              * (self-defined symbols only). */
-            elf_apply_jmprel(new_pml4, interp_base, &interp_dyn,
-                             interp_phdrs, interp_phnum, interp_f);
+            if (elf_apply_jmprel(new_pml4, interp_base, &interp_dyn,
+                                 interp_phdrs, interp_phnum, interp_f) < 0) {
+                kfree(interp_phdrs); vfs_close(interp_f);
+                free_pagetable(new_pml4);
+                return NULL;
+            }
         }
     }
 
@@ -1418,6 +1576,20 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
 
     /* 8. The interpreter's entry point is what we return */
     uint64_t interp_entry = interp_base + interp_ehdr.e_entry;
+
+    /* FIXED (v4.6.0): RPT-§10.8 — the interpreter entry must lie inside the
+     * interpreter's mapped segments; a forged e_entry could point anywhere in
+     * the user address space (or outside it). */
+    if (interp_entry < interp_base + interp_min_vaddr ||
+        interp_entry >= interp_base + interp_max_vaddr) {
+        log_printf(LOG_LEVEL_ERR,
+                   "exec_elf_interp: interpreter entry %p outside [%p,%p)\n",
+                   (void *)(uintptr_t)interp_entry,
+                   (void *)(uintptr_t)(interp_base + interp_min_vaddr),
+                   (void *)(uintptr_t)(interp_base + interp_max_vaddr));
+        free_pagetable(new_pml4);
+        return NULL;
+    }
 
     *new_rsp_out = stack;
     *new_pml4_out = new_pml4;
@@ -1496,16 +1668,15 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
             return NULL;
         }
     } else {
-        /* Statically linked: create pml4 and load directly */
-        new_pml4 = clone_kernel_pml4();
-        if (!new_pml4) {
-            log_printf(LOG_LEVEL_ERR, "exec: clone_kernel_pml4 failed\n");
-            return NULL;
-        }
+        /* Statically linked.
+         * FIXED (v4.6.0): RPT-§10.8 — do NOT clone a PML4 here: elf_load_core
+         * creates its own address space, so the old explicit clone leaked one
+         * PML4/PDPT/PD set on every static exec. */
+        new_pml4 = 0;
         entry = elf_load_pie(path, argv, envp, &new_pml4, &stack);
         if (!entry) {
             log_printf(LOG_LEVEL_ERR, "exec: elf_load_pie failed for %s\n", path);
-            free_pagetable(new_pml4);
+            /* elf_load_core freed its own page tables on failure. */
             return NULL;
         }
     }
@@ -1526,6 +1697,9 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
     );
 
     current->cr3 = new_pml4;
+    /* FIXED (v4.6.0): RPT-§10.8/§7 — the new address space is now owned by
+     * this task; mark it so task_free() releases it on exit. */
+    current->cr3_owned = 1;
     asm volatile ("mov %0, %%cr3" :: "r"(new_pml4) : "memory");
 
     /* Restore interrupt state */
@@ -1559,6 +1733,23 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
         /* FIXED (v4.2.5): BUG-EXEC-NULL — check sig before deref */
     if (current->sig) {
         current->sig->pending = 0;
+    }
+
+    /* FIXED (v4.5.2): R-03 — keep the process name in sync with the exec'd
+     * image.  sys_execve() already names the task from argv[0]; only fill
+     * the gap here (e.g. execve(path, NULL, NULL)), so no caller-provided
+     * name is overwritten. */
+    if (current && current->name[0] == '\0' && path && *path) {
+        const char *base = path;
+        for (const char *q = path; *q; q++) {
+            if (*q == '/') base = q + 1;
+        }
+        if (*base) {
+            size_t i = 0;
+            for (; base[i] && i < sizeof(current->name) - 1; i++)
+                current->name[i] = base[i];
+            current->name[i] = '\0';
+        }
     }
 
     *new_rsp_out = stack;
@@ -1628,12 +1819,13 @@ int exec_elf(const char *path) {
         entry = exec_elf_interp(path, interp_path, &stack, &new_pml4,
                                 argv2, NULL);
     } else {
-        new_pml4 = clone_kernel_pml4();
-        if (!new_pml4) return -1;
+        /* FIXED (v4.6.0): RPT-§10.8 — no explicit clone here; elf_load_core
+         * allocates the address space itself (the old clone leaked a PML4 on
+         * every statically linked `exec` from the shell). */
+        new_pml4 = 0;
         char *argv2[2] = { (char *)path, NULL };
         entry = elf_load_pie(path, argv2, NULL, &new_pml4, &stack);
         if (!entry) {
-            free_pagetable(new_pml4);
             return -1;
         }
     }
@@ -1641,6 +1833,28 @@ int exec_elf(const char *path) {
 
     int pid = create_user_task_from_entry((void (*)(void))entry,
                                           new_pml4, stack);
+
+    /* FIXED (v4.5.2): R-03 — create_task() zero-fills task->name, so every
+     * program started through the kernel shell's `exec` used to show up as
+     * "-" in `ps`.  Name the new task after the program's basename
+     * (comm-style).  This is safe right here: create_user_task_from_entry()
+     * only queues the task and the caller is never preempted inside it, so
+     * the task cannot have run (or exited) before we touch its name. */
+    if (pid >= 0) {
+        struct task_struct *nt = task_get_by_pid(pid);
+        if (nt) {
+            const char *base = path;
+            for (const char *q = path; *q; q++) {
+                if (*q == '/') base = q + 1;
+            }
+            if (!*base) base = "user";
+            size_t i = 0;
+            for (; base[i] && i < sizeof(nt->name) - 1; i++)
+                nt->name[i] = base[i];
+            nt->name[i] = '\0';
+            task_put(nt);
+        }
+    }
     return pid;
 }
 

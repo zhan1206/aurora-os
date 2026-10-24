@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """打印真正长 M 跑段的原始上下文（含 marker 去除后的可读文本）"""
 import re, sys
+from pathlib import Path
 
-path = sys.argv[1] if len(sys.argv) > 1 else "/mnt/d/自制操作系统/dbg_run.log"
+# FIXED (v4.6.0): RPT-§16.3 — derive the default log path from the repo.
+ROOT = Path(__file__).resolve().parent.parent
+path = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "dbg_run.log")
 data = open(path, "rb").read().decode("utf-8", "replace")
 
 runs = [(m.start(), m.end() - m.start()) for m in re.finditer(r"M{15,}", data)]

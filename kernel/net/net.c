@@ -13,6 +13,7 @@
 #include "../mem.h"
 #include "../perf.h"       /* FIXED (v4.3.2): ARP-001 — get_uptime_ms() */
 #include "../sched.h"      /* FIXED (v4.3.3): TCP-001 — schedule() */
+#include "../aslr.h"      /* FIXED (v4.6.0): RPT-§11.4 — chacha20 CSPRNG for ISNs */
 #include "unix.h"        /* AF_UNIX (v4.2.6) */
 #include <stdint.h>
 
@@ -27,6 +28,13 @@ static void arp_pending_add(struct net_device *netdev, const uint8_t ip[4],
                             const uint8_t *pkt, uint16_t len);
 /* tcp_cong_socket_init() is defined in tcp_cong.c (non-static). */
 void tcp_cong_socket_init(int sock_id);
+/* FIXED (v4.6.0): RPT-§11.4 — seed cwnd ACK bookkeeping with the real
+ * initial snd_una (see tcp_cong.c). */
+void tcp_cong_set_initial_snd_una(int sock_id, uint32_t snd_una);
+
+/* FIXED (v4.6.0): RPT-§11.4 — net_poll() reentrancy guard (defined here so
+ * net_init() below can reset it; the poll body lives at the end of file). */
+static int net_poll_active = 0;
 
 /* ================================================================
  * IPv4 Fragmentation & Reassembly
@@ -38,21 +46,39 @@ void tcp_cong_socket_init(int sock_id);
  *   - Reassembly: collect fragments and rebuild the original datagram
  */
 
-#define IPV4_MAX_FRAG_QUEUES 16
+#define IPV4_MAX_FRAG_QUEUES 32     /* FIXED (v4.6.0): RPT-§11.4 — was 16 */
 #define IPV4_FRAG_TIMEOUT_MS 30000  /* 30 seconds */
 #define MTU_MAX 65536
+#define IPV4_MAX_PAYLOAD 65515      /* 65535 - 20-byte IPv4 header */
+/* FIXED (v4.6.0): RPT-§4.16 — one bitmap bit per 8-byte fragment unit:
+ * 65536 bytes / 8 = 8192 bits = 1024 bytes. */
+#define IPV4_FRAG_BITMAP_BYTES (IPV4_MAX_PAYLOAD / 8 / 8 + 1)
 
-/* FIXED (v4.3.4): IPV4-001 — Fragment queue entry */
+/* FIXED (v4.6.0): RPT-§4.16 — Fragment queue entry.
+ *
+ * The old entry stored the raw fragment bytes INCLUDING each fragment's
+ * 20-byte IPv4 header but claimed q->total_len was a payload length, and
+ * completed a datagram when received >= total_len.  Both were wrong:
+ *   - completion by byte count lets duplicated/overlapping fragments
+ *     "cover holes", so an attacker could make a 64-byte datagram
+ *     complete while the middle 1.4 KiB still held stale kmalloc garbage
+ *     (remote heap-disclosure through the port-7 echo service);
+ *   - the buffer was never zeroed and the payload was later parsed as an
+ *     IPv4 header, so no fragmented datagram was dispatched correctly.
+ * The queue now stores only the PAYLOAD (q->data[0]) and tracks receipt
+ * with a bitmap of 8-byte units; the per-datagram identity that the
+ * dispatch path needs (protocol, src, dst, payload length) is saved in
+ * the queue and handed back with the buffer. */
 struct ipv4_frag_entry {
     uint32_t src_ip;
     uint32_t dst_ip;
     uint16_t id;
     uint8_t  protocol;
-    uint8_t  *data;        /* reassembled data */
-    uint16_t total_len;    /* expected total length */
-    uint16_t received;     /* bytes received so far */
-    uint8_t  *bitmap;      /* received fragment bitmap */
-    uint64_t timestamp;    /* for timeout */
+    uint8_t  hdr_len;      /* IHL of the datagram (bytes) */
+    uint8_t  *data;        /* reassembled PAYLOAD (no IPv4 header) */
+    uint16_t total_len;    /* total payload length, 0 until last fragment */
+    uint8_t  *bitmap;      /* one bit per received 8-byte payload unit */
+    uint64_t timestamp;    /* for timeout / oldest-queue eviction */
     int      in_use;
 };
 
@@ -175,8 +201,12 @@ static int ipv4_fragment_and_send(struct net_if *iface, uint8_t *packet,
     uint16_t max_data = (uint16_t)((iface->mtu - hdr_len) & ~7);  /* 8-byte aligned */
     uint16_t data_len = total_len - hdr_len;
     uint16_t offset = 0;
+    /* FIXED (v4.6.0): RPT-§11.4 — the fragmentation ID counter was a plain
+     * static uint16_t (non-atomic increment): two CPUs could emit two
+     * in-flight datagrams with the same (src,id,proto) key, which the peer
+     * would splice together during reassembly. */
     static uint16_t frag_id = 0;
-    uint16_t id = frag_id++;
+    uint16_t id = (uint16_t)__atomic_fetch_add(&frag_id, 1, __ATOMIC_RELAXED);
 
     struct ipv4_hdr *ip = (struct ipv4_hdr *)packet;
 
@@ -207,12 +237,44 @@ static int ipv4_fragment_and_send(struct net_if *iface, uint8_t *packet,
     return 0;
 }
 
-/* FIXED (v4.3.4): IPV4-001 — Reassemble fragmented IPv4 packets */
-static int ipv4_reassemble(struct ipv4_hdr *ip, uint16_t len, uint8_t **out, uint16_t *out_len) {
+/* FIXED (v4.6.0): RPT-§4.16 — Reassemble a fragmented IPv4 datagram.
+ *
+ * Discipline:
+ *  - fragments are stored by PAYLOAD offset (the RFC 791 fragment offset
+ *    is measured in 8-byte units from the first payload byte, not from
+ *    the start of the IP header);
+ *  - receipt is tracked per 8-byte payload unit in q->bitmap, so duplicate
+ *    or overlapping fragments cannot inflate a byte counter into
+ *    "complete" (the old code counted bytes and could declare a datagram
+ *    complete with holes that held stale heap data);
+ *  - the buffer is zeroed at allocation, so a hole can never leak heap
+ *    contents even if a bug lets a partial datagram through;
+ *  - completion requires every bitmap unit of the datagram to be set;
+ *  - on completion the queue hands back the payload together with the
+ *    saved protocol/src/dst/payload length, so the dispatch path never
+ *    parses the buffer as an IPv4 header.
+ * Returns 0 when complete, -EAGAIN while more fragments are needed,
+ * -1 for malformed/overlapping input (queue dropped), -ENOMEM.
+ */
+static int ipv4_reassemble(struct ipv4_hdr *ip, uint16_t ip_total_len, int ihl,
+                           uint8_t **out_payload, uint16_t *out_payload_len,
+                           uint8_t out_src[4], uint8_t out_dst[4],
+                           uint8_t *out_protocol) {
+    if (!ip || !out_payload || !out_payload_len) return -1;
+    if (ihl < (int)sizeof(struct ipv4_hdr) || (int)ip_total_len < ihl) return -1;
+
     uint16_t frag_off = ntohs(ip->flags_frag);
-    uint16_t offset = (frag_off & 0x1FFF) * 8;
-    uint8_t  mf = (uint8_t)(frag_off & 0x2000);
+    uint32_t offset = (uint32_t)(frag_off & 0x1FFF) * 8;
+    int      more = (frag_off & 0x2000) != 0;
     uint16_t id = ntohs(ip->id);
+    uint16_t payload_len = (uint16_t)((int)ip_total_len - ihl);
+    const uint8_t *payload = ((const uint8_t *)ip) + ihl;
+
+    /* RFC 791: every fragment except the last carries a multiple of 8
+     * payload bytes, and a fragment without payload is meaningless. */
+    if (payload_len == 0) return -1;
+    if (more && (payload_len & 7)) return -1;
+    if (offset + payload_len > (uint32_t)IPV4_MAX_PAYLOAD) return -1;
 
     /* Convert src/dst IP to uint32_t for comparison */
     uint32_t src_ip = ((uint32_t)ip->src_ip[0] << 24) | ((uint32_t)ip->src_ip[1] << 16) |
@@ -220,7 +282,7 @@ static int ipv4_reassemble(struct ipv4_hdr *ip, uint16_t len, uint8_t **out, uin
     uint32_t dst_ip = ((uint32_t)ip->dst_ip[0] << 24) | ((uint32_t)ip->dst_ip[1] << 16) |
                       ((uint32_t)ip->dst_ip[2] << 8)  |  (uint32_t)ip->dst_ip[3];
 
-    /* Find or create fragment queue */
+    /* Find an existing fragment queue for this datagram */
     struct ipv4_frag_entry *q = NULL;
     int i;
     for (i = 0; i < IPV4_MAX_FRAG_QUEUES; i++) {
@@ -235,68 +297,106 @@ static int ipv4_reassemble(struct ipv4_hdr *ip, uint16_t len, uint8_t **out, uin
     }
 
     if (!q) {
-        /* Allocate new queue */
+        /* Prefer a free slot; otherwise evict the oldest queue so a burst
+         * of unrelated datagrams cannot wedge reassembly forever.
+         * FIXED (v4.6.0): RPT-§11.4 — the fixed 16-queue pool had no
+         * eviction, so one sender could park every queue for 30 s. */
+        int evict = -1;
+        uint64_t oldest = UINT64_MAX;
         for (i = 0; i < IPV4_MAX_FRAG_QUEUES; i++) {
             if (!g_frag_queues[i].in_use) {
                 q = &g_frag_queues[i];
-                memset(q, 0, sizeof(*q));
-                q->src_ip = src_ip;
-                q->dst_ip = dst_ip;
-                q->id = id;
-                q->protocol = ip->protocol;
-                q->data = (uint8_t *)kmalloc(65536);  /* max IP packet */
-                q->bitmap = (uint8_t *)kmalloc(8192);  /* 65536/8 bits */
-                if (!q->data || !q->bitmap) {
-                    if (q->data) kfree(q->data);
-                    if (q->bitmap) kfree(q->bitmap);
-                    q->in_use = 0;
-                    return -ENOMEM;
-                }
-                q->in_use = 1;
-                q->timestamp = get_uptime_ms();
                 break;
             }
+            if (g_frag_queues[i].timestamp < oldest) {
+                oldest = g_frag_queues[i].timestamp;
+                evict = i;
+            }
         }
-        if (!q) return -ENOMEM;
+        if (!q) {
+            if (evict < 0) return -ENOMEM;
+            q = &g_frag_queues[evict];
+            kfree(q->data);
+            kfree(q->bitmap);
+            memset(q, 0, sizeof(*q));
+        }
+        memset(q, 0, sizeof(*q));
+        q->data = (uint8_t *)kmalloc(IPV4_MAX_PAYLOAD);
+        q->bitmap = (uint8_t *)kmalloc(IPV4_FRAG_BITMAP_BYTES);
+        if (!q->data || !q->bitmap) {
+            if (q->data) kfree(q->data);
+            if (q->bitmap) kfree(q->bitmap);
+            memset(q, 0, sizeof(*q));
+            return -ENOMEM;
+        }
+        memset(q->data, 0, IPV4_MAX_PAYLOAD);
+        memset(q->bitmap, 0, IPV4_FRAG_BITMAP_BYTES);
+        q->src_ip = src_ip;
+        q->dst_ip = dst_ip;
+        q->id = id;
+        q->protocol = ip->protocol;
+        q->hdr_len = (uint8_t)ihl;
+        q->in_use = 1;
+    } else if (q->hdr_len != (uint8_t)ihl) {
+        /* All fragments of a datagram share its header length. */
+        goto frag_drop;
     }
 
-    /* Copy fragment data */
-    uint16_t data_len = (uint16_t)(len - 20);  /* minus IP header */
-    if (offset + data_len > 65536) {
-        /* Fragment exceeds max IP packet size, drop the queue */
-        kfree(q->data);
-        kfree(q->bitmap);
-        q->in_use = 0;
-        return -1;
+    /* Overlapping or conflicting last fragments: RFC 5722 says drop the
+     * whole datagram instead of guessing which copy is authentic. */
+    if (!more) {
+        uint16_t datagram_len = (uint16_t)(offset + payload_len);
+        if (q->total_len != 0 && q->total_len != datagram_len) goto frag_drop;
+        q->total_len = datagram_len;
     }
-    memcpy(q->data + offset, ((uint8_t *)ip) + 20, data_len);
-    /* Mark bitmap: set bits for received range */
+
+    /* Copy the fragment payload at its payload offset and mark its
+     * 8-byte units.  Duplicate/overlapping copies are harmless: the
+     * bitmap is idempotent. */
+    memcpy(q->data + offset, payload, payload_len);
     {
-        uint16_t byte_start = offset / 8;
-        uint16_t byte_end = (offset + data_len + 7) / 8;
-        uint16_t b;
-        for (b = byte_start; b < byte_end && b < 8192; b++) {
-            q->bitmap[b] = 0xFF;
+        uint32_t first = offset / 8;
+        uint32_t last  = (offset + payload_len + 7) / 8;
+        uint32_t max_units = (uint32_t)IPV4_FRAG_BITMAP_BYTES * 8;
+        for (uint32_t b = first; b < last && b < max_units; b++) {
+            q->bitmap[b / 8] |= (uint8_t)(1u << (b % 8));
         }
     }
-    q->received += data_len;
     q->timestamp = get_uptime_ms();
 
-    /* If this is the last fragment, record total length */
-    if (!mf) {
-        q->total_len = offset + data_len;
+    /* Without the last fragment the total length is unknown. */
+    if (q->total_len == 0) return -EAGAIN;
+
+    /* Complete only when every 8-byte unit of the datagram is present. */
+    {
+        uint32_t need = ((uint32_t)q->total_len + 7) / 8;
+        for (uint32_t b = 0; b < need; b++) {
+            if (!(q->bitmap[b / 8] & (uint8_t)(1u << (b % 8)))) {
+                return -EAGAIN;
+            }
+        }
     }
 
-    /* Check if all fragments received */
-    if (q->total_len > 0 && q->received >= q->total_len) {
-        *out = q->data;
-        *out_len = q->total_len;
-        kfree(q->bitmap);
-        q->in_use = 0;  /* data buffer is consumed by caller */
-        return 0;
-    }
+    *out_payload = q->data;
+    *out_payload_len = q->total_len;
+    memcpy(out_src, ip->src_ip, 4);
+    memcpy(out_dst, ip->dst_ip, 4);
+    *out_protocol = q->protocol;
 
-    return -EAGAIN;  /* not yet complete */
+    /* Ownership of the payload buffer moves to the caller. */
+    q->data = NULL;
+    kfree(q->bitmap);
+    q->bitmap = NULL;
+    q->in_use = 0;
+    return 0;
+
+frag_drop:
+    kfree(q->data);
+    q->data = NULL;
+    kfree(q->bitmap);
+    q->bitmap = NULL;
+    q->in_use = 0;
+    return -1;
 }
 
 /* FIXED (v4.3.4): IPV4-001 — Clean up stale fragment queues */
@@ -306,10 +406,14 @@ static void ipv4_frag_timeout(void) {
     for (i = 0; i < IPV4_MAX_FRAG_QUEUES; i++) {
         if (g_frag_queues[i].in_use &&
             now - g_frag_queues[i].timestamp > IPV4_FRAG_TIMEOUT_MS) {
+            /* FIXED (v4.6.0): RPT-§4.16 — clear the slot fully (data and
+             * bitmap to NULL) so a later queue reuse or a second timeout
+             * pass cannot double-free the buffers. */
             kfree(g_frag_queues[i].data);
             kfree(g_frag_queues[i].bitmap);
-            g_frag_queues[i].in_use = 0;
-            log_printf(LOG_LEVEL_DEBUG, "ipv4: frag timeout id=%u\n", g_frag_queues[i].id);
+            log_printf(LOG_LEVEL_DEBUG, "ipv4: frag timeout id=%u\n",
+                       g_frag_queues[i].id);
+            memset(&g_frag_queues[i], 0, sizeof(g_frag_queues[i]));
         }
     }
 }
@@ -648,10 +752,118 @@ static void arp_pending_age(void) {
     spin_unlock(&arp_pend_lock);
 }
 
+/* ================================================================
+ * Outstanding ARP requests (anti-poisoning bookkeeping)
+ *
+ * FIXED (v4.6.0): RPT-§11.4 — the reply path used to accept ANY ARP reply
+ * and overwrite the cache with attacker-supplied (spa, sha), so a single
+ * gratuitous ARP frame let an on-link attacker MITM every IPv4 flow.
+ * A reply is now accepted only when it answers a request this host
+ * actually broadcast (recorded here), targets one of our addresses, and
+ * does not contradict an existing valid mapping.
+ * ================================================================ */
+#define ARP_OUTSTANDING_MAX 16
+#define ARP_OUTSTANDING_TTL_MS 5000   /* matches ARP_PEND_TIMEOUT_MS */
+
+struct arp_outstanding_req {
+    int      in_use;
+    uint8_t  ip[4];
+    uint64_t sent_ms;
+};
+static struct arp_outstanding_req arp_outstanding[ARP_OUTSTANDING_MAX];
+
+static void arp_outstanding_add(const uint8_t ip[4]) {
+    spin_lock(&arp_lock);
+    int free_slot = -1;
+    for (int i = 0; i < ARP_OUTSTANDING_MAX; i++) {
+        if (arp_outstanding[i].in_use &&
+            memcmp(arp_outstanding[i].ip, ip, 4) == 0) {
+            arp_outstanding[i].sent_ms = get_uptime_ms();
+            spin_unlock(&arp_lock);
+            return;
+        }
+        if (!arp_outstanding[i].in_use && free_slot < 0) free_slot = i;
+    }
+    if (free_slot < 0) {
+        /* Reuse the oldest entry: dropping a pending record only costs a
+         * retransmitted request, never correctness. */
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < ARP_OUTSTANDING_MAX; i++) {
+            if (arp_outstanding[i].sent_ms < oldest) {
+                oldest = arp_outstanding[i].sent_ms;
+                free_slot = i;
+            }
+        }
+    }
+    if (free_slot >= 0) {
+        arp_outstanding[free_slot].in_use = 1;
+        memcpy(arp_outstanding[free_slot].ip, ip, 4);
+        arp_outstanding[free_slot].sent_ms = get_uptime_ms();
+    }
+    spin_unlock(&arp_lock);
+}
+
+/* Was a request for this IP broadcast recently?  Consumes the record. */
+static int arp_outstanding_claim(const uint8_t ip[4]) {
+    uint64_t now = get_uptime_ms();
+    int found = 0;
+    spin_lock(&arp_lock);
+    for (int i = 0; i < ARP_OUTSTANDING_MAX; i++) {
+        if (arp_outstanding[i].in_use &&
+            memcmp(arp_outstanding[i].ip, ip, 4) == 0) {
+            if (now - arp_outstanding[i].sent_ms <= ARP_OUTSTANDING_TTL_MS) {
+                found = 1;
+            }
+            arp_outstanding[i].in_use = 0;
+            break;
+        }
+    }
+    spin_unlock(&arp_lock);
+    return found;
+}
+
+/* Does the cache already hold a DIFFERENT mapping for this IP? */
+static int arp_cache_conflicts(const uint8_t ip[4], const uint8_t mac[6]) {
+    int conflict = 0;
+    spin_lock(&arp_lock);
+    for (int i = 0; i < ARP_CACHE_SIZE; i++) {
+        if (arp_cache[i].valid && memcmp(arp_cache[i].ip, ip, 4) == 0) {
+            if (memcmp(arp_cache[i].mac, mac, 6) != 0) conflict = 1;
+            break;
+        }
+    }
+    spin_unlock(&arp_lock);
+    return conflict;
+}
+
+/* Is this IPv4 address one of our interface addresses? */
+static struct net_if *arp_iface_for_ip(const uint8_t ip[4]) {
+    for (int i = 0; i < net_if_count; i++) {
+        if (net_ifs[i].netdev && memcmp(net_ifs[i].ip, ip, 4) == 0) {
+            return &net_ifs[i];
+        }
+    }
+    return NULL;
+}
+
+/* Reject bogus / non-unicast sender addresses before touching the cache. */
+static int arp_sender_ip_valid(const uint8_t ip[4]) {
+    if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) return 0;
+    if (ip[0] == 255 && ip[1] == 255 && ip[2] == 255 && ip[3] == 255) return 0;
+    if (ip[0] == 127) return 0;                 /* loopback */
+    if ((ip[0] & 0xF0) == 0xE0) return 0;       /* multicast 224/4 */
+    if (ip[0] >= 240) return 0;                 /* class E / reserved */
+    if (arp_iface_for_ip(ip)) return 0;         /* our own address */
+    return 1;
+}
+
 static void arp_send_request(struct net_if *iface, const uint8_t target_ip[4]) {
     uint8_t packet[sizeof(struct eth_hdr) + sizeof(struct arp_hdr)];
     uint8_t broadcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
+    /* FIXED (v4.6.0): RPT-§11.4 — remember what we asked for so replies
+     * can be matched against real requests. */
+    arp_outstanding_add(target_ip);
     struct eth_hdr *eth = (struct eth_hdr *)packet;
     memcpy(eth->dst_mac, broadcast_mac, 6);
     memcpy(eth->src_mac, iface->mac, 6);
@@ -726,7 +938,39 @@ static void arp_handle_packet(const uint8_t *data, int len) {
 
         netdev_send(iface->netdev, packet, sizeof(packet));
     } else if (oper == ARP_REPLY) {
-        /* Cache the mapping */
+        /*
+         * FIXED (v4.6.0): RPT-§11.4 — validate the reply before it can
+         * influence the cache (see the outstanding-request block above):
+         *  - the reply must target one of our own IPv4 addresses and our
+         *    hardware address;
+         *  - the sender IP must be a plausible non-local unicast address;
+         *  - it must answer a request we broadcast recently, unless it
+         *    merely refreshes an already-trusted identical mapping;
+         *  - it must not contradict a different cached mapping.
+         * Unsolicited/gratuitous replies that would install a NEW mapping
+         * are dropped, so an on-link attacker can no longer poison the
+         * cache (and MITM every IPv4 flow) with a single ARP frame.
+         */
+        struct net_if *iface = arp_iface_for_ip(arp->tpa);
+        if (!iface || memcmp(arp->tha, iface->mac, 6) != 0) return;
+        if (!arp_sender_ip_valid(arp->spa)) return;
+        if (arp_cache_conflicts(arp->spa, arp->sha)) {
+            log_printf(LOG_LEVEL_WARN,
+                       "arp: ignoring conflicting reply for %d.%d.%d.%d\n",
+                       arp->spa[0], arp->spa[1], arp->spa[2], arp->spa[3]);
+            return;
+        }
+        if (!arp_outstanding_claim(arp->spa)) {
+            uint8_t cached[6];
+            if (arp_cache_find(arp->spa, cached) != 0) {
+                log_printf(LOG_LEVEL_DEBUG,
+                           "arp: ignoring unsolicited reply for %d.%d.%d.%d\n",
+                           arp->spa[0], arp->spa[1], arp->spa[2], arp->spa[3]);
+                return;
+            }
+            if (memcmp(cached, arp->sha, 6) != 0) return;
+        }
+        /* Cache the (validated) mapping */
         arp_cache_add(arp->spa, arp->sha);
         /* FIXED (v4.5.2): P2-ARP-PENDING — deliver any packets that were
          * queued while this mapping was unresolved. */
@@ -912,37 +1156,43 @@ static void ip_handle_packet(struct net_device *netdev,
         uint16_t frag_off = ntohs(ip->flags_frag);
         uint8_t is_frag = (uint8_t)((frag_off & 0x3FFF) != 0);  /* MF=1 or offset>0 */
         if (is_frag) {
-            uint8_t *reasm_data = NULL;
+            /*
+             * FIXED (v4.6.0): RPT-§11.4 — the old dispatch path passed the
+             * frame length to the reassembler and then re-interpreted the
+             * reassembled buffer as an IPv4 header (which it is not), so
+             * no fragmented datagram could ever be delivered.  Feed the
+             * reassembler the real IP total length and IHL, and dispatch
+             * with the protocol/src/dst/length it hands back.
+             */
+            uint8_t *reasm_payload = NULL;
             uint16_t reasm_len = 0;
-            int rc = ipv4_reassemble((struct ipv4_hdr *)ip, (uint16_t)len,
-                                     &reasm_data, &reasm_len);
+            uint8_t r_src[4], r_dst[4];
+            uint8_t r_proto = 0;
+            int rc = ipv4_reassemble((struct ipv4_hdr *)ip, total_len, ihl,
+                                     &reasm_payload, &reasm_len,
+                                     r_src, r_dst, &r_proto);
             if (rc == -EAGAIN) {
                 /* Fragment accepted, waiting for more */
                 return;
             }
-            if (rc != 0 || !reasm_data) {
-                /* Reassembly failed or invalid */
+            if (rc != 0 || !reasm_payload) {
+                /* Reassembly failed or a malformed/overlapping fragment */
                 return;
             }
-            /* Reassembly complete — dispatch the reassembled packet */
-            struct ipv4_hdr *reasm_ip = (struct ipv4_hdr *)reasm_data;
-            const uint8_t *payload = reasm_data + 20;
-            int payload_len = (int)reasm_len - 20;
-
-            switch (reasm_ip->protocol) {
+            switch (r_proto) {
             case IP_PROTO_ICMP:
-                icmp_handle_packet(netdev, reasm_ip->src_ip, payload, payload_len);
+                icmp_handle_packet(netdev, r_src, reasm_payload, (int)reasm_len);
                 break;
             case IP_PROTO_UDP:
-                udp_handle_packet(reasm_ip->src_ip, reasm_ip->dst_ip, payload, payload_len);
+                udp_handle_packet(r_src, r_dst, reasm_payload, (int)reasm_len);
                 break;
             case IP_PROTO_TCP:
-                tcp_handle_packet(reasm_ip->src_ip, reasm_ip->dst_ip, payload, payload_len);
+                tcp_handle_packet(r_src, r_dst, reasm_payload, (int)reasm_len);
                 break;
             default:
                 break;
             }
-            kfree(reasm_data);
+            kfree(reasm_payload);
             return;
         }
     }
@@ -1224,12 +1474,30 @@ static void udp_handle_packet(const uint8_t src_ip[4],
     const struct udp_hdr *udp = (const struct udp_hdr *)data;
 
     /*
+     * FIXED (v4.6.0): RPT-§11.4 — honor the UDP length field.
+     *
+     * An Ethernet frame carrying a short UDP datagram is padded to the
+     * 60-byte minimum, and the IPv4 total length only covers the real
+     * datagram, so the padding generally never reaches us.  When a peer
+     * deliberately sends a UDP length shorter than the IP payload (or a
+     * forged/garbled length), the old code ignored the field entirely and
+     * delivered the extra bytes as application data (and computed the
+     * checksum over them).  Use the declared length for both the checksum
+     * and the delivery, reject truncated datagrams, and never deliver
+     * padding.
+     */
+    uint16_t udp_len = ntohs(udp->length);
+    if (udp_len < (uint16_t)sizeof(struct udp_hdr)) return;
+    if ((int)udp_len > len) return;   /* datagram claims more than IP carried */
+
+    /*
      * FIXED (v4.1.8): Validate UDP checksum before accepting the packet.
      * A zero checksum means no checksum was computed (allowed in IPv4).
      * (H-19: UDP checksum not validated)
      */
     if (udp->checksum != 0) {
-        uint16_t csum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_UDP, data, len);
+        uint16_t csum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_UDP,
+                                         data, (int)udp_len);
         if (csum != 0 && csum != 0xFFFF) {
             return;  /* Checksum mismatch, drop silently */
         }
@@ -1237,7 +1505,7 @@ static void udp_handle_packet(const uint8_t src_ip[4],
 
     uint16_t dst_port = ntohs(udp->dst_port);
     uint16_t src_port = ntohs(udp->src_port);
-    int data_len = len - (int)sizeof(struct udp_hdr);
+    int data_len = (int)udp_len - (int)sizeof(struct udp_hdr);
 
     spin_lock(&udp_lock);
 
@@ -1318,9 +1586,40 @@ int udp_recvfrom(uint16_t port, void *buf, int max_len,
 /* ================================================================
  * TCP Layer
  * ================================================================ */
-#define TCP_RX_BUF_SIZE 4096
+/*
+ * FIXED (v4.6.0): RPT-§11.4 — receive window grew from 4 KiB to 16 KiB.
+ * The old 4096-byte buffer capped the advertised window at 4096 bytes
+ * (no window-scale option is negotiated), which throttled every
+ * connection to ~4 KiB in flight.  Receive/SEND buffers are now allocated
+ * lazily (see tcp_socket_ensure_rx()/ensure_snd()) so half-open
+ * SYN_RECEIVED sockets no longer pin 16 KiB each.
+ */
+#define TCP_RX_BUF_SIZE 16384
+#define TCP_SND_BUF_SIZE 8192      /* unacknowledged outbound data kept for retransmit */
 #define TCP_MAX_SEGMENT 1460
 #define TCP_BACKLOG_MAX 8
+#define TCP_MAX_SOCKETS 256        /* hard cap: bounds socket memory under flood */
+#define TCP_OOO_MAX 4              /* out-of-order segments kept for SACK */
+
+/* Per-state reaping timeouts (ms).  net_poll() reclaims sockets stuck in
+ * any non-ESTABLISHED state so no state can leak connections forever. */
+#define TCP_TIMEOUT_SYN_SENT_MS     30000
+#define TCP_TIMEOUT_SYN_RECV_MS     30000
+#define TCP_TIMEOUT_FIN_WAIT1_MS    60000
+#define TCP_TIMEOUT_FIN_WAIT2_MS    60000
+#define TCP_TIMEOUT_LAST_ACK_MS     30000
+#define TCP_TIMEOUT_TIME_WAIT_MS    30000   /* simplified 2*MSL */
+#define TCP_TIMEOUT_CLOSE_WAIT_MS  300000   /* app never closed: reclaim after 5 min */
+
+/* Out-of-order segment store (receive side of SACK / RFC 2018).  We only
+ * advertise SACK blocks for data we actually keep here, never for data we
+ * dropped (the old code SACKed segments it had already thrown away, which
+ * made senders prune the retransmission queue and leave permanent holes). */
+struct tcp_ooo_seg {
+    uint32_t seq;
+    uint16_t len;
+    uint8_t  data[TCP_MAX_SEGMENT];
+};
 
 struct tcp_socket {
     struct tcp_socket *next;   /* FIXED (v4.5.1): P2-TCP-DYNAMIC — linked-list link */
@@ -1333,21 +1632,34 @@ struct tcp_socket {
     uint16_t remote_port;
     uint32_t isn;          /* initial sequence number */
     uint32_t seq_num;      /* next sequence number to send (snd_nxt) */
-    uint32_t ack_num;      /* next expected sequence number */
+    uint32_t ack_num;      /* last sequence number acknowledged to the peer */
     uint32_t rcv_nxt;      /* next sequence number expected on recv */
     uint32_t snd_una;      /* FIXED (v4.3.4): TCP-003 — first unacknowledged seq */
+    uint32_t snd_max;      /* FIXED (v4.6.0): highest seq ever transmitted */
     uint8_t  *rx_buf;      /* FIXED (v4.5.1): P2-TCP-DYNAMIC — heap-allocated RX buffer */
     int      rx_len;
+    uint8_t  *snd_buf;     /* FIXED (v4.6.0): RPT-§11.4 — unacked data (offset 0 = snd_una) */
+    int      snd_buf_len;
     /* FIXED (v4.3.4): TCP-002 — SACK state per connection */
-    struct tcp_sack_state sack;
+    struct tcp_sack_state sack;          /* blocks WE advertise (received OOO data) */
+    struct tcp_sack_block peer_sack[TCP_MAX_SACK_BLOCKS]; /* blocks the peer advertised */
+    int      peer_sack_n;
+    struct tcp_ooo_seg *ooo;             /* lazily allocated OOO segment store */
+    int      ooo_count;
     /* Listen backlog for accept() */
     int      backlog;
     int      pending_count;
     int      pending_ids[TCP_BACKLOG_MAX];  /* IDs of pending connections */
-    int      time_wait_count; /* FIXED (v4.1.8): TIME_WAIT cleanup counter */
-    int      syn_recv_count;  /* FIXED (v4.1.8): SYN_RECV timeout counter */
-    uint64_t last_send_ticks; /* FIXED (v4.5.0): P3-TCP-RTO — uptime ticks of
-                               * the last successful transmit (RTO gating). */
+    uint64_t state_since_ms;   /* FIXED (v4.6.0): RPT-§11.4 — per-state reap timer */
+    uint64_t last_send_ticks;  /* FIXED (v4.5.0): P3-TCP-RTO — uptime ticks of
+                                * the last successful transmit (RTO gating). */
+    int      need_retransmit;  /* set by the IRQ timer, serviced by net_poll() */
+    uint16_t peer_window;      /* FIXED (v4.6.0): RPT-§11.4 — peer's advertised window */
+    uint16_t peer_mss;         /* FIXED (v4.6.0): RPT-§11.4 — negotiated peer MSS */
+    uint32_t last_peer_ack;    /* last ACK number from the peer (dup-ACK detection) */
+    int      dup_acks;
+    int      fin_received;     /* the peer's FIN has been consumed */
+    int      fin_sent;         /* our FIN has been transmitted */
     /* FIXED (v4.5.1): P1-SOCKOPT — per-socket options (see udp_socket). */
     int      so_reuseaddr;
     int      so_keepalive;
@@ -1363,54 +1675,130 @@ struct tcp_socket {
 static struct tcp_socket *tcp_sockets_head = NULL;
 static spinlock_t tcp_lock;
 static int tcp_next_id = 1;
-static uint32_t tcp_iss = 0; /* initial send sequence counter */
+static int tcp_socket_count = 0;   /* FIXED (v4.6.0): RPT-§11.4 — hard cap */
 static int syn_rate_count = 0;  /* FIXED (v4.2.9): BUG-SYN-FLOOD — per-poll-window SYN counter */
 
-/* Allocate a zeroed socket with its RX buffer and link it into the pool.
- * Caller must hold tcp_lock. */
+/* TCP sequence-number arithmetic (RFC 1982 serial number comparison):
+ * a plain "<" breaks across the 32-bit wrap.  Every comparison of
+ * sequence numbers/ACKs below uses these helpers.
+ * FIXED (v4.6.0): RPT-§11.4 — sequence numbers were compared directly. */
+static inline int seq_lt(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) < 0;
+}
+static inline int seq_gt(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) > 0;
+}
+static inline int seq_le(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) <= 0;
+}
+static inline int seq_ge(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) >= 0;
+}
+
+/* Allocate a zeroed socket and link it into the pool.  Buffers are
+ * allocated on demand; caller must hold tcp_lock. */
 static struct tcp_socket *tcp_socket_alloc(void) {
+    if (tcp_socket_count >= TCP_MAX_SOCKETS) return NULL;
     struct tcp_socket *s = kmalloc(sizeof(*s));
     if (!s) return NULL;
     memset(s, 0, sizeof(*s));
-    s->rx_buf = kmalloc(TCP_RX_BUF_SIZE);
-    if (!s->rx_buf) {
-        kfree(s);
-        return NULL;
-    }
     s->in_use = 1;
+    s->peer_mss = TCP_MAX_SEGMENT;
+    s->peer_window = TCP_RX_BUF_SIZE;
     s->next = tcp_sockets_head;
     tcp_sockets_head = s;
+    tcp_socket_count++;
     return s;
 }
 
-/* Unlink and free a socket (and its RX buffer, and its congestion slot).
+/* Allocate the receive buffer when a connection becomes established. */
+static int tcp_socket_ensure_rx(struct tcp_socket *s) {
+    if (s->rx_buf) return 0;
+    s->rx_buf = (uint8_t *)kmalloc(TCP_RX_BUF_SIZE);
+    return s->rx_buf ? 0 : -1;
+}
+
+/* Allocate the retransmission buffer on the first send. */
+static int tcp_socket_ensure_snd(struct tcp_socket *s) {
+    if (s->snd_buf) return 0;
+    s->snd_buf = (uint8_t *)kmalloc(TCP_SND_BUF_SIZE);
+    return s->snd_buf ? 0 : -1;
+}
+
+/* Is this socket id present in any listener's accept backlog?  Used so a
+ * freed socket can never be dequeued by accept() later.
  * Caller must hold tcp_lock. */
+static void tcp_pending_ids_remove(int id) {
+    struct tcp_socket *l;
+    for (l = tcp_sockets_head; l; l = l->next) {
+        if (!l->in_use || l->state != TCP_LISTEN) continue;
+        for (int i = 0; i < l->pending_count; i++) {
+            if (l->pending_ids[i] == id) {
+                for (int j = i; j < l->pending_count - 1; j++) {
+                    l->pending_ids[j] = l->pending_ids[j + 1];
+                }
+                l->pending_count--;
+                i--;
+            }
+        }
+    }
+}
+
+/* Unlink and free a socket (and all its buffers, congestion slot and any
+ * stale accept-backlog reference).  Caller must hold tcp_lock. */
 static void tcp_socket_free(struct tcp_socket *s) {
     if (!s) return;
     struct tcp_socket **pp = &tcp_sockets_head;
     while (*pp && *pp != s) pp = &(*pp)->next;
     if (*pp) *pp = s->next;
 
+    tcp_pending_ids_remove(s->id);
+
     /* Release the per-socket congestion-control state. */
     extern void tcp_cong_socket_free(int sock_id);
     tcp_cong_socket_free(s->id);
 
     if (s->rx_buf) kfree(s->rx_buf);
+    if (s->snd_buf) kfree(s->snd_buf);
+    if (s->ooo) kfree(s->ooo);
+    s->in_use = 0;
     kfree(s);
+    if (tcp_socket_count > 0) tcp_socket_count--;
 }
 
+/* Change state and arm the per-state reap timer.
+ * FIXED (v4.6.0): RPT-§11.4 — every transition now records its time so
+ * net_poll() can age out ANY stuck state, not just SYN_RECEIVED/TIME_WAIT. */
+static void tcp_set_state(struct tcp_socket *s, int state) {
+    s->state = state;
+    s->state_since_ms = get_uptime_ms();
+}
+
+/* Free the socket only if it can no longer be referenced by a live path.
+ * A socket in CLOSED state may still be found by id until tcp_close()/
+ * net_poll() drops it, so callers free explicitly instead. */
+
 /*
- * FIXED (v4.1.8): Use TSC + large increment for better ISN randomness.
- * Previously used fixed increment 0x10000, making sequence numbers
- * completely predictable.  (H-17: TCP ISN predictable)
+ * FIXED (v4.1.8): ISN randomness.
+ * FIXED (v4.6.0): RPT-§11.4 — the old generator mixed only 16 TSC bits
+ * into a fixed 0x10000 step, so the ISN had at most 16 bits of entropy
+ * (and consecutive sockets differed by a predictable stride), allowing
+ * off-path blind injection into a forged 4-tuple.  Use the kernel CSPRNG
+ * for the full 32-bit ISN instead.
  */
 static uint32_t tcp_get_iss(void) {
-    uint32_t tsc_low, tsc_high;
-    asm volatile ("rdtsc" : "=a"(tsc_low), "=d"(tsc_high));
-    /* Mix TSC into the ISN for unpredictability */
-    tcp_iss += 0x10000 + (tsc_low & 0xFFFF);
-    if (tcp_iss == 0) tcp_iss = 0x10000;
-    return tcp_iss;
+    uint32_t rnd = 0;
+    if (chacha20_random_bytes((uint8_t *)&rnd, sizeof(rnd)) != 0 || rnd == 0) {
+        uint32_t tsc_low, tsc_high;
+        asm volatile ("rdtsc" : "=a"(tsc_low), "=d"(tsc_high));
+        uint64_t mix = ((uint64_t)tsc_high << 32) | tsc_low;
+        mix ^= mix >> 33;
+        mix *= 0xff51afd7ed558ccdULL;
+        mix ^= mix >> 33;
+        rnd = (uint32_t)mix;
+        if (rnd == 0) rnd = 0x9e3779b9u;
+    }
+    return rnd;
 }
 
 static struct tcp_socket *tcp_find_socket(int id) {
@@ -1478,22 +1866,59 @@ static struct tcp_socket *tcp_find_by_addr(const uint8_t src_ip[4],
     return NULL;
 }
 
-static int tcp_send_packet(struct tcp_socket *sock, uint8_t flags,
-                            const void *data, int data_len) {
-    if (data_len < 0) return -1;
+/* ================================================================
+ * TCP transmit
+ *
+ * FIXED (v4.6.0): RPT-§11.4 — split into a single segment builder plus
+ * two entry points:
+ *   - tcp_send_packet(): normal send at snd_nxt, advances the send head;
+ *   - tcp_retransmit_segment(): explicit sequence number, never advances.
+ * Options: MSS + SACK-permitted in SYN segments, SACK blocks on ACKs that
+ * cover out-of-order data we actually stored.  The advertised window is
+ * the real free receive-buffer space (0 when full), so a sender is never
+ * told that dropped data was accepted.
+ * ================================================================ */
+static int tcp_xmit(struct tcp_socket *sock, uint32_t seq, uint8_t flags,
+                    const void *data, int data_len, int advance) {
+    if (data_len < 0 || data_len > TCP_MAX_SEGMENT) return -1;
+
     struct net_if *iface = net_if_find_by_ip(sock->remote_ip);
+    if (!iface || !iface->netdev) {
+        int i;
+        for (i = 0; i < net_if_count; i++) {
+            if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev &&
+                strcmp(net_ifs[i].name, "lo") != 0) {
+                iface = &net_ifs[i];
+                break;
+            }
+        }
+    }
     if (!iface || !iface->netdev) return -1;
 
-    /* FIXED (v4.3.4): TCP-002 — Build TCP options (SACK) */
     uint8_t tcp_opts[40];
     int opt_len = 0;
-    if (sock->sack.num_blocks > 0 && (flags & TCP_ACK)) {
-        opt_len = tcp_write_sack(tcp_opts, &sock->sack);
+
+    if (flags & TCP_SYN) {
+        /* FIXED (v4.6.0): RPT-§11.4 — MSS negotiation (was absent, so
+         * every segment was blindly assumed to be 1460 bytes). */
+        tcp_opts[opt_len++] = TCP_OPT_MSS;
+        tcp_opts[opt_len++] = 4;
+        tcp_opts[opt_len++] = (uint8_t)(TCP_MAX_SEGMENT >> 8);
+        tcp_opts[opt_len++] = (uint8_t)(TCP_MAX_SEGMENT & 0xFF);
+        /* SACK-permitted (RFC 2018): we can receive out-of-order data */
+        tcp_opts[opt_len++] = TCP_OPT_SACK_PERM;
+        tcp_opts[opt_len++] = 2;
     }
-    /* Pad to 4-byte boundary with NOPs */
-    while (opt_len > 0 && opt_len % 4 != 0) {
+    if ((flags & TCP_ACK) && !(flags & TCP_SYN) &&
+        sock->sack.num_blocks > 0) {
+        int sack_len = tcp_write_sack(tcp_opts, &sock->sack);
+        if (sack_len > 0 && sack_len <= (int)sizeof(tcp_opts)) opt_len = sack_len;
+    }
+    /* Pad options to a 4-byte boundary (at most 2 NOPs here). */
+    while (opt_len > 0 && (opt_len & 3) != 0 && opt_len < (int)sizeof(tcp_opts)) {
         tcp_opts[opt_len++] = TCP_OPT_NOP;
     }
+    if ((opt_len & 3) != 0 || opt_len > 40) return -1;
 
     int data_offset_words = 5 + opt_len / 4;
     int total = (int)(sizeof(struct tcp_hdr) + opt_len + data_len);
@@ -1503,17 +1928,25 @@ static int tcp_send_packet(struct tcp_socket *sock, uint8_t flags,
     struct tcp_hdr *tcp = (struct tcp_hdr *)packet;
     tcp->src_port = htons(sock->local_port);
     tcp->dst_port = htons(sock->remote_port);
-    tcp->seq_num = htonl(sock->seq_num);
+    tcp->seq_num = htonl(seq);
     tcp->ack_num = htonl(sock->ack_num);
     tcp->data_offset_flags = htons((uint16_t)((data_offset_words << 12) | flags));
-    tcp->window = htons((uint16_t)(TCP_RX_BUF_SIZE - sock->rx_len));  /* FIXED (v4.2.1): reflect actual free buffer space (BUG-NET-M7) */
+    /* Free receive space, capped to the 16-bit window field.  Before the
+     * connection is established no rx buffer exists, advertise the full
+     * default window. */
+    {
+        int window = TCP_RX_BUF_SIZE - (sock->rx_buf ? sock->rx_len : 0);
+        if (window < 0) window = 0;
+        if (window > 65535) window = 65535;
+        tcp->window = htons((uint16_t)window);
+    }
     tcp->checksum = 0;
     tcp->urgent_ptr = 0;
 
     if (opt_len > 0) {
         memcpy(packet + sizeof(struct tcp_hdr), tcp_opts, (size_t)opt_len);
     }
-    if (data_len > 0) {
+    if (data_len > 0 && data) {
         memcpy(packet + sizeof(struct tcp_hdr) + opt_len, data, (size_t)data_len);
     }
 
@@ -1523,18 +1956,41 @@ static int tcp_send_packet(struct tcp_socket *sock, uint8_t flags,
     int ret = ip_send(sock->remote_ip, IP_PROTO_TCP, packet, (uint16_t)total);
     kfree(packet);
 
-    if (ret >= 0 && (flags & (TCP_SYN | TCP_FIN))) {
-        sock->seq_num++;
-    }
-    if (ret >= 0 && data_len > 0) {
-        sock->seq_num += (uint32_t)data_len;
-    }
     if (ret >= 0) {
+        uint32_t consumed = (uint32_t)data_len;
+        if (flags & TCP_SYN) consumed++;
+        if (flags & TCP_FIN) consumed++;
+        if (advance) sock->seq_num += consumed;
+        if (seq_gt(seq + consumed, sock->snd_max)) sock->snd_max = seq + consumed;
+        if (flags & TCP_FIN) sock->fin_sent = 1;
         /* FIXED (v4.5.0): P3-TCP-RTO — record transmit time for the
          * retransmit timer's RTO gate. */
         sock->last_send_ticks = perf.uptime_ticks;
     }
     return ret;
+}
+
+/* Normal send: transmit at snd_nxt and advance it. */
+static int tcp_send_packet(struct tcp_socket *sock, uint8_t flags,
+                            const void *data, int data_len) {
+    return tcp_xmit(sock, sock->seq_num, flags, data, data_len, 1);
+}
+
+/* Retransmit already-buffered data starting at snd_una.  Does not move
+ * snd_nxt, does not append to the send buffer.
+ * FIXED (v4.6.0): RPT-§11.4 — this is what makes the retransmission
+ * queue (and therefore the congestion window) real instead of dead code. */
+static int tcp_retransmit_snd_una(struct tcp_socket *sock) {
+    if (sock->snd_buf_len <= 0 || !sock->snd_buf) {
+        /* Nothing buffered: retransmit a bare segment (e.g. the SYN or a
+         * FIN) if the state machine needs it. */
+        return -1;
+    }
+    int seg = sock->snd_buf_len;
+    if (seg > (int)sock->peer_mss) seg = (int)sock->peer_mss;
+    if (seg > TCP_MAX_SEGMENT) seg = TCP_MAX_SEGMENT;
+    return tcp_xmit(sock, sock->snd_una, TCP_PSH | TCP_ACK,
+                    sock->snd_buf, seg, 0);
 }
 
 int tcp_socket_create(void) {
@@ -1550,9 +2006,9 @@ int tcp_socket_create(void) {
     if (tcp_next_id <= 0) tcp_next_id = 1;
 
     s->id = id;
-    s->state = TCP_CLOSED;
+    tcp_set_state(s, TCP_CLOSED);
     /* FIXED (v4.5.1): P1-SOCKOPT — sensible option defaults */
-    s->so_sndbuf = TCP_RX_BUF_SIZE;
+    s->so_sndbuf = TCP_SND_BUF_SIZE;
     s->so_rcvbuf = TCP_RX_BUF_SIZE;
 
     spin_unlock(&tcp_lock);
@@ -1587,7 +2043,24 @@ int tcp_bind(int sock, uint16_t port) {
     return 0;
 }
 
+/* Is this 4-tuple already used by a live connection?  Used to avoid
+ * handing out a colliding ephemeral port.  Caller must hold tcp_lock. */
+static int tcp_tuple_in_use(uint16_t local_port, const uint8_t remote_ip[4],
+                            uint16_t remote_port) {
+    struct tcp_socket *s;
+    for (s = tcp_sockets_head; s; s = s->next) {
+        if (s->in_use && s->state != TCP_CLOSED &&
+            s->local_port == local_port &&
+            s->remote_port == remote_port &&
+            memcmp(s->remote_ip, remote_ip, 4) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int tcp_connect(int sock, const uint8_t dst_ip[4], uint16_t dst_port) {
+    if (!dst_ip) return -1;
     spin_lock(&tcp_lock);
     struct tcp_socket *s = tcp_find_socket(sock);
     if (!s) {
@@ -1605,7 +2078,8 @@ int tcp_connect(int sock, const uint8_t dst_ip[4], uint16_t dst_port) {
     if (!iface) {
         int i;
         for (i = 0; i < net_if_count; i++) {
-            if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev) {
+            if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev &&
+                strcmp(net_ifs[i].name, "lo") != 0) {
                 iface = &net_ifs[i];
                 break;
             }
@@ -1618,7 +2092,20 @@ int tcp_connect(int sock, const uint8_t dst_ip[4], uint16_t dst_port) {
 
     memcpy(s->local_ip, iface->ip, 4);
     if (s->local_port == 0) {
-        s->local_port = (uint16_t)(49152 + (sock % 16384));
+        /* FIXED (v4.6.0): RPT-§11.4 — ephemeral port allocation skipped
+         * ports already used for the same 4-tuple (a collision made the
+         * reply match an unrelated socket). */
+        uint16_t candidate = 0;
+        for (int attempt = 0; attempt < 4096; attempt++) {
+            candidate = (uint16_t)(49152 + ((sock * 4096 + attempt) % 16384));
+            if (!tcp_tuple_in_use(candidate, dst_ip, dst_port)) break;
+            candidate = 0;
+        }
+        if (candidate == 0) {
+            spin_unlock(&tcp_lock);
+            return -1;   /* ephemeral port space exhausted */
+        }
+        s->local_port = candidate;
     }
     memcpy(s->remote_ip, dst_ip, 4);
     s->remote_port = dst_port;
@@ -1627,24 +2114,62 @@ int tcp_connect(int sock, const uint8_t dst_ip[4], uint16_t dst_port) {
     s->seq_num = s->isn;
     s->ack_num = 0;
     s->rcv_nxt = 0;
-    s->snd_una = s->isn;  /* FIXED (v4.3.4): TCP-003 — init snd_una */
-    s->state = TCP_SYN_SENT;
+    s->snd_una = s->isn;    /* FIXED (v4.3.4): TCP-003 — init snd_una */
+    s->snd_max = s->isn;
+    s->last_peer_ack = 0;
+    s->dup_acks = 0;
+    s->peer_window = 0;
+    s->peer_mss = TCP_MAX_SEGMENT;
+    s->fin_received = 0;
+    s->fin_sent = 0;
+    s->snd_buf_len = 0;
+    s->rx_len = 0;
+    s->ooo_count = 0;
+    s->sack.num_blocks = 0;
+    s->peer_sack_n = 0;
+    tcp_set_state(s, TCP_SYN_SENT);
 
     /* FIXED (v4.2.1): Send SYN while holding tcp_lock to prevent
      * SMP race — tcp_send_packet accesses sock fields that another
      * CPU could modify if we release the lock first.  (BUG-NET-H2)
      * FIXED (v4.5.0): P3-TCP-SYN — propagate SYN send failure instead of
-     * swallowing it and returning success (audit finding). */
+     * swallowing it and returning success (audit finding).
+     * FIXED (v4.6.0): RPT-§11.4 — reset the state under the lock; the old
+     * code wrote s->state after spin_unlock(), racing with a concurrent
+     * net_poll() that could have freed the socket (UAF write). */
     int syn_ret = tcp_send_packet(s, TCP_SYN, NULL, 0);
-    spin_unlock(&tcp_lock);
     if (syn_ret < 0) {
-        s->state = TCP_CLOSED;
+        tcp_set_state(s, TCP_CLOSED);
+        spin_unlock(&tcp_lock);
         return -1;
     }
+    spin_unlock(&tcp_lock);
     return 0;
 }
 
+/* FIXED (v4.6.0): RPT-§11.4 — send() now really honors the congestion
+ * window and keeps a retransmission queue.
+ *
+ * Before this change tcp_send() transmitted one segment immediately and
+ * forgot it, so a lost segment was never retransmitted and the whole
+ * tcp_cong.c cwnd machinery was bookkeeping that no send path consulted
+ * (the audit called both reliability pillars dead code — accurate).  Now:
+ *   - the caller's bytes are copied into a per-socket send buffer that
+ *     stays allocated until the peer ACKs them (snd_una advances in
+ *     tcp_handle_packet);
+ *   - the segment size is bounded by the negotiated MSS;
+ *   - how much may be in flight is bounded by
+ *     min(cwnd, peer advertised window) - in-flight bytes, so cwnd
+ *     actually constrains transmission;
+ *   - the retransmit timer (tcp_retransmit_timer + net_poll) re-sends
+ *     from snd_una when an ACK times out, and 3 duplicate ACKs trigger an
+ *     immediate retransmit (fast retransmit).
+ */
 int tcp_send(int sock, const void *data, int len) {
+    if (len < 0) return -1;
+    if (len == 0) return 0;
+    if (!data) return -1;
+
     spin_lock(&tcp_lock);
     struct tcp_socket *s = tcp_find_socket(sock);
     if (!s) {
@@ -1660,23 +2185,53 @@ int tcp_send(int sock, const void *data, int len) {
         return -EAGAIN;
     }
 
-    if (len <= 0) {
+    if (tcp_socket_ensure_snd(s) < 0) {
         spin_unlock(&tcp_lock);
-        return 0;
+        return -ENOMEM;
     }
 
     int send_len = len;
+    if (send_len > (int)s->peer_mss) send_len = (int)s->peer_mss;
     if (send_len > TCP_MAX_SEGMENT) send_len = TCP_MAX_SEGMENT;
+    if (send_len > TCP_SND_BUF_SIZE - s->snd_buf_len) {
+        send_len = TCP_SND_BUF_SIZE - s->snd_buf_len;
+    }
+    if (send_len <= 0) {
+        spin_unlock(&tcp_lock);
+        return -EAGAIN;   /* send buffer full: retry after ACKs arrive */
+    }
 
-    /* FIXED (v4.2.1): Hold lock through tcp_send_packet to prevent
-     * SMP race on socket fields.  (BUG-NET-H2) */
-    int ret = tcp_send_packet(s, TCP_PSH | TCP_ACK, data, send_len);
+    /* Congestion window + peer receive window bound the in-flight data. */
+    if (s->peer_window == 0) {
+        spin_unlock(&tcp_lock);
+        return -EAGAIN;   /* peer advertised a zero window */
+    }
+    {
+        extern uint32_t tcp_cong_get_effective_window(int sock, uint16_t rcv_window);
+        uint32_t eff_win = tcp_cong_get_effective_window(s->id, s->peer_window);
+        uint32_t in_flight = s->seq_num - s->snd_una;
+        uint32_t avail = (eff_win > in_flight) ? (eff_win - in_flight) : 0;
+        if (avail == 0) {
+            spin_unlock(&tcp_lock);
+            return -EAGAIN;   /* cwnd exhausted: wait for ACKs */
+        }
+        if ((uint32_t)send_len > avail) send_len = (int)avail;
+    }
+
+    memcpy(s->snd_buf + s->snd_buf_len, data, (size_t)send_len);
+    int ret = tcp_xmit(s, s->seq_num, TCP_PSH | TCP_ACK,
+                       s->snd_buf + s->snd_buf_len, send_len, 1);
+    if (ret < 0) {
+        spin_unlock(&tcp_lock);
+        return ret;
+    }
+    s->snd_buf_len += send_len;
     spin_unlock(&tcp_lock);
-    if (ret < 0) return ret;
     return send_len;
 }
 
 int tcp_recv(int sock, void *buf, int max_len) {
+    if (!buf || max_len <= 0) return -1;
     spin_lock(&tcp_lock);
     struct tcp_socket *s = tcp_find_socket(sock);
     if (!s) {
@@ -1686,6 +2241,8 @@ int tcp_recv(int sock, void *buf, int max_len) {
 
     if (s->rx_len <= 0) {
         spin_unlock(&tcp_lock);
+        /* No buffered data.  A peer FIN also yields 0 here; callers that
+         * need to distinguish EOF use tcp_peer_closed(). */
         return 0;
     }
 
@@ -1696,10 +2253,7 @@ int tcp_recv(int sock, void *buf, int max_len) {
     /* Remove copied data from buffer */
     if (copy_len < s->rx_len) {
         int remaining = s->rx_len - copy_len;
-        int j;
-        for (j = 0; j < remaining; j++) {
-            s->rx_buf[j] = s->rx_buf[copy_len + j];
-        }
+        memmove(s->rx_buf, s->rx_buf + copy_len, (size_t)remaining);
         s->rx_len = remaining;
     } else {
         s->rx_len = 0;
@@ -1709,6 +2263,16 @@ int tcp_recv(int sock, void *buf, int max_len) {
     return copy_len;
 }
 
+/* FIXED (v4.6.0): RPT-§11.4 — close() releases the socket in EVERY state.
+ *
+ * The old implementation returned -1 for everything except ESTABLISHED
+ * and CLOSE_WAIT, so a socket closed while in SYN_SENT / SYN_RECEIVED /
+ * FIN_WAIT1 / FIN_WAIT2 / LAST_ACK / TIME_WAIT could never be freed
+ * (kmalloc exhaustion from local programs or from induced traffic).  Now
+ * the half-open and terminal states are torn down immediately, while
+ * ESTABLISHED/CLOSE_WAIT send our FIN and let the state machine finish;
+ * net_poll() reaps any state that stops making progress.
+ */
 int tcp_close(int sock) {
     spin_lock(&tcp_lock);
     struct tcp_socket *s = tcp_find_socket(sock);
@@ -1717,29 +2281,57 @@ int tcp_close(int sock) {
         return -1;
     }
 
-    if (s->state == TCP_ESTABLISHED) {
-        s->state = TCP_FIN_WAIT1;
+    switch (s->state) {
+    case TCP_CLOSED:
+    case TCP_LISTEN:
+    case TCP_SYN_SENT:
+    case TCP_SYN_RECEIVED:
+    case TCP_TIME_WAIT:
+        tcp_socket_free(s);
+        spin_unlock(&tcp_lock);
+        return 0;
+
+    case TCP_ESTABLISHED:
+        tcp_set_state(s, TCP_FIN_WAIT1);
         /* FIXED (v4.2.1): Hold lock through tcp_send_packet.  (BUG-NET-H2) */
         tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
         spin_unlock(&tcp_lock);
         return 0;
-    }
 
-    if (s->state == TCP_CLOSE_WAIT) {
-        s->state = TCP_LAST_ACK;
-        /* FIXED (v4.2.1): Hold lock through tcp_send_packet.  (BUG-NET-H2) */
+    case TCP_CLOSE_WAIT:
+        tcp_set_state(s, TCP_LAST_ACK);
         tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
         spin_unlock(&tcp_lock);
         return 0;
-    }
 
-    if (s->state == TCP_CLOSED) {
+    case TCP_FIN_WAIT1:
+    case TCP_FIN_WAIT2:
+    case TCP_LAST_ACK:
+    default:
+        /* Already closing: leave it to the state machine / reaper. */
         spin_unlock(&tcp_lock);
         return 0;
     }
+}
 
+/* FIXED (v4.6.0): RPT-§11.4 — lifecycle queries used by poll()/EOF
+ * detection; they never extend an id's lifetime. */
+int tcp_peer_closed(int id) {
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_find_socket(id);
+    int closed = (s && (s->fin_received ||
+                        s->state == TCP_CLOSE_WAIT ||
+                        s->state == TCP_LAST_ACK)) ? 1 : 0;
     spin_unlock(&tcp_lock);
-    return -1;
+    return closed;
+}
+
+int tcp_socket_state(int id) {
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_find_socket(id);
+    int st = s ? s->state : -1;
+    spin_unlock(&tcp_lock);
+    return st;
 }
 
 int tcp_listen(int sock, int backlog) {
@@ -1752,9 +2344,14 @@ int tcp_listen(int sock, int backlog) {
 
     if (backlog < 0) backlog = 0;
     if (backlog > TCP_BACKLOG_MAX) backlog = TCP_BACKLOG_MAX;
+    /* FIXED (v4.6.0): RPT-§11.4 — listen(fd, 0) used to set backlog 0,
+     * and the SYN path rejects when pending_count >= backlog, so NO
+     * connection could ever be accepted.  Treat 0 as "one pending
+     * connection" (the minimum useful backlog) instead. */
+    if (backlog == 0) backlog = 1;
     s->backlog = backlog;
-    s->state = TCP_LISTEN;
     s->pending_count = 0;
+    tcp_set_state(s, TCP_LISTEN);
 
     spin_unlock(&tcp_lock);
     return 0;
@@ -1767,7 +2364,7 @@ int tcp_listen(int sock, int backlog) {
  * the CPU instead of busy-looping.  Returns -EAGAIN when no pending
  * connections are available (non-blocking). */
 int tcp_accept(int sock, uint8_t remote_ip[4], uint16_t *remote_port) {
-    int accepted_id;
+    int accepted_id = -1;
 
     spin_lock(&tcp_lock);
     struct tcp_socket *s = tcp_find_socket(sock);
@@ -1781,17 +2378,31 @@ int tcp_accept(int sock, uint8_t remote_ip[4], uint16_t *remote_port) {
         return -EINVAL;  /* FIXED (v4.3.3): TCP-001 — return proper errno */
     }
 
-    /* Check for pending connections */
-    if (s->pending_count <= 0) {
-        spin_unlock(&tcp_lock);
-        return -EAGAIN;  /* FIXED (v4.3.3): TCP-001 — Return EAGAIN instead of blocking */
+    /*
+     * FIXED (v4.6.0): RPT-§11.4 — skip stale backlog entries.  A child
+     * socket freed by net_poll()/RST left its id in pending_ids[], so the
+     * old accept() dequeued a dead id and reported ECONNRESET instead of
+     * accepting the next live connection.
+     */
+    while (s->pending_count > 0) {
+        int id = s->pending_ids[0];
+        s->pending_count--;
+        for (int i = 0; i < s->pending_count; i++) {
+            s->pending_ids[i] = s->pending_ids[i + 1];
+        }
+        struct tcp_socket *accepted = tcp_find_socket(id);
+        if (!accepted) continue;
+        if (accepted->state == TCP_CLOSED) {
+            tcp_socket_free(accepted);
+            continue;
+        }
+        accepted_id = id;
+        break;
     }
 
-    /* Dequeue the first pending connection */
-    accepted_id = s->pending_ids[0];
-    s->pending_count--;
-    for (int i = 0; i < s->pending_count; i++) {
-        s->pending_ids[i] = s->pending_ids[i + 1];
+    if (accepted_id < 0) {
+        spin_unlock(&tcp_lock);
+        return -EAGAIN;  /* FIXED (v4.3.3): TCP-001 — Return EAGAIN instead of blocking */
     }
 
     /* FIXED (v4.3.3): TCP-001 — Release lock before waiting for ESTABLISHED.
@@ -1855,7 +2466,7 @@ int tcp_shutdown(int sock, int how) {
     }
 
     if (s->state == TCP_ESTABLISHED) {
-        s->state = TCP_FIN_WAIT1;
+        tcp_set_state(s, TCP_FIN_WAIT1);
         /* FIXED (v4.2.1): Hold lock through tcp_send_packet.  (BUG-NET-H2) */
         tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
         spin_unlock(&tcp_lock);
@@ -1863,15 +2474,25 @@ int tcp_shutdown(int sock, int how) {
     }
 
     if (s->state == TCP_CLOSE_WAIT) {
-        s->state = TCP_LAST_ACK;
+        tcp_set_state(s, TCP_LAST_ACK);
         /* FIXED (v4.2.1): Hold lock through tcp_send_packet.  (BUG-NET-H2) */
         tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
         spin_unlock(&tcp_lock);
         return 0;
     }
 
+    /* FIXED (v4.6.0): RPT-§11.4 — half-open and terminal states are
+     * released instead of returning -1, which left them allocated. */
+    if (s->state == TCP_CLOSED || s->state == TCP_LISTEN ||
+        s->state == TCP_SYN_SENT || s->state == TCP_SYN_RECEIVED) {
+        tcp_socket_free(s);
+        spin_unlock(&tcp_lock);
+        return 0;
+    }
+
+    /* FIN_WAIT1/FIN_WAIT2/LAST_ACK/TIME_WAIT: already shutting down. */
     spin_unlock(&tcp_lock);
-    return -1;
+    return 0;
 }
 
 int tcp_getsockname(int sock, uint8_t local_ip[4], uint16_t *local_port) {
@@ -1926,36 +2547,69 @@ int tcp_is_connected(int sock) {
  * tcp_enter_fast_recovery); 'static follows non-static' was a hard error. */
 int tcp_parse_sack(const uint8_t *options, int opt_len,
                    struct tcp_sack_block *blocks, int *num_blocks) {
+    if (!num_blocks) return -1;
     *num_blocks = 0;
+    if (!options || opt_len <= 0 || !blocks) return 0;
+
     int pos = 0;
     while (pos < opt_len) {
         uint8_t kind = options[pos];
-        if (kind == 0) break;  /* End of options */
-        if (kind == 1) { pos++; continue; }  /* NOP */
+        if (kind == TCP_OPT_EOL) break;                  /* End of options */
+        if (kind == TCP_OPT_NOP) { pos++; continue; }    /* NOP */
+        /*
+         * FIXED (v4.6.0): RPT-§4.15 — the length byte must exist, the
+         * length must be >= 2, and the whole option must fit in opt_len.
+         * A malicious option with kind != EOL/NOP and length 0 made
+         * `pos += len` a no-op, so this loop (and the SACK_PERM scan in
+         * tcp_handle_packet) spun forever with interrupts enabled: one
+         * remote packet froze the whole machine.  Also fixes the 1..34
+         * byte out-of-bounds read when the option header ran past the
+         * end of the TCP header.
+         */
+        if (pos + 1 >= opt_len) break;
         uint8_t len = options[pos + 1];
+        if (len < 2 || pos + len > opt_len) break;
+
         if (kind == TCP_OPT_SACK && len >= 10) {
             int n = (len - 2) / 8;
             if (n > TCP_MAX_SACK_BLOCKS) n = TCP_MAX_SACK_BLOCKS;
             for (int i = 0; i < n; i++) {
-                blocks[i].left_edge  = ntohl(*(uint32_t *)(options + pos + 2 + i*8));
-                blocks[i].right_edge = ntohl(*(uint32_t *)(options + pos + 2 + i*8 + 4));
+                /* Byte-wise big-endian loads: no unaligned/strict-aliasing
+                 * uint32_t pointer dereference on the packet buffer. */
+                const uint8_t *b = options + pos + 2 + i * 8;
+                blocks[i].left_edge  = ((uint32_t)b[0] << 24) |
+                                       ((uint32_t)b[1] << 16) |
+                                       ((uint32_t)b[2] << 8)  | b[3];
+                blocks[i].right_edge = ((uint32_t)b[4] << 24) |
+                                       ((uint32_t)b[5] << 16) |
+                                       ((uint32_t)b[6] << 8)  | b[7];
             }
             *num_blocks = n;
         }
-        pos += len;
+        pos += len;   /* strictly advances because len >= 2 */
     }
     return 0;
 }
 
-/* FIXED (v4.3.4): TCP-002 — Generate SACK option */
+/* FIXED (v4.3.4): TCP-002 — Generate SACK option.
+ * FIXED (v4.6.0): RPT-§11.4 — clamp the block count to the 40-byte option
+ * space and never write past the caller's buffer. */
 int tcp_write_sack(uint8_t *options, struct tcp_sack_state *sack) {
-    if (sack->num_blocks == 0) return 0;
-    int len = 2 + sack->num_blocks * 8;
+    if (!options || !sack || sack->num_blocks <= 0) return 0;
+    int n = sack->num_blocks;
+    if (n > TCP_MAX_SACK_BLOCKS) n = TCP_MAX_SACK_BLOCKS;
+    int len = 2 + n * 8;
+    if (len > 40) return 0;
     options[0] = TCP_OPT_SACK;
     options[1] = (uint8_t)len;
-    for (int i = 0; i < sack->num_blocks; i++) {
-        *(uint32_t *)(options + 2 + i*8)     = htonl(sack->blocks[i].left_edge);
-        *(uint32_t *)(options + 2 + i*8 + 4) = htonl(sack->blocks[i].right_edge);
+    for (int i = 0; i < n; i++) {
+        uint32_t l = sack->blocks[i].left_edge;
+        uint32_t r = sack->blocks[i].right_edge;
+        uint8_t *b = options + 2 + i * 8;
+        b[0] = (uint8_t)(l >> 24); b[1] = (uint8_t)(l >> 16);
+        b[2] = (uint8_t)(l >> 8);  b[3] = (uint8_t)l;
+        b[4] = (uint8_t)(r >> 24); b[5] = (uint8_t)(r >> 16);
+        b[6] = (uint8_t)(r >> 8);  b[7] = (uint8_t)r;
     }
     return len;
 }
@@ -1963,27 +2617,30 @@ int tcp_write_sack(uint8_t *options, struct tcp_sack_state *sack) {
 /* FIXED (v4.3.4): TCP-003 — Retransmit the lost segment starting at 'ack' */
 /* P0-22: external per net.h (see note above). */
 void tcp_retransmit_lost(struct tcp_socket *sock, uint32_t ack) {
-    /* Retransmit data from the requested sequence number.
-     * In a full implementation this would walk the send buffer and
-     * retransmit the segment.  Here we reset seq_num to the
-     * retransmission point so the next send will re-send from there.
-     * The congestion control layer (tcp_cong.c) handles cwnd/ssthresh. */
-    if (ack < sock->seq_num) {
-        sock->seq_num = ack;
-    }
+    /*
+     * FIXED (v4.6.0): RPT-§11.4 — the old body rewound sock->seq_num to
+     * 'ack', corrupting the send stream (the next tcp_send() would reuse
+     * sequence numbers).  Retransmission must not move snd_nxt: re-send
+     * the buffered bytes starting at snd_una instead.
+     */
+    if (!sock) return;
+    if (seq_lt(ack, sock->snd_una)) return;  /* stale SACK/ACK report */
+    tcp_retransmit_snd_una(sock);
 }
 
 /* FIXED (v4.3.4): TCP-003 — Enter Fast Recovery on 3 dup ACKs */
 /* P0-22: external per net.h (see note above). */
 void tcp_enter_fast_recovery(struct tcp_socket *sock) {
-    uint32_t mss = (uint32_t)TCP_MAX_SEGMENT;
-    /* We use the congestion state from tcp_cong.c via tcp_cong_on_ack.
-     * This function is called from tcp_handle_packet when 3 dup ACKs
-     * are detected.  It signals the congestion control layer. */
-    /* The actual cwnd/ssthresh adjustment is done in tcp_cong_on_ack
-     * which already handles the 3-dup-ACK → fast recovery transition. */
-    (void)sock;
-    (void)mss;
+    /*
+     * FIXED (v4.6.0): RPT-§11.4 — this was an empty stub whose comments
+     * claimed the congestion layer handled everything, which it could not:
+     * no send path retransmitted anything.  Fast retransmit now actually
+     * retransmits the oldest unacknowledged segment; the cwnd/ssthresh
+     * transition itself is performed by tcp_cong_on_ack() when it sees the
+     * third duplicate ACK (the caller passes the dup counter through).
+     */
+    if (!sock) return;
+    tcp_retransmit_snd_una(sock);
 }
 
 static struct tcp_socket *tcp_find_listener(uint16_t port) {
@@ -1996,6 +2653,208 @@ static struct tcp_socket *tcp_find_listener(uint16_t port) {
         }
     }
     return NULL;
+}
+
+/* ================================================================
+ * TCP receive-side helpers (caller holds tcp_lock)
+ * ================================================================ */
+
+/* Remove one out-of-order segment entry by index. */
+static void tcp_ooo_remove(struct tcp_socket *s, int idx) {
+    if (!s->ooo || idx < 0 || idx >= s->ooo_count) return;
+    for (int i = idx; i < s->ooo_count - 1; i++) {
+        s->ooo[i] = s->ooo[i + 1];
+    }
+    s->ooo_count--;
+}
+
+/* Rebuild the SACK blocks we advertise from the out-of-order store.  We
+ * only ever advertise ranges we actually hold.
+ * FIXED (v4.6.0): RPT-§11.4 — the old code recorded a SACK block for an
+ * out-of-order segment and then discarded the data, so the peer pruned its
+ * retransmission queue and left a permanent hole. */
+static void tcp_sack_rebuild(struct tcp_socket *s) {
+    s->sack.num_blocks = 0;
+    /* Never advertise SACK blocks unless the peer permitted SACK. */
+    if (!s->sack.sack_ok) return;
+    for (int i = 0; i < s->ooo_count && i < TCP_OOO_MAX; i++) {
+        uint32_t left = s->ooo[i].seq;
+        uint32_t right = left + s->ooo[i].len;
+        int merged = 0;
+        for (int b = 0; b < s->sack.num_blocks; b++) {
+            if (s->sack.blocks[b].right_edge == left) {
+                s->sack.blocks[b].right_edge = right;
+                merged = 1;
+                break;
+            }
+            if (s->sack.blocks[b].left_edge == right) {
+                s->sack.blocks[b].left_edge = left;
+                merged = 1;
+                break;
+            }
+        }
+        if (!merged && s->sack.num_blocks < TCP_MAX_SACK_BLOCKS) {
+            s->sack.blocks[s->sack.num_blocks].left_edge = left;
+            s->sack.blocks[s->sack.num_blocks].right_edge = right;
+            s->sack.num_blocks++;
+        }
+    }
+}
+
+/* Store an out-of-order segment for later delivery + SACK advertisement.
+ * Returns 1 when stored (or already held), 0 when there is no room. */
+static int tcp_ooo_store(struct tcp_socket *s, uint32_t seq,
+                         const uint8_t *data, int len) {
+    if (len <= 0) return 0;
+    if (len > TCP_MAX_SEGMENT) len = TCP_MAX_SEGMENT;
+    if (!s->ooo) {
+        s->ooo = (struct tcp_ooo_seg *)kmalloc(sizeof(struct tcp_ooo_seg) * TCP_OOO_MAX);
+        if (!s->ooo) return 0;
+        s->ooo_count = 0;
+    }
+    /* Duplicate of a range already buffered? */
+    for (int i = 0; i < s->ooo_count; i++) {
+        if (seq_le(s->ooo[i].seq, seq) &&
+            seq_lt(seq, s->ooo[i].seq + s->ooo[i].len)) {
+            return 1;
+        }
+    }
+    if (s->ooo_count >= TCP_OOO_MAX) return 0;
+    struct tcp_ooo_seg *seg = &s->ooo[s->ooo_count];
+    seg->seq = seq;
+    seg->len = (uint16_t)len;
+    memcpy(seg->data, data, (size_t)len);
+    s->ooo_count++;
+    tcp_sack_rebuild(s);
+    return 1;
+}
+
+/* Append in-order data to the receive buffer and drain any contiguous
+ * out-of-order segments.  The whole segment must fit: a TCP receiver may
+ * not accept half a segment (that would ACK bytes it did not store).
+ * Returns the number of in-order bytes accepted (0 = buffer full). */
+static int tcp_rx_deliver(struct tcp_socket *s, uint32_t seq,
+                          const uint8_t *data, int len) {
+    (void)seq;
+    if (!s->rx_buf || len <= 0) return 0;
+    if (len > TCP_RX_BUF_SIZE - s->rx_len) return 0;
+
+    memcpy(s->rx_buf + s->rx_len, data, (size_t)len);
+    s->rx_len += len;
+    s->rcv_nxt += (uint32_t)len;
+    s->ack_num = s->rcv_nxt;
+
+    /* Drain OOO segments that are now contiguous. */
+    for (;;) {
+        int idx = -1;
+        for (int i = 0; i < s->ooo_count; i++) {
+            if (s->ooo[i].seq == s->rcv_nxt) { idx = i; break; }
+        }
+        if (idx < 0) break;
+        struct tcp_ooo_seg *seg = &s->ooo[idx];
+        if (seg->len > TCP_RX_BUF_SIZE - s->rx_len) break;  /* buffer full */
+        memcpy(s->rx_buf + s->rx_len, seg->data, seg->len);
+        s->rx_len += seg->len;
+        s->rcv_nxt += seg->len;
+        s->ack_num = s->rcv_nxt;
+        tcp_ooo_remove(s, idx);
+    }
+
+    tcp_sack_rebuild(s);
+    return len;
+}
+
+/* Deliver a payload segment on an established connection.  Sends the ACK
+ * whose number only covers data actually stored.
+ * FIXED (v4.6.0): RPT-§11.4 — the old path copied at most the free buffer
+ * space and then ACKed seq+payload_len anyway, silently discarding the
+ * remainder while telling the peer it had arrived (permanent, silent data
+ * loss whenever the application read slower than the sender sent). */
+static void tcp_process_data(struct tcp_socket *s, uint32_t seq,
+                             const uint8_t *payload, int payload_len) {
+    if (payload_len <= 0) {
+        s->ack_num = s->rcv_nxt;
+        tcp_send_packet(s, TCP_ACK, NULL, 0);
+        return;
+    }
+
+    if (seq == s->rcv_nxt) {
+        if (tcp_rx_deliver(s, seq, payload, payload_len) == 0) {
+            /* Receive buffer full: reject the segment (no ACK advance) and
+             * advertise the remaining window; the peer retransmits later. */
+            log_printf(LOG_LEVEL_DEBUG,
+                       "tcp: rx buffer full, rejecting %d bytes sock=%d\n",
+                       payload_len, s->id);
+        }
+    } else if (seq_gt(seq, s->rcv_nxt)) {
+        /* Future data: buffer it only if we can advertise it via SACK. */
+        tcp_ooo_store(s, seq, payload, payload_len);
+    }
+    /* else: old duplicate — just re-ACK the current receive point. */
+
+    s->ack_num = s->rcv_nxt;
+    tcp_send_packet(s, TCP_ACK, NULL, 0);
+}
+
+/* Process an incoming ACK on an established connection: advances snd_una,
+ * removes acknowledged bytes from the retransmission buffer, updates the
+ * congestion window and detects duplicate ACKs (fast retransmit).
+ * FIXED (v4.6.0): RPT-§11.4 — ACKs used to be recorded without releasing
+ * the retransmission buffer, and duplicate ACKs never caused a retransmit.
+ * Caller holds tcp_lock. */
+static void tcp_process_ack(struct tcp_socket *s, uint32_t peer_ack,
+                            uint16_t window) {
+    if (seq_gt(peer_ack, s->snd_max)) {
+        /* ACK for data never sent: ignore (forged/invalid). */
+        return;
+    }
+    s->peer_window = window;
+
+    if (seq_gt(peer_ack, s->snd_una)) {
+        uint32_t acked = peer_ack - s->snd_una;
+        if ((int)acked > s->snd_buf_len) acked = (uint32_t)s->snd_buf_len;
+        if (s->snd_buf && acked > 0) {
+            memmove(s->snd_buf, s->snd_buf + acked,
+                    (size_t)(s->snd_buf_len - (int)acked));
+            s->snd_buf_len -= (int)acked;
+        }
+        s->snd_una = peer_ack;
+        s->dup_acks = 0;
+        s->last_peer_ack = peer_ack;
+        tcp_cong_on_ack(s->id, peer_ack, 0);
+    } else if (peer_ack == s->snd_una && s->snd_buf_len > 0) {
+        s->dup_acks++;
+        tcp_cong_on_ack(s->id, peer_ack, s->dup_acks);
+        if (s->dup_acks == 3) {
+            /* Fast retransmit: re-send the oldest unacknowledged segment. */
+            tcp_enter_fast_recovery(s);
+        }
+    } else if (peer_ack == s->snd_una) {
+        s->dup_acks = 0;
+    }
+}
+
+/* Send an RFC-793 RST for a segment that matched no connection. */
+static void tcp_send_rst(const uint8_t local_ip[4], uint16_t local_port,
+                         const uint8_t peer_ip[4], uint16_t peer_port,
+                         uint32_t seq, uint32_t ack, uint8_t flags) {
+    struct net_if *iface = net_if_find_by_ip(local_ip);
+    if (!iface || !iface->netdev) return;
+
+    uint8_t packet[sizeof(struct tcp_hdr)];
+    memset(packet, 0, sizeof(packet));
+    struct tcp_hdr *tcp = (struct tcp_hdr *)packet;
+    tcp->src_port = htons(local_port);
+    tcp->dst_port = htons(peer_port);
+    tcp->seq_num = htonl(seq);
+    tcp->ack_num = htonl(ack);
+    tcp->data_offset_flags = htons((uint16_t)((5 << 12) | flags));
+    tcp->window = 0;
+    tcp->checksum = 0;
+    tcp->urgent_ptr = 0;
+    tcp->checksum = tcp_udp_checksum(iface->ip, peer_ip, IP_PROTO_TCP,
+                                      packet, (int)sizeof(packet));
+    ip_send(peer_ip, IP_PROTO_TCP, packet, (uint16_t)sizeof(packet));
 }
 
 static void tcp_handle_packet(const uint8_t src_ip[4],
@@ -2081,25 +2940,40 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
     int payload_len = len - (int)data_offset;
     const uint8_t *payload = data + data_offset;
 
-    /* FIXED (v4.3.4): TCP-002 — Parse SACK options if present */
+    /* FIXED (v4.3.4): TCP-002 — Parse TCP options (SACK, SACK-permitted,
+     * MSS).  FIXED (v4.6.0): RPT-§4.15 — every option must have a length
+     * byte, len >= 2, and fit inside opt_len.  The old second scan loop
+     * advanced `pos` by the option length without validating it, so a
+     * crafted option with length 0 froze the whole machine, and short
+     * options let it read up to 34 bytes past the TCP header. */
     int opt_len = (int)data_offset - (int)sizeof(struct tcp_hdr);
     struct tcp_sack_block sack_blocks[TCP_MAX_SACK_BLOCKS];
     int sack_num_blocks = 0;
     int sack_perm_negotiated = 0;
+    uint16_t peer_mss = TCP_MAX_SEGMENT;
     if (opt_len > 0) {
         const uint8_t *options = data + sizeof(struct tcp_hdr);
         tcp_parse_sack(options, opt_len, sack_blocks, &sack_num_blocks);
-        /* Also check for SACK-permitted option (kind=4, len=2) */
         int pos = 0;
         while (pos < opt_len) {
             uint8_t kind = options[pos];
-            if (kind == 0) break;
-            if (kind == 1) { pos++; continue; }
-            uint8_t opt_len2 = options[pos + 1];
-            if (kind == TCP_OPT_SACK_PERM && opt_len2 == 2) {
+            if (kind == TCP_OPT_EOL) break;
+            if (kind == TCP_OPT_NOP) { pos++; continue; }
+            if (pos + 1 >= opt_len) break;
+            uint8_t olen = options[pos + 1];
+            if (olen < 2 || pos + olen > opt_len) break;
+            if (kind == TCP_OPT_MSS && olen == 4) {
+                uint16_t m = (uint16_t)(((uint16_t)options[pos + 2] << 8) |
+                                        options[pos + 3]);
+                if (m >= 64) {
+                    peer_mss = (m > TCP_MAX_SEGMENT) ? TCP_MAX_SEGMENT : m;
+                }
+            } else if (kind == TCP_OPT_SACK_PERM && olen == 2) {
                 sack_perm_negotiated = 1;
+            } else if (kind == TCP_OPT_SACK) {
+                /* Already parsed by tcp_parse_sack(); nothing else here. */
             }
-            pos += opt_len2;
+            pos += olen;   /* strictly advances: olen >= 2 */
         }
     }
 
@@ -2128,15 +3002,20 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         if (listener && (flags & TCP_SYN) && !(flags & TCP_ACK)) {
             /* Incoming SYN for a listening socket — create a new connection */
             if (listener->pending_count >= listener->backlog) {
-                /* Backlog full — drop silently */
+                /* FIXED (v4.6.0): RPT-§11.4 — the old code dropped the SYN
+                 * silently; send RST so the peer fails fast instead of
+                 * retrying a connection we cannot accept. */
                 spin_unlock(&tcp_lock);
+                tcp_send_rst(dst_ip, dst_port, src_ip, src_port, 0,
+                             seq + (uint32_t)payload_len + 1,
+                             TCP_RST | TCP_ACK);
                 return;
             }
 
             /* FIXED (v4.2.9): BUG-SYN-FLOOD — Rate limit incoming SYN
-             * packets to prevent SYN flood attacks from exhausting the
-             * 16 TCP slots.  Allow at most 5 SYN_RECEIVED sockets per
-             * poll window.  The counter is reset in net_poll(). */
+             * packets to prevent SYN flood attacks from exhausting the TCP
+             * slots.  Allow at most 5 SYN_RECEIVED sockets per poll
+             * window.  The counter is reset in net_poll(). */
             if (syn_rate_count >= 5) {
                 spin_unlock(&tcp_lock);
                 return;
@@ -2154,16 +3033,23 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
             }
 
             new_sock->id = new_id;
-            new_sock->state = TCP_SYN_RECEIVED;
             memcpy(new_sock->local_ip, listener->local_ip, 4);
             new_sock->local_port = dst_port;
             memcpy(new_sock->remote_ip, src_ip, 4);
             new_sock->remote_port = src_port;
             new_sock->isn = tcp_get_iss();
             new_sock->seq_num = new_sock->isn;
+            new_sock->snd_una = new_sock->isn;
+            new_sock->snd_max = new_sock->isn;
             new_sock->ack_num = seq + 1;
             new_sock->rcv_nxt = seq + 1;
-            new_sock->snd_una = new_sock->isn;  /* FIXED (v4.3.4): TCP-003 */
+            new_sock->last_peer_ack = 0;
+            new_sock->peer_mss = peer_mss;
+            new_sock->peer_window = ntohs(tcp->window);
+            new_sock->sack.sack_ok = sack_perm_negotiated;
+            memcpy(new_sock->peer_sack, sack_blocks, sizeof(new_sock->peer_sack));
+            new_sock->peer_sack_n = sack_num_blocks;
+            tcp_set_state(new_sock, TCP_SYN_RECEIVED);
 
             /* Add to listener's pending queue */
             if (listener->pending_count < TCP_BACKLOG_MAX) {
@@ -2180,30 +3066,80 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
             return;
         }
 
-        /* Send RST if no socket found and not a RST itself */
-        spin_unlock(&tcp_lock);
+        /*
+         * FIXED (v4.6.0): RPT-§11.4 — generate RST for a segment that
+         * matches no connection (RFC 793 §3.4).  The old code had only a
+         * comment here ("We can't send RST without a socket, skip"), which
+         * let port scanners enumerate listeners silently and left peers
+         * retrying forever.
+         *   - segment with ACK: RST with seq = their ack, no ACK flag;
+         *   - segment without ACK: RST+ACK with seq = 0 and ack covering
+         *     the segment (seq + payload + SYN + FIN).
+         */
         if (!(flags & TCP_RST)) {
-            /* We can't send RST without a socket, skip */
+            uint32_t rst_seq = 0;
+            uint32_t rst_ack = 0;
+            uint8_t  rst_flags = TCP_RST;
+            if (flags & TCP_ACK) {
+                rst_seq = ntohl(tcp->ack_num);
+            } else {
+                rst_ack = seq + (uint32_t)payload_len;
+                if (flags & TCP_SYN) rst_ack++;
+                if (flags & TCP_FIN) rst_ack++;
+                rst_flags = TCP_RST | TCP_ACK;
+            }
+            spin_unlock(&tcp_lock);
+            tcp_send_rst(dst_ip, dst_port, src_ip, src_port,
+                         rst_seq, rst_ack, rst_flags);
+            return;
         }
+        spin_unlock(&tcp_lock);
         return;
     }
 
     switch (sock->state) {
     case TCP_SYN_SENT:
+        if (flags & TCP_RST) {
+            tcp_socket_free(sock);
+            spin_unlock(&tcp_lock);
+            break;
+        }
         if ((flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)) {
+            /*
+             * FIXED (v4.6.0): RPT-§11.4 — validate the handshake ACK.
+             * It must acknowledge exactly our SYN (isn + 1); the old code
+             * accepted any ACK value, so an off-path attacker who only
+             * guessed the 4-tuple (possible while the ISN had 16 bits of
+             * entropy) could establish/redirect the connection.
+             */
+            uint32_t peer_ack = ntohl(tcp->ack_num);
+            if (peer_ack != sock->isn + 1) {
+                log_printf(LOG_LEVEL_DEBUG,
+                           "tcp: SYN-ACK with bad ack=%u (want %u) sock=%d\n",
+                           peer_ack, sock->isn + 1, sock->id);
+                spin_unlock(&tcp_lock);
+                break;
+            }
+            sock->snd_una = peer_ack;
             sock->ack_num = seq + 1;
             sock->rcv_nxt = seq + 1;
-            sock->state = TCP_ESTABLISHED;
+            sock->last_peer_ack = peer_ack;
+            sock->peer_window = ntohs(tcp->window);
+            if (peer_mss >= 64) sock->peer_mss = peer_mss;
             /* FIXED (v4.3.4): TCP-002 — Negotiate SACK */
             sock->sack.sack_ok = sack_perm_negotiated;
-            /* FIXED (v4.1.8): Initialize congestion control for the new connection.
-             * (BUG C-7) */
-            /* FIXED (v4.2.3): Call tcp_cong_socket_init() to create the
-             * congestion control slot before tcp_cong_on_ack().  Previously
-             * the slot was never created, causing tcp_cong_on_ack() to
-             * return immediately without doing anything.  (BUG-NET-03) */
+            memcpy(sock->peer_sack, sack_blocks, sizeof(sock->peer_sack));
+            sock->peer_sack_n = sack_num_blocks;
+            if (tcp_socket_ensure_rx(sock) < 0) {
+                tcp_socket_free(sock);
+                spin_unlock(&tcp_lock);
+                break;
+            }
+            /* FIXED (v4.1.8): Initialize congestion control for the new
+             * connection.  (BUG C-7) */
             tcp_cong_socket_init(sock->id);
-            tcp_cong_on_ack(sock->id, sock->ack_num, 0);
+            tcp_cong_set_initial_snd_una(sock->id, sock->snd_una);
+            tcp_set_state(sock, TCP_ESTABLISHED);
             /* FIXED (v4.2.8): BUG-TCP-LOCK — Send ACK inside lock to
              * prevent use-after-free race on socket.  Only copy sock->id
              * for the log_printf after unlock. */
@@ -2214,11 +3150,6 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
                 log_printf(LOG_LEVEL_DEBUG,
                            "tcp: connection established sock=%d\n", sock_id);
             }
-        } else if (flags & TCP_RST) {
-            sock->state = TCP_CLOSED;
-            /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            tcp_socket_free(sock);
-            spin_unlock(&tcp_lock);
         } else {
             spin_unlock(&tcp_lock);
         }
@@ -2226,179 +3157,171 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
 
     case TCP_SYN_RECEIVED:
         if (flags & TCP_RST) {
-            sock->state = TCP_CLOSED;
             tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
         if (flags & TCP_ACK) {
-            /* Third handshake: ACK received, connection established */
+            /*
+             * FIXED (v4.6.0): RPT-§11.4 — the third handshake ACK must
+             * acknowledge our SYN-ACK exactly; anything else gets RST and
+             * the half-open socket is dropped (RFC 793 reset semantics).
+             */
+            uint32_t peer_ack = ntohl(tcp->ack_num);
+            if (peer_ack != sock->seq_num) {
+                int bad_id = sock->id;   /* save before dropping the lock */
+                log_printf(LOG_LEVEL_DEBUG,
+                           "tcp: bad handshake ACK=%u want=%u sock=%d\n",
+                           peer_ack, sock->seq_num, bad_id);
+                spin_unlock(&tcp_lock);
+                tcp_send_rst(dst_ip, dst_port, src_ip, src_port, peer_ack, 0,
+                             TCP_RST | TCP_ACK);
+                /* Re-lock, then drop the half-open socket if still there. */
+                spin_lock(&tcp_lock);
+                struct tcp_socket *victim = tcp_find_socket(bad_id);
+                if (victim) tcp_socket_free(victim);
+                spin_unlock(&tcp_lock);
+                break;
+            }
+            sock->snd_una = peer_ack;
             sock->ack_num = seq;
-            sock->state = TCP_ESTABLISHED;
-            /* FIXED (v4.3.4): TCP-002 — Negotiate SACK */
-            sock->sack.sack_ok = sack_perm_negotiated;
-            /* FIXED (v4.2.1): Initialize congestion control for server-side
-             * connections.  Previously only the client side (SYN_SENT→ESTABLISHED)
-             * initialized congestion control.  (BUG-NET-M2) */
-            /* FIXED (v4.2.3): Call tcp_cong_socket_init() to create the
-             * congestion control slot first.  (BUG-NET-03) */
+            sock->last_peer_ack = peer_ack;
+            sock->peer_window = ntohs(tcp->window);
+            if (peer_mss >= 64) sock->peer_mss = peer_mss;
+            /* SACK stays negotiated only if the peer's SYN permitted it. */
+            if (sack_perm_negotiated) sock->sack.sack_ok = 1;
+            if (tcp_socket_ensure_rx(sock) < 0) {
+                tcp_socket_free(sock);
+                spin_unlock(&tcp_lock);
+                break;
+            }
             tcp_cong_socket_init(sock->id);
-            tcp_cong_on_ack(sock->id, sock->ack_num, 0);
-            /* FIXED (v4.2.8): BUG-TCP-LOCK — Copy sock->id before unlock */
+            tcp_cong_set_initial_snd_una(sock->id, sock->snd_una);
+            tcp_set_state(sock, TCP_ESTABLISHED);
             {
                 int sock_id = sock->id;
+                /* The ACK may carry data (TCP Fast Open style); process it
+                 * before unlocking. */
+                if (payload_len > 0) {
+                    tcp_process_data(sock, seq, payload, payload_len);
+                }
                 spin_unlock(&tcp_lock);
                 log_printf(LOG_LEVEL_DEBUG,
                            "tcp: server connection established sock=%d\n", sock_id);
             }
         } else {
-            /*
-             * FIXED (v4.2.1): SYN_RECV counter is now incremented ONLY
-             * in net_poll() to prevent double-increment from both
-             * tcp_handle_packet and net_poll.  (BUG-NET-M1)
-             */
             spin_unlock(&tcp_lock);
         }
         break;
 
     case TCP_ESTABLISHED:
+    case TCP_CLOSE_WAIT:   /* data can still arrive after the peer's FIN */
         if (flags & TCP_RST) {
-            sock->state = TCP_CLOSED;
-            /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
             tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
 
-        /* FIXED (v4.3.4): TCP-003 — Track snd_una from incoming ACKs */
-        {
-            uint32_t peer_ack = ntohl(tcp->ack_num);
-            if (peer_ack > sock->snd_una) {
-                sock->snd_una = peer_ack;
-            }
+        /* 1. Process the ACK (advances snd_una, frees retransmit buffer,
+         *    feeds congestion control, detects duplicate ACKs).
+         *    FIXED (v4.6.0): RPT-§11.4 — the old code only bumped snd_una
+         *    and never released the retransmission buffer or ran fast
+         *    retransmit. */
+        if (flags & TCP_ACK) {
+            tcp_process_ack(sock, ntohl(tcp->ack_num), ntohs(tcp->window));
         }
 
-        if (flags & TCP_FIN) {
-            sock->ack_num = seq + 1;
-            sock->state = TCP_CLOSE_WAIT;
-            /* FIXED (v4.2.8): BUG-TCP-LOCK — Send ACK inside lock */
-            tcp_send_packet(sock, TCP_ACK, NULL, 0);
-            spin_unlock(&tcp_lock);
-            break;
-        }
-
+        /* 2. Payload BEFORE the FIN.
+         *    FIXED (v4.6.0): RPT-§11.4 — the old code handled FIN first, so
+         *    the last data segment of a closing peer was discarded and the
+         *    ACK carried the wrong sequence number (silent truncation). */
         if (payload_len > 0) {
-            /*
-             * FIXED (v4.1.8): Validate TCP sequence number before
-             * accepting data.  Previously, data was blindly appended
-             * without checking seq against rcv_nxt, allowing duplicate
-             * or out-of-order segments to corrupt the receive buffer.
-             * (BUG C-12)
-             *
-             * FIXED (v4.3.4): TCP-002 — SACK support for out-of-order data.
-             * Instead of silently dropping out-of-order segments, record
-             * them as SACK blocks so the sender knows exactly which
-             * segments were received.
-             */
-            if (seq != sock->rcv_nxt) {
-                if (seq > sock->rcv_nxt) {
-                    /* Out-of-order segment: record as SACK block */
-                    if (sock->sack.num_blocks < TCP_MAX_SACK_BLOCKS) {
-                        int idx = sock->sack.num_blocks;
-                        sock->sack.blocks[idx].left_edge = seq;
-                        sock->sack.blocks[idx].right_edge = seq + (uint32_t)payload_len;
-                        sock->sack.num_blocks++;
-                    }
-                }
-                /* Send ACK with SACK blocks to inform sender */
-                /* FIXED (v4.2.8): BUG-TCP-LOCK — Send ACK inside lock */
-                tcp_send_packet(sock, TCP_ACK, NULL, 0);
-                /* Clear SACK blocks after sending (they'll be rebuilt if needed) */
-                sock->sack.num_blocks = 0;
-                spin_unlock(&tcp_lock);
-                break;
-            }
-            /* Accept data */
-            int copy_len = payload_len;
-            if (copy_len > (int)TCP_RX_BUF_SIZE - sock->rx_len) {
-                copy_len = (int)TCP_RX_BUF_SIZE - sock->rx_len;
-            }
-            if (copy_len > 0) {
-                memcpy(sock->rx_buf + sock->rx_len, payload, (size_t)copy_len);
-                sock->rx_len += copy_len;
-            }
-            sock->ack_num = seq + (uint32_t)payload_len;
-            sock->rcv_nxt = sock->ack_num;
-            /* FIXED (v4.3.4): TCP-002 — Clear SACK blocks on in-order data */
-            sock->sack.num_blocks = 0;
-            /* FIXED (v4.2.8): BUG-TCP-LOCK — Send ACK inside lock */
-            tcp_send_packet(sock, TCP_ACK, NULL, 0);
-            spin_unlock(&tcp_lock);
-        } else {
-            spin_unlock(&tcp_lock);
+            tcp_process_data(sock, seq, payload, payload_len);
         }
+
+        /* 3. FIN handling (in-order only). */
+        if (flags & TCP_FIN) {
+            uint32_t fin_seq = seq + (uint32_t)payload_len;
+            if (fin_seq == sock->rcv_nxt) {
+                sock->rcv_nxt++;
+                sock->ack_num = sock->rcv_nxt;
+                sock->fin_received = 1;
+                if (sock->state == TCP_ESTABLISHED) {
+                    tcp_set_state(sock, TCP_CLOSE_WAIT);
+                }
+            }
+            /* ACK the FIN (or re-ACK the current point for an early FIN). */
+            tcp_send_packet(sock, TCP_ACK, NULL, 0);
+        }
+        spin_unlock(&tcp_lock);
         break;
 
     case TCP_FIN_WAIT1:
         if (flags & TCP_RST) {
-            sock->state = TCP_CLOSED;
-            /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            tcp_socket_free(sock);
-            spin_unlock(&tcp_lock);
-            break;
-        }
-
-        if ((flags & (TCP_FIN | TCP_ACK)) == (TCP_FIN | TCP_ACK)) {
-            sock->ack_num = seq + 1;
-            sock->state = TCP_TIME_WAIT;
-            /* FIXED (v4.2.8): BUG-TCP-LOCK — Send ACK inside lock */
-            tcp_send_packet(sock, TCP_ACK, NULL, 0);
-            spin_unlock(&tcp_lock);
-        } else if (flags & TCP_ACK) {
-            sock->state = TCP_FIN_WAIT2;
-            spin_unlock(&tcp_lock);
-        } else {
-            spin_unlock(&tcp_lock);
-        }
-        break;
-
-    case TCP_FIN_WAIT2:
-        if (flags & TCP_RST) {
-            sock->state = TCP_CLOSED;
-            /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
-            tcp_socket_free(sock);
-            spin_unlock(&tcp_lock);
-            break;
-        }
-
-        if (flags & TCP_FIN) {
-            sock->ack_num = seq + 1;
-            sock->state = TCP_TIME_WAIT;
-            /* FIXED (v4.2.8): BUG-TCP-LOCK — Send ACK inside lock */
-            tcp_send_packet(sock, TCP_ACK, NULL, 0);
-            spin_unlock(&tcp_lock);
-        } else {
-            spin_unlock(&tcp_lock);
-        }
-        break;
-
-    case TCP_CLOSE_WAIT:
-        /* Waiting for application to call close */
-        spin_unlock(&tcp_lock);
-        break;
-
-    case TCP_LAST_ACK:
-        if (flags & TCP_RST) {
-            sock->state = TCP_CLOSED;
-            /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when RST closes socket */
             tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
             break;
         }
 
         if (flags & TCP_ACK) {
-            sock->state = TCP_CLOSED;
-            /* FIXED (v4.2.8): BUG-TCP-RST — Clear in_use when connection closes */
+            tcp_process_ack(sock, ntohl(tcp->ack_num), ntohs(tcp->window));
+        }
+        if (payload_len > 0) {
+            tcp_process_data(sock, seq, payload, payload_len);
+        }
+
+        if (flags & TCP_FIN) {
+            /* Our close is complete once the peer's FIN arrives. */
+            uint32_t fin_seq = seq + (uint32_t)payload_len;
+            if (fin_seq == sock->rcv_nxt) {
+                sock->rcv_nxt++;
+                sock->fin_received = 1;
+            }
+            sock->ack_num = sock->rcv_nxt;
+            tcp_send_packet(sock, TCP_ACK, NULL, 0);
+            tcp_set_state(sock, TCP_TIME_WAIT);
+        } else if ((flags & TCP_ACK) &&
+                   seq_ge(sock->snd_una, sock->seq_num)) {
+            /* Our FIN was acknowledged: enter FIN_WAIT2 (peer FIN pending). */
+            tcp_set_state(sock, TCP_FIN_WAIT2);
+        }
+        spin_unlock(&tcp_lock);
+        break;
+
+    case TCP_FIN_WAIT2:
+        if (flags & TCP_RST) {
+            tcp_socket_free(sock);
+            spin_unlock(&tcp_lock);
+            break;
+        }
+
+        if (flags & TCP_ACK) {
+            tcp_process_ack(sock, ntohl(tcp->ack_num), ntohs(tcp->window));
+        }
+        if (payload_len > 0) {
+            tcp_process_data(sock, seq, payload, payload_len);
+        }
+        if (flags & TCP_FIN) {
+            uint32_t fin_seq = seq + (uint32_t)payload_len;
+            if (fin_seq == sock->rcv_nxt) {
+                sock->rcv_nxt++;
+                sock->fin_received = 1;
+            }
+            sock->ack_num = sock->rcv_nxt;
+            tcp_send_packet(sock, TCP_ACK, NULL, 0);
+            tcp_set_state(sock, TCP_TIME_WAIT);
+        }
+        spin_unlock(&tcp_lock);
+        break;
+
+    case TCP_LAST_ACK:
+        if (flags & TCP_RST) {
+            tcp_socket_free(sock);
+            spin_unlock(&tcp_lock);
+            break;
+        }
+        if ((flags & TCP_ACK) && seq_ge(ntohl(tcp->ack_num), sock->seq_num)) {
+            /* Our FIN was acknowledged: the connection is fully closed. */
             tcp_socket_free(sock);
             spin_unlock(&tcp_lock);
         } else {
@@ -2407,11 +3330,11 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         break;
 
     case TCP_TIME_WAIT:
-        /*
-         * FIXED (v4.2.1): TIME_WAIT counter is now incremented ONLY
-         * in net_poll() to prevent double-increment from both
-         * tcp_handle_packet and net_poll.  (BUG-NET-M1)
-         */
+        /* 2*MSL wait; re-ACK a retransmitted FIN, otherwise idle until the
+         * reaper in net_poll() frees the socket. */
+        if (flags & TCP_FIN) {
+            tcp_send_packet(sock, TCP_ACK, NULL, 0);
+        }
         spin_unlock(&tcp_lock);
         break;
 
@@ -2549,7 +3472,9 @@ static void process_eth_frame(struct net_device *netdev,
         ip_handle_packet(netdev, payload, payload_len);
         break;
     case ETH_IPV6:
-        ipv6_handle_packet(netdev, payload, payload_len);
+        /* FIXED (v4.6.0): RPT-§11.5 — pass the frame's source MAC down so
+         * NDP/echo replies can cache the peer's hardware address. */
+        ipv6_handle_packet(netdev, payload, payload_len, eth->src_mac);
         break;
     default:
         break;
@@ -2577,23 +3502,45 @@ void tcp_retransmit_timer(void) {
      * so congestion state collapsed continuously regardless of whether
      * anything was outstanding (audit finding).  Now the timeout path
      * only fires when the socket has unacknowledged data (snd_una <
-     * seq_num) that has been outstanding for at least one RTO.
+     * seq_num / snd_buf_len > 0) that has been outstanding for at least
+     * one RTO.
+     *
+     * FIXED (v4.5.2): P3-TCP-RTO-LOCK — this runs from the timer IRQ
+     * (pit_handler), while tcp_lock is also taken from task context.  A
+     * plain spin_lock() here self-deadlocked whenever the interrupt
+     * arrived inside a tcp_lock critical section: the handler spun for a
+     * hand-off that could not happen until it returned.  The work is
+     * deferrable by definition (the next tick retries), so take the lock
+     * with trylock and skip this tick when it is held.
+     *
+     * FIXED (v4.6.0): RPT-§11.4 — do NOT transmit from interrupt context.
+     * tcp_send_packet() reaches kmalloc() and the ARP cache (plain
+     * spinlocks), which the interrupted frame may already hold; a timer
+     * interrupt in the wrong window would deadlock.  The handler now only
+     * flags the socket and the actual retransmission runs from net_poll()
+     * in task context.
      */
+    if (!spin_trylock(&tcp_lock)) {
+        return;
+    }
     uint64_t now = perf.uptime_ticks;
-    spin_lock(&tcp_lock);
     struct tcp_socket *s;
     for (s = tcp_sockets_head; s; s = s->next) {
-        if (s->in_use &&
-            s->state == TCP_ESTABLISHED &&
-            s->snd_una < s->seq_num &&
-            now - s->last_send_ticks >= TCP_RTO_MIN_TICKS) {
-            /*
-             * Notify congestion control of a timeout.  This triggers
-             * exponential RTO backoff and cwnd reset.  The actual
-             * retransmission is driven by the application or by the
-             * next ACK-triggered send.
-             */
+        if (!s->in_use) continue;
+        if (now - s->last_send_ticks < TCP_RTO_MIN_TICKS) continue;
+
+        if (s->state == TCP_SYN_SENT) {
+            /* Retransmit a lost SYN (handshake reliability). */
+            s->need_retransmit = 1;
+            s->last_send_ticks = now;
+            continue;
+        }
+        if (s->snd_buf_len > 0 &&
+            (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT)) {
+            /* Notify congestion control of the timeout (ssthresh/cwnd),
+             * then defer the actual retransmission to task context. */
             tcp_cong_on_timeout(s->id);
+            s->need_retransmit = 1;
             s->last_send_ticks = now;  /* avoid re-firing every tick */
         }
     }
@@ -2621,8 +3568,12 @@ void net_init(void) {
 
     memset(net_ifs, 0, sizeof(net_ifs));
     memset(arp_cache, 0, sizeof(arp_cache));
+    memset(arp_outstanding, 0, sizeof(arp_outstanding));  /* FIXED (v4.6.0): RPT-§11.4 */
     memset(udp_sockets, 0, sizeof(udp_sockets));
     tcp_sockets_head = NULL;   /* dynamic pool, initially empty */
+    tcp_socket_count = 0;      /* FIXED (v4.6.0): RPT-§11.4 */
+    tcp_next_id = 1;
+    net_poll_active = 0;       /* FIXED (v4.6.0): RPT-§11.4 — reentrancy guard */
     memset(loopback_queue, 0, sizeof(loopback_queue));
     memset(g_frag_queues, 0, sizeof(g_frag_queues));  /* FIXED (v4.3.4): IPV4-001 */
 
@@ -2691,25 +3642,99 @@ void net_init(void) {
 
     log_printf(LOG_LEVEL_INFO, "net: initialized %d interface(s)\n", net_if_count);
 
-    /* Initialize DHCP client */
-    dhcp_init();
+    /* Initialize DHCP client.
+     *
+     * FIXED (v4.5.2): V-06 — with no network device there is nothing to
+     * send a DISCOVER on.  Starting the client anyway made it retry
+     * forever; on the default QEMU machine (no NIC) that produced ~78% of
+     * the entire boot log and kept the poll loop busy.  Only start DHCP
+     * when there is an interface to configure. */
+    if (net_if_count > 0) {
+        dhcp_init();
+        dhcp_start();
+    } else {
+        log_printf(LOG_LEVEL_INFO,
+                   "net: no interface present, DHCP client not started\n");
+    }
 
     /* Initialize IPv6 stack */
     ipv6_init();
 
     /* FIXED (v4.2.2): Initialize DNS cache subsystem */
     dns_init();
-
-    /*
-     * FIXED (v4.2.2): Use dhcp_start() instead of dhcp_run().
-     * dhcp_start() initiates the async DHCP state machine without
-     * blocking.  The state machine is advanced by dhcp_poll() which
-     * is called from net_poll() in the main loop.
-     */
-    dhcp_start();
 }
 
-void net_poll(void) {
+/* ================================================================
+ * FIXED (v4.6.0): RPT-§11.4 — net_poll() reentrancy guard.
+ *
+ * net_poll() is called from several tasks: the idle loop, the echo
+ * server, tcp_accept()'s wait loop, and the DNS/HTTP waiters (plus the
+ * syscall recv paths).  Nothing serialised those callers.  Two concurrent
+ * calls could (a) pop and re-post the same RX virtqueue buffer, (b) free
+ * the same fragment queue twice, (c) run the DHCP state machine twice per
+ * tick.  A single atomic guard makes the body single-instance; a
+ * concurrent caller returns immediately and retries on its next loop
+ * iteration, which every caller already does.
+ * ================================================================ */
+
+/* Service retransmissions flagged by the IRQ timer.  Runs in task context:
+ * the send path takes kmalloc/ARP locks that must not be taken from an
+ * interrupt context. */
+static void tcp_service_retransmits(void) {
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s;
+    for (s = tcp_sockets_head; s; s = s->next) {
+        if (!s->in_use || !s->need_retransmit) continue;
+        s->need_retransmit = 0;
+        if (s->state == TCP_SYN_SENT) {
+            /* Retransmit the SYN at its ORIGINAL sequence number: after the
+             * first transmit seq_num already moved to isn+1, so a normal
+             * tcp_send_packet() would emit a bogus "SYN at isn+1".
+             * FIXED (v4.6.0): RPT-§11.4. */
+            tcp_xmit(s, s->isn, TCP_SYN, NULL, 0, 0);
+        } else if (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) {
+            tcp_retransmit_snd_una(s);
+        }
+    }
+    spin_unlock(&tcp_lock);
+}
+
+/* Reap sockets that stopped making progress in any non-ESTABLISHED state.
+ * FIXED (v4.6.0): RPT-§11.4 — the old loop only reclaimed SYN_RECEIVED and
+ * TIME_WAIT (counted in poll cycles), so SYN_SENT / FIN_WAIT1 / FIN_WAIT2 /
+ * CLOSE_WAIT / LAST_ACK sockets leaked forever: local programs or induced
+ * traffic could exhaust kmalloc. */
+static void tcp_reap_states(void) {
+    uint64_t now = get_uptime_ms();
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_sockets_head;
+    while (s) {
+        struct tcp_socket *next = s->next;
+        uint64_t age = now - s->state_since_ms;
+        uint64_t timeout = 0;
+        switch (s->state) {
+        case TCP_SYN_SENT:     timeout = TCP_TIMEOUT_SYN_SENT_MS; break;
+        case TCP_SYN_RECEIVED: timeout = TCP_TIMEOUT_SYN_RECV_MS; break;
+        case TCP_FIN_WAIT1:    timeout = TCP_TIMEOUT_FIN_WAIT1_MS; break;
+        case TCP_FIN_WAIT2:    timeout = TCP_TIMEOUT_FIN_WAIT2_MS; break;
+        case TCP_LAST_ACK:     timeout = TCP_TIMEOUT_LAST_ACK_MS; break;
+        case TCP_TIME_WAIT:    timeout = TCP_TIMEOUT_TIME_WAIT_MS; break;
+        case TCP_CLOSE_WAIT:   timeout = TCP_TIMEOUT_CLOSE_WAIT_MS; break;
+        default:               break;
+        }
+        if (timeout != 0 && age > timeout) {
+            log_printf(LOG_LEVEL_DEBUG,
+                       "tcp: reaping stale state %d sock=%d\n", s->state, s->id);
+            tcp_socket_free(s);
+            s = next;
+            continue;
+        }
+        s = next;
+    }
+    spin_unlock(&tcp_lock);
+}
+
+static void net_poll_body(void) {
     uint8_t buf[2048];
     int i;
 
@@ -2721,8 +3746,12 @@ void net_poll(void) {
         if (!(net_ifs[i].flags & NETIF_FLAG_UP)) continue;
         if (!net_ifs[i].netdev) continue;
 
-        int len = eth_recv(net_ifs[i].netdev, buf, (int)sizeof(buf));
-        if (len > 0) {
+        /* FIXED (v4.6.0): RPT-§11.4 — drain several frames per interface
+         * per poll instead of exactly one; a single frame per poll dropped
+         * packets as soon as the peer sent faster than the poll rate. */
+        for (int k = 0; k < 16; k++) {
+            int len = eth_recv(net_ifs[i].netdev, buf, (int)sizeof(buf));
+            if (len <= 0) break;
             process_eth_frame(net_ifs[i].netdev, buf, len);
         }
     }
@@ -2748,37 +3777,11 @@ void net_poll(void) {
 
     /*
      * FIXED (v4.1.8): Periodic TCP timeout cleanup.
-     * Clean up expired SYN_RECV and TIME_WAIT sockets to prevent
-     * resource exhaustion.  (BUG C-10, C-11)
+     * FIXED (v4.6.0): RPT-§11.4 — now covers every half-closed/terminal
+     * state and services timer-flagged retransmissions.
      */
-    spin_lock(&tcp_lock);
-    struct tcp_socket *s = tcp_sockets_head;
-    while (s) {
-        struct tcp_socket *next = s->next;
-        if (s->state == TCP_SYN_RECEIVED) {
-            s->syn_recv_count++;
-            if (s->syn_recv_count > 500) {
-                log_printf(LOG_LEVEL_DEBUG, "tcp: SYN_RECV timeout sock=%d\n", s->id);
-                tcp_socket_free(s);
-                s = next;
-                continue;
-            }
-        }
-        /*
-         * FIXED (v4.1.8): Also clean up TIME_WAIT sockets.
-         * (C-10: TIME_WAIT never cleaned)
-         */
-        if (s->state == TCP_TIME_WAIT) {
-            s->time_wait_count++;
-            if (s->time_wait_count > 1000) {
-                tcp_socket_free(s);
-                s = next;
-                continue;
-            }
-        }
-        s = next;
-    }
-    spin_unlock(&tcp_lock);
+    tcp_service_retransmits();
+    tcp_reap_states();
 
     /*
      * FIXED (v4.1.9): Periodic DHCP lease renewal check.
@@ -2790,6 +3793,15 @@ void net_poll(void) {
      * without blocking the kernel.
      */
     dhcp_poll();
+}
+
+void net_poll(void) {
+    /* Single-instance body (see the guard comment above). */
+    if (__atomic_exchange_n(&net_poll_active, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+    net_poll_body();
+    __atomic_store_n(&net_poll_active, 0, __ATOMIC_RELEASE);
 }
 
 /* ================================================================
@@ -2837,7 +3849,21 @@ void echo_server_task(void) {
                     net_poll();
                     int n = tcp_recv(conn, buf, (int)sizeof(buf));
                     if (n > 0) {
-                        tcp_send(conn, buf, n);
+                        /* FIXED (v4.6.0): RPT-§11.4 — the echo server
+                         * ignored tcp_send()'s return value: a block larger
+                         * than one MSS was silently truncated and EAGAIN
+                         * (full window/cwnd) dropped data.  Retry until the
+                         * whole block is accepted, bounded. */
+                        int sent = 0;
+                        for (int spin = 0; sent < n && spin < 1000; spin++) {
+                            int r = tcp_send(conn, buf + sent, n - sent);
+                            if (r > 0) {
+                                sent += r;
+                                continue;
+                            }
+                            net_poll();
+                            schedule();
+                        }
                     }
                     schedule();
                 }

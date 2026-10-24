@@ -1,12 +1,22 @@
 /*
  * arch/loongarch64/context.S - LoongArch 64-bit context switch
  *
- * Saves and restores the full register set for context switching.
+ * Saves and restores the general-purpose register set used by a task.
  * LoongArch has 32 general-purpose registers ($r0-$r31, $r0 = zero).
  *
  * Register layout on stack (top to bottom):
  *   $r1(ra), $r2(tp), $r3(sp), $r4-$r31 (a0-a7, t0-t8, s0-s8, fp)
- *   (31 registers × 8 bytes = 248 bytes)
+ *
+ * FIXED (v4.6.0): RPT-§13.1 — the frame used to be 248 bytes, i.e.
+ * sp % 16 == 8 after `addi.d sp, sp, -248`, which violates the LA64
+ * psABI 16-byte stack alignment at any call boundary.  The frame is 256
+ * bytes now (8 padding bytes above $r31); all register offsets are
+ * unchanged.
+ *
+ * HONEST STATUS: there is no scheduler integration for this architecture,
+ * so this routine has no agreed frame contract with a task creator (the
+ * x86_64 create_task()/schedule() frame is architecture-specific).  It is a
+ * self-consistent save/restore pair, not a runnable switch.
  *
  * context_switch(old_sp_ptr, new_sp):
  *   a0 = pointer to uint64_t where old SP is stored
@@ -18,7 +28,7 @@
 
 context_switch:
     /* Save all general-purpose registers */
-    addi.d $sp, $sp, -248
+    addi.d $sp, $sp, -256
 
     st.d $r1,  $sp, 0           /* $ra (return address) */
     st.d $r2,  $sp, 8           /* $tp (thread pointer) */
@@ -53,7 +63,7 @@ context_switch:
     st.d $r31, $sp, 240         /* reserved */
 
     /* Save correct sp value to the saved r3 slot */
-    addi.d $t0, $sp, 248        /* pre-adjust sp */
+    addi.d $t0, $sp, 256        /* pre-adjust sp */
     st.d $t0, $sp, 16
 
     /* Save current stack pointer into *old_sp_ptr (a0) */
@@ -95,7 +105,7 @@ context_switch:
     ld.d $r30, $sp, 232
     ld.d $r31, $sp, 240
 
-    addi.d $sp, $sp, 248
+    addi.d $sp, $sp, 256
     jirl $r0, $r1, 0
 
     .section .note.GNU-stack,"",@progbits

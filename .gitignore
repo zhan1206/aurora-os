@@ -41,8 +41,12 @@ desktop.ini
 # Compiled userspace binaries (additional)
 userspace/dynhello
 userspace/ld-so/ld.so
+userspace/ld-so/ld-so.o
 userspace/libdyn.so
 userspace/syscall_test
+userspace/cat
+userspace/echo
+userspace/ls
 
 # Python cache
 __pycache__/
@@ -57,3 +61,21 @@ tools/__pycache__/
 
 # QEMU filter-dump / socket capture artifacts
 *.pcap
+
+# FIXED (v4.6.0): RPT-§16.3 — generated firmware/disk images and capture junk
+# (scripts/logs held 133MB of untracked ESP/OVMF images; never commit them).
+*.img
+*.fd
+/scripts/logs/
+/test_report.json
+
+# CI/local verification scratch files (build.yml writes these next to the tree)
+/test-results.xml
+/kernel.elf.*
+/qemu_serial.log
+/qemu_output.log
+/output/
+
+# Internal review/remediation workspace (audit report, module fix reports,
+# build/run logs). Not part of the source tree.
+/.review/

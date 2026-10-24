@@ -1,5 +1,5 @@
 /*
- * pf_handler.S - Page fault (#PF, vector 14) entry/exit wrapper (FIXED v2)
+ * pf_handler.S - Page fault (#PF, vector 14) entry/exit wrapper
  *
  * Fixes:
  *   - Conditional swapgs: only swap if fault was in user mode
@@ -7,12 +7,27 @@
  *   - pf_handler_c now handles COW faults (in pagetable.c).
  *     If it returns (COW resolved), we restore and iretq normally.
  *     If it panics, we never reach iretq.
+ *   - FIXED (v4.5.3) audit V-07: freeze the complete #PF context
+ *     (CS/RIP/RSP/RFLAGS/SS + all GPRs + CR2/CR3) into a struct
+ *     panic_frame via pf_register_panic_frame() before pf_handler_c()
+ *     runs, so a panic from the page-fault path prints the faulting
+ *     context instead of the panic handler's own registers.  The stub
+ *     does not spill rbx/r12-r15, so they are passed in registers while
+ *     they still hold the fault-time values.
+ *   - FIXED (v4.5.3) audit V-02: after pf_handler_c() returns, call
+ *     pf_handler_tail().  pf_handler_c() converts unresolvable faults
+ *     (SMAP violations, faults outside every VMA, OOM) into a SIGSEGV
+ *     and returns; iretq'ing back to the faulting instruction retried it
+ *     forever because signal delivery only runs on the syscall return
+ *     path.  The tail hook terminates the faulting task instead.
  */
     .text
     .global pf_handler
     .type pf_handler,@function
 
     .extern pf_handler_c
+    .extern pf_handler_tail
+    .extern pf_register_panic_frame
 
 pf_handler:
     /*
@@ -39,17 +54,60 @@ pf_handler:
     push %r11
 
     /*
+     * V-07: publish the fault context for the panic dumper.
+     * rdi = &saved-r11 slot; rbx/r12-r15 arrive in registers because the
+     * compiler prologue of pf_handler_c() would preserve (not expose)
+     * them.  Layout expected by pf_register_panic_frame():
+     *   [rsp+0]=r11 [8]=r10 [16]=r9 [24]=r8 [32]=rdi [40]=rsi [48]=rdx
+     *   [56]=rcx [64]=rax [72]=saved rbp
+     *   [80]=error_code [88]=RIP [96]=CS [104]=RFLAGS [112]=RSP [120]=SS
+     */
+    mov %rsp, %rdi
+    mov %rbx, %rsi
+    mov %r12, %rdx
+    mov %r13, %rcx
+    mov %r14, %r8
+    mov %r15, %r9
+    call pf_register_panic_frame
+
+    /*
      * Push error_code as first argument to pf_handler_c.
      * After 10 pushes (rbp + 9 regs = 80 bytes), error_code is at RSP+80.
      * FIXED (v4.5.0): P1-PF-RIP — also pass the faulting RIP (RSP+88) and
      * the faulting RSP (RSP+112, CPU frame: err/RIP/CS/RFLAGS/RSP) so the
      * C handler can log the exact faulting instruction and its caller.
+     *
+     * FIXED (v4.6.0): RPT-§8.2 (Medium) — for a SAME-PRIVILEGE fault the
+     * CPU does not push RSP/SS, so the word at RSP+112 is the value that
+     * happened to sit just above the interrupted stack pointer, not a
+     * stack pointer.  Passing it made every kernel-mode #PF log a bogus
+     * "fault_rsp".  For CS.RPL == 0 the fault-time RSP is exactly
+     * RSP+112 (the address one word above the pushed RFLAGS after the
+     * 80-byte save area), which is what the LEA below passes instead.
+     * The panic frame published by pf_register_panic_frame() already
+     * performs the same RPL split in kernel/panic.c, so we only fix the
+     * C-handler argument here. 
      */
     mov 80(%rsp), %rdi
     mov 88(%rsp), %rsi
     mov 112(%rsp), %rdx
+    testb $3, 96(%rsp)          /* CS.RPL: 0 = kernel-mode fault */
+    jnz 1f
+    lea 112(%rsp), %rdx         /* same-privilege: computed fault RSP */
+1:
     /* Call C handler (may return for COW faults, or panic) */
     call pf_handler_c
+
+    /*
+     * V-02: if pf_handler_c() could not resolve the fault it has already
+     * raised SIGSEGV for the current task; terminate it here instead of
+     * returning to the faulting instruction (which would retry the fault
+     * forever).  This never returns when it kills.  The V-07 frame is
+     * owned by this hook from now on: it clears it on every path that
+     * returns, but keeps it published for the panic paths that dump it.
+     */
+    mov 80(%rsp), %rdi
+    call pf_handler_tail
 
     /* Restore registers */
     pop %r11

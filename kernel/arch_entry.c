@@ -1,9 +1,20 @@
 /*
  * arch_entry.c - Common kernel entry point for non-x86_64 architectures
  *
- * This is the C entry point called from arch/<arch>/boot.S after arch_early_init().
- * It provides a minimal kernel initialization sequence for riscv64, aarch64,
- * and loongarch64 platforms.
+ * This is the C entry point called from arch/<arch>/boot.S after
+ * arch_early_init().
+ *
+ * HONEST STATUS (FIXED v4.6.0, RPT-§13.1): the riscv64, aarch64 and
+ * loongarch64 ports are bootstrap skeletons.  They prove that the toolchain
+ * can build a freestanding image, that the boot stub reaches C, and that the
+ * early MMU/GIC/CSR programming is syntactically and structurally right.
+ * They do NOT provide a runnable kernel: there is no scheduler integration,
+ * no interrupt-controller driver layer, no timer subsystem, no device
+ * discovery, no userspace and no syscall ABI for these architectures.  The
+ * old banner printed "[INIT] Memory subsystem... / Scheduler... / booted
+ * successfully" without executing a single line of it, which is exactly the
+ * kind of cosmetic output this cleanup removes; kmain now reports what it
+ * actually did and halts.
  *
  * For x86_64, kernel/main.c provides the native kernel_main() entry point.
  *
@@ -22,9 +33,6 @@ void __attribute__((weak)) embed_init(void) {
     /* No embedded filesystem */
 }
 
-/* Forward declarations */
-void arch_early_init(void);
-
 /*
  * kmain — Common kernel entry for non-x86_64 architectures.
  *
@@ -39,47 +47,40 @@ void kmain(uint64_t arg0, uint64_t arg1)
 {
     (void)arg1;
 
-    /* Call arch-specific early initialization (MMU, console, GIC, etc.) */
-    arch_early_init();
+    /*
+     * FIXED (v4.6.0): RPT-§13.1 — arch_early_init() must NOT be called
+     * here.  Every boot.S already calls it before branching to kmain()
+     * (riscv64/boot.S, aarch64/boot.S, loongarch64/boot.S), and the
+     * aarch64 implementation clears and rebuilds the live page tables:
+     * calling it a second time from C wiped the tables the CPU was
+     * currently executing on.
+     */
 
-    /* Basic serial output — platform-specific UART init is done in arch_early_init */
     printk("\n");
     printk("========================================\n");
-    printk("  AuroraOS — Multi-Architecture Kernel\n");
+    printk("  AuroraOS - bootstrap skeleton\n");
     printk("========================================\n");
 
 #if defined(ARCH_RISCV64)
     printk("  Architecture: RISC-V 64-bit (rv64gc)\n");
     printk("  Hart ID:      %d\n", (int)arg0);
-    printk("  MMU:          Sv39 (enabled)\n");
-    printk("  Console:      SBI ecall\n");
+    printk("  Early init:   SBI console, Sv39 identity map (1 GiB)\n");
 #elif defined(ARCH_AARCH64)
     printk("  Architecture: AArch64 (ARMv8)\n");
     printk("  DTB:          0x%x\n", (unsigned int)arg0);
-    printk("  MMU:          4 KiB granule (enabled)\n");
-    printk("  GIC:          GICv2 (initialized)\n");
+    printk("  Early init:   TTBR0 4 KiB granule, MMU on, GICv2 CPU iface\n");
 #elif defined(ARCH_LOONGARCH64)
     printk("  Architecture: LoongArch 64-bit (LA64)\n");
     printk("  Firmware arg: 0x%x\n", (unsigned int)arg0);
-    printk("  MMU:          Direct mapping (DA=1)\n");
-    printk("  CSR:          Configured\n");
+    printk("  Early init:   direct-address mode, TLB invalidated (no paging)\n");
 #endif
 
     printk("========================================\n");
-    printk("  Kernel entry point reached successfully.\n");
-
-    /* Initialize physical memory (bootstrap-only on non-x86_64 ports) */
-    printk("  [INIT] Memory subsystem...\n");
-
-    /* Initialize slab allocator */
-    printk("  [INIT] Slab allocator...\n");
-
-    /* Initialize scheduler */
-    printk("  [INIT] Scheduler...\n");
-
-    /* Boot complete */
-    printk("\n  [ OK ] AuroraOS kernel booted successfully.\n");
-    printk("  System ready. Entering idle loop.\n\n");
+    printk("  C entry point reached.  This port is NOT a runnable\n");
+    printk("  kernel yet: no scheduler, no timer, no drivers, no\n");
+    printk("  userspace.  It halts here by design.\n");
+    printk("  Use the x86_64 build for a working system.\n");
+    printk("========================================\n");
 
     /* Halt / idle loop */
     while (1) {

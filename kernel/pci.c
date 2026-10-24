@@ -30,6 +30,10 @@ static struct pci_device *pci_device_list = NULL;
 static struct pci_device *pci_device_tail = NULL;
 static int pci_initialized = 0;
 
+/* Bus numbers already scanned (prevents loops behind misprogrammed
+ * bridges).  FIXED (v4.6.0): RPT-§11.3. */
+static uint8_t pci_bus_visited[256];
+
 /* ================================================================
  * PCI Configuration Space Access
  * ================================================================ */
@@ -120,7 +124,9 @@ void pci_get_bar(struct pci_device *dev, int bar_idx,
                  struct pci_bar_info *info) {
     if (bar_idx < 0 || bar_idx >= PCI_MAX_BARS || !dev || !info) return;
 
-    uint32_t bar = dev->bars[bar_idx];
+    /* FIXED (v4.6.0): RPT-§11.3 — keep the full 64-bit BAR value; the old
+     * code truncated dev->bars[] (uint64_t) into a uint32_t. */
+    uint64_t bar = dev->bars[bar_idx];
     memset(info, 0, sizeof(*info));
 
     if (bar == 0) return;
@@ -135,13 +141,17 @@ void pci_get_bar(struct pci_device *dev, int bar_idx,
         info->is_io = 0;
         info->is_64bit = ((bar & PCI_BAR_TYPE_MASK) == PCI_BAR_TYPE_64);
         info->is_prefetchable = ((bar & PCI_BAR_PREFETCHABLE) != 0);
-        info->base = bar & PCI_BAR_MEM_MASK;
+        info->base = bar & ~0xFULL;
     }
 }
 
 /* ================================================================
  * PCI Bus Scanning
  * ================================================================ */
+
+#define PCI_MAX_BUS_DEPTH   8
+
+static void pci_scan_bus(uint8_t bus, int depth);
 
 static void pci_add_device(struct pci_device *dev) {
     if (pci_device_tail) {
@@ -153,7 +163,8 @@ static void pci_add_device(struct pci_device *dev) {
     dev->next = NULL;
 }
 
-static void pci_scan_function(uint8_t bus, uint8_t device, uint8_t function) {
+static void pci_scan_function(uint8_t bus, uint8_t device, uint8_t function,
+                              int depth) {
     uint16_t vendor_id = pci_read_config16(bus, device, function,
                                            PCI_CONFIG_VENDOR_ID);
     if (vendor_id == 0xFFFF) return;
@@ -187,19 +198,33 @@ static void pci_scan_function(uint8_t bus, uint8_t device, uint8_t function) {
     dev->subsystem_id     = pci_read_config16(bus, device, function,
                                               PCI_CONFIG_SUBSYS_ID);
 
-    /* Read BARs.
-     * FIXED (v4.2.1): Handle 64-bit BARs.  If BAR type bits [2:1] == 0x2,
-     * the BAR is 64-bit and occupies two consecutive BAR registers.
-     * Read the upper 32 bits from the next register and skip it.
-     * (BUG-DRV-H8) */
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — only probe as many BARs as the header
+     * type actually has.  On a type-1 (bridge) header the dwords at 0x18
+     * and above are bus numbers / memory windows, and the size probe
+     * (which writes 0xFFFFFFFF) would corrupt them.
+     */
+    uint8_t header = dev->header_type & 0x7F;
+    int max_bars;
+    switch (header) {
+    case 0x00: max_bars = PCI_MAX_BARS; break;   /* normal device */
+    case 0x01: max_bars = 2; break;              /* PCI-to-PCI bridge */
+    case 0x02: max_bars = 1; break;              /* CardBus bridge */
+    default:   max_bars = 0; break;
+    }
+
     for (int i = 0; i < PCI_MAX_BARS; i++) {
+        dev->bars[i] = 0;
+        dev->bar_sizes[i] = 0;
+        if (i >= max_bars) continue;
+
         uint8_t bar_offset = (uint8_t)(PCI_CONFIG_BAR0 + i * 4);
         uint32_t bar_low = pci_read_config32(bus, device, function, bar_offset);
         dev->bars[i] = bar_low;
         dev->bar_sizes[i] = pci_bar_size(bus, device, function, bar_offset);
 
         /* Check if this is a 64-bit memory BAR */
-        if ((bar_low & 0x6) == 0x4 && i + 1 < PCI_MAX_BARS) {
+        if ((bar_low & 0x6) == 0x4 && i + 1 < max_bars) {
             /* 64-bit BAR: read upper 32 bits from next register */
             uint32_t bar_high = pci_read_config32(bus, device, function,
                                                   (uint8_t)(bar_offset + 4));
@@ -217,13 +242,32 @@ static void pci_scan_function(uint8_t bus, uint8_t device, uint8_t function) {
                "PCI: %02x:%02x.%x [%04x:%04x] class=%02x.%02x irq=%d\n",
                bus, device, function, dev->vendor_id, dev->device_id,
                dev->class_code, dev->subclass, dev->irq_line);
+
+    /*
+     * FIXED (v4.6.0): RPT-§11.3 — walk behind PCI-to-PCI bridges instead
+     * of treating the bridge function numbers as bus numbers.  The old
+     * code scanned buses 0..7 when the host controller was multifunction,
+     * which is not what the PCI bridge architecture means.  Buses are
+     * visited at most once and the recursion depth is bounded.
+     */
+    if (header == 0x01 && depth < PCI_MAX_BUS_DEPTH) {
+        uint8_t secondary = pci_read_config8(bus, device, function,
+                                             PCI_CONFIG_SECONDARY_BUS);
+        uint8_t subordinate = pci_read_config8(bus, device, function,
+                                               PCI_CONFIG_SUBORDINATE_BUS);
+        if (secondary != bus && secondary != 0 &&
+            pci_bus_visited[secondary] == 0 && secondary <= subordinate) {
+            pci_bus_visited[secondary] = 1;
+            pci_scan_bus(secondary, depth + 1);
+        }
+    }
 }
 
-static void pci_scan_device(uint8_t bus, uint8_t device) {
+static void pci_scan_device(uint8_t bus, uint8_t device, int depth) {
     uint16_t vendor = pci_read_config16(bus, device, 0, PCI_CONFIG_VENDOR_ID);
     if (vendor == 0xFFFF) return;
 
-    pci_scan_function(bus, device, 0);
+    pci_scan_function(bus, device, 0, depth);
 
     uint8_t header_type = pci_read_config8(bus, device, 0,
                                            PCI_CONFIG_HEADER_TYPE);
@@ -232,32 +276,22 @@ static void pci_scan_device(uint8_t bus, uint8_t device) {
             uint16_t v = pci_read_config16(bus, device, func,
                                            PCI_CONFIG_VENDOR_ID);
             if (v != 0xFFFF) {
-                pci_scan_function(bus, device, func);
+                pci_scan_function(bus, device, func, depth);
             }
         }
     }
 }
 
-static void pci_scan_bus(uint8_t bus) {
+static void pci_scan_bus(uint8_t bus, int depth) {
     for (uint8_t dev = 0; dev < 32; dev++) {
-        pci_scan_device(bus, dev);
+        pci_scan_device(bus, dev, depth);
     }
 }
 
 void pci_scan(void) {
-    uint8_t header_type = pci_read_config8(0, 0, 0, PCI_CONFIG_HEADER_TYPE);
-    if ((header_type & 0x80) == 0) {
-        /* Single host controller */
-        pci_scan_bus(0);
-    } else {
-        /* Multiple buses: host controller at 0,0,0 is PCI-to-PCI bridge */
-        for (uint8_t func = 0; func < 8; func++) {
-            uint16_t vendor = pci_read_config16(0, 0, func,
-                                                PCI_CONFIG_VENDOR_ID);
-            if (vendor == 0xFFFF) break;
-            pci_scan_bus(func);
-        }
-    }
+    memset(pci_bus_visited, 0, sizeof(pci_bus_visited));
+    pci_bus_visited[0] = 1;   /* bus 0 is always the root bus */
+    pci_scan_bus(0, 0);
 
     log_printf(LOG_LEVEL_INFO, "PCI: scan complete\n");
 }

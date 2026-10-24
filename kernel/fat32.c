@@ -21,17 +21,32 @@
 #include "mem.h"
 #include "smp.h"
 
-/* FIXED (v4.3.2): FAT-001 — Cluster chain validation to prevent infinite loops.
- * FAT32 clusters 0x0FFFFFF8-0x0FFFFFFF are EOC markers.
- * Clusters 0x00000000 and 0x00000001 are reserved.
- * We track visited clusters to detect cycles. */
-#define FAT32_MAX_CLUSTER_CHAIN 4096  /* safety limit */
+/* FIXED (v4.6.0): RPT-§10.5 — the old hard cap of 4096 chain clusters made
+ * every file larger than 2 MiB (512-byte clusters) unreadable/unwritable and
+ * made free_chain abandon a chain half way after clearing 4096 FAT entries
+ * while the directory entry still pointed at the head.  The only truthful
+ * limit is the number of clusters the volume actually has; the loop guards
+ * below use total_clusters+2, which is bounded by the real device size.
+ * No arbitrary cap is applied any more. */
 
 static int fat32_valid_cluster(uint32_t cluster) {
     if (cluster == 0) return 0;           /* free cluster */
     if (cluster == 1) return 0;           /* reserved */
     if (cluster >= 0x0FFFFFF8) return 0;  /* EOC */
     if (cluster >= 0x0FFFFFF0) return 0;  /* reserved range */
+    return 1;
+}
+
+/*
+ * FIXED (v4.6.0): RPT-§4.12 — a cluster is only addressable if it is inside
+ * both the filesystem's own cluster count and the FAT table we actually
+ * hold in memory (fat_entries).  Every FAT cache index and every
+ * cluster->sector translation goes through this check.
+ */
+static int fat32_cluster_ok(struct fat32_sb_info *sbi, uint32_t cluster) {
+    if (!sbi || !fat32_valid_cluster(cluster)) return 0;
+    if (cluster >= sbi->total_clusters + 2) return 0;
+    if (cluster >= sbi->fat_entries) return 0;
     return 1;
 }
 
@@ -63,27 +78,33 @@ static uint32_t fat32_next_cluster_safe(struct fat32_sb_info *sbi,
 
 /*
  * Read one or more sectors from the block device.
+ * FIXED (v4.6.0): RPT-§10.7 — pass the caller buffer length explicitly; the
+ * block layer rejects a request whose buffer is smaller than count*sector.
  */
 static int read_sectors(struct block_device *bdev, uint64_t sector,
-                        uint32_t count, void *buf) {
-    return block_dev_read(bdev, buf, sector, count);
+                        uint32_t count, void *buf, size_t len) {
+    return block_dev_read(bdev, buf, sector, (int)count, len);
 }
 
 /*
  * Write one or more sectors to the block device.
  */
 static int write_sectors(struct block_device *bdev, uint64_t sector,
-                         uint32_t count, const void *buf) {
-    return block_dev_write(bdev, buf, sector, count);
+                         uint32_t count, const void *buf, size_t len) {
+    return block_dev_write(bdev, buf, sector, (int)count, len);
 }
 
 /*
  * Read a full cluster from the data area.
  */
 static int read_cluster(struct fat32_sb_info *sbi, uint32_t cluster, void *buf) {
+    /* FIXED (v4.6.0): RPT-§4.12 — reject clusters outside the volume and
+     * FAT cache before converting to a sector number. */
+    if (!fat32_cluster_ok(sbi, cluster)) return -EINVAL;
     uint64_t sector = (uint64_t)(cluster - 2) * sbi->sectors_per_cluster +
                       sbi->data_start;
-    return read_sectors(sbi->bdev, sector, sbi->sectors_per_cluster, buf);
+    return read_sectors(sbi->bdev, sector, sbi->sectors_per_cluster, buf,
+                        (size_t)sbi->cluster_size);
 }
 
 /*
@@ -91,9 +112,11 @@ static int read_cluster(struct fat32_sb_info *sbi, uint32_t cluster, void *buf) 
  */
 static int write_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
                          const void *buf) {
+    if (!fat32_cluster_ok(sbi, cluster)) return -EINVAL;
     uint64_t sector = (uint64_t)(cluster - 2) * sbi->sectors_per_cluster +
                       sbi->data_start;
-    return write_sectors(sbi->bdev, sector, sbi->sectors_per_cluster, buf);
+    return write_sectors(sbi->bdev, sector, sbi->sectors_per_cluster, buf,
+                         (size_t)sbi->cluster_size);
 }
 
 /* ================================================================
@@ -107,28 +130,28 @@ static int write_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
  * Returns the next cluster number, or 0x0FFFFFFF on error.
  */
 static uint32_t fat32_get_cluster(struct fat32_sb_info *sbi, uint32_t cluster) {
-    if (cluster < 2 || cluster >= FAT32_CLUSTER_EOC_MAX)
-        return FAT32_CLUSTER_EOC_MAX;
-    /* FIXED (v4.3.8): FAT32-002 — Validate cluster against actual FAT size.
-     * Ensures the cluster value is within the total_clusters range of the
-     * filesystem, preventing out-of-bounds reads on the FAT table. */
-    if (cluster >= sbi->total_clusters + 2)
+    /* FIXED (v4.6.0): RPT-§4.12 — bound the index by the FAT cache capacity
+     * (fat_entries), which mount proved equals sectors_per_fat*bps/4, so
+     * fat_cache[cluster] can never walk past the allocation. */
+    if (!sbi || !fat32_cluster_ok(sbi, cluster))
         return FAT32_CLUSTER_EOC_MAX;
 
     /* Check cache first */
-    if (sbi->fat_cache && cluster < sbi->total_clusters + 2) {
+    if (sbi->fat_cache) {
         return sbi->fat_cache[cluster] & FAT32_CLUSTER_MASK;
     }
 
     /* Read from disk */
-    uint32_t fat_offset = cluster * 4;
-    uint64_t fat_sector = sbi->fat_start + (fat_offset / sbi->bytes_per_sector);
-    uint32_t offset_in_sector = fat_offset % sbi->bytes_per_sector;
+    uint64_t fat_offset = (uint64_t)cluster * 4;
+    uint64_t fat_sector = (uint64_t)sbi->fat_start +
+                          (fat_offset / sbi->bytes_per_sector);
+    uint32_t offset_in_sector = (uint32_t)(fat_offset % sbi->bytes_per_sector);
 
     uint8_t *buf = (uint8_t *)kmalloc(sbi->bytes_per_sector);
     if (!buf) return FAT32_CLUSTER_EOC_MAX;
 
-    if (read_sectors(sbi->bdev, fat_sector, 1, buf) < 0) {
+    if (read_sectors(sbi->bdev, fat_sector, 1, buf,
+                     sbi->bytes_per_sector) < 0) {
         kfree(buf);
         return FAT32_CLUSTER_EOC_MAX;
     }
@@ -146,17 +169,11 @@ static uint32_t fat32_get_cluster(struct fat32_sb_info *sbi, uint32_t cluster) {
  * Returns the next cluster number, or 0x0FFFFFFF (EOC) on error/end.
  */
 static uint32_t fat32_next_cluster(struct fat32_sb_info *sbi, uint32_t cluster) {
-    /* FAT32 cluster range: 2 to 0x0FFFFFF7 */
-    if (cluster < 2 || cluster >= 0x0FFFFFF7) {
+    /* FIXED (v4.6.0): RPT-§4.12 — one shared capacity check for every FAT
+     * index/translation path (covers total_clusters and the real FAT size). */
+    if (!fat32_cluster_ok(sbi, cluster)) {
         log_printf(LOG_LEVEL_ERR, "FAT32: cluster %u out of bounds\n", cluster);
         return 0x0FFFFFFF; /* EOC */
-    }
-
-    /* Check against FAT table size */
-    if (cluster >= sbi->total_clusters + 2) {
-        log_printf(LOG_LEVEL_ERR, "FAT32: cluster %u exceeds FAT size %u\n",
-                   cluster, sbi->total_clusters);
-        return 0x0FFFFFFF;
     }
 
     return sbi->fat_cache[cluster] & FAT32_CLUSTER_MASK;
@@ -190,8 +207,22 @@ static int fat32_read_cluster_chain(struct fat32_sb_info *sbi,
 
         size_t to_copy = (size - bytes_read < cluster_size) ?
                          (size - bytes_read) : cluster_size;
-        if (read_cluster(sbi, cluster, (uint8_t *)buf + bytes_read) < 0) {
-            return -EIO;
+        /* FIXED (v4.6.0): RPT-§10.5 — never read a full cluster into a
+         * partial tail: that used to overflow the caller's buffer by up to
+         * cluster_size - to_copy bytes.  A short tail goes through a
+         * temporary cluster-sized bounce buffer. */
+        if (to_copy < cluster_size) {
+            uint8_t *tmp = (uint8_t *)kmalloc(cluster_size);
+            if (!tmp) return -ENOMEM;
+            if (read_cluster(sbi, cluster, tmp) < 0) {
+                kfree(tmp);
+                return -EIO;
+            }
+            memcpy((uint8_t *)buf + bytes_read, tmp, to_copy);
+            kfree(tmp);
+        } else {
+            if (read_cluster(sbi, cluster, (uint8_t *)buf + bytes_read) < 0)
+                return -EIO;
         }
         bytes_read += to_copy;
         if (bytes_read >= size) break;
@@ -212,23 +243,22 @@ static int fat32_read_cluster_chain(struct fat32_sb_info *sbi,
  */
 static int fat32_set_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
                              uint32_t value) {
-    if (cluster < 2 || cluster >= FAT32_CLUSTER_EOC_MAX)
-        return -EINVAL;
-    /* FIXED (v4.3.8): FAT32-002 — Validate cluster against actual FAT size. */
-    if (cluster >= sbi->total_clusters + 2)
+    /* FIXED (v4.6.0): RPT-§4.12 — same capacity bound as the read path. */
+    if (!sbi || !fat32_cluster_ok(sbi, cluster))
         return -EINVAL;
 
     value &= FAT32_CLUSTER_MASK;
 
     /* Update cache if present */
-    if (sbi->fat_cache && cluster < sbi->total_clusters + 2) {
+    if (sbi->fat_cache) {
         sbi->fat_cache[cluster] = value;
     }
 
     /* Write to all FAT copies */
-    uint32_t fat_offset = cluster * 4;
-    uint64_t fat_sector = sbi->fat_start + (fat_offset / sbi->bytes_per_sector);
-    uint32_t offset_in_sector = fat_offset % sbi->bytes_per_sector;
+    uint64_t fat_offset = (uint64_t)cluster * 4;
+    uint64_t fat_sector = (uint64_t)sbi->fat_start +
+                          (fat_offset / sbi->bytes_per_sector);
+    uint32_t offset_in_sector = (uint32_t)(fat_offset % sbi->bytes_per_sector);
 
     uint8_t *buf = (uint8_t *)kmalloc(sbi->bytes_per_sector);
     if (!buf) return -ENOMEM;
@@ -237,14 +267,16 @@ static int fat32_set_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
         uint64_t sec = fat_sector + (uint64_t)fat * sbi->sectors_per_fat;
 
         /* Read-modify-write */
-        if (read_sectors(sbi->bdev, sec, 1, buf) < 0) {
+        if (read_sectors(sbi->bdev, sec, 1, buf,
+                         sbi->bytes_per_sector) < 0) {
             kfree(buf);
             return -EIO;
         }
 
         *(uint32_t *)(buf + offset_in_sector) = value;
 
-        if (write_sectors(sbi->bdev, sec, 1, buf) < 0) {
+        if (write_sectors(sbi->bdev, sec, 1, buf,
+                          sbi->bytes_per_sector) < 0) {
             kfree(buf);
             return -EIO;
         }
@@ -274,6 +306,17 @@ static spinlock_t fat32_alloc_lock_ = {0};
 static spinlock_t fat32_chain_lock = {0};
 #define fat32_chain_lock_acq()   spin_lock(&fat32_chain_lock)
 #define fat32_chain_lock_rel()   spin_unlock(&fat32_chain_lock)
+
+/*
+ * FIXED (v4.6.0): RPT-§10.5 — directory mutations (create/mkdir/rmdir/unlink)
+ * were completely unsynchronized: two writers could reserve the same free
+ * slot, or one could delete an entry while another appended to the same
+ * cluster.  A single lock serializes all on-disk directory updates.
+ */
+static spinlock_t fat32_dir_lock_ = {0};
+#define fat32_dir_lock_acq()   spin_lock(&fat32_dir_lock_)
+#define fat32_dir_lock_rel()   spin_unlock(&fat32_dir_lock_)
+
 
 /*
  * Find a free cluster.
@@ -312,22 +355,6 @@ static uint64_t fat32_cluster_to_sector(struct fat32_sb_info *sbi,
 }
 
 /*
- * Follow the cluster chain for a given number of steps.
- * Returns the cluster number after advancing, or 0x0FFFFFFF at end-of-chain.
- */
-static uint32_t fat32_get_nth_cluster(struct fat32_sb_info *sbi,
-                                      uint32_t start_cluster, uint32_t steps) {
-    uint32_t cluster = start_cluster;
-    for (uint32_t i = 0; i < steps; i++) {
-        uint32_t next = fat32_get_cluster(sbi, cluster);
-        if (next >= FAT32_CLUSTER_EOC_MIN)
-            return FAT32_CLUSTER_EOC_MAX;
-        cluster = next;
-    }
-    return cluster;
-}
-
-/*
  * Extend the cluster chain by allocating a new cluster and appending it.
  * Returns the new cluster number, or 0 on failure.
  */
@@ -337,7 +364,7 @@ static uint32_t fat32_append_cluster(struct fat32_sb_info *sbi,
     if (new_cluster == 0) return 0;
 
     /* Link old last cluster to new cluster */
-    if (last_cluster >= 2 && last_cluster < FAT32_CLUSTER_EOC_MIN) {
+    if (fat32_cluster_ok(sbi, last_cluster)) {
         fat32_set_cluster(sbi, last_cluster, new_cluster);
     }
 
@@ -350,28 +377,20 @@ static uint32_t fat32_append_cluster(struct fat32_sb_info *sbi,
 int fat32_free_cluster_chain(struct fat32_sb_info *sbi,
                                     uint32_t start_cluster) {
     uint32_t cluster = start_cluster;
-    /*
-     * FIXED (v4.1.8): Add loop counter to prevent infinite loops
-     * on corrupted FAT tables with circular cluster chains.
-     * (M-12: corrupted FAT table causes infinite loop)
-     */
-    int max_steps = (int)(sbi->total_clusters + 2);
+    /* FIXED (v4.6.0): RPT-§10.5 — the only bound needed is the real volume
+     * cluster count.  The old fixed 4096-cluster cap abandoned chains half
+     * way (head already FREE, directory entry still pointing at it) on large
+     * files; a cyclic FAT just consumes the budget and stops. */
+    uint32_t max_steps = sbi->total_clusters + 2;
 
     /* FIXED (v4.2.5): Protect cluster chain traversal and
      * modification against concurrent access.  (BUG-FAT32-LOCK) */
     fat32_chain_lock_acq();
 
-    /* FIXED (v4.3.2): FAT-001 — Use fat32_valid_cluster for validation */
-    int chain_count = 0;
-    while (fat32_valid_cluster(cluster) && max_steps-- > 0) {
-        if (++chain_count > FAT32_MAX_CLUSTER_CHAIN) {
-            log_printf(LOG_LEVEL_ERR, "fat32: cluster chain too long, possible corruption\n");
-            fat32_chain_lock_rel();
-            return -EIO;
-        }
+    while (fat32_cluster_ok(sbi, cluster) && max_steps-- > 0) {
         uint32_t next = fat32_get_cluster(sbi, cluster);
         fat32_set_cluster(sbi, cluster, FAT32_CLUSTER_FREE);
-        if (!fat32_valid_cluster(next))
+        if (!fat32_cluster_ok(sbi, next))
             break;
         cluster = next;
     }
@@ -401,62 +420,81 @@ static ssize_t fat32_transfer_file(struct fat32_sb_info *sbi,
                                    uint64_t offset, int is_write,
                                    uint64_t *new_size) {
     uint32_t cluster_size = sbi->cluster_size;
-    uint32_t clusters_per_chain = 0;
     uint32_t cluster;
 
-    /* Count clusters in chain.
-     * FIXED (v4.1.8): Loop counter prevents infinite loop on
-     * corrupted FAT (M-12).
-     * FIXED (v4.3.2): FAT-001 — chain_count double-check */
+    if (count == 0) return 0;
+    if (!buf) return -EINVAL;
+
+    /* FIXED (v4.6.0): RPT-§10.5 — a FAT32 file cannot exceed 4 GiB-1 and the
+     * on-disk size field is 32-bit; clamp instead of wrapping. */
+    if (is_write) {
+        if (offset >= (uint64_t)UINT32_MAX) return -EFBIG;
+        if (count > (size_t)((uint64_t)UINT32_MAX - offset))
+            count = (size_t)((uint64_t)UINT32_MAX - offset);
+        if (count == 0) return -EFBIG;
+    } else {
+        if (offset >= (uint64_t)file_size) return 0;
+        if (count > (size_t)((uint64_t)file_size - offset))
+            count = (size_t)((uint64_t)file_size - offset);
+        if (count == 0) return 0;
+    }
+
+    if (!fat32_cluster_ok(sbi, start_cluster))
+        return -EIO;
+
+    /* Count clusters in the chain.  FIXED (v4.6.0): RPT-§10.5 — the loop
+     * guard is the real volume cluster count, so legitimate chains longer
+     * than the old fixed 4096 limit (which capped files at 2 MiB with
+     * 512-byte clusters) work, while a cyclic FAT still terminates. */
     cluster = start_cluster;
-    int fat_steps = (int)(sbi->total_clusters + 2);
-    int chain_count = 0;
-    while (cluster && fat32_valid_cluster(cluster) && fat_steps-- > 0) {
-        if (++chain_count > FAT32_MAX_CLUSTER_CHAIN) {
-            log_printf(LOG_LEVEL_ERR, "fat32: cluster chain too long, possible corruption\n");
-            return -EIO;
-        }
+    uint32_t clusters_per_chain = 0;
+    while (fat32_cluster_ok(sbi, cluster) &&
+           clusters_per_chain <= sbi->total_clusters) {
         clusters_per_chain++;
         uint32_t next = fat32_get_cluster(sbi, cluster);
-        if (!fat32_valid_cluster(next)) break;
+        if (!fat32_cluster_ok(sbi, next)) break;
         cluster = next;
+    }
+    if (clusters_per_chain > sbi->total_clusters) {
+        log_printf(LOG_LEVEL_ERR, "fat32: cyclic cluster chain detected\n");
+        return -EIO;
     }
 
     /* Cast to uint64_t before multiplication to prevent overflow */
     uint64_t max_offset = (uint64_t)clusters_per_chain * cluster_size;
 
-    /* For read: bound by file_size */
-    if (!is_write && offset >= file_size) return 0;
-    if (!is_write && offset + count > (uint64_t)file_size)
-        count = (size_t)((uint64_t)file_size - offset);
-
-    /* For write: extend chain if needed */
-    if (is_write && offset + count > (uint64_t)max_offset) {
-        uint32_t needed_clusters = (uint32_t)(((uint64_t)offset + count + cluster_size - 1) /
-                                              cluster_size);
+    /* For write: extend the chain if the write reaches past the end. */
+    if (is_write && offset + count > max_offset) {
+        uint64_t needed_total = (offset + count + cluster_size - 1) / cluster_size;
+        if (needed_total > (uint64_t)sbi->total_clusters + 1)
+            return -EFBIG;   /* cannot reach that many clusters on this volume */
+        uint32_t needed_clusters = (uint32_t)needed_total;
         uint32_t last_cluster = start_cluster;
-        /* Find last cluster in chain.
-         * FIXED (v4.1.8): Loop counter prevents infinite loop (M-12).
-         * FIXED (v4.3.2): FAT-001 — chain_count double-check */
         cluster = start_cluster;
-        int fat_steps2 = (int)(sbi->total_clusters + 2);
-        int chain_count2 = 0;
-        while (cluster && fat32_valid_cluster(cluster) && fat_steps2-- > 0) {
-            if (++chain_count2 > FAT32_MAX_CLUSTER_CHAIN) {
-                log_printf(LOG_LEVEL_ERR, "fat32: cluster chain too long, possible corruption\n");
-                return -EIO;
-            }
+        while (fat32_cluster_ok(sbi, cluster)) {
             last_cluster = cluster;
             uint32_t next = fat32_get_cluster(sbi, cluster);
-            if (!fat32_valid_cluster(next)) break;
+            if (!fat32_cluster_ok(sbi, next)) break;
             cluster = next;
         }
+
+        /* FIXED (v4.6.0): RPT-§10.5 — if the volume is full half way through
+         * the extension, unlink the freshly appended tail and report
+         * -ENOSPC.  The old code returned "offset - file_size" as if those
+         * bytes had been written (silent data loss on a full disk). */
+        uint32_t first_new = 0;
+        uint32_t chain_end = last_cluster;
         while (clusters_per_chain < needed_clusters) {
             uint32_t nc = fat32_append_cluster(sbi, last_cluster);
             if (nc == 0) {
+                if (first_new) {
+                    fat32_free_cluster_chain(sbi, first_new);
+                    fat32_set_cluster(sbi, chain_end, FAT32_CLUSTER_EOC_MAX);
+                }
                 if (new_size) *new_size = file_size;
-                return (offset > file_size) ? (ssize_t)(offset - file_size) : 0;
+                return -ENOSPC;
             }
+            if (!first_new) first_new = nc;
             last_cluster = nc;
             clusters_per_chain++;
         }
@@ -465,20 +503,26 @@ static ssize_t fat32_transfer_file(struct fat32_sb_info *sbi,
     uint8_t *cluster_buf = (uint8_t *)kmalloc(cluster_size);
     if (!cluster_buf) return -ENOMEM;
 
+    /* FIXED (v4.6.0): RPT-§10.5 — walk to the starting cluster once and then
+     * follow the chain one link per iteration.  The old code re-walked the
+     * chain from the head for every cluster (O(n^2) on large writes and
+     * uninterruptible for minutes on a big file). */
+    uint32_t target_cluster = start_cluster;
+    uint64_t skip = offset / cluster_size;
+    while (skip > 0 && fat32_cluster_ok(sbi, target_cluster)) {
+        target_cluster = fat32_get_cluster(sbi, target_cluster);
+        skip--;
+    }
+    uint32_t cluster_off = (uint32_t)(offset % cluster_size);
+    if (!fat32_cluster_ok(sbi, target_cluster)) {
+        kfree(cluster_buf);
+        return -EIO;
+    }
+
     size_t total_done = 0;
     size_t remaining = count;
 
     while (remaining > 0) {
-        uint32_t cluster_idx = (uint32_t)(offset / cluster_size);
-        uint32_t cluster_off = (uint32_t)(offset % cluster_size);
-
-        uint32_t target_cluster = fat32_get_nth_cluster(sbi, start_cluster,
-                                                        cluster_idx);
-        if (target_cluster == FAT32_CLUSTER_EOC_MAX) {
-            kfree(cluster_buf);
-            return total_done > 0 ? (ssize_t)total_done : -EIO;
-        }
-
         size_t chunk = (size_t)(cluster_size - cluster_off);
         if (chunk > remaining) chunk = remaining;
 
@@ -506,6 +550,15 @@ static ssize_t fat32_transfer_file(struct fat32_sb_info *sbi,
         offset += chunk;
         total_done += chunk;
         remaining -= chunk;
+        cluster_off = 0;
+
+        if (remaining > 0) {
+            target_cluster = fat32_get_cluster(sbi, target_cluster);
+            if (!fat32_cluster_ok(sbi, target_cluster)) {
+                kfree(cluster_buf);
+                return total_done > 0 ? (ssize_t)total_done : -EIO;
+            }
+        }
     }
 
     kfree(cluster_buf);
@@ -735,12 +788,14 @@ static int fat32_find_entry(struct fat32_sb_info *sbi,
     uint32_t cluster = dir_cluster;
     uint32_t entry_idx = 0;
     /* FIXED (v4.1.8): Loop counter prevents infinite loop on corrupted FAT (M-12) */
-    int fat_steps = (int)(sbi->total_clusters + 2);
-    /* FIXED (v4.3.2): FAT-001 — chain_count double-check against FAT32_MAX_CLUSTER_CHAIN */
+    uint32_t fat_steps = sbi->total_clusters + 2;
+    /* FIXED (v4.6.0): RPT-§10.5 — loop bound is the volume cluster count
+     * (the old FAT32_MAX_CLUSTER_CHAIN fixed cap rejected valid large
+     * directories) and is unsigned so it cannot go negative. */
     int chain_count = 0;
 
-    while (cluster && fat32_valid_cluster(cluster) && fat_steps-- > 0) {
-        if (++chain_count > FAT32_MAX_CLUSTER_CHAIN) {
+    while (fat32_cluster_ok(sbi, cluster) && fat_steps-- > 0) {
+        if ((uint32_t)++chain_count > sbi->total_clusters + 2) {
             log_printf(LOG_LEVEL_ERR, "fat32: cluster chain too long, possible corruption\n");
             kfree(cluster_buf);
             return -EIO;
@@ -791,7 +846,30 @@ static int fat32_find_entry(struct fat32_sb_info *sbi,
             int matched = 0;
             char resolved_name[256];
 
-            if (lfn_count > 0) {
+            /* FIXED (v4.6.0): RPT-§10.5 — an LFN block is only valid when all
+             * of its entries carry the checksum of the immediately following
+             * 8.3 entry (FAT spec).  Without this check a stale/forged LFN
+             * chain could rename an unrelated file. */
+            int lfn_valid = (lfn_count > 0);
+            if (lfn_valid) {
+                uint8_t cs = fat32_checksum(de->name);
+                for (int k = 0; k < lfn_count; k++) {
+                    if (lfn_buf[k].checksum != cs) {
+                        lfn_valid = 0;
+                        break;
+                    }
+                }
+                /* First physical entry carries the LAST flag and the total
+                 * sequence number. */
+                if (lfn_valid) {
+                    uint8_t ord = lfn_buf[0].order;
+                    if ((ord & ~0x3F) != FAT32_LFN_LAST ||
+                        (ord & 0x3F) != (uint8_t)lfn_count)
+                        lfn_valid = 0;
+                }
+            }
+
+            if (lfn_valid) {
                 int lfn_len = fat32_parse_lfn(lfn_buf, lfn_count,
                                               resolved_name, 256);
                 if (lfn_len > 0 && (int)name_len == lfn_len &&
@@ -854,57 +932,88 @@ static int fat32_find_entry(struct fat32_sb_info *sbi,
 }
 
 /*
- * Find a free directory entry slot (either an unused entry or a deleted one).
+ * FIXED (v4.6.0): RPT-§10.5 — how many 32-byte directory entries a name
+ * needs (LFN entries + one 8.3 entry).  Used both to reserve a contiguous
+ * run of slots and to decide whether an LFN chain is required at all.
+ * Returns >= 1, or negative on a name FAT cannot store.
+ */
+static int fat32_entries_for_name(const char *name) {
+    if (!name) return -EINVAL;
+    size_t len = strlen(name);
+    if (len == 0 || len > 255) return -ENAMETOOLONG;
+    uint8_t short_name[11];
+    if (fat32_str_to_short_name(name, short_name) == 0)
+        return 1;
+    return (int)((len + 12) / 13) + 1;
+}
+
+/*
+ * Find a run of @need_entries contiguous free directory entries (deleted
+ * 0xE5 or end-of-directory 0x00).  A run may not straddle clusters because
+ * a slot run must be writable without re-reading the chain; if no run is
+ * large enough in an existing cluster, a fresh zeroed cluster is appended.
  * Returns 0 on success, negative on error.
  */
 static int fat32_find_free_slot(struct fat32_sb_info *sbi,
-                                uint32_t dir_cluster,
+                                uint32_t dir_cluster, uint32_t need_entries,
                                 uint32_t *out_cluster,
                                 uint32_t *out_offset) {
     uint32_t cluster_size = sbi->cluster_size;
     uint32_t entries_per_cluster = cluster_size / sizeof(struct fat32_dir_entry);
 
+    if (!out_cluster || !out_offset || need_entries == 0)
+        return -EINVAL;
+    if (need_entries > entries_per_cluster)
+        return -ENAMETOOLONG;   /* cannot hold even a single cluster */
+
     uint8_t *cluster_buf = (uint8_t *)kmalloc(cluster_size);
     if (!cluster_buf) return -ENOMEM;
 
     uint32_t cluster = dir_cluster;
-    /* FIXED (v4.1.8): Loop counter prevents infinite loop (M-12) */
-    int fat_steps = (int)(sbi->total_clusters + 2);
-    /* FIXED (v4.3.2): FAT-001 — chain_count double-check */
-    int chain_count = 0;
+    uint32_t fat_steps = sbi->total_clusters + 2;
 
-    while (cluster && fat32_valid_cluster(cluster) && fat_steps-- > 0) {
-        if (++chain_count > FAT32_MAX_CLUSTER_CHAIN) {
-            log_printf(LOG_LEVEL_ERR, "fat32: cluster chain too long, possible corruption\n");
-            kfree(cluster_buf);
-            return -EIO;
-        }
+    while (fat32_cluster_ok(sbi, cluster) && fat_steps-- > 0) {
         if (read_cluster(sbi, cluster, cluster_buf) < 0) {
             kfree(cluster_buf);
             return -EIO;
         }
 
+        uint32_t run = 0;
         for (uint32_t i = 0; i < entries_per_cluster; i++) {
             uint8_t *raw = cluster_buf + i * sizeof(struct fat32_dir_entry);
-
-            /* Free entry (first byte 0x00 or 0xE5) */
             if (raw[0] == 0x00 || raw[0] == 0xE5) {
-                *out_cluster = cluster;
-                *out_offset = i * sizeof(struct fat32_dir_entry);
-                kfree(cluster_buf);
-                return 0;
+                run++;
+                if (run >= need_entries) {
+                    *out_cluster = cluster;
+                    *out_offset = (i + 1 - need_entries) *
+                                  (uint32_t)sizeof(struct fat32_dir_entry);
+                    kfree(cluster_buf);
+                    return 0;
+                }
+            } else {
+                run = 0;
             }
         }
 
         uint32_t next = fat32_get_cluster(sbi, cluster);
-        if (next >= FAT32_CLUSTER_EOC_MIN) {
-            break;
-        }
+        if (!fat32_cluster_ok(sbi, next)) break;
         cluster = next;
     }
 
-    /* Need to allocate a new cluster */
-    uint32_t new_cluster = fat32_append_cluster(sbi, cluster);
+    /* Need to allocate a new cluster at the end of the directory chain. */
+    uint32_t last = dir_cluster;
+    fat_steps = sbi->total_clusters + 2;
+    while (fat32_cluster_ok(sbi, last) && fat_steps-- > 0) {
+        uint32_t next = fat32_get_cluster(sbi, last);
+        if (!fat32_cluster_ok(sbi, next)) break;
+        last = next;
+    }
+    if (!fat32_cluster_ok(sbi, last)) {
+        kfree(cluster_buf);
+        return -EIO;
+    }
+
+    uint32_t new_cluster = fat32_append_cluster(sbi, last);
     if (new_cluster == 0) {
         kfree(cluster_buf);
         return -ENOSPC;
@@ -913,6 +1022,12 @@ static int fat32_find_free_slot(struct fat32_sb_info *sbi,
     /* Zero the new cluster */
     memset(cluster_buf, 0, cluster_size);
     if (write_cluster(sbi, new_cluster, cluster_buf) < 0) {
+        /* Undo the link too, not just the allocation, or the directory chain
+         * would point at a FREE cluster. */
+        if (fat32_cluster_ok(sbi, last)) {
+            fat32_set_cluster(sbi, last, FAT32_CLUSTER_EOC_MAX);
+        }
+        fat32_free_cluster_chain(sbi, new_cluster);
         kfree(cluster_buf);
         return -EIO;
     }
@@ -932,12 +1047,13 @@ static uint64_t fat32_get_dir_size(struct fat32_sb_info *sbi,
     uint64_t total_size = 0;
     uint32_t cluster = dir_cluster;
     /* FIXED (v4.1.8): Loop counter prevents infinite loop (M-12) */
-    int fat_steps = (int)(sbi->total_clusters + 2);
-    /* FIXED (v4.3.2): FAT-001 — chain_count double-check */
+    uint32_t fat_steps = sbi->total_clusters + 2;
+    /* FIXED (v4.6.0): RPT-§10.5 — see fat32_find_entry: unsigned, volume-sized
+     * loop bound instead of the old fixed 4096-cluster cap. */
     int chain_count = 0;
 
-    while (cluster && fat32_valid_cluster(cluster) && fat_steps-- > 0) {
-        if (++chain_count > FAT32_MAX_CLUSTER_CHAIN) {
+    while (fat32_cluster_ok(sbi, cluster) && fat_steps-- > 0) {
+        if ((uint32_t)++chain_count > sbi->total_clusters + 2) {
             log_printf(LOG_LEVEL_ERR, "fat32: cluster chain too long, possible corruption\n");
             return total_size;
         }
@@ -968,10 +1084,12 @@ static int fat32_create_entry(struct fat32_sb_info *sbi,
     /* Check if the name fits in 8.3 format */
     uint8_t short_name[11];
     int needs_lfn = (fat32_str_to_short_name(name, short_name) != 0);
+    int entries_needed = fat32_entries_for_name(name);
+    if (entries_needed < 1) return -ENAMETOOLONG;
 
     /* Find a free slot */
     uint32_t target_cluster, target_offset;
-    int ret = fat32_find_free_slot(sbi, dir_cluster,
+    int ret = fat32_find_free_slot(sbi, dir_cluster, (uint32_t)entries_needed,
                                    &target_cluster, &target_offset);
     if (ret < 0) return ret;
 
@@ -1041,11 +1159,48 @@ uint8_t fat32_lfn_checksum(const uint8_t *short_name) {
 }
 
 /*
- * fat32_shortname_from_lfn: Public wrapper for fat32_str_to_short_name.
- * Generates an 8.3 short name from a long file name.
+ * fat32_shortname_from_lfn: Generate an 8.3 short name from a long name.
+ *
+ * FIXED (v4.6.0): RPT-§10.5 — this wrapper used to reject every name that
+ * did not already fit 8.3, so callers had to duplicate the tilde-shortening
+ * logic (fat32_write_lfn did).  The POSIX/FAT contract for a long name is to
+ * derive an "NAME~1.EXT" alias; implement that here and let write_lfn reuse
+ * it.  Returns 0 with an 11-byte (space-padded) short name, or -1.
  */
 int fat32_shortname_from_lfn(const char *lfn, uint8_t *short_name) {
-    return fat32_str_to_short_name(lfn, short_name);
+    if (!lfn || !short_name) return -1;
+
+    /* Names that already fit 8.3 are used verbatim (upper-cased). */
+    if (fat32_str_to_short_name(lfn, short_name) == 0) return 0;
+
+    size_t n = strlen(lfn);
+    if (n == 0 || n > 255) return -1;
+
+    int i = 0;
+    for (; i < 6 && lfn[i] != '\0' && lfn[i] != '.'; i++) {
+        char c = lfn[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        short_name[i] = (uint8_t)c;
+    }
+    short_name[i++] = '~';
+    short_name[i++] = '1';
+    while (i < 8) short_name[i++] = ' ';
+
+    /* Extension: characters after the last '.', at most 3, upper-cased. */
+    const char *dot = NULL;
+    for (size_t k = 0; k < n; k++) {
+        if (lfn[k] == '.') dot = &lfn[k];
+    }
+    for (i = 8; i < 11; i++) short_name[i] = ' ';
+    if (dot) {
+        dot++;
+        for (i = 8; i < 11 && *dot; i++, dot++) {
+            char c = *dot;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            short_name[i] = (uint8_t)c;
+        }
+    }
+    return 0;
 }
 
 /*
@@ -1062,15 +1217,18 @@ int fat32_write_lfn(struct fat32_sb_info *sbi, uint32_t dir_cluster,
                     uint32_t first_cluster, uint32_t file_size) {
     uint32_t cluster_size = sbi->cluster_size;
     int name_len = (int)strlen(name);
-    if (name_len == 0) return -EINVAL;
+    if (name_len <= 0 || name_len > 255) return -ENAMETOOLONG;
 
-    /* Calculate number of LFN entries needed: ceil(name_len / 13) */
-    int lfn_entries = (name_len + 12) / 13;
-    if (lfn_entries > 20) return -ENAMETOOLONG;
-
-    /* Generate the 8.3 short name */
+    /* FIXED (v4.6.0): RPT-§10.5 — only emit LFN entries when the name is not
+     * representable as 8.3.  The old code always emitted ceil(len/13) LFN
+     * entries, so a short 8.3 name got a stray LFN block and the slot run
+     * it reserved could be shorter than what was written. */
     uint8_t short_name[11];
-    if (fat32_str_to_short_name(name, short_name) != 0) {
+    int fits_83 = (fat32_str_to_short_name(name, short_name) == 0);
+    int lfn_entries = 0;
+    if (!fits_83) {
+        lfn_entries = (name_len + 12) / 13;
+        if (lfn_entries > 20) return -ENAMETOOLONG;
         /* Generate a fallback short name */
         int i;
         for (i = 0; i < 6 && name[i] != '\0' && name[i] != '.'; i++) {
@@ -1169,49 +1327,27 @@ int fat32_write_lfn(struct fat32_sb_info *sbi, uint32_t dir_cluster,
         de->file_size = file_size;
     }
 
-    /* Write the entries into the directory.
-     * The entries may span multiple clusters. */
+    /* FIXED (v4.6.0): RPT-§10.5 — the slot run found by find_free_slot lies
+     * inside one cluster; write all entries with a single read-modify-write
+     * instead of the old offset/chain walk (which started at the chain head
+     * and corrupted whichever cluster the arithmetic happened to hit). */
     uint32_t cluster = dir_cluster;
-    uint32_t offset = dir_offset;
-    uint32_t written = 0;
+    uint32_t cluster_off = dir_offset;
+    if (!fat32_cluster_ok(sbi, cluster) || (cluster_off % 32) != 0 ||
+        (uint64_t)cluster_off + needed > cluster_size) {
+        kfree(entry_buf);
+        return -EINVAL;
+    }
 
-    while (written < needed) {
-        /* Find the cluster for this offset */
-        uint32_t cluster_idx = offset / cluster_size;
-        uint32_t cluster_off = offset % cluster_size;
-
-        /* FIXED (v4.2.7): BUG-FAT32-DIR-EOF — check for end-of-cluster-chain
-         * marker before traversing.  Without this check, traversal can
-         * continue past the end of the chain on corrupted filesystems. */
-        if (cluster >= FAT32_CLUSTER_EOC_MIN) break;
-
-        uint32_t target_cluster = cluster;
-        for (uint32_t s = 0; s < cluster_idx; s++) {
-            uint32_t next = fat32_get_cluster(sbi, target_cluster);
-            if (next >= FAT32_CLUSTER_EOC_MIN) {
-                kfree(entry_buf);
-                return -EIO;
-            }
-            target_cluster = next;
-        }
-
-        uint32_t chunk = cluster_size - cluster_off;
-        if (chunk > needed - written) chunk = needed - written;
-
-        /* Read-modify-write */
-        uint8_t *cluster_buf = entry_buf + needed;
-        if (read_cluster(sbi, target_cluster, cluster_buf) < 0) {
-            kfree(entry_buf);
-            return -EIO;
-        }
-        memcpy(cluster_buf + cluster_off, entry_buf + written, chunk);
-        if (write_cluster(sbi, target_cluster, cluster_buf) < 0) {
-            kfree(entry_buf);
-            return -EIO;
-        }
-
-        written += chunk;
-        offset += chunk;
+    uint8_t *cluster_buf = entry_buf + needed;
+    if (read_cluster(sbi, cluster, cluster_buf) < 0) {
+        kfree(entry_buf);
+        return -EIO;
+    }
+    memcpy(cluster_buf + cluster_off, entry_buf, needed);
+    if (write_cluster(sbi, cluster, cluster_buf) < 0) {
+        kfree(entry_buf);
+        return -EIO;
     }
 
     kfree(entry_buf);
@@ -1278,16 +1414,22 @@ int fat32_mkdir(struct fat32_sb_info *sbi, uint32_t parent_cluster,
     kfree(cluster_buf);
 
     /* Find a free slot in the parent directory */
+    int entries_needed = fat32_entries_for_name(name);
+    if (entries_needed < 1) {
+        fat32_free_cluster_chain(sbi, new_cluster);
+        return -ENAMETOOLONG;
+    }
     uint32_t target_cluster, target_offset;
     int ret = fat32_find_free_slot(sbi, parent_cluster,
+                                   (uint32_t)entries_needed,
                                    &target_cluster, &target_offset);
     if (ret < 0) {
         fat32_free_cluster_chain(sbi, new_cluster);
         return ret;
     }
 
-    /* Write the LFN + 8.3 entry in the parent */
-    ret = fat32_write_lfn(sbi, parent_cluster, target_offset, name,
+    /* Write the LFN + 8.3 entry in the parent (slot's own cluster!) */
+    ret = fat32_write_lfn(sbi, target_cluster, target_offset, name,
                           ATTR_DIRECTORY, new_cluster, 0);
     if (ret < 0) {
         fat32_free_cluster_chain(sbi, new_cluster);
@@ -1309,16 +1451,16 @@ int fat32_rmdir(struct fat32_sb_info *sbi, uint32_t parent_cluster,
                 const char *name) {
     uint32_t cluster_size = sbi->cluster_size;
 
-    /* Find the directory entry */
-    struct fat32_dir_entry found_entry;
+    /* Find the directory entry (and its exact slot) */
     uint32_t found_cluster = 0;
-    uint32_t found_size = 0;
     uint8_t  found_attr = 0;
+    uint32_t entry_cluster = 0;
+    uint32_t entry_offset = 0;
 
     int ret = fat32_find_entry(sbi, parent_cluster, 0, name,
-                               &found_entry, &found_cluster,
-                               &found_size, &found_attr, NULL,
-                               NULL, NULL);
+                               NULL, &found_cluster,
+                               NULL, &found_attr, NULL,
+                               &entry_cluster, &entry_offset);
     if (ret < 0) return ret;
 
     /* Must be a directory */
@@ -1332,17 +1474,15 @@ int fat32_rmdir(struct fat32_sb_info *sbi, uint32_t parent_cluster,
     uint32_t entries_per_cluster = cluster_size / sizeof(struct fat32_dir_entry);
     int is_empty = 1;
     uint32_t cluster = found_cluster;
-    /* FIXED (v4.1.8): Loop counter prevents infinite loop (M-12) */
-    int fat_steps = (int)(sbi->total_clusters + 2);
+    uint32_t fat_steps = sbi->total_clusters + 2;
 
-    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && fat_steps-- > 0) {
+    while (fat32_cluster_ok(sbi, cluster) && fat_steps-- > 0) {
         if (read_cluster(sbi, cluster, dir_buf) < 0) {
             kfree(dir_buf);
             return -EIO;
         }
 
-        /* Start from entry 0 for the first cluster (contains "." and ".."),
-         * start from entry 0 for subsequent clusters (no "." or ".." there). */
+        /* Skip the "." and ".." entries in the first cluster only. */
         uint32_t start_entry = (cluster == found_cluster) ? 2 : 0;
 
         for (uint32_t i = start_entry; i < entries_per_cluster; i++) {
@@ -1359,96 +1499,56 @@ int fat32_rmdir(struct fat32_sb_info *sbi, uint32_t parent_cluster,
 
         if (!is_empty) break;
 
-        /* Move to next cluster in the FAT chain */
         uint32_t next = fat32_get_cluster(sbi, cluster);
-        if (next >= FAT32_CLUSTER_EOC_MIN) break;
+        if (!fat32_cluster_ok(sbi, next)) break;
         cluster = next;
     }
     kfree(dir_buf);
 
     if (!is_empty) return -ENOTEMPTY;
 
-    /* Now locate the directory entry in the parent and mark it deleted.
-     * We need to walk the parent directory to find the exact entry position. */
+    /* FIXED (v4.6.0): RPT-§10.5 — delete the exact slot returned by the
+     * lookup instead of re-walking the parent and matching on first_cluster
+     * (which could hit an unrelated entry sharing the same cluster). */
+    if (!fat32_cluster_ok(sbi, entry_cluster) ||
+        entry_offset > cluster_size - sizeof(struct fat32_dir_entry))
+        return -EIO;
+
+    uint8_t *cluster_buf = (uint8_t *)kmalloc(cluster_size);
+    if (!cluster_buf) return -ENOMEM;
+    if (read_cluster(sbi, entry_cluster, cluster_buf) < 0) {
+        kfree(cluster_buf);
+        return -EIO;
+    }
+
+    struct fat32_dir_entry *de =
+        (struct fat32_dir_entry *)(cluster_buf + entry_offset);
+    if (de->name[0] == 0xE5 || de->attr == ATTR_LFN ||
+        !(de->attr & ATTR_DIRECTORY)) {
+        kfree(cluster_buf);
+        return -EIO;
+    }
+
+    /* Clear the LFN entries immediately preceding this entry (same cluster). */
     {
-        uint32_t cluster = parent_cluster;
-        /* FIXED (v4.1.8): Loop counter prevents infinite loop (M-12) */
-        int fat_steps = (int)(sbi->total_clusters + 2);
-
-        while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && fat_steps-- > 0) {
-            uint8_t *cluster_buf = (uint8_t *)kmalloc(cluster_size);
-            if (!cluster_buf) return -ENOMEM;
-
-            if (read_cluster(sbi, cluster, cluster_buf) < 0) {
-                kfree(cluster_buf);
-                return -EIO;
-            }
-
-            for (uint32_t i = 0; i < entries_per_cluster; i++) {
-                uint8_t *raw = cluster_buf + i * sizeof(struct fat32_dir_entry);
-
-                if (raw[0] == 0x00) {
-                    kfree(cluster_buf);
-                    return -ENOENT;
-                }
-
-                if (raw[0] == 0xE5 || raw[11] == ATTR_LFN) continue;
-
-                struct fat32_dir_entry *de = (struct fat32_dir_entry *)raw;
-                uint32_t fc = ((uint32_t)de->first_cluster_high << 16) |
-                              de->first_cluster_low;
-
-                if (fc == found_cluster && (de->attr & ATTR_DIRECTORY)) {
-                    /* Mark as deleted */
-                    /* FIXED (v4.1.8): LFN entries preceding this entry are
-                     * now cleared by the backwards walk below, resolving
-                     * the previously documented TOCTOU limitation. */
-                    raw[0] = 0xE5;
-                    if (write_cluster(sbi, cluster, cluster_buf) < 0) {
-                        kfree(cluster_buf);
-                        return -EIO;
-                    }
-                    kfree(cluster_buf);
-
-                    /* Also clear any preceding LFN entries */
-                    /* Walk backwards within the same cluster to clear LFNs */
-                    {
-                        int lfn_cleared = 0;
-                        uint8_t *lfn_buf = (uint8_t *)kmalloc(cluster_size);
-                        if (lfn_buf) {
-                            if (read_cluster(sbi, cluster, lfn_buf) >= 0) {
-                                for (int j = (int)i - 1; j >= 0 && lfn_cleared < 20; j--) {
-                                    uint8_t *lr = lfn_buf + j * sizeof(struct fat32_dir_entry);
-                                    if (lr[11] == ATTR_LFN) {
-                                        lr[0] = 0xE5;
-                                        lfn_cleared++;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if (lfn_cleared > 0) {
-                                    write_cluster(sbi, cluster, lfn_buf);
-                                }
-                            }
-                            kfree(lfn_buf);
-                        }
-                    }
-
-                    /* Free the directory's cluster chain */
-                    fat32_free_cluster_chain(sbi, found_cluster);
-                    return 0;
-                }
-            }
-
-            kfree(cluster_buf);
-
-            uint32_t next = fat32_get_cluster(sbi, cluster);
-            if (next >= FAT32_CLUSTER_EOC_MIN) break;
-            cluster = next;
+        uint32_t idx = entry_offset / sizeof(struct fat32_dir_entry);
+        for (int j = (int)idx - 1; j >= 0; j--) {
+            uint8_t *lr = cluster_buf + (uint32_t)j * sizeof(struct fat32_dir_entry);
+            if (lr[11] == ATTR_LFN) lr[0] = 0xE5;
+            else break;
         }
     }
 
-    return -ENOENT;
+    de->name[0] = 0xE5;
+    if (write_cluster(sbi, entry_cluster, cluster_buf) < 0) {
+        kfree(cluster_buf);
+        return -EIO;
+    }
+    kfree(cluster_buf);
+
+    /* Free the directory's cluster chain only after the entry is gone. */
+    fat32_free_cluster_chain(sbi, found_cluster);
+    return 0;
 }
 
 /* ================================================================
@@ -1490,6 +1590,9 @@ static struct inode *fat32_make_inode(struct fat32_sb_info *sbi,
     }
     memset(inode, 0, sizeof(*inode));
     inode->heap_allocated = 1;  /* FIXED (v4.5.0): P1-INODE-LEAK */
+    /* FIXED (v4.6.0): RPT-§4.9 — every fs-created inode carries one
+     * reference for its creator (frozen fs.h protocol). */
+    inode->refcount = 1;
 
     /* Copy the name */
     char *name_copy = NULL;
@@ -1535,10 +1638,54 @@ static int fat32_file_open(struct inode *inode, struct file *filp) {
     return 0;
 }
 
+/*
+ * FIXED (v4.6.0): RPT-§10.5 — persist file_size (and optionally the first
+ * cluster) into the 8.3 directory entry.  The old inline update trusted
+ * parent_cluster/dir_entry_offset without validating the slot, so a lookup
+ * that returned an offset outside the cluster made file_write corrupt an
+ * arbitrary sector inside the parent cluster.
+ */
+static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
+                                 struct fat32_inode_info *info,
+                                 uint32_t file_size, uint32_t first_cluster) {
+    if (!sbi || !info) return -EINVAL;
+    if (!fat32_cluster_ok(sbi, info->parent_cluster)) return -EIO;
+    uint32_t cluster_size = sbi->cluster_size;
+    if (info->dir_entry_offset >
+        cluster_size - sizeof(struct fat32_dir_entry)) return -EINVAL;
+
+    uint8_t *dir_buf = (uint8_t *)kmalloc(cluster_size);
+    if (!dir_buf) return -ENOMEM;
+    if (read_cluster(sbi, info->parent_cluster, dir_buf) < 0) {
+        kfree(dir_buf);
+        return -EIO;
+    }
+
+    struct fat32_dir_entry *de =
+        (struct fat32_dir_entry *)(dir_buf + info->dir_entry_offset);
+    if (de->name[0] == 0x00 || de->name[0] == 0xE5 ||
+        de->attr == ATTR_LFN || (de->attr & ATTR_DIRECTORY)) {
+        kfree(dir_buf);
+        return -EIO;
+    }
+
+    de->file_size = file_size;
+    if (first_cluster != 0) {
+        de->first_cluster_high = (uint16_t)(first_cluster >> 16);
+        de->first_cluster_low  = (uint16_t)(first_cluster & 0xFFFF);
+    }
+
+    int rc = write_cluster(sbi, info->parent_cluster, dir_buf);
+    kfree(dir_buf);
+    return rc;
+}
+
 static ssize_t fat32_file_read(struct file *filp, void *buf, size_t count,
                                off_t *offset) {
     if (!filp || !filp->inode || !filp->inode->priv) return -EINVAL;
     if (!buf || !offset) return -EINVAL;
+    /* FIXED (v4.6.0): RPT-§10.5 — reject negative offsets. */
+    if (*offset < 0) return -EINVAL;
 
     struct fat32_inode_info *info = (struct fat32_inode_info *)filp->inode->priv;
     struct fat32_sb_info *sbi = info->sbi;
@@ -1558,6 +1705,8 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
                                 off_t *offset) {
     if (!filp || !filp->inode || !filp->inode->priv) return -EINVAL;
     if (!buf || !offset) return -EINVAL;
+    /* FIXED (v4.6.0): RPT-§10.5 — reject negative offsets. */
+    if (*offset < 0) return -EINVAL;
 
     struct fat32_inode_info *info = (struct fat32_inode_info *)filp->inode->priv;
     struct fat32_sb_info *sbi = info->sbi;
@@ -1565,6 +1714,25 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
     /* FIXED (v4.2.2): Per-file lock to protect concurrent writes
      * from corrupting file data and cluster chains.  (BUG-FS-M4) */
     spin_lock(&info->write_lock);
+
+    /* FIXED (v4.6.0): RPT-§10.5 — a file created by another FAT
+     * implementation can have first_cluster==0.  Allocate its first cluster
+     * and store it in the directory entry before the transfer (the data
+     * write path requires an addressable chain). */
+    if (count > 0 && !fat32_cluster_ok(sbi, info->first_cluster)) {
+        uint32_t nc = fat32_find_free_cluster(sbi);
+        if (nc == 0) {
+            spin_unlock(&info->write_lock);
+            return -ENOSPC;
+        }
+        if (fat32_store_dir_entry(sbi, info, info->file_size, nc) < 0) {
+            fat32_free_cluster_chain(sbi, nc);
+            spin_unlock(&info->write_lock);
+            return -EIO;
+        }
+        info->first_cluster = nc;
+    }
+
     uint64_t new_size = info->file_size;
     ssize_t ret = fat32_transfer_file(sbi, info->first_cluster, info->file_size,
                                       (uint8_t *)buf, count, (uint64_t)(*offset),
@@ -1574,21 +1742,11 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
         info->file_size = (uint32_t)new_size;
         filp->inode->size = (size_t)new_size;
 
-        /* Bug #20: Update the directory entry with the new file size.
-         * We use the parent_cluster and dir_entry_offset tracked in
-         * fat32_inode_info to locate the directory entry on disk. */
-        if (info->parent_cluster >= 2 && info->parent_cluster < FAT32_CLUSTER_EOC_MIN) {
-            uint32_t cluster_size = sbi->cluster_size;
-            uint8_t *dir_buf = (uint8_t *)kmalloc(cluster_size);
-            if (dir_buf) {
-                if (read_cluster(sbi, info->parent_cluster, dir_buf) >= 0) {
-                    struct fat32_dir_entry *de =
-                        (struct fat32_dir_entry *)(dir_buf + info->dir_entry_offset);
-                    de->file_size = new_size;
-                    write_cluster(sbi, info->parent_cluster, dir_buf);
-                }
-                kfree(dir_buf);
-            }
+        /* Bug #20: Update the directory entry with the new file size. */
+        if (fat32_store_dir_entry(sbi, info, (uint32_t)new_size, 0) < 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "fat32: could not persist file size for inode (parent=%u off=%u)\n",
+                       info->parent_cluster, info->dir_entry_offset);
         }
     }
     spin_unlock(&info->write_lock);
@@ -1671,23 +1829,40 @@ static int fat32_dir_create(struct inode *dir, const char *name, int flags) {
 
     struct fat32_sb_info *sbi = info->sbi;
 
+    /* FIXED (v4.6.0): RPT-§10.5 — serialize directory mutation. */
+    fat32_dir_lock_acq();
+
     /* Check if file already exists */
     uint32_t unused_cluster = 0;
     int ret = fat32_find_entry(sbi, info->first_cluster, info->file_size,
                                name, NULL, &unused_cluster, NULL, NULL, NULL,
                                NULL, NULL);
-    if (ret == 0) return -EEXIST;
+    if (ret == 0) {
+        fat32_dir_lock_rel();
+        return -EEXIST;
+    }
 
     /* Allocate a new cluster for the file */
     uint32_t new_cluster = fat32_find_free_cluster(sbi);
-    if (new_cluster == 0) return -ENOSPC;
+    if (new_cluster == 0) {
+        fat32_dir_lock_rel();
+        return -ENOSPC;
+    }
 
     /* Find a free slot in the directory */
+    int entries_needed = fat32_entries_for_name(name);
+    if (entries_needed < 1) {
+        fat32_free_cluster_chain(sbi, new_cluster);
+        fat32_dir_lock_rel();
+        return -ENAMETOOLONG;
+    }
     uint32_t target_cluster, target_offset;
     ret = fat32_find_free_slot(sbi, info->first_cluster,
+                               (uint32_t)entries_needed,
                                &target_cluster, &target_offset);
     if (ret < 0) {
         fat32_free_cluster_chain(sbi, new_cluster);
+        fat32_dir_lock_rel();
         return ret;
     }
 
@@ -1697,10 +1872,12 @@ static int fat32_dir_create(struct inode *dir, const char *name, int flags) {
                           entry_attr, new_cluster, 0);
     if (ret < 0) {
         fat32_free_cluster_chain(sbi, new_cluster);
+        fat32_dir_lock_rel();
         return ret;
     }
 
     (void)flags;
+    fat32_dir_lock_rel();
     return 0;
 }
 
@@ -1711,7 +1888,11 @@ static int fat32_dir_mkdir(struct inode *dir, const char *name) {
     if (!info->is_dir) return -ENOTDIR;
 
     struct fat32_sb_info *sbi = info->sbi;
-    return fat32_mkdir(sbi, info->first_cluster, name);
+    /* FIXED (v4.6.0): RPT-§10.5 — serialize directory mutation. */
+    fat32_dir_lock_acq();
+    int ret = fat32_mkdir(sbi, info->first_cluster, name);
+    fat32_dir_lock_rel();
+    return ret;
 }
 
 static int fat32_dir_rmdir(struct inode *dir, const char *name) {
@@ -1721,7 +1902,11 @@ static int fat32_dir_rmdir(struct inode *dir, const char *name) {
     if (!info->is_dir) return -ENOTDIR;
 
     struct fat32_sb_info *sbi = info->sbi;
-    return fat32_rmdir(sbi, info->first_cluster, name);
+    /* FIXED (v4.6.0): RPT-§10.5 — serialize directory mutation. */
+    fat32_dir_lock_acq();
+    int ret = fat32_rmdir(sbi, info->first_cluster, name);
+    fat32_dir_lock_rel();
+    return ret;
 }
 
 static int fat32_dir_unlink(struct inode *dir, const char *name) {
@@ -1732,100 +1917,82 @@ static int fat32_dir_unlink(struct inode *dir, const char *name) {
 
     struct fat32_sb_info *sbi = info->sbi;
 
-    /* Find the entry */
-    struct fat32_dir_entry found_entry;
+    /* FIXED (v4.6.0): RPT-§10.5 — serialize directory mutation. */
+    fat32_dir_lock_acq();
+
+    /* Find the entry, including the exact cluster+offset of its slot so the
+     * delete cannot hit an unrelated entry that shares the same start
+     * cluster (the old walk matched on first_cluster only). */
     uint32_t found_cluster = 0;
     uint8_t  found_attr = 0;
+    uint32_t entry_cluster = 0;
+    uint32_t entry_offset = 0;
 
     int ret = fat32_find_entry(sbi, info->first_cluster, info->file_size, name,
-                               &found_entry, &found_cluster,
+                               NULL, &found_cluster,
                                NULL, &found_attr, NULL,
-                               NULL, NULL);
-    if (ret < 0) return ret;
-
-    /* Cannot unlink a directory */
-    if (found_attr & ATTR_DIRECTORY) return -EISDIR;
-
-    /* FIXED (v4.1.3): LFN entries preceding the target entry are now
-     * cleared (see code below).  This resolves the TOCTOU race where
-     * stale LFN entries could be visible after unlink. */
-
-    /* Walk the parent directory to find and mark the entry deleted */
-    uint32_t cluster_size = sbi->cluster_size;
-    uint32_t entries_per_cluster = cluster_size / sizeof(struct fat32_dir_entry);
-    uint32_t cluster = info->first_cluster;
-    /* FIXED (v4.1.8): Loop counter prevents infinite loop (M-12) */
-    int fat_steps = (int)(sbi->total_clusters + 2);
-
-    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && fat_steps-- > 0) {
-        uint8_t *cluster_buf = (uint8_t *)kmalloc(cluster_size);
-        if (!cluster_buf) return -ENOMEM;
-
-        if (read_cluster(sbi, cluster, cluster_buf) < 0) {
-            kfree(cluster_buf);
-            return -EIO;
-        }
-
-        for (uint32_t i = 0; i < entries_per_cluster; i++) {
-            uint8_t *raw = cluster_buf + i * sizeof(struct fat32_dir_entry);
-
-            if (raw[0] == 0x00) {
-                kfree(cluster_buf);
-                return -ENOENT;
-            }
-
-            if (raw[0] == 0xE5 || raw[11] == ATTR_LFN) continue;
-
-            struct fat32_dir_entry *de = (struct fat32_dir_entry *)raw;
-            uint32_t fc = ((uint32_t)de->first_cluster_high << 16) |
-                          de->first_cluster_low;
-
-            if (fc == found_cluster) {
-                /* Mark as deleted */
-                raw[0] = 0xE5;
-                if (write_cluster(sbi, cluster, cluster_buf) < 0) {
-                    kfree(cluster_buf);
-                    return -EIO;
-                }
-                kfree(cluster_buf);
-
-                /* Clear preceding LFN entries */
-                {
-                    int lfn_cleared = 0;
-                    uint8_t *lfn_buf = (uint8_t *)kmalloc(cluster_size);
-                    if (lfn_buf) {
-                        if (read_cluster(sbi, cluster, lfn_buf) >= 0) {
-                            for (int j = (int)i - 1; j >= 0 && lfn_cleared < 20; j--) {
-                                uint8_t *lr = lfn_buf + j * sizeof(struct fat32_dir_entry);
-                                if (lr[11] == ATTR_LFN) {
-                                    lr[0] = 0xE5;
-                                    lfn_cleared++;
-                                } else {
-                                    break;
-                                }
-                            }
-                            if (lfn_cleared > 0) {
-                                write_cluster(sbi, cluster, lfn_buf);
-                            }
-                        }
-                        kfree(lfn_buf);
-                    }
-                }
-
-                /* Free the cluster chain */
-                fat32_free_cluster_chain(sbi, found_cluster);
-                return 0;
-            }
-        }
-
-        kfree(cluster_buf);
-
-        uint32_t next = fat32_get_cluster(sbi, cluster);
-        if (next >= FAT32_CLUSTER_EOC_MIN) break;
-        cluster = next;
+                               &entry_cluster, &entry_offset);
+    if (ret < 0) {
+        fat32_dir_lock_rel();
+        return ret;
     }
 
-    return -ENOENT;
+    /* Cannot unlink a directory */
+    if (found_attr & ATTR_DIRECTORY) {
+        fat32_dir_lock_rel();
+        return -EISDIR;
+    }
+
+    uint32_t cluster_size = sbi->cluster_size;
+    if (!fat32_cluster_ok(sbi, entry_cluster) ||
+        entry_offset > cluster_size - sizeof(struct fat32_dir_entry)) {
+        fat32_dir_lock_rel();
+        return -EIO;
+    }
+
+    uint8_t *cluster_buf = (uint8_t *)kmalloc(cluster_size);
+    if (!cluster_buf) {
+        fat32_dir_lock_rel();
+        return -ENOMEM;
+    }
+    if (read_cluster(sbi, entry_cluster, cluster_buf) < 0) {
+        kfree(cluster_buf);
+        fat32_dir_lock_rel();
+        return -EIO;
+    }
+
+    struct fat32_dir_entry *de =
+        (struct fat32_dir_entry *)(cluster_buf + entry_offset);
+    if (de->name[0] == 0xE5 || de->attr == ATTR_LFN) {
+        /* Slot changed under us — refuse rather than delete the wrong file. */
+        kfree(cluster_buf);
+        fat32_dir_lock_rel();
+        return -EIO;
+    }
+
+    /* Clear the LFN entries immediately preceding this entry (same cluster). */
+    {
+        uint32_t idx = entry_offset / sizeof(struct fat32_dir_entry);
+        for (int j = (int)idx - 1; j >= 0; j--) {
+            uint8_t *lr = cluster_buf + (uint32_t)j * sizeof(struct fat32_dir_entry);
+            if (lr[11] == ATTR_LFN) lr[0] = 0xE5;
+            else break;
+        }
+    }
+
+    de->name[0] = 0xE5;
+    if (write_cluster(sbi, entry_cluster, cluster_buf) < 0) {
+        kfree(cluster_buf);
+        fat32_dir_lock_rel();
+        return -EIO;
+    }
+    kfree(cluster_buf);
+
+    /* Free the data chain only after the directory entry is gone. */
+    fat32_free_cluster_chain(sbi, found_cluster);
+
+    fat32_dir_lock_rel();
+    return 0;
 }
 
 /* ================================================================
@@ -1871,18 +2038,18 @@ struct super_block *fat32_mount(struct block_device *bdev) {
     memset(sbi, 0, sizeof(*sbi));
     sbi->bdev = bdev;
 
-    /* Read the boot sector (sector 0) */
-    uint8_t *boot_buf = (uint8_t *)kmalloc(512);
+    /* FIXED (v4.6.0): RPT-§10.5 — size the BPB buffer by the real device
+     * sector size.  The old 512-byte buffer was overrun by a 4K-sector
+     * device (the block layer read a whole 4096-byte sector into it). */
+    uint8_t *boot_buf = (uint8_t *)kmalloc(bdev->block_size);
     if (!boot_buf) {
         kfree(sbi);
         return NULL;
     }
 
-    if (read_sectors(bdev, 0, 1, boot_buf) < 0) {
+    if (read_sectors(bdev, 0, 1, boot_buf, bdev->block_size) < 0) {
         log_printf(LOG_LEVEL_ERR, "fat32: failed to read boot sector\n");
-        kfree(boot_buf);
-        kfree(sbi);
-        return NULL;
+        goto fail;
     }
 
     struct fat32_boot_sector *bs = (struct fat32_boot_sector *)boot_buf;
@@ -1894,12 +2061,21 @@ struct super_block *fat32_mount(struct block_device *bdev) {
                    bs->boot_signature_2);
         log_printf(LOG_LEVEL_DEBUG,
                    "fat32: this is normal if the device is not FAT-formatted\n");
-        kfree(boot_buf);
-        kfree(sbi);
-        return NULL;
+        goto fail;
     }
 
-    /* Parse BPB */
+    /* ================================================================
+     * FIXED (v4.6.0): RPT-§4.12/§10.5 — validate the whole BPB before any
+     * of it can drive an allocation or a FAT index.
+     *
+     * The critical invariant is:
+     *     total_clusters + 2  <=  sectors_per_fat * bytes_per_sector / 4
+     * i.e. the FAT table really has an entry for every cluster the BPB
+     * claims.  The old code allocated fat_cache from sectors_per_fat but
+     * validated cluster numbers against total_clusters only, so a forged
+     * (tiny sectors_per_fat, huge total_sectors) image turned any cluster
+     * access into a wild 4-byte read/write past the cache.
+     * ================================================================ */
     sbi->bytes_per_sector    = bs->bpb.bytes_per_sector;
     sbi->sectors_per_cluster = bs->bpb.sectors_per_cluster;
     sbi->reserved_sectors    = bs->bpb.reserved_sectors;
@@ -1907,74 +2083,123 @@ struct super_block *fat32_mount(struct block_device *bdev) {
     sbi->sectors_per_fat     = bs->ebr.sectors_per_fat;
     sbi->root_cluster        = bs->ebr.root_cluster;
 
-    /* Validate basic geometry */
-    if (sbi->bytes_per_sector < 512 || sbi->bytes_per_sector > 4096) {
-        log_printf(LOG_LEVEL_ERR, "fat32: unsupported bytes_per_sector %u\n",
-                   sbi->bytes_per_sector);
-        kfree(boot_buf);
-        kfree(sbi);
-        return NULL;
+    uint32_t bps = sbi->bytes_per_sector;
+    uint32_t spc = sbi->sectors_per_cluster;
+    uint64_t total_sectors = bs->bpb.total_sectors_32;
+    if (total_sectors == 0) total_sectors = bs->bpb.total_sectors_16;
+
+    /* A sector size other than the device's own logical sector cannot be
+     * addressed by this driver; reject explicitly (safe side) instead of
+     * mixing two sector units. */
+    if (bps != bdev->block_size) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32: BPB bytes_per_sector=%u differs from device sector %u\n",
+                   bps, bdev->block_size);
+        goto fail;
+    }
+    if (bps < 512 || bps > 4096 || (bps & (bps - 1)) != 0) {
+        log_printf(LOG_LEVEL_ERR, "fat32: unsupported bytes_per_sector %u\n", bps);
+        goto fail;
+    }
+    /* sectors_per_cluster must be a power of two, and one cluster must be
+     * representable without overflow (FAT32 allows 512B..64KB clusters). */
+    if (spc == 0 || (spc & (spc - 1)) != 0 || spc > 128) {
+        log_printf(LOG_LEVEL_ERR, "fat32: invalid sectors_per_cluster %u\n", spc);
+        goto fail;
+    }
+    if ((uint64_t)spc * bps > 65536) {
+        log_printf(LOG_LEVEL_ERR, "fat32: cluster size %llu too large\n",
+                   (unsigned long long)((uint64_t)spc * bps));
+        goto fail;
+    }
+    if (sbi->num_fats == 0 || sbi->num_fats > 4) {
+        log_printf(LOG_LEVEL_ERR, "fat32: invalid num_fats %u\n", sbi->num_fats);
+        goto fail;
+    }
+    if (sbi->reserved_sectors == 0 || sbi->sectors_per_fat == 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32: invalid layout (reserved=%u sectors_per_fat=%u)\n",
+                   sbi->reserved_sectors, sbi->sectors_per_fat);
+        goto fail;
+    }
+    if (total_sectors == 0 || total_sectors > bdev->total_sectors) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32: total_sectors=%llu beyond device capacity %llu\n",
+                   (unsigned long long)total_sectors,
+                   (unsigned long long)bdev->total_sectors);
+        goto fail;
     }
 
-    if (sbi->sectors_per_cluster == 0) {
-        log_printf(LOG_LEVEL_ERR, "fat32: invalid sectors_per_cluster\n");
-        kfree(boot_buf);
-        kfree(sbi);
-        return NULL;
+    /* FAT area + data area must fit inside the declared volume. */
+    uint64_t fat_start64 = sbi->reserved_sectors;
+    uint64_t fats_bytes_sectors = (uint64_t)sbi->num_fats * sbi->sectors_per_fat;
+    uint64_t data_start64 = fat_start64 + fats_bytes_sectors;
+    if (data_start64 >= total_sectors) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32: data_start (%llu) >= total_sectors (%llu)\n",
+                   (unsigned long long)data_start64,
+                   (unsigned long long)total_sectors);
+        goto fail;
     }
-
-    /* Verify it's FAT32: sectors_per_fat must be non-zero */
-    if (sbi->sectors_per_fat == 0) {
-        log_printf(LOG_LEVEL_ERR, "fat32: sectors_per_fat is 0 (not FAT32?)\n");
-        kfree(boot_buf);
-        kfree(sbi);
-        return NULL;
+    uint64_t data_sectors = total_sectors - data_start64;
+    uint64_t total_clusters64 = data_sectors / spc;
+    if (total_clusters64 == 0 || total_clusters64 > UINT32_MAX) {
+        log_printf(LOG_LEVEL_ERR, "fat32: invalid cluster count %llu\n",
+                   (unsigned long long)total_clusters64);
+        goto fail;
     }
+    sbi->fat_start  = (uint32_t)fat_start64;
+    sbi->data_start = (uint32_t)data_start64;
+    sbi->cluster_size = bps * spc;
+    sbi->total_clusters = (uint32_t)total_clusters64;
 
-    /* Calculate layout */
-    sbi->fat_start = sbi->reserved_sectors;
-    sbi->data_start = sbi->fat_start + sbi->num_fats * sbi->sectors_per_fat;
-    sbi->cluster_size = (uint32_t)sbi->bytes_per_sector *
-                        sbi->sectors_per_cluster;
+    /* FAT capacity: number of 32-bit entries the on-disk FAT really holds. */
+    uint64_t fat_bytes = (uint64_t)sbi->sectors_per_fat * bps;
+    uint64_t fat_entries64 = fat_bytes / 4;
+    if (fat_entries64 > UINT32_MAX || fat_entries64 < 3) {
+        log_printf(LOG_LEVEL_ERR, "fat32: FAT too small (%llu entries)\n",
+                   (unsigned long long)fat_entries64);
+        goto fail;
+    }
+    if (total_clusters64 + 2 > fat_entries64) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32: FAT covers %llu clusters but BPB claims %llu (+2)\n",
+                   (unsigned long long)fat_entries64,
+                   (unsigned long long)total_clusters64);
+        goto fail;
+    }
+    sbi->fat_entries = (uint32_t)fat_entries64;
 
-    /* Calculate total clusters */
-    uint32_t total_sectors = bs->bpb.total_sectors_16 != 0 ?
-                             bs->bpb.total_sectors_16 : bs->bpb.total_sectors_32;
-    {
-        /* Guard against underflow: data_start must be less than total_sectors */
-        if (sbi->data_start >= total_sectors) {
-            log_printf(LOG_LEVEL_ERR, "fat32: data_start (%u) >= total_sectors (%u)\n",
-                       sbi->data_start, total_sectors);
-            kfree(boot_buf);
-            kfree(sbi);
-            return NULL;
-        }
-        uint32_t data_sectors = total_sectors - sbi->data_start;
-        sbi->total_clusters = data_sectors / sbi->sectors_per_cluster;
+    /* Root directory: must be an addressable cluster. */
+    if (!fat32_cluster_ok(sbi, sbi->root_cluster)) {
+        log_printf(LOG_LEVEL_ERR, "fat32: invalid root_cluster %u\n",
+                   sbi->root_cluster);
+        goto fail;
     }
 
     kfree(boot_buf);
+    boot_buf = NULL;
 
     log_printf(LOG_LEVEL_INFO,
                "fat32: BPB parsed (bps=%u, spc=%u, reserved=%u, fats=%u, "
-               "spf=%u, root_cluster=%u, total_clusters=%u)\n",
+               "spf=%u, root_cluster=%u, total_clusters=%u, fat_entries=%u)\n",
                sbi->bytes_per_sector, sbi->sectors_per_cluster,
                sbi->reserved_sectors, sbi->num_fats, sbi->sectors_per_fat,
-               sbi->root_cluster, sbi->total_clusters);
+               sbi->root_cluster, sbi->total_clusters, sbi->fat_entries);
 
-    /* Optionally cache the FAT into memory */
+    /* Optionally cache the FAT into memory.  Only do so for reasonably sized
+     * FATs; the per-sector fallback in fat32_get_cluster() is fully bounded
+     * by the same geometry checks, so a large volume simply runs uncached. */
     /* FIXED (v4.2.7): BUG-FAT32-OVERFLOW — use uint64_t for the
      * multiplication to avoid overflow on volumes >2TB where
      * sectors_per_fat * bytes_per_sector can exceed 4 GiB. */
-    {
-        uint64_t fat_bytes = (uint64_t)sbi->sectors_per_fat * sbi->bytes_per_sector;
+    if (fat_bytes <= (uint64_t)(16u << 20)) {
         sbi->fat_cache = (uint32_t *)kmalloc((size_t)fat_bytes);
         if (sbi->fat_cache) {
             uint8_t *fat_buf = (uint8_t *)sbi->fat_cache;
-            uint32_t sectors_per_read = sbi->bytes_per_sector;
             for (uint32_t i = 0; i < sbi->sectors_per_fat; i++) {
                 if (read_sectors(bdev, sbi->fat_start + i, 1,
-                                 fat_buf + i * sectors_per_read) < 0) {
+                                 fat_buf + (size_t)i * bps, bps) < 0) {
                     log_printf(LOG_LEVEL_WARN,
                                "fat32: failed to cache FAT at sector %u\n",
                                (uint32_t)(sbi->fat_start + i));
@@ -1995,24 +2220,28 @@ struct super_block *fat32_mount(struct block_device *bdev) {
                                                      0, ATTR_DIRECTORY, 1, NULL);
         if (!root_inode) {
             log_printf(LOG_LEVEL_ERR, "fat32: failed to create root inode\n");
-            if (sbi->fat_cache) kfree(sbi->fat_cache);
-            kfree(sbi);
-            return NULL;
+            goto fail;
         }
 
         /* Compute root directory size */
         uint64_t root_size = fat32_get_dir_size(sbi, sbi->root_cluster);
+        if (root_size == 0) {
+            /* FIXED (v4.6.0): RPT-§4.12 — an unreadable root chain means the
+             * FAT/geometry is inconsistent; do not mount a broken volume. */
+            log_printf(LOG_LEVEL_ERR, "fat32: root directory chain unreadable\n");
+            kfree(root_inode->priv);
+            kfree(root_inode);
+            goto fail;
+        }
         root_inode->size = (size_t)root_size;
-        ((struct fat32_inode_info *)root_inode->priv)->file_size = root_size;
+        ((struct fat32_inode_info *)root_inode->priv)->file_size = (uint32_t)root_size;
 
         /* Create the super_block */
         struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
         if (!sb) {
             kfree(root_inode->priv);
             kfree(root_inode);
-            if (sbi->fat_cache) kfree(sbi->fat_cache);
-            kfree(sbi);
-            return NULL;
+            goto fail;
         }
         memset(sb, 0, sizeof(*sb));
         sb->fs_name = "fat32";
@@ -2022,4 +2251,10 @@ struct super_block *fat32_mount(struct block_device *bdev) {
         log_printf(LOG_LEVEL_INFO, "fat32: mounted successfully\n");
         return sb;
     }
+
+fail:
+    kfree(boot_buf);
+    if (sbi->fat_cache) kfree(sbi->fat_cache);
+    kfree(sbi);
+    return NULL;
 }

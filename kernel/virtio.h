@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "mcs_lock.h"   /* spinlock_t: FIXED (v4.6.0): RPT-§10.7 */
 
 /* ================================================================
  * VirtIO Device IDs
@@ -123,6 +124,7 @@
 /* Net-specific features */
 #define VIRTIO_NET_F_CSUM               (1ULL << 0)
 #define VIRTIO_NET_F_GUEST_CSUM         (1ULL << 1)
+#define VIRTIO_NET_F_MTU                (1ULL << 3)   /* mtu field is valid */
 #define VIRTIO_NET_F_MAC                (1ULL << 5)
 #define VIRTIO_NET_F_GUEST_TSO4         (1ULL << 7)
 #define VIRTIO_NET_F_GUEST_TSO6         (1ULL << 8)
@@ -193,6 +195,12 @@ struct virtq {
     uint32_t free_head;
     uint16_t last_used_idx;
     uint16_t queue_index;
+    /* Queue notification offset read from common_cfg QUEUE_NOTIFY_OFF.
+     * FIXED (v4.6.0): RPT-§11.2 — the notify address is
+     * notify_cfg + notify_off_multiplier * notify_off for the *selected*
+     * queue; the old code multiplied by the queue index. */
+    uint16_t notify_off;
+    uint16_t _pad;
 
     struct virtq_desc  *desc;
     struct virtq_avail *avail;
@@ -202,7 +210,40 @@ struct virtq {
     uint64_t desc_phys;
     uint64_t avail_phys;
     uint64_t used_phys;
+
+    /* FIXED (v4.6.0): RPT-§10.7 — one contiguous, page-aligned allocation
+     * backs all three rings (legacy transport requires contiguity and a
+     * 4096-aligned used ring); this is what gets freed. */
+    void    *ring_mem;
+    uint32_t ring_order;
+
+    /* FIXED (v4.6.0): RPT-§10.7 — serializes submit + completion reaping
+     * on this queue (avail->idx increment is not atomic on its own). */
+    spinlock_t lock;
 };
+
+/* ================================================================
+ * Wall-clock polling deadline (real-time bounded waits)
+ * FIXED (v4.6.0): RPT-§10.7 — the "1000000 iterations" spin counts were
+ * not time bounds.  The invariant TSC advances at a fixed real-time rate;
+ * the budget below assumes at most a 4 GHz TSC (see nvme.c for the same
+ * reasoning).  A generous iteration cap is the last-resort bound.
+ * ================================================================ */
+#define VIRTIO_TIMEOUT_MS          5000U
+#define VIRTIO_TSC_CYCLES_PER_MS   4000000ULL
+#define VIRTIO_SPIN_MAX_ITER       200000000U
+
+static inline uint64_t virtio_rdtsc(void) {
+    uint32_t lo, hi;
+    asm volatile ("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline int virtio_deadline_expired(uint64_t start_tsc, uint32_t timeout_ms) {
+    uint64_t budget = (uint64_t)timeout_ms * VIRTIO_TSC_CYCLES_PER_MS;
+    if (budget == 0U) budget = VIRTIO_TSC_CYCLES_PER_MS;
+    return (virtio_rdtsc() - start_tsc) >= budget;
+}
 
 /* Callback type for virtqueue notifications */
 typedef void (*virtq_callback_t)(struct virtq *vq);
@@ -279,7 +320,9 @@ struct virtio_net_hdr {
 /* ================================================================
  * VirtIO Utility Functions
  * ================================================================ */
-void virtq_init(struct virtq *vq, uint32_t queue_size);
+/* Returns 0 on success, -EINVAL/-ENOMEM on failure (v4.6.0, RPT-§11.2). */
+int  virtq_init(struct virtq *vq, uint32_t queue_size);
+void virtq_free(struct virtq *vq);
 int  virtq_add_descriptor(struct virtq *vq, uint64_t addr, uint32_t len,
                           uint16_t flags);
 int  virtq_add_chain(struct virtq *vq, uint64_t *addrs, uint32_t *lens,

@@ -83,6 +83,14 @@ struct msg_node {
     char   mtext[];            /* flexible array */
 };
 
+/* FIXED (v4.6.0): RPT-§7.2 — one waiter slot used to overwrite the previous
+ * one, silently losing wakeups.  Waiters now form a list of stack-allocated
+ * nodes (valid while the task is blocked). */
+struct msg_waiter {
+    struct task_struct *task;
+    struct msg_waiter *next;
+};
+
 struct msg_queue {
     struct msg_queue *next;
     int       id;
@@ -98,8 +106,8 @@ struct msg_queue {
     int32_t   lrpid;           /* last receiver pid */
     struct msg_node *messages; /* FIFO head */
     struct msg_node *tail;     /* FIFO tail */
-    struct task_struct *rwait; /* single blocked receiver (simplified) */
-    struct task_struct *swait; /* single blocked sender (simplified) */
+    struct msg_waiter *rwaiters; /* FIXED (v4.6.0): blocked receivers list */
+    struct msg_waiter *swaiters; /* FIXED (v4.6.0): blocked senders list */
     int       deleted;
 };
 
