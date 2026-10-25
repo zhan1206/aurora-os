@@ -47,6 +47,7 @@ userspace/syscall_test
 userspace/cat
 userspace/echo
 userspace/ls
+userspace/fault_test
 
 # Python cache
 __pycache__/
