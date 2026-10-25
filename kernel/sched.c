@@ -155,10 +155,12 @@ static struct task_struct *init_task = NULL;  /* pid=1, reaper for orphans */
 static struct task_struct *idle_task  = NULL;  /* pid=0, idle loop */
 
 /* Per-CPU run queues (SMP)
- * FIXED (v4.5.0): P2-SMP-COMMENT — this comment was stale (v4.2.8):
- * since v4.3.4 AP cores run ap_idle_loop() which calls schedule() on
- * their per-CPU run queue and participates via smp_steal_task() work
- * stealing (smp.c).  All queues are live. */
+ * FIXED (v4.7.0): this comment claimed APs "participate via work
+ * stealing".  They do not: smp_ap_sched_enabled is 0, APs park in
+ * ap_idle_loop() and never pick a user task, and smp_steal_task() is only
+ * reachable once that flag is set.  Queues exist per CPU but only the BSP
+ * dispatches.  (README/LIMITATIONS describe this correctly; the comment
+ * was the outlier.) */
 struct run_queue per_cpu_rq[MAX_CPUS];
 
 /* Global minimum virtual runtime for vruntime-based fair scheduling.

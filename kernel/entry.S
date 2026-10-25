@@ -38,7 +38,11 @@ mb2_header_start:
     .word 0                    # flags
     .long 24                   # size
     .long mb2_header_start     # header_addr
-    .long 0x100000             # load_addr
+    /* FIXED (v4.7.0): load_addr must match the link base.  It was
+     * hard-coded to 0x100000, so after the kernel moved to 16 MiB GRUB
+     * computed file offsets for the old address and aborted with
+     * "attempt to seek outside of the file". */
+    .long __kernel_start       # load_addr
     .long 0                    # load_end_addr (0 = entire file)
     .long __kernel_end         # bss_end_addr (reserve .bss+.stack so GRUB keeps mb_info clear of them)
 

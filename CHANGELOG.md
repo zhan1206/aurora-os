@@ -9,6 +9,35 @@
 
 ---
 
+## v4.7.1 (2026-10-25) — 第三方验证报告修复批次（6×P0 / 11×P1）
+
+针对 `AuroraOS_v4.7.0_全面真实验证报告`（QEMU 10 + OVMF + 6 路静态深审）。逐条根因、
+代码位置与实测证据见 [docs/FIX_REPORT-v4.7.1.md](docs/FIX_REPORT-v4.7.1.md)。
+
+- **P0·用户态可崩内核**：`mmap(MAP_FIXED)` 改为先校验后 unmap（且只拆 4KB 用户页）；
+  用户态 NULL 读/野取指统一投递 SIGSEGV，不再 panic；OOM 改 SIGKILL 防活锁
+- **P0·动态链接**：ld.so PLT 蹦床栈偏移差 8 字节（v4.6.0 引入），`exec /dynhello` 恢复
+  `dynamic link OK`
+- **P0·自研 EFI 启动链（四重缺陷全修）**：SFS GUID 笔误、内核链接基址与 OVMF 保留内存
+  冲突（1 MiB→32 MiB，`load_addr` 改用链接符号、Makefile 补 `linker.ld` 依赖）、
+  GetMemoryMap 状态码编码、内核入口 ms_abi。**首次在 OVMF + FAT ESP 下实测启动到登录界面**
+- **P1**：futex 键改物理页+偏移；管道环延迟释放；swap 槽泄漏；ls/which 走目录流；
+  echo 服务器改多连接轮转（去掉 ~2 s TTL、RST 不再楔死）；TCP 零校验和拒收；
+  IOAPIC 路由 IRQ1 + 键盘 stub LAPIC EOI（PS/2 键盘实测可用）；journal 环回与事务属主；
+  ext2 inode size/mode 落地
+- **P2（14 项）**：swap_in OOM 不再丢数据、IRQ stub 栈对齐、PIC EOI、VMA 残留/分裂、
+  fork 继承 brk、sbrk 收缩 unmap、伪文件系统 inode 泄漏、virtio MMIO 窗口按设备分配、
+  virtio_blk BAR 映射（补齐 v4.7.0 的不实声称）、exec/解释器 VMA、xHCI 端点上下文位域
+- **文档**：修正 syscall_test 断言数（38）、用户态 Shell 命令数（27）、ld-so 行数、
+  EXT2 三重间接块、tmpfs、FAT32 限制、SACK 能力描述、sched.c 注释、sysinfo 调度器标签；
+  官方 `scripts/smoke_test.py` 改为 guest 登录（v4.7.0 加密码后它自己失败了）
+- **验证**：单核 10/10、64 MB 2/2、SMP4 2/2、SMP8 2/2、OVMF ISO 通过、
+  EFI loader 通过、fault_test 4/4、syscall_test 38/38、dynhello/键盘/TCP 长会话/RST/UDP 全过
+- **未修**：SACK 发送侧重传、tcp_lock 忙等、ext2 写路径若干项、fsck、NVMe/xHCI 实测、
+  AF_UNIX 引用、ld.so RWX、libc 格式宽度、模块本地符号（逐条见修复记录 §四）
+
+---
+
 ## v4.7.0 (2026-10-24) — 动态正确性修复批次（真实验证报告 C-1…C-4）
 
 针对 2026-10-24 第三方全真实验证报告（QEMU 实机、27+ 次引导、中断级跟踪）暴露的

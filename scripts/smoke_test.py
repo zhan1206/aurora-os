@@ -188,14 +188,27 @@ def cleanup():
 
 
 def login_shell():
-    """Log in as root (the shell's only accepted user) and await the prompt.
+    """Log in as the password-less `guest` account and await the prompt.
+
+    FIXED (v4.7.0): v4.7.0 added a root password, so the old "send root and
+    wait" sequence hung at the Password: prompt and the official smoke test
+    failed on its own tree.  `guest` is the account this script was always
+    meant to use (its docstring says so and PROMPT is guest@aurora): root
+    still works, but it needs the interactive password.  Set
+    AURORA_ROOT_PASSWORD to test the authenticated path instead.
 
     Returns True when the interactive prompt is available.  Accepts a boot
     where the login screen is absent (prompt already shown) so this test
     keeps working if the login gate is ever made optional.
     """
     if wait_for(r"Username:", LOGIN_TIMEOUT):
-        send_command("root")
+        root_pw = os.environ.get("AURORA_ROOT_PASSWORD")
+        if root_pw:
+            send_command("root")
+            if wait_for(r"Password:", LOGIN_TIMEOUT):
+                send_command(root_pw)
+        else:
+            send_command("guest")
         if not wait_for(r"Welcome,", LOGIN_TIMEOUT):
             return False
     elif not wait_for(re.escape(PROMPT), LOGIN_TIMEOUT):

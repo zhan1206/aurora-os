@@ -1582,6 +1582,24 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
     inode->priv  = info;
     inode->ops   = (info->raw.i_mode & EXT2_S_IFDIR) ? &ext2_dir_ops : &ext2_file_ops;
     inode->is_dir = (info->raw.i_mode & EXT2_S_IFDIR) ? 1 : 0;
+    /*
+     * FIXED (v4.7.0): the VFS inode never received the on-disk size or
+     * permission bits.  Every consumer therefore saw size 0:
+     *   - O_APPEND computed the append offset from inode->size, so an
+     *     append overwrote the file from byte 0 (silent data loss);
+     *   - lseek(SEEK_END) returned 0 and stat() reported 0 bytes;
+     *   - `ls -l` showed "?" for every ext2 file.
+     * The ext2 inode stores size in i_size (low 32 bits) with the high 32
+     * bits in i_dir_acl for regular files (ext2 rev >= 1).
+     */
+    inode->size = (uint64_t)info->raw.i_size;
+    if (!inode->is_dir && (info->raw.i_mode & EXT2_S_IFREG)) {
+        /* i_dir_acl doubles as the upper 32 bits of the file size. */
+        inode->size |= ((uint64_t)info->raw.i_dir_acl << 32);
+    }
+    /* Permission bits: keep the low 12 bits (rwx + setuid/setgid/sticky)
+     * and the file-type-independent mode. */
+    inode->mode = (uint32_t)(info->raw.i_mode & 0x0FFF);
 
     return inode;
 }

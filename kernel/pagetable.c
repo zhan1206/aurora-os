@@ -1615,6 +1615,75 @@ int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_
 }
 
 /*
+ * FIXED (v4.7.0): vma_unmap_range — remove or trim every VMA that overlaps
+ * [start, end).
+ *
+ * MAP_FIXED used to unmap the page tables and then register a second VMA on
+ * top of the old one; the stale node stayed in the list forever, so
+ * vma_flags_at() could return the old (possibly read-only) flags for the
+ * new mapping, munmap() matched the wrong node and fork()/exec() cloned a
+ * range that no longer existed.  A range fully inside a VMA drops that
+ * node; a range cutting one edge trims it; a range in the middle splits
+ * the node in two (one extra kmalloc, failure leaves the range untouched).
+ *
+ * Returns 0 on success, -1 on allocation failure (nothing modified).
+ */
+int vma_unmap_range(struct task_struct *task, uint64_t start, uint64_t end) {
+    if (!task || start >= end) return -1;
+
+    spin_lock((spinlock_t *)&task->vma_lock);
+
+    struct vm_area *v = task->vm_areas;
+    struct vm_area *prev = NULL;
+    while (v) {
+        struct vm_area *next = v->next;
+        if (v->vm_end <= start || v->vm_start >= end) {
+            prev = v;
+            v = next;
+            continue;
+        }
+
+        if (v->vm_start >= start && v->vm_end <= end) {
+            /* Fully covered: unlink and free. */
+            if (prev) prev->next = next;
+            else task->vm_areas = next;
+            if (v->vm_file) vfs_close(v->vm_file);
+            kfree(v);
+            v = next;
+            continue;
+        }
+
+        if (v->vm_start < start && v->vm_end > end) {
+            /* Split: right half becomes a new node. */
+            struct vm_area *right = (struct vm_area *)kmalloc(sizeof(*right));
+            if (!right) {
+                spin_unlock((spinlock_t *)&task->vma_lock);
+                return -1;
+            }
+            *right = *v;
+            right->vm_start = end;
+            right->next = next;
+            v->vm_end = start;
+            v->next = right;
+            prev = right;               /* the new node starts at @end */
+            v = next;
+            continue;
+        }
+
+        if (v->vm_start < start) {
+            v->vm_end = start;          /* trim the tail */
+        } else {
+            v->vm_start = end;          /* trim the head */
+        }
+        prev = v;
+        v = next;
+    }
+
+    spin_unlock((spinlock_t *)&task->vma_lock);
+    return 0;
+}
+
+/*
  * FIXED (v4.7.0): vma_find_gap — find a free user range of @len bytes at or
  * above @start, below @limit, skipping every registered VMA.
  *
@@ -1966,7 +2035,19 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             if (swap_pte_is_swap(entry)) {
                 if (swap_in(cr2) == 0)
                     return;
-                /* swap-in failed (e.g. OOM): fall through to panic/SIGSEGV. */
+                /*
+                 * FIXED (v4.7.0): a failed swap-in (OOM) must NOT fall
+                 * through to lazy allocation.  Doing so replaced the swap
+                 * entry with a fresh zero page: the process silently lost
+                 * the page's contents AND the slot was never released.
+                 * The data is still intact in the backing store, so tell
+                 * the process it cannot fault this page in right now.
+                 */
+                log_printf(LOG_LEVEL_ERR,
+                           "pf: swap-in failed at %p (out of memory), delivering SIGSEGV\n",
+                           (void *)cr2);
+                if (current) do_sys_kill(current->pid, SIGSEGV);
+                return;
             } else if (entry & PTE_PRESENT) {
                 /* Raced with another CPU that installed the mapping: just
                  * let the faulting instruction retry. */
@@ -2084,9 +2165,16 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
         /* Allocate a zero-filled physical page */
         void *new_page = alloc_page();
         if (!new_page) {
-            log_printf(LOG_LEVEL_ERR, "Lazy alloc: out of memory at CR2=%p, sending SIGSEGV\n",
+            /*
+             * FIXED (v4.7.0): under memory pressure SIGSEGV is not enough.
+             * If the process has a handler (or the signal is blocked) the
+             * faulting instruction simply retries and the CPU spins in a
+             * fault storm.  OOM is unrecoverable for this instruction, so
+             * terminate the task with the uncatchable SIGKILL.
+             */
+            log_printf(LOG_LEVEL_ERR, "Lazy alloc: out of memory at CR2=%p, killing task\n",
                        (void *)cr2);
-            do_sys_kill(current->pid, SIGSEGV);
+            do_sys_kill(current->pid, SIGKILL);
             return;
         }
 
@@ -2163,9 +2251,12 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             /* rc == 2: shared page, needs a private copy. */
             void *new_page = alloc_page();
             if (!new_page) {
-                log_printf(LOG_LEVEL_ERR, "COW: out of memory at %p, sending SIGSEGV\n",
+                /* FIXED (v4.7.0): see the lazy-alloc OOM note — SIGSEGV
+                 * could be caught, leaving the page read-only and the
+                 * instruction retrying forever. */
+                log_printf(LOG_LEVEL_ERR, "COW: out of memory at %p, killing task\n",
                            (void *)cr2);
-                do_sys_kill(current->pid, SIGSEGV);
+                do_sys_kill(current->pid, SIGKILL);
                 return;
             }
             if (cow_try_resolve_4k(cr3, cr2, pte0, new_page) == 1) {
@@ -2189,10 +2280,12 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
         {
             void *new_block = alloc_pages(FORK_HUGE_PAGE_ORDER);
             if (!new_block) {
+                /* FIXED (v4.7.0): OOM must terminate, not raise a catchable
+                 * SIGSEGV that leaves the instruction retrying. */
                 log_printf(LOG_LEVEL_ERR,
-                           "COW: out of memory for 2MB page at %p, sending SIGSEGV\n",
+                           "COW: out of memory for 2MB page at %p, killing task\n",
                            (void *)cr2);
-                do_sys_kill(current->pid, SIGSEGV);
+                do_sys_kill(current->pid, SIGKILL);
                 return;
             }
             if (cow_try_resolve_2mb(cr3, cr2, new_block) == 1) {
@@ -2305,6 +2398,29 @@ unhandled:
                    (void *)cr2, (unsigned int)error_code, (void *)fault_rip, (void *)fault_rsp,
                    (unsigned long long)pte);
     }
+
+    /*
+     * FIXED (v4.7.0): a user-mode fault that no branch above claimed is a
+     * normal segmentation fault, not a kernel bug.
+     *
+     * The x86 error code's P bit means "the page was PRESENT", not "the
+     * access was legal", so a user READ of a supervisor page (the classic
+     * `int x = *(volatile int*)0;` — address 0 is present via the kernel
+     * identity map but carries U/S=0) arrives here as
+     * present=1, write=0, user=1.  v4.6.0 only handled the write variant
+     * (COW) and the kernel-mode variant (SMAP), so the read and
+     * instruction-fetch variants fell into panic() and one line of user
+     * code halted the whole machine.  POSIX requires SIGSEGV for the
+     * process instead.
+     */
+    if (user && current) {
+        log_printf(LOG_LEVEL_WARN,
+                   "pf: user fault at CR2=%p (code=0x%x) rip=%p -> SIGSEGV\n",
+                   (void *)cr2, (unsigned int)error_code, (void *)fault_rip);
+        do_sys_kill(current->pid, SIGSEGV);
+        return;
+    }
+
     panic("Unhandled page fault at CR2=%p\n", (void *)cr2);
 }
 
@@ -2359,6 +2475,17 @@ static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx) {
 
             for (int l = 0; l < 512; ++l) {
                 uint64_t pte = pt[l];
+                /*
+                 * FIXED (v4.7.0): a swapped-out page has PRESENT=0 but is
+                 * still owned by this address space.  Skipping it (the old
+                 * `if (!present) continue`) leaked its swap slot forever:
+                 * SWAP_SLOTS is 64, so after 64 "page out -> process exit"
+                 * cycles the swap subsystem failed permanently.
+                 */
+                if (swap_pte_is_swap(pte)) {
+                    swap_slot_release_pte(pte);
+                    continue;
+                }
                 if (!(pte & PTE_PRESENT)) continue;
                 (void)page_ref_dec(pte & PTE_ADDR_MASK);
             }

@@ -978,9 +978,14 @@ __attribute__((naked, used)) static void ld_resolve_plt(void) {
         "push %r9\n\t"
         "push %r10\n\t"
         "push %r11\n\t"
-        /* saved regs occupy 72 bytes; link_map/index follow them */
-        "mov 80(%rsp), %rdi\n\t"   /* link_map = old [rsp] */
-        "mov 88(%rsp), %rsi\n\t"   /* reloc index = old [rsp+8] */
+        /* FIXED (v4.7.0): the 9 saved registers occupy exactly 72 bytes,
+         * so link_map sits at rsp+72 and the relocation index at rsp+80.
+         * The v4.6.0 rewrite read 80/88 — one slot too far — passing the
+         * relocation index as the link_map pointer and the real return
+         * address as the index to ld_bind_plt().  Lazy PLT binding then
+         * jumped to a garbage address (observed CR2/RIP=0x1026). */
+        "mov 72(%rsp), %rdi\n\t"   /* link_map = old [rsp] */
+        "mov 80(%rsp), %rsi\n\t"   /* reloc index = old [rsp+8] */
         "call ld_bind_plt\n\t"
         "mov %rax, 64(%rsp)\n\t"   /* stash resolved address in saved rax */
         "pop %r11\n\t"

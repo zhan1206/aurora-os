@@ -169,6 +169,11 @@ static struct inode *sysfs_alloc_inode(struct sysfs_entry *entry,
     struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
     if (!inode) return NULL;
     memset(inode, 0, sizeof(*inode));
+    /* FIXED (v4.7.0): mark the inode as heap-owned so vfs_iput() actually
+     * releases it (and its priv/name) at the last reference.  Without this
+     * flag every lookup-created inode in this pseudo-filesystem leaked
+     * forever — a busy /proc walk exhausted the slab. */
+    inode->heap_allocated = 1;
 
     struct sysfs_inode_data *cd =
         (struct sysfs_inode_data *)kmalloc(sizeof(*cd));

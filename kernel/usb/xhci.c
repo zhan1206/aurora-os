@@ -636,8 +636,11 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
                | XHCI_EP_CTX_DCS;
     ep0->ctx_3 = (uint32_t)(slot->ep_ring[1].phys_addr >> 32);
 
-    /* Set EP type: control (4) */
-    ep0->ctx_1 |= (uint32_t)(XHCI_EP_TYPE_CONTROL << 3) << 8;
+    /* FIXED (v4.7.0): EP Type lives in DW1 bits 27:29, i.e. bits 3:5 of
+     * byte 3 — `(type << 3) << 8` wrote it into bits 11:13 (inside Max
+     * Burst Size), so the controller saw EP Type 0 (Not Valid) and the
+     * Address Device command could not bring EP0 up. */
+    ep0->ctx_1 |= (uint32_t)XHCI_EP_TYPE_CONTROL << 27;
 
     /* Average TRB length = 8 */
     ep0->ctx_4 = 8;
@@ -669,6 +672,9 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
 int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
                             int ep_id, int ep_type, uint16_t max_packet_size,
                             uint8_t interval) {
+    /* FIXED (v4.7.0): MaxBurst is a real context field (DW1[23:16]);
+     * interrupt and bulk endpoints use burst 0 on this driver's transfers. */
+    uint32_t max_burst = 0;
     if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
     if (ep_id < 0 || ep_id > 31) return -1;
 
@@ -708,9 +714,20 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
     struct xhci_ep_context *ep = (struct xhci_ep_context *)(ictx + 1);
     ep = &ep[ep_id - 1]; /* EP contexts are 1-indexed in the array */
 
-    ep->ctx_1 = max_packet_size;
-    ep->ctx_1 |= (uint32_t)(ep_type << 3) << 8;
-    ep->ctx_1 |= ((uint32_t)interval << XHCI_EP_CTX_INTERVAL_SHIFT);
+    /*
+     * FIXED (v4.7.0): three context fields were written into the wrong bits.
+     *   - EP Type is DW1[29:27] (not [13:11]); the old shift made every
+     *     non-control endpoint "Not Valid", so Configure Endpoint failed and
+     *     no USB device ever enumerated.
+     *   - Interval is a DW0[23:16] field; writing it into DW1[23:16] put it
+     *     in Max Burst Size (and left the real interval at 0).
+     *   - MaxBurst is DW1[23:16]; it is now set explicitly for the
+     *     interrupt/bulk endpoints this driver uses.
+     */
+    ep->ctx_0 = ((uint32_t)interval & 0xFFU) << 16;
+    ep->ctx_1 = (uint32_t)(max_packet_size & 0xFFFFU);
+    ep->ctx_1 |= ((uint32_t)max_burst & 0xFFU) << 16;
+    ep->ctx_1 |= (uint32_t)ep_type << 27;
 
     ep->ctx_2 = (uint32_t)(slot->ep_ring[ep_id].phys_addr & 0xFFFFFFFFU)
               | XHCI_EP_CTX_DCS;

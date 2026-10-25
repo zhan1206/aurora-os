@@ -2928,9 +2928,23 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         computed_csum = (uint16_t)(((computed_csum & 0xFF) << 8) |
                                    ((computed_csum >> 8) & 0xFF));
     }
-    if (received_csum != 0 && computed_csum != received_csum) {
-        /* Checksum mismatch — silently drop */
-        return;
+    /*
+     * FIXED (v4.7.0): TCP has no "checksum 0 means not computed" rule —
+     * that privilege exists only for UDP over IPv4.  The old condition
+     * `received_csum != 0 && computed != received` silently accepted ANY
+     * segment whose checksum field was zero (data, RST, FIN, SYN-ACK),
+     * which is exactly the injection this check was added to stop.
+     * A zero checksum is now rejected, and the RFC 1071 zero/0xFFFF
+     * equivalence is applied to the computed value.
+     */
+    if (received_csum == 0) {
+        return;                       /* invalid TCP checksum: drop */
+    }
+    {
+        uint16_t want = (computed_csum == 0) ? 0xFFFF : computed_csum;
+        if (want != received_csum) {
+            return;                   /* checksum mismatch: drop */
+        }
     }
 
     uint16_t src_port = ntohs(tcp->src_port);
@@ -3830,48 +3844,89 @@ void echo_server_task(void) {
         udp_socket_bind(udp_sock, 7);
     }
 
+    /*
+     * FIXED (v4.7.0): the old server accepted exactly one connection and
+     * served it for a fixed 64 scheduling rounds (~1.5-3 s of wall time)
+     * before closing it unconditionally.  Both consequences were measured
+     * by the 2026-10-24 report: every interactive client was cut after
+     * ~2 s, and a client that connected and immediately vanished
+     * (half-open/RST) occupied the single accept slot for the whole
+     * window, so later clients timed out.
+     *
+     * The server now keeps up to ECHO_MAX_CONN connections and services
+     * them round-robin; a connection ends when the peer closes (FIN/RST),
+     * when the socket disappears, or after the idle/absolute timeouts.
+     * While all slots are busy the listen backlog holds new SYNs.
+     */
+    #define ECHO_MAX_CONN   4
+    #define ECHO_IDLE_MS    30000ULL     /* no data for 30 s */
+    #define ECHO_MAX_MS     300000ULL    /* absolute cap per connection */
+
+    int      conn[ECHO_MAX_CONN];
+    uint64_t conn_start[ECHO_MAX_CONN];
+    uint64_t conn_last[ECHO_MAX_CONN];
+    for (int i = 0; i < ECHO_MAX_CONN; i++) {
+        conn[i] = -1;
+        conn_start[i] = conn_last[i] = 0;
+    }
+
     uint8_t buf[2048];
     for (;;) {
         net_poll();
 
-        /* TCP echo: accept one connection and echo it for a bounded
-         * number of rounds, then close. */
+        /* 1. Accept into a free slot (never block the acceptor). */
         if (tcp_sock >= 0) {
-            uint8_t peer_ip[4];
-            uint16_t peer_port;
-            int conn = tcp_accept(tcp_sock, peer_ip, &peer_port);
-            if (conn >= 0) {
-                log_printf(LOG_LEVEL_INFO,
-                           "echo: TCP connection from %d.%d.%d.%d:%d\n",
-                           peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3],
-                           peer_port);
-                for (int round = 0; round < 64; round++) {
-                    net_poll();
-                    int n = tcp_recv(conn, buf, (int)sizeof(buf));
-                    if (n > 0) {
-                        /* FIXED (v4.6.0): RPT-§11.4 — the echo server
-                         * ignored tcp_send()'s return value: a block larger
-                         * than one MSS was silently truncated and EAGAIN
-                         * (full window/cwnd) dropped data.  Retry until the
-                         * whole block is accepted, bounded. */
-                        int sent = 0;
-                        for (int spin = 0; sent < n && spin < 1000; spin++) {
-                            int r = tcp_send(conn, buf + sent, n - sent);
-                            if (r > 0) {
-                                sent += r;
-                                continue;
-                            }
-                            net_poll();
-                            schedule();
-                        }
-                    }
-                    schedule();
+            int slot = -1;
+            for (int i = 0; i < ECHO_MAX_CONN; i++) {
+                if (conn[i] < 0) { slot = i; break; }
+            }
+            if (slot >= 0) {
+                uint8_t peer_ip[4];
+                uint16_t peer_port;
+                int c = tcp_accept(tcp_sock, peer_ip, &peer_port);
+                if (c >= 0) {
+                    conn[slot] = c;
+                    conn_start[slot] = conn_last[slot] = get_uptime_ms();
+                    log_printf(LOG_LEVEL_INFO,
+                               "echo: TCP connection from %d.%d.%d.%d:%d (slot %d)\n",
+                               peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3],
+                               peer_port, slot);
                 }
-                tcp_close(conn);
             }
         }
 
-        /* UDP echo: reflect each datagram back to its source. */
+        /* 2. Service every live connection. */
+        uint64_t now = get_uptime_ms();
+        for (int i = 0; i < ECHO_MAX_CONN; i++) {
+            if (conn[i] < 0) continue;
+            int n = tcp_recv(conn[i], buf, (int)sizeof(buf));
+            if (n < 0) {                       /* socket torn down (RST/close) */
+                conn[i] = -1;
+                continue;
+            }
+            if (n > 0) {
+                /* FIXED (v4.6.0): RPT-§11.4 - echo until the whole block is
+                 * accepted; a partial tcp_send() used to truncate data. */
+                int sent = 0;
+                for (int spin = 0; sent < n && spin < 1000; spin++) {
+                    int r = tcp_send(conn[i], buf + sent, n - sent);
+                    if (r > 0) { sent += r; continue; }
+                    net_poll();
+                    schedule();
+                }
+                conn_last[i] = now;
+                continue;
+            }
+            if (tcp_peer_closed(conn[i]) ||
+                now - conn_last[i] > ECHO_IDLE_MS ||
+                now - conn_start[i] > ECHO_MAX_MS) {
+                log_printf(LOG_LEVEL_INFO, "echo: closing connection in slot %d\n", i);
+                tcp_close(conn[i]);
+                conn[i] = -1;
+            }
+        }
+
+        /* 3. UDP echo: reflect each datagram back to its source. */
         if (udp_sock >= 0) {
             uint8_t src_ip[4];
             uint16_t src_port;

@@ -325,42 +325,11 @@ static void virtio_pci_notify_queue(struct virtio_net_dev *dev,
  * QEMU places the modern virtio BAR around 0xFE000000 (or in 64-bit
  * space), and the driver used to dereference the raw BAR value as a
  * pointer: the first register write took a kernel #PF at CR2=0xfe000014
- * and panicked the boot (the same reason DHCP/TCP "never worked" with a
- * modern transport).  Each capability's MMIO pages are now mapped into
- * the kernel's shared MMIO window, and only the mapped address is used.
+ * and panicked the boot.  virtio_map_bar_window() (virtio.h) maps the
+ * capability pages into a per-device window in the kernel high half; the
+ * slot number keeps two virtio devices from sharing a window.
  * ================================================================ */
-#define VIRTIO_MMIO_WINDOW_BASE   0xFFFF8000E0000000ULL
-#define VIRTIO_MMIO_WINDOW_STRIDE 0x100000ULL   /* 1 MiB per BAR */
-#define VIRTIO_MMIO_WINDOW_MAX    0x80000ULL    /* keep windows disjoint */
-
-static void *virtio_map_bar_window(uint32_t bar_idx, uint64_t bar_base,
-                                   uint32_t cap_off, uint32_t cap_len) {
-    if (cap_off >= VIRTIO_MMIO_WINDOW_MAX) return NULL;
-    if (cap_len == 0) cap_len = 1;
-    if (cap_len > VIRTIO_MMIO_WINDOW_MAX - cap_off)
-        cap_len = VIRTIO_MMIO_WINDOW_MAX - cap_off;
-
-    uint64_t bar_aligned = bar_base & ~0xFFFULL;
-    uint64_t phys = bar_base + cap_off;
-    uint64_t first = phys & ~0xFFFULL;
-    uint64_t end = (phys + cap_len + 0xFFFULL) & ~0xFFFULL;
-    uint64_t win = VIRTIO_MMIO_WINDOW_BASE +
-                   (uint64_t)bar_idx * VIRTIO_MMIO_WINDOW_STRIDE;
-
-    for (uint64_t p = first; p < end; p += PAGE_SIZE) {
-        uint64_t v = win + (p - bar_aligned);
-        if (map_page(get_kernel_cr3(), v, p,
-                     PTE_PRESENT | PTE_RW | PTE_NX | PTE_PCD | PTE_PWT) != 0) {
-            log_printf(LOG_LEVEL_ERR,
-                       "virtio-net: cannot map BAR%u MMIO page pa=0x%llx\n",
-                       (unsigned)bar_idx, (unsigned long long)p);
-            return NULL;
-        }
-    }
-    return (void *)(uintptr_t)(win + (phys - bar_aligned));
-}
-
-static int virtio_net_parse_caps(struct virtio_net_dev *dev) {
+static int virtio_net_parse_caps(struct virtio_net_dev *dev, int slot) {
     uint8_t cap_ptr = pci_find_capability(dev->pci, PCI_CAP_ID_VENDOR);
     if (!cap_ptr) {
         log_printf(LOG_LEVEL_DEBUG, "virtio-net: no vendor capability found\n");
@@ -406,7 +375,7 @@ static int virtio_net_parse_caps(struct virtio_net_dev *dev) {
             continue;
         }
         uint64_t bar_base = bar_val & ~0xFULL;
-        void *mmio_base = virtio_map_bar_window(bar_idx, bar_base, offset, length);
+        void *mmio_base = virtio_map_bar_window(slot, bar_idx, bar_base, offset, length);
         if (!mmio_base) {
             cap_ptr = cap_next;
             continue;
@@ -746,6 +715,12 @@ static int virtio_net_probe_device(struct pci_device *pci) {
         (struct virtio_net_dev *)kmalloc(sizeof(*dev));
     if (!dev) return -1;
 
+    /* FIXED (v4.7.0): per-device MMIO slot (0-3) so a second NIC cannot
+     * share the first one's BAR window. */
+    static int net_slot_next = 0;
+    int mmio_slot = net_slot_next & 3;
+    net_slot_next++;
+
     memset(dev, 0, sizeof(*dev));
     spin_init(&dev->tx_lock);
     spin_init(&dev->rx_lock);
@@ -785,7 +760,7 @@ static int virtio_net_probe_device(struct pci_device *pci) {
     }
 
     if (!dev->is_legacy) {
-        if (virtio_net_parse_caps(dev) == 0) {
+        if (virtio_net_parse_caps(dev, mmio_slot) == 0) {
             log_printf(LOG_LEVEL_INFO, "virtio-net: using modern (PCI capability) transport\n");
         } else if (modern_capable) {
             log_printf(LOG_LEVEL_ERR,

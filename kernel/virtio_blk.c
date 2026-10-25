@@ -498,7 +498,7 @@ static void virtio_pci_notify_queue(struct virtio_blk_dev *dev,
  * VirtIO PCI Capability Parsing
  * ================================================================ */
 
-static int virtio_pci_parse_caps(struct virtio_blk_dev *dev) {
+static int virtio_pci_parse_caps(struct virtio_blk_dev *dev, int mmio_slot) {
     uint8_t cap_ptr = pci_find_capability(dev->pci, PCI_CAP_ID_VENDOR);
     if (!cap_ptr) {
         log_printf(LOG_LEVEL_DEBUG, "virtio-blk: no vendor capability found\n");
@@ -543,8 +543,28 @@ static int virtio_pci_parse_caps(struct virtio_blk_dev *dev) {
             cap_ptr = cap_next;
             continue;
         }
+        /*
+         * FIXED (v4.7.0): map the BAR into the kernel high-half window
+         * instead of dereferencing the physical address.  The v4.6.0
+         * claim that "virtio_blk got the same fix as virtio-net" was
+         * false: this file still used the raw BAR value as a pointer, so
+         * attaching a virtio-blk device page-faulted the boot at the
+         * first register access.  virtio_map_bar_window() is shared with
+         * virtio-net now (virtio.h), with slots 4-7 reserved for block
+         * devices.
+         */
         uint64_t bar_base = bar_val & ~0xFULL;
-        uintptr_t mmio_base = (uintptr_t)bar_base + offset;
+        uintptr_t mmio_base = (uintptr_t)virtio_map_bar_window(mmio_slot,
+                                                               bar_idx,
+                                                               bar_base,
+                                                               offset, 64);
+        if (!mmio_base) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: cannot map capability BAR %u offset 0x%x\n",
+                       (unsigned)bar_idx, (unsigned)offset);
+            cap_ptr = cap_next;
+            continue;
+        }
 
         switch (cfg_type) {
         case VIRTIO_PCI_CAP_COMMON_CFG:
@@ -834,6 +854,10 @@ static void virtio_blk_dev_cleanup(struct virtio_blk_dev *dev) {
 }
 
 static int virtio_blk_probe_device(struct pci_device *pci) {
+    /* FIXED (v4.7.0): block devices use MMIO slots 4-7 (see virtio.h). */
+    static int blk_slot_next = 0;
+    int mmio_slot = 4 + (blk_slot_next & 3);
+    blk_slot_next++;
     struct virtio_blk_dev *dev =
         (struct virtio_blk_dev *)kmalloc(sizeof(*dev));
     if (!dev) return -1;
@@ -868,7 +892,7 @@ static int virtio_blk_probe_device(struct pci_device *pci) {
                        PCI_CONFIG_COMMAND, cmd);
 
     if (!dev->is_legacy) {
-        if (virtio_pci_parse_caps(dev) != 0) {
+        if (virtio_pci_parse_caps(dev, mmio_slot) != 0) {
             log_printf(LOG_LEVEL_DEBUG,
                        "virtio-blk: failed to parse PCI caps, trying legacy\n");
             dev->is_legacy = 1;

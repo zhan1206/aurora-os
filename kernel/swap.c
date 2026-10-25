@@ -86,6 +86,18 @@ static void swap_slot_free(int idx) {
     swap_unlock_irqrestore(irq);
 }
 
+/* FIXED (v4.7.0): release the slot encoded in a swap PTE.
+ *
+ * Process teardown walks the leaf PTEs and used to skip every non-present
+ * entry, including swap entries, so each "swap out -> exit" cycle leaked
+ * its slot.  With SWAP_SLOTS = 64 the subsystem died after 64 cycles.
+ * pagetable.c calls this for every swap PTE it finds. */
+void swap_slot_release_pte(uint64_t pte) {
+    if (!swap_pte_is_swap(pte)) return;
+    int idx = (int)((pte & PTE_SWAP_INDEX_MASK) >> PTE_SWAP_SLOT_SHIFT);
+    swap_slot_free(idx);
+}
+
 /* ------------------------------------------------------------- swap out */
 
 /* Try to swap out the page mapped at @vaddr.  Caller holds no locks. */

@@ -8,6 +8,7 @@
 #define VIRTIO_H
 
 #include <stdint.h>
+#include "pagetable.h"
 #include <stddef.h>
 #include "mcs_lock.h"   /* spinlock_t: FIXED (v4.6.0): RPT-§10.7 */
 
@@ -319,6 +320,51 @@ struct virtio_net_hdr {
     uint16_t csum_offset;
     uint16_t num_buffers;
 };
+
+/* ================================================================
+ * PCI BAR MMIO window mapping (shared by virtio-net and virtio-blk)
+ *
+ * FIXED (v4.7.0): QEMU places virtio BARs at 0xFE000000 or above 4 GiB,
+ * outside the kernel's 1 GiB identity map, so the physical BAR value must
+ * never be dereferenced directly.  Each device gets a 8 MiB window
+ * (8 BARs x 1 MiB) in the kernel's shared high-half MMIO area:
+ *   slot 0-3 -> virtio-net instances, slot 4-7 -> virtio-blk instances.
+ * The window is keyed by DEVICE, not by BAR index alone: two virtio
+ * devices with the same BAR layout used to overwrite each other's
+ * registers.
+ * ================================================================ */
+#define VIRTIO_MMIO_WINDOW_BASE   0xFFFF8000E0000000ULL
+#define VIRTIO_MMIO_SLOT_STRIDE   0x800000ULL      /* 8 MiB per device */
+#define VIRTIO_MMIO_BAR_STRIDE    0x100000ULL      /* 1 MiB per BAR */
+#define VIRTIO_MMIO_CAP_MAX       0x80000U         /* keep caps inside a BAR */
+
+static inline void *virtio_map_bar_window(int slot, uint32_t bar_idx,
+                                          uint64_t bar_base,
+                                          uint32_t cap_off, uint32_t cap_len) {
+    if (slot < 0 || slot > 7) return (void *)0;
+    if (bar_idx >= 8) return (void *)0;
+    if (cap_off >= VIRTIO_MMIO_CAP_MAX) return (void *)0;
+    if (cap_len == 0) cap_len = 1;
+    if (cap_len > VIRTIO_MMIO_CAP_MAX - cap_off)
+        cap_len = VIRTIO_MMIO_CAP_MAX - cap_off;
+
+    uint64_t bar_aligned = bar_base & ~0xFFFULL;
+    uint64_t phys = bar_base + cap_off;
+    uint64_t first = phys & ~0xFFFULL;
+    uint64_t end = (phys + cap_len + 0xFFFULL) & ~0xFFFULL;
+    uint64_t win = VIRTIO_MMIO_WINDOW_BASE +
+                   (uint64_t)slot * VIRTIO_MMIO_SLOT_STRIDE +
+                   (uint64_t)bar_idx * VIRTIO_MMIO_BAR_STRIDE;
+
+    for (uint64_t p = first; p < end; p += 4096ULL) {
+        uint64_t v = win + (p - bar_aligned);
+        if (map_page(get_kernel_cr3(), v, p,
+                     PTE_PRESENT | PTE_RW | PTE_NX | PTE_PCD | PTE_PWT) != 0) {
+            return (void *)0;
+        }
+    }
+    return (void *)(uintptr_t)(win + (phys - bar_aligned));
+}
 
 /* ================================================================
  * VirtIO Utility Functions

@@ -22,7 +22,7 @@ The following items were reported as limitations but have been verified as fixed
 | brk O(n) VMA re-register | 每次 brk 都重新注册 VMA | v4.5.1 | PERF-BRK：vma_register_brk 原地扩展/幂等，O(1) |
 | Kernel build warnings | 21 条 warning | v4.5.1 | WARN-CLEAN：acpi pkg_len 真实跳过、kaslr 死代码删除、compositor 位图 [20][2]、widget 参数标注 |
 | ld-so not integrated | "未集成到 exec" | v4.5.1 | elfloader.c: PT_INTERP + exec_elf_interp；QEMU `exec /dynhello` 实测动态链接 OK |
-| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 用户态 Shell 24 命令；内核 Shell `cmd_table` 42 个条目（含 la/ll 别名，唯一命令 40 个，v4.6.0 核对） |
+| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 用户态 Shell 27 命令；内核 Shell `cmd_table` 42 个条目（含 la/ll 别名，唯一命令 40 个，v4.6.0 核对） |
 | USB nested comments | "编译失败" | v4.4.0 | 6 files fixed |
 | seccomp "always passes" | "始终通过" | v4.3.2 | seccomp_check() in syscall entry |
 | Capability "not enforced" | "未接入" | v4.3.2 + v4.5.1 | cap_check() in setuid/setgid/chown；fd 能力全链路（v4.5.1） |
@@ -34,7 +34,7 @@ The following items were reported as limitations but have been verified as fixed
 
 ### BSS-001 (v4.3.2) — 根因修复
 - **问题**: 内核栈(32KB)在.bss中，selftest的多个1024字节栈缓冲区导致栈溢出，踩穿`current`/`idle_task`/`kernel_cr3`
-- **修复**: 栈移至独立`.stack`段(64KB)，在.bss之后，加4KB guard page + 栈底部canary(0xDEAD0000BEEFCAFE)；guard page 自 v4.5.0 起在启动时真实取消映射 /* FIXED (v4.5.0): DOC-GUARD */
+- **修复**: 栈移至独立`.stack`段(256KB，v4.6.0 起)，在.bss之后，加4KB guard page + 栈底部canary(0xDEAD0000BEEFCAFE)；guard page 自 v4.5.0 起在启动时真实取消映射 /* FIXED (v4.5.0): DOC-GUARD */
 - **影响**: 解决了BUG-CURRENT-NULL和BUG-CR3-CACHE的根因
 
 ### SEC-001 (v4.3.2) — seccomp prctl
@@ -47,7 +47,7 @@ The following items were reported as limitations but have been verified as fixed
 
 ### FAT-001 (v4.3.2) — FAT32簇链验证
 - **问题**: 集群链遍历无边界检查，损坏文件系统可致无限循环
-- **修复**: 添加`fat32_valid_cluster()` + 4096集群链上限
+- **修复**: 添加`fat32_valid_cluster()`；v4.6.0 起去掉了 4096 集群链硬上限（改用循环检测），v4.7.0 核对文档
 
 ### ARP-001 (v4.3.2) — ARP缓存老化
 - **问题**: ARP条目永不过期
@@ -89,7 +89,7 @@ The following items were reported as limitations but have been verified as fixed
 - **状态**: 已修复 (v4.3.2, BSS-001)
 - **描述**: 内核自检后 `current` 和 `idle_task` 被 BSS 溢出清零，调度器停摆
 - **根因**: 内核栈(32KB)在.bss段中，selftest多个1024字节栈缓冲区导致溢出
-- **修复**: 栈移至独立.stack段(64KB)，在.bss之后，加4KB guard page + canary
+- **修复**: 栈移至独立.stack段(256KB，v4.6.0 起)，在.bss之后，加4KB guard page + canary
 
 ### BUG-CR3-CACHE
 - **状态**: 已修复 (v4.3.2, BSS-001)
@@ -153,14 +153,14 @@ The following items were reported as limitations but have been verified as fixed
   客户端端到端实测（KVM/TCG），真实物理网卡未验证；收包为 O(n) 扫描
 
 ### 文件系统
-- EXT2: 无三重间接块，大文件不安全；目录 create/mkdir/unlink/rmdir 已接入 VFS ops（v4.5.1），rename 降级返回 ENOSYS /* FIXED (v4.5.1): DOC-EXT2-WRITE */
+- EXT2: 单/双/三重间接块均已实现（v4.7.0 核对 ext2.c 的读/写/分配路径）；目录 create/mkdir/unlink/rmdir 已接入 VFS ops（v4.5.1），rename 降级返回 ENOSYS /* FIXED (v4.5.1): DOC-EXT2-WRITE */
 - FAT32: 簇链验证代码存在(fat32_valid_cluster)，未经压力测试
 - sysfs: 只读，SMAP bug 已修复 (v4.2.7 stac/clac + v4.3.3 copy_from_user) /* FIXED (v4.4.1) */
 - devtmpfs: /dev/usb/ 节点已创建 (v4.3.2)，v4.5.0 起 read 从 HID 事件队列取数 /* FIXED (v4.5.0) */
 - Journal (WAL): v4.5.0 起 ext2 全部块写入经 journal 路由（bdev+块大小匹配时）；v4.5.1 起崩溃恢复测试已接入内核自检 /* FIXED (v4.5.1) */
 - fsck: 通过自检；故障注入（超级块/inode 损坏）自 v4.5.1 起接入内核自检 /* FIXED (v4.5.1) */
 - squashfs: 代码存在，未经实测
-- tmpfs: 只有 /tmp 挂载，实际使用 RamFS
+- tmpfs: /tmp 挂载的是真正的 tmpfs（fs.c 调用 tmpfs_init()，v4.7.0 核对）；此前文档误称回退 RamFS
 
 ### USB 子系统
 - xHCI: 已合入，已修 13 个 bug (含拼写/重复定义修复 v4.4.0)
@@ -169,10 +169,10 @@ The following items were reported as limitations but have been verified as fixed
 - NVMe: BARRIER/CID/PRP 修过 6 处，未经实测
 
 ### 用户态 / ELF / 动态链接
-- 内核 Shell: 42 个命令条目（含 la/ll 别名，唯一命令 40 个）；用户态 Shell（v4.5.1 重写）24 命令（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用）
-- 动态链接器 ld-so: 自研 ~1000 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定），QEMU 实测 `exec /dynhello` 输出 `dynamic link OK (libdyn.so)` /* FIXED (v4.5.1) */
+- 内核 Shell: 42 个命令条目（含 la/ll 别名，唯一命令 40 个）；用户态 Shell（v4.5.1 重写）27 条分派（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用）
+- 动态链接器 ld-so: 自研 ~1350 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定）；v4.6.0 曾把 PLT 蹦床栈偏移写错（差 8 字节），v4.7.0 修复后 `exec /dynhello` 实测输出 `dynamic link OK (libdyn.so)`
 - 自研 libc: printf（%d/%s/%x/%p/%0Nd/%ll 等）/malloc(brk)/文件流（fopen 全模式）/errno/全套系统调用包装（mmap/munmap/msync/lseek/fstat/pipe/dup/getdents/uid/access/times/getcwd 等）；无 scanf、无 setjmp /* FIXED (v4.5.1) */
-- 用户态程序：hello、shell、syscall_test（39 断言）、dynhello + libdyn.so + ld.so /* FIXED (v4.5.1) */
+- 用户态程序：hello、shell、syscall_test（38 项断言）、fault_test（NULL 读/取指/MAP_FIXED 回归）、cat、echo、ls、dynhello + libdyn.so + ld.so /* FIXED (v4.7.0) */
 
 ### 内核模块系统
 - mod load: 需要签名，签名为 ECDSA P-256 公钥验证 (v4.2.0) /* FIXED (v4.3.6) */
@@ -182,7 +182,7 @@ The following items were reported as limitations but have been verified as fixed
 
 ### 引导与硬件初始化
 - Multiboot2: entry.S 含 MB2 头，grub.cfg 使用 multiboot2 指令 /* FIXED (v4.5.0): DOC-MB2 — 旧描述 "ISO 走 Multiboot1" 已过时 */
-- UEFI 启动: v4.5.0 修复了加载路径（\boot\kernel.elf）与入口（ELF 符号表解析 uefi_kernel_entry，ms_abi 桥接）；此前会跳转到 32 位 Multiboot 入口必崩，修复后仍未在实体 UEFI 固件实测 /* FIXED (v4.5.0) */
+- UEFI 启动: 自研 EFI loader 已在 OVMF（OVMF_CODE_4M）+ 32 MB FAT ESP 下实测启动到内核登录界面（v4.7.1）；修复了 SFS GUID 笔误、内核链接基址与固件保留内存冲突（改为 32 MiB）、GetMemoryMap 状态码比较、内核入口 ms_abi 调用约定。未在实体主板固件上验证 /* FIXED (v4.7.1) */
 - GOP framebuffer: drm_init_gop 走通，BIOS 引导不会用上
 - HPET: acpi.c 能解析，未实际做定时器
 - TSC 校准: 使用 PIT 轮询方式，回退值 2GHz
@@ -193,7 +193,7 @@ The following items were reported as limitations but have been verified as fixed
 |------|------|------|
 | LIM-001 | SMAP/SMEP 依 CPUID 启用（QEMU 需 `-cpu max` 才暴露） | 已按能力启用 |
 | LIM-002 | SEEK_END 仅 RamFS 有效 | 已修复 (v4.5.1)：SEEK_END 统一走 inode->size |
-| LIM-003 | EXT2 三重间接块不支持 | 未修复 |
+| LIM-003 | EXT2 三重间接块不支持 | 已修复（v4.7.0 核对：读/写/分配三条路径均实现） |
 | LIM-004 | VIRTIO_NET O(n) 扫描 | 性能差 |
 | LIM-005 | 无自动化压力/网络测试框架 | 未实现 |
 | LIM-006 | /dev/usb 节点未创建 | 已修复 (v4.4.0) |

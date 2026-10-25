@@ -65,6 +65,10 @@ int  swap_out_any(void);
 /* Swap out the page mapped at vaddr (must be present + swappable). */
 int  swap_out_vaddr(uint64_t vaddr);
 
+/* FIXED (v4.7.0): release the swap slot referenced by a leaf swap PTE
+ * (used when tearing down an address space). */
+void swap_slot_release_pte(uint64_t pte);
+
 /* Page in the swap entry at vaddr.  Returns 0 on success, -1 on error.
  * On success the leaf PTE is restored with the permissions recorded at
  * swap-out time. */

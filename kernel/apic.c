@@ -17,6 +17,11 @@
  * Globals — LAPIC virtual base
  * ================================================================ */
 static volatile uint32_t *lapic_vbase = NULL;
+/* FIXED (v4.7.0): exported so the IRQ1 stub can send a LAPIC EOI when the
+ * keyboard interrupt arrives through the IOAPIC (the PIC is masked then). */
+volatile uint32_t *g_lapic_vbase = NULL;
+
+void ioapic_route(int irq, int vector, int dest);
 
 /* LAPIC ID of the CPU that ran lapic_init().  Read from the MMIO ID
  * register once, so code paths that must not touch MMIO early (an AP
@@ -69,6 +74,7 @@ void lapic_init(void) {
             return;
         }
         lapic_vbase = (volatile uint32_t *)(uintptr_t)lapic_virt;
+        g_lapic_vbase = lapic_vbase;
     }
 
     /* Read LAPIC ID */
@@ -464,6 +470,22 @@ void ioapic_init(uint64_t ioapic_base) {
         *(volatile uint32_t *)((uintptr_t)ioapic_base_v + IOAPIC_IOWIN) = low;
     }
     ioapic_max_redir = max_redir;
+
+    /*
+     * FIXED (v4.7.0): route the PS/2 keyboard line.
+     *
+     * ioapic_init() masks the 8259 PIC and every IOAPIC redirection entry,
+     * but ioapic_route() had no caller anywhere in the tree.  IRQ1 therefore
+     * had no delivery path at all after ACPI/IOAPIC initialisation: real
+     * key presses (QEMU monitor sendkey) did nothing, while serial polling
+     * kept the shell usable and hid the defect.  IRQ1 is level-triggered,
+     * active-low on the ISA bus; the keyboard controller releases IRQ1 once
+     * its output buffer is read, which the handler does.
+     */
+    if (bsp_lapic_id >= 0 && max_redir >= 1) {
+        ioapic_route(1, 0x21, bsp_lapic_id);
+        log_printf(LOG_LEVEL_INFO, "apic: IRQ1 (PS/2 keyboard) routed via IOAPIC\n");
+    }
 
     log_printf(LOG_LEVEL_INFO, "apic: IOAPIC initialized, legacy PIC disabled\n");
 }

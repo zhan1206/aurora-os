@@ -1070,10 +1070,70 @@ static void do_ls(const char *args) {
         return;
     }
 
-    /* Count entries first for the header */
+    /*
+     * FIXED (v4.7.0): enumerate through the filesystem's directory stream
+     * instead of the dentry cache.
+     *
+     * The old implementation walked dir->child, which only contains names
+     * that some earlier vfs_lookup() happened to materialise.  Every file
+     * embedded at boot through ramfs_add_file_data() (shell, syscall_test,
+     * cat, echo, ls, dynhello, libdyn.so, ld.so) therefore did not appear
+     * in `ls /` at all — while `exec /syscall_test` worked, because exec
+     * performs a lookup on demand.  The count and the listing shared the
+     * same filter, so even "N entries" was wrong.
+     *
+     * Reading the directory returns the same ext2_dir_entry records that
+     * getdents64() hands to userspace (ramfs and ext2 both render this
+     * layout), so the kernel shell and /bin/ls now agree.
+     */
+    #define LS_MAX_ENTRIES 96
+    #define LS_NAME_MAX    64
+    static char names[LS_MAX_ENTRIES][LS_NAME_MAX];
     int count = 0;
-    struct dentry *d = dir->child;
-    while (d) { if (d->name && d->inode) count++; d = d->next; }
+
+    struct file *df = vfs_open(path, 0);
+    if (df) {
+        uint8_t buf[1024];
+        long n;
+        while (count < LS_MAX_ENTRIES &&
+               (n = (long)vfs_read(df, buf, sizeof(buf))) > 0) {
+            long off = 0;
+            while (off + 8 <= n && count < LS_MAX_ENTRIES) {
+                uint16_t rec_len = (uint16_t)buf[off + 4] |
+                                   ((uint16_t)buf[off + 5] << 8);
+                uint8_t  name_len = buf[off + 6];
+                if (rec_len < 8 || off + (long)rec_len > n) break;
+                if (name_len > 0 && name_len < LS_NAME_MAX &&
+                    (long)name_len + 8 <= (long)rec_len) {
+                    const char *nm = (const char *)&buf[off + 8];
+                    int dot = (name_len == 1 && nm[0] == '.') ||
+                              (name_len == 2 && nm[0] == '.' && nm[1] == '.');
+                    if (!dot) {
+                        memcpy(names[count], nm, name_len);
+                        names[count][name_len] = '\0';
+                        count++;
+                    }
+                }
+                off += rec_len;
+            }
+        }
+        vfs_close(df);
+    } else {
+        /* Fallback: dentry cache (e.g. a filesystem without dir read). */
+        struct dentry *d = dir->child;
+        while (d && count < LS_MAX_ENTRIES) {
+            if (d->name && d->inode) {
+                int i = 0;
+                while (d->name[i] && i < LS_NAME_MAX - 1) {
+                    names[count][i] = d->name[i];
+                    i++;
+                }
+                names[count][i] = '\0';
+                count++;
+            }
+            d = d->next;
+        }
+    }
 
     console_write_ansi(CLR_MUTED);
     console_write("  ");
@@ -1088,50 +1148,47 @@ static void do_ls(const char *args) {
     console_write_ansi(SGR_RESET);
     console_draw_hr(SEP_DOT);
 
-    d = dir->child;
-    while (d) {
-        if (d->name && d->inode) {
-            console_write("  ");
-            if (d->inode->is_dir) {
-                console_write_ansi(SHELL_DIR_COLOR);
+    for (int i = 0; i < count; i++) {
+        char full[320];
+        int p = 0;
+        while (path[p] && p < (int)sizeof(full) - 2) { full[p] = path[p]; p++; }
+        if (p > 0 && full[p - 1] != '/') full[p++] = '/';
+        int k = 0;
+        while (names[i][k] && p < (int)sizeof(full) - 1) full[p++] = names[i][k++];
+        full[p] = '\0';
+
+        struct inode *ino = vfs_lookup(full);
+
+        console_write("  ");
+        if (ino && ino->is_dir) console_write_ansi(SHELL_DIR_COLOR);
+        else console_write_ansi(SHELL_FILE_COLOR);
+        console_write(names[i]);
+        if (ino && ino->is_dir) console_write("/");
+        console_write_ansi(SGR_RESET);
+
+        int nlen = k + ((ino && ino->is_dir) ? 1 : 0);
+        for (int j = nlen; j < 24; ++j) console_putc(' ');
+
+        console_write_ansi(CLR_INFO);
+        console_write(!ino ? "?   " : (ino->is_dir ? "DIR " : "FILE"));
+        console_write_ansi(SGR_RESET);
+
+        console_write("     ");
+        if (ino && !ino->is_dir && ino->size > 0) {
+            size_t fsize = ino->size;
+            if (fsize < 1024) {
+                print_int((int)fsize);
+                console_write(" B");
             } else {
-                console_write_ansi(SHELL_FILE_COLOR);
+                print_int((int)(fsize / 1024));
+                console_write(" KB");
             }
-            console_write(d->name);
-            if (d->inode->is_dir) console_write("/");
+        } else {
+            console_write_ansi(CLR_MUTED);
+            console_write(!ino ? "   ?" : (ino->is_dir ? "   -" : "   ?"));
             console_write_ansi(SGR_RESET);
-
-            /* Pad name to fixed width */
-            int nlen = 0;
-            for (const char *p = d->name; *p; ++p) nlen++;
-            if (d->inode->is_dir) nlen++; /* for trailing / */
-            for (int i = nlen; i < 24; ++i) console_putc(' ');
-
-            /* Type */
-            console_write_ansi(CLR_INFO);
-            console_write(d->inode->is_dir ? "DIR " : "FILE");
-            console_write_ansi(SGR_RESET);
-
-            /* Size: read from inode size field */
-            console_write("     ");
-            if (!d->inode->is_dir && d->inode->size > 0) {
-                size_t fsize = d->inode->size;
-                if (fsize < 1024) {
-                    print_int((int)fsize);
-                    console_write(" B");
-                } else {
-                    print_int((int)(fsize / 1024));
-                    console_write(" KB");
-                }
-            } else {
-                console_write_ansi(CLR_MUTED);
-                console_write(d->inode->is_dir ? "   -" : "   ?");
-                console_write_ansi(SGR_RESET);
-            }
-
-            console_putc('\n');
         }
-        d = d->next;
+        console_putc('\n');
     }
 }
 
@@ -1625,7 +1682,9 @@ static void do_sysinfo(void) {
             itoa(task_count, buf, sizeof(buf));
             console_draw_dash_row("Count", buf);
         }
-        console_draw_dash_row("Scheduler", "Round Robin");
+        /* FIXED (v4.7.0): the scheduler is vruntime/RB-tree based; the label
+         * still said "Round Robin" (the report flagged the mismatch). */
+        console_draw_dash_row("Scheduler", "CFS (vruntime RB-tree)");
         console_draw_dash_row("Quantum", "10 ms");
     }
 
@@ -2386,6 +2445,37 @@ static void do_which(const char *args) {
         console_write(": aliased to ls\n");
         console_write_ansi(SGR_RESET);
         return;
+    }
+
+    /*
+     * FIXED (v4.7.0): look for the program on disk.  The embedded binaries
+     * live in the root directory, so searching only /bin and /usr/bin (or
+     * not searching at all) reported every real program as "not found"
+     * while `exec /syscall_test` happily ran it.  Search the PATH
+     * directories *and* "/" — the layout this image actually uses.
+     */
+    {
+        static const char *dirs[] = { "/bin/", "/usr/bin/", "/" };
+        for (unsigned k = 0; k < sizeof(dirs) / sizeof(dirs[0]); k++) {
+            char full[160];
+            int p = 0;
+            const char *d = dirs[k];
+            while (*d && p < (int)sizeof(full) - 1) full[p++] = *d++;
+            const char *a = args;
+            while (*a && p < (int)sizeof(full) - 1) full[p++] = *a++;
+            full[p] = '\0';
+
+            struct inode *de = vfs_lookup(full);
+            if (de && !de->is_dir) {
+                console_write_ansi(CLR_SUCCESS);
+                console_write(args);
+                console_write(": ");
+                console_write(full);
+                console_write("\n");
+                console_write_ansi(SGR_RESET);
+                return;
+            }
+        }
     }
 
     console_write_ansi(CLR_MUTED);

@@ -133,8 +133,13 @@ static const EFI_GUID gLoadedImageGuid =
 static const EFI_GUID gGopGuid =
     {0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
 
+/* FIXED (v4.7.0): EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID is
+ * 964e5b22-6459-11d2-8e39-00a0c969723b.  The first dword was mistyped as
+ * 0x0964E5B2, so HandleProtocol()/LocateProtocol() could never find any
+ * filesystem: the OVMF boot died at "Cannot open filesystem" while the
+ * very same firmware had just loaded this loader from that FAT volume. */
 static const EFI_GUID gSfsGuid =
-    {0x0964E5B2, 0x6459, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+    {0x964E5B22, 0x6459, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 
 /* ================================================================
  * Helpers
@@ -217,6 +222,56 @@ static void conout(EFI_SYSTEM_TABLE *st, const CHAR16 *msg) {
     }
 }
 
+/* FIXED (v4.7.0): hex dump for boot-time diagnostics (memory-map conflicts
+ * used to be reported without the offending address). */
+static void print_map_entry(EFI_BOOT_SERVICES *bs, EFI_SYSTEM_TABLE *st,
+                            uint64_t addr);
+
+static void conout_hex(EFI_SYSTEM_TABLE *st, uint64_t v) {
+    CHAR16 buf[19];
+    static const CHAR16 hexd[] = L"0123456789abcdef";
+    buf[0] = L'0'; buf[1] = L'x';
+    for (int i = 0; i < 16; i++) {
+        buf[2 + i] = hexd[(v >> (60 - 4 * i)) & 0xF];
+    }
+    buf[18] = 0;
+    conout(st, buf);
+}
+
+/* FIXED (v4.7.0): name the firmware memory type that blocks a kernel
+ * segment.  A bare EFI_NOT_FOUND left "why can't 16 MiB be allocated?"
+ * unanswerable from the serial log. */
+static void print_map_entry(EFI_BOOT_SERVICES *bs, EFI_SYSTEM_TABLE *st,
+                            uint64_t addr) {
+    static EFI_MEMORY_DESCRIPTOR map[512];
+    uint64_t size = sizeof(map);
+    uint64_t key = 0, dsz = 0;
+    uint32_t ver = 0;
+    EFI_STATUS s = bs->GetMemoryMap(&size, map, &key, &dsz, &ver);
+    if (EFI_ERROR(s)) {
+        conout(st, (CHAR16 *)L"       (memory map unavailable)\r\n");
+        return;
+    }
+    uint8_t *p = (uint8_t *)map;
+    for (uint64_t off = 0; off + dsz <= size; off += dsz) {
+        EFI_MEMORY_DESCRIPTOR *d = (EFI_MEMORY_DESCRIPTOR *)(p + off);
+        uint64_t start = d->PhysicalStart;
+        uint64_t end = start + (d->NumberOfPages * 4096ULL);
+        if (addr >= start && addr < end) {
+            conout(st, (CHAR16 *)L"       blocked by memory type ");
+            conout_hex(st, d->Type);
+            conout(st, (CHAR16 *)L" at ");
+            conout_hex(st, start);
+            conout(st, (CHAR16 *)L" pages ");
+            conout_hex(st, d->NumberOfPages);
+            conout(st, (CHAR16 *)L"\r\n");
+            return;
+        }
+    }
+    conout(st, (CHAR16 *)L"       (address is in no descriptor)\r\n");
+}
+
+
 /*
  * Copy EFI memory map descriptors into the boot_info array.
  * Pure memory operation: valid before and after ExitBootServices().
@@ -284,7 +339,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     Elf64_Sym  *syms  = (void *)0;
     char       *strs  = (void *)0;
 
-    void (*kernel_entry)(uint32_t, void *) = (void *)0;
+    /* FIXED (v4.7.0): uefi_kernel_entry() is declared __attribute__((ms_abi))
+     * (arguments in RCX/RDX).  A plain C function pointer generates SysV
+     * code (RDI/RSI), so the kernel read a garbage boot magic from RCX and
+     * halted with "bad boot magic" even after every loader bug was fixed.
+     * The pointer type must carry the same calling convention. */
+    void (__attribute__((ms_abi)) *kernel_entry)(uint32_t, void *) = (void *)0;
 
     struct uefi_boot_info *boot_info = (void *)0;
     EFI_PHYSICAL_ADDRESS boot_info_pa = 0;
@@ -460,7 +520,18 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             status = BS->AllocatePages(AllocateAddress, EfiLoaderData, pages,
                                        &alloc_addr);
             if (EFI_ERROR(status) || alloc_addr != ph->p_paddr) {
-                conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot reserve kernel segment at its link address\r\n");
+                /* FIXED (v4.7.0): name the conflict instead of a bare
+                 * "cannot reserve".  OVMF reserves 0x800000-0x900000 as
+                 * ACPI NVS; a kernel linked at 1 MiB overlapped it and
+                 * this allocation could never succeed.  The kernel is now
+                 * linked at 16 MiB (linker.ld). */
+                conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot reserve kernel segment at its link address (firmware memory map conflict)\r\n");
+                conout(SystemTable, (CHAR16 *)L"       segment physical range begins at ");
+                conout_hex(SystemTable, ph->p_paddr);
+                conout(SystemTable, (CHAR16 *)L", size ");
+                conout_hex(SystemTable, ph->p_memsz);
+                print_map_entry(BS, SystemTable, ph->p_paddr);
+                conout(SystemTable, (CHAR16 *)L"\r\n       rebuild the kernel at a free physical base if this repeats\r\n");
                 status = EFI_LOAD_ERROR;
                 goto fail;
             }
@@ -590,7 +661,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                    strtab->sh_size - syms[i].st_name,
                                    "uefi_kernel_entry")) {
                     kernel_entry =
-                        (void (*)(uint32_t, void *))(uintptr_t)syms[i].st_value;
+                        (void (__attribute__((ms_abi)) *)(uint32_t, void *))
+                        (uintptr_t)syms[i].st_value;
                     break;
                 }
             }
@@ -759,7 +831,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * data). */
     status = BS->GetMemoryMap(&mmap_size, (void *)0, &mmap_key, &desc_size,
                               &desc_version);
-    if (status != EFI_BUFFER_TOO_SMALL) {
+    /* FIXED (v4.7.0): EFI status codes carry bit 63 on error, and the
+     * BUFFER_TOO_SMALL returned by real firmware is 0x8000000000000005.
+     * Comparing against the bare 5 made every size query "fail".  The
+     * check now accepts the encoded value (and, defensively, a firmware
+     * that returns the unencoded one). */
+    if (status != EFI_BUFFER_TOO_SMALL && status != 5ULL) {
         conout(SystemTable, (CHAR16 *)L"\r\nERROR: GetMemoryMap (size query) failed\r\n");
         status = EFI_LOAD_ERROR;
         goto fail;

@@ -154,7 +154,7 @@ auroraos console=tty0 root=/dev/ram0 quiet [loglevel=0..3]
 | fsck 故障注入 | selftest 输出 `[PASS] fsck fault: superblock corruption detected and recovered`、`inode corruption detected` |
 | 用户态 shell | ushell_test.sh 标记 `AuroraOS Userspace Shell v3.0` |
 | 动态链接 | ushell_test.sh 标记 `dynhello: dynamic link OK (libdyn.so)` + `linked against libdyn.so v1.0` |
-| 系统调用面 | ushell_test.sh 标记 `SYSCALL-TEST: all passed`（39 断言） |
+| 系统调用面 | ushell_test.sh 标记 `SYSCALL-TEST: all passed`（38 项断言） |
 | 模块签名 | 主机 `python3 tools/module_sign.py self-test` → `SELFTEST OK` |
 | 零崩溃 | ushell_test.sh `=== 故障检查 === 0` |
 

@@ -40,6 +40,7 @@
     .type irq1_handler,@function
 
     .extern keyboard_c_handler
+    .extern g_lapic_vbase
 
 irq1_handler:
     /* FIXED (v4.5.0): P1-KBD-CTX — save callee-saved registers as well,
@@ -72,7 +73,19 @@ irq1_handler:
      * keystroke (same defect class the timer handler had).  IRQ1 lives on
      * the master PIC; the previous build also sent a spurious EOI to the
      * slave PIC (0xA0), which could prematurely end an in-service IRQ8-15
-     * ISR — removed. */
+     * ISR — removed.
+     *
+     * FIXED (v4.7.0): after ACPI setup the keyboard line is delivered by
+     * the IOAPIC (the 8259 is masked).  An IOAPIC interrupt is completed
+     * with a LAPIC EOI, not a PIC EOI; without it the first keystroke left
+     * the LAPIC's in-service bit set and every later interrupt was
+     * blocked.  Both EOIs are issued: the PIC one is a harmless no-op
+     * while masked, and keeps the PIC path working if ACPI is absent. */
+    mov g_lapic_vbase(%rip), %rax
+    test %rax, %rax
+    je 1f
+    movl $0, 0xB0(%rax)      /* LAPIC EOI register */
+1:
     mov $0x20, %al
     outb %al, $0x20
 

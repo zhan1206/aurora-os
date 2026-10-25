@@ -701,15 +701,64 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
      * mapping new pages.  Without this, overlapping mappings can cause
      * page table corruption and leaked physical pages.
      */
+    /*
+     * FIXED (v4.7.0): validate the MAP_FIXED target BEFORE touching any
+     * page table, and only tear down mappings that are actually
+     * user-owned.
+     *
+     * The old code ran the unmap loop first and checked the range
+     * afterwards, so a user process could call
+     * mmap(0x102000, MAP_FIXED, ...): unmap_page() split the shared 2MB
+     * kernel identity page, cleared that 4KB PTE in the *global* kernel
+     * mapping and decremented the 2MB block reference (observed as
+     * "mem: page_ref_dec underflow at 0x102000").  The later map_page
+     * refusal only made mmap return -1 — the kernel's own identity
+     * mapping stayed corrupted.  Order is now: reject the range, verify
+     * every existing PTE is a 4KB user page, then unmap.
+     */
     if (flags & MAP_FIXED) {
         uint64_t target_va = (uint64_t)(uintptr_t)addr;
+
+        if (target_va < KERNEL_PHYS_MAX ||
+            (target_va & (PAGE_SIZE - 1)) != 0 ||
+            target_va + length < target_va ||
+            target_va + length > 0x00007FFFFFFFFFFFULL) {
+            if (backing) vfs_close(backing);
+            current->t_errno = EINVAL;
+            return -1;
+        }
+
         for (size_t i = 0; i < num_pages; i++) {
             uint64_t va = target_va + i * PAGE_SIZE;
-            /* FIXED (v4.6.0): RPT-§4.5 — replacing an existing mapping
-             * must drop the page-reference it held, not just the PTE. */
             uint64_t old = mmap_peek_pte(current->cr3, va);
+            if (!(old & PTE_PRESENT)) continue;
+            /* A kernel-only page or a huge-page leaf inside the user range
+             * is not ours to destroy. */
+            if (!(old & PTE_USER) || (old & PTE_PS)) {
+                if (backing) vfs_close(backing);
+                log_printf(LOG_LEVEL_WARN,
+                           "mmap: MAP_FIXED refuses non-user page at %p (pte=0x%llx)\n",
+                           (void *)va, (unsigned long long)old);
+                current->t_errno = EINVAL;
+                return -1;
+            }
+        }
+
+        /* Drop the overlapping VMA records first: the new mapping replaces
+         * them, and leaving stale nodes made vma_flags_at()/munmap()/fork()
+         * reason about a range that no longer exists. */
+        if (vma_unmap_range(current, target_va, target_va + num_pages * PAGE_SIZE) != 0) {
+            if (backing) vfs_close(backing);
+            current->t_errno = ENOMEM;
+            return -1;
+        }
+
+        for (size_t i = 0; i < num_pages; i++) {
+            uint64_t va = target_va + i * PAGE_SIZE;
+            uint64_t old = mmap_peek_pte(current->cr3, va);
+            if (!(old & PTE_PRESENT)) continue;
             unmap_page(current->cr3, va);
-            if (old & PTE_PRESENT) page_ref_dec(old & PTE_ADDR_MASK);
+            if (old & PTE_ADDR_MASK) page_ref_dec(old & PTE_ADDR_MASK);
         }
     }
 
@@ -1455,6 +1504,14 @@ long sys_fork(int flags) {
     /* FIXED (v4.5.1): SEC-IDS — fork children inherit the full UID/GID
      * set (POSIX).  create_task() zero-fills, which used to silently
      * reset every child to root even after setuid/setresuid. */
+    /*
+     * FIXED (v4.7.0): inherit the heap bookkeeping.  The child shares the
+     * parent's address space (COW) but started with brk = 0x70000000
+     * (create_task's default), so its malloc() believed the heap was
+     * unmapped: the first brk() either failed or mapped over the parent's
+     * allocations, and sbrk() returned the wrong base.
+     */
+    child->brk  = current->brk;
     child->uid  = current->uid;
     child->gid  = current->gid;
     child->euid = current->euid;
@@ -3667,6 +3724,24 @@ static long sys_sbrk(intptr_t increment) {
          * FIXED (v4.5.1): PERF-BRK — vma_register_brk() extends the heap
          * VMA in place instead of prepending a duplicate per sbrk() call. */
         vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
+    } else if (increment < 0) {
+        /*
+         * FIXED (v4.7.0): shrinking must actually unmap the released pages
+         * (sys_brk already did; sys_sbrk did not).  Without this, memory
+         * returned to the kernel by sbrk(-n) stayed mapped and writable —
+         * a use-after-free window for the allocator and a permanent RSS
+         * leak.  Round the new break up to a page boundary so the PTE loop
+         * never unmaps the page that still contains live heap.
+         */
+        uint64_t page_end = (new_brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        for (uint64_t va = page_end; va < old_brk; va += PAGE_SIZE) {
+            uint64_t pte = pagetable_get_pte(current->cr3, va);
+            unmap_page(current->cr3, va);
+            if (pte & PTE_PRESENT) page_ref_dec(pte & PTE_ADDR_MASK);
+        }
+        /* Keep the heap VMA in step with the new break. */
+        vma_unmap_range(current, page_end, old_brk);
+        vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
     current->brk = new_brk;
@@ -4959,8 +5034,7 @@ long sys_setresgid(int rgid, int egid, int sgid) {
  */
 #define MAX_FUTEX_WAITERS 64
 static struct {
-    int *uaddr;
-    int pid;                 /* address-space owner (futex key part) */
+    uint64_t key;            /* FIXED (v4.7.0): physical page + offset */
     struct task_struct *task;
     uint32_t bitset;
     uint64_t deadline;       /* FUTEX-002: uptime tick deadline, 0 = none */
@@ -4980,20 +5054,48 @@ static void futex_wake_one_unlocked(int i) {
     }
     futex_waiters[i].used = 0;
     futex_waiters[i].task = NULL;
-    futex_waiters[i].uaddr = NULL;
-    futex_waiters[i].pid = 0;
+    futex_waiters[i].key = 0;
     futex_waiters[i].bitset = 0;
     futex_waiters[i].deadline = 0;
 }
 
+/*
+ * FIXED (v4.7.0): derive the futex key from the *physical* page that backs
+ * the word, not from (virtual address, caller pid).
+ *
+ * The old key combined the pointer value with the pid of the task calling
+ * futex_wake()/futex_wait().  Two processes sharing memory (SysV shm, or a
+ * mapping inherited across fork) reach the same word through different
+ * virtual addresses and/or with different pids, so FUTEX_WAKE from one never
+ * matched the waiter registered by the other: the waiter blocked until its
+ * timeout (or forever).  The physical page + offset is the identity the
+ * kernel actually needs, and it keeps unrelated processes that happen to use
+ * the same virtual address apart.
+ *
+ * If the page is not present (swapped out), fall back to a pid-scoped
+ * virtual key: intra-process wakeups still work, and a shared page is
+ * extremely unlikely to be swapped while a futex is parked on it.
+ */
+static uint64_t futex_key(const int *uaddr) {
+    uint64_t va = (uint64_t)(uintptr_t)uaddr;
+    uint64_t va_page = va & ~0xFFFULL;
+    uint64_t pte = 0;
+    if (current && current->cr3) {
+        pte = pagetable_get_pte(current->cr3, va_page);
+    }
+    if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
+        return (pte & PTE_ADDR_MASK) | (va & 0xFFFULL);
+    }
+    return ((uint64_t)(current ? (uint64_t)current->pid : 0) << 48) ^ va;
+}
+
 static int futex_wake(int *uaddr, int max_wake) {
     int woken = 0;
-    int pid = current->pid;
+    uint64_t key = futex_key(uaddr);
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS && woken < max_wake; i++) {
         if (futex_waiters[i].used &&
-            futex_waiters[i].uaddr == uaddr &&
-            futex_waiters[i].pid == pid) {
+            futex_waiters[i].key == key) {
             futex_wake_one_unlocked(i);
             woken++;
         }
@@ -5007,18 +5109,18 @@ static int futex_wake(int *uaddr, int max_wake) {
  * (Linux return value for FUTEX_REQUEUE/FUTEX_CMP_REQUEUE). */
 static int futex_requeue(int *src, int max_wake, int *dst, int max_requeue) {
     int requeued = 0;
-    int pid = current->pid;
+    uint64_t src_key = futex_key(src);
+    uint64_t dst_key = futex_key(dst);
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
         if (!futex_waiters[i].used ||
-            futex_waiters[i].uaddr != src ||
-            futex_waiters[i].pid != pid) continue;
+            futex_waiters[i].key != src_key) continue;
         if (futex_waiters[i].task && futex_waiters[i].task->state == TASK_BLOCKED) {
             if (max_wake > 0) {
                 futex_wake_one_unlocked(i);
                 max_wake--;
             } else if (requeued < max_requeue) {
-                futex_waiters[i].uaddr = dst;
+                futex_waiters[i].key = dst_key;
                 requeued++;
             } else {
                 break;
@@ -5034,11 +5136,11 @@ static int futex_requeue(int *src, int max_wake, int *dst, int max_requeue) {
 static int futex_wait_add(int *uaddr, struct task_struct *task, uint32_t bitset,
                           uint64_t deadline) {
     int ok = -1;
+    uint64_t key = futex_key(uaddr);
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
         if (!futex_waiters[i].used) {
-            futex_waiters[i].uaddr = uaddr;
-            futex_waiters[i].pid = task ? task->pid : 0;
+            futex_waiters[i].key = key;
             futex_waiters[i].task = task;
             futex_waiters[i].bitset = bitset;
             futex_waiters[i].deadline = deadline;

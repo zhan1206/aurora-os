@@ -105,6 +105,8 @@ RSP/RIP 两个尾槽；按 push 逆序恢复（`rdi` 先于 `rsi`）；删除原
    同时修正 `GUEST_FEATURE_SEL`/`GUEST_FEATURE` 两个偏移（0x08/0x0C 写反）。
 
 `kernel/virtio_blk.c` 的同一组队列寄存器偏移问题一并修复。
+**更正（v4.7.1）**：当时只修了队列寄存器偏移，`virtio_blk` 仍在直接解引用 BAR 物理地址；
+该缺陷由 2026-10-24 验证报告指出，已在 v4.7.1 用共享的 `virtio_map_bar_window()` 真正修复。
 
 **实测**：`dhcp: configured ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3`；
 宿主 `nc 127.0.0.1 5555` 收到原样回显 `aurora-echo-test`（`ECHO_OK`）。

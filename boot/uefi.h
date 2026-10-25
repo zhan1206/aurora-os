@@ -39,7 +39,11 @@ typedef uint16_t  CHAR16;
 #define EFI_INVALID_PARAMETER     2
 #define EFI_UNSUPPORTED           3
 #define EFI_BAD_BUFFER_SIZE       4
-#define EFI_BUFFER_TOO_SMALL      5
+/* FIXED (v4.7.0): real firmware returns the encoded error status
+ * 0x8000000000000005 (bit 63 = EFI_ERROR_BIT).  The bare "5" made the
+ * GetMemoryMap size query fail on every real UEFI system. */
+#define EFI_ERROR_BIT            0x8000000000000000ULL
+#define EFI_BUFFER_TOO_SMALL     0x8000000000000005ULL
 #define EFI_NOT_READY             6
 #define EFI_DEVICE_ERROR          7
 #define EFI_WRITE_PROTECTED       8

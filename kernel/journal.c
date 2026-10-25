@@ -25,6 +25,7 @@
 #include "include/print.h"
 #include "include/errno.h"
 #include "smp.h"
+#include "sched.h"   /* current, for journal transaction ownership */
 #include "mem.h"
 #include <string.h>
 
@@ -162,6 +163,7 @@ static void free_transaction(void) {
     spin_lock(&journal_lock);
     g_journal.in_transaction = 0;
     g_journal.txn_depth = 0;
+    g_journal.txn_owner = NULL;
     spin_unlock(&journal_lock);
 }
 
@@ -382,6 +384,7 @@ int journal_begin(uint32_t max_blocks) {
     }
     g_journal.in_transaction = 1;
     g_journal.txn_depth = 1;
+    g_journal.txn_owner = current;
     spin_unlock(&journal_lock);
 
     /*
@@ -447,6 +450,12 @@ int journal_begin_compound(uint32_t max_blocks) {
 
     spin_lock(&journal_lock);
     if (g_journal.in_transaction) {
+        /* FIXED (v4.7.0): joining is only valid for the task that opened the
+         * transaction; a different task gets -1 (see txn_owner). */
+        if (g_journal.txn_owner != current) {
+            spin_unlock(&journal_lock);
+            return -1;
+        }
         g_journal.txn_depth++;
         spin_unlock(&journal_lock);
         return 0;
@@ -529,7 +538,15 @@ int journal_commit(void) {
     g_journal.dirty = 1;
     write_jsb();
 
-    /* Phase 1: Write descriptor block to journal */
+    /* Phase 1: Write descriptor block to journal.
+     *
+     * FIXED (v4.7.0): every transaction block is addressed through
+     * journal_pos_add() so it wraps inside the journal area.  The old code
+     * used raw `head + 1 + i` arithmetic: when a transaction started within
+     * `txn_blocks + 2` blocks of the ring end, the descriptor/data/commit
+     * were written PAST the journal into the filesystem itself, and the
+     * replay (which does wrap) read unrelated blocks and treated the
+     * transaction as interrupted. */
     if (journal_write_block(g_journal.head, desc_buf) < 0) {
         kfree(desc_buf);
         free_transaction();
@@ -539,7 +556,8 @@ int journal_commit(void) {
 
     /* Phase 2: Write data blocks to journal */
     for (uint32_t i = 0; i < g_journal.txn_blocks; i++) {
-        if (journal_write_block(g_journal.head + 1 + i, g_journal.txn_data[i]) < 0) {
+        if (journal_write_block(journal_pos_add(g_journal.head, 1 + (uint64_t)i),
+                                g_journal.txn_data[i]) < 0) {
             free_transaction();
             return -1;
         }
@@ -552,7 +570,9 @@ int journal_commit(void) {
     commit.jcr_sequence = seq;
     commit.jcr_checksum = calc_checksum(&commit, sizeof(commit) - sizeof(uint32_t));
 
-    if (journal_write_block(g_journal.head + 1 + g_journal.txn_blocks, &commit) < 0) {
+    if (journal_write_block(journal_pos_add(g_journal.head,
+                                            1 + (uint64_t)g_journal.txn_blocks),
+                            &commit) < 0) {
         free_transaction();
         return -1;
     }

@@ -122,6 +122,7 @@ USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-Ttext-segment=0x40000000
 # The full set is restored here, with the PIC/shared/PIE rules they need.
 USER_BINS    := userspace/hello userspace/shell userspace/syscall_test \
                 userspace/cat userspace/echo userspace/ls \
+                userspace/fault_test \
                 userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
 EMBED_SRC    := $(SRCDIR)/embedded_files.c
 
@@ -137,6 +138,10 @@ userspace/shell: userspace/shell.c userspace/libc.c
 	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
 
 userspace/syscall_test: userspace/syscall_test.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+# FIXED (v4.7.0): regression program for the user-fault / MAP_FIXED P0s.
+userspace/fault_test: userspace/fault_test.c userspace/libc.c
 	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
 
 # FIXED (v4.6.0): RPT-§14.3 — the user/{cat,echo,ls} sources were dead code
@@ -220,9 +225,13 @@ $(BUILDDIR)/arch/%.o: arch/%.S
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(KERNEL): $(OBJS)
+# FIXED (v4.7.0): linker.ld is an input to the link.  Without it a change to
+# the kernel's link base left build/kernel.elf (and every ISO made from it)
+# silently at the OLD address — which is exactly what happened while moving
+# the image out of OVMF's reserved regions.
+$(KERNEL): $(OBJS) linker.ld
 	@echo "  LD    $(KERNEL)"
-	$(LD) $(LDFLAGS) -o $@ $^
+	$(LD) $(LDFLAGS) -o $@ $(sort $(OBJS))
 
 # ---------- UEFI 应用（F-07）：boot/efi_main.c ----------
 # boot/efi_main.c 是独立 UEFI 应用（PE32+ EFI binary），不是 multiboot 内核的
@@ -304,6 +313,7 @@ clean:
 distclean: clean
 	rm -rf iso os.iso build build/debug
 	rm -f userspace/hello userspace/shell userspace/syscall_test \
+	      userspace/fault_test \
 	      userspace/cat userspace/echo userspace/ls \
 	      userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
 	rm -f kernel/embedded_files.c

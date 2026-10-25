@@ -12,7 +12,7 @@
 
 #define AURORAOS_MAJOR      4
 #define AURORAOS_MINOR      7
-#define AURORAOS_PATCH      0
+#define AURORAOS_PATCH      1
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -21,11 +21,14 @@
  * History: the tree carried v4.5.2 fix annotations while still reporting
  * v4.5.1 here, and CHANGELOG.md had no v4.5.2 entry at all, so one source
  * tree answered "what version is this?" three different ways (audit
- * finding V-10).  v4.6.0 was the deep-audit repair release; v4.7.0 is the
- * dynamic-correctness release that fixes the boot-time panic, the SMP TLB
- * deadlock, syscall return values, the second-exec crash and the
- * virtio-net transport. */
-#define AURORAOS_VERSION    "AuroraOS v4.7.0"
+ * finding V-10).  v4.6.0 was the deep-audit repair release; v4.7.0 fixed
+ * the boot-time panic, the SMP TLB deadlock, syscall return values, the
+ * second-exec crash and the virtio-net transport.  v4.7.1 is the
+ * verification-report repair: user-triggerable kernel panics, the EFI
+ * boot chain (now actually boots under OVMF), PS/2 keyboard delivery via
+ * the IOAPIC, the echo-server lifetime, journal ring wrap and the
+ * documentation/claim audit. */
+#define AURORAOS_VERSION    "AuroraOS v4.7.1"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

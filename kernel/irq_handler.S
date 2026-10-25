@@ -53,9 +53,12 @@ irq0_handler:
      * got an EOI for vector 32 and the first LAPIC timer tick wedged the
      * interrupt line.  Send both EOIs; lapic_eoi() is a no-op when no
      * LAPIC is mapped. */
-    sub $8, %rsp              /* re-align stack for the C call */
+    /* FIXED (v4.7.0): no stack padding.  15 saved registers (120 bytes)
+     * plus the CPU's 5-qword frame (40) already leave RSP 16-byte aligned
+     * before the call; the old `sub $8` actively broke the SysV
+     * requirement (it only stayed harmless because lapic_eoi() emits no
+     * aligned SSE access). */
     call lapic_eoi
-    add $8, %rsp
 
     /* Send EOI to master PIC */
     mov $0x20, %al

@@ -33,6 +33,17 @@ void *elf_load_pie(const char *path, char *const argv[], char *const envp[],
  * exec the interpreter with the main binary described via auxv; 3) the
  * kernel-side PIE relocation work (-fPIE/.rela.dyn handling) must land
  * first so ld-so can resolve symbols against the main image. */
+
+/* FIXED (v4.7.0): free a detached VMA list (exec failure rollback). */
+static void elf_free_vma_list(struct vm_area *v) {
+    while (v) {
+        struct vm_area *n = v->next;
+        if (v->vm_file) vfs_close(v->vm_file);
+        kfree(v);
+        v = n;
+    }
+}
+
 /* LDSO (v4.2.6) */
 /* Interpreter (ld.so) fixed load address */
 #define INTERP_BASE         0x7F000000ULL
@@ -1558,6 +1569,27 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
             read_off += (uint64_t)got;
             remaining -= (uint64_t)got;
         }
+        /*
+         * FIXED (v4.7.0): register a VMA for each interpreter segment.
+         * The main binary's PT_LOAD segments were registered but the
+         * interpreter's were not, so a fork() of a dynamically linked
+         * process COW-protected pages that no VMA covered: the first
+         * stack/heap write after fork took the "present + write" path,
+         * vma_flags_at() returned 0 and the child got SIGSEGV.
+         */
+        {
+            uint64_t vma_flags = VM_READ;
+            if (interp_phdrs[i].p_flags & PF_W) vma_flags |= VM_WRITE;
+            if (interp_phdrs[i].p_flags & PF_X) vma_flags |= VM_EXEC;
+            extern int vma_register(struct task_struct *task, uint64_t start,
+                                    uint64_t end, uint64_t flags);
+            extern struct task_struct *current;
+            if (current) {
+                vma_register(current, page_base, page_base + pages * 4096,
+                             vma_flags);
+            }
+        }
+
         /* FIXED (v4.6.0): RPT-§10.8 — reject a short read of the interpreter
          * instead of running with a partially mapped ld.so. */
         if (remaining != 0) {
@@ -1660,14 +1692,26 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
         return NULL;
     }
 
+    /*
+     * FIXED (v4.7.0): detach the old image's VMAs before the loader
+     * registers the new ones.  exec_elf_replace() never cleared them, so
+     * after a few execs the task carried VMAs for images it no longer ran
+     * (wrong permissions for vma_flags_at, wrong mmap layout, and stale
+     * ranges cloned into every fork).  The list is restored if the load
+     * fails, because POSIX exec keeps the old image alive in that case.
+     */
+    struct vm_area *saved_vmas = current->vm_areas;
+    current->vm_areas = NULL;
+
     int phnum = (int)ehdr.e_phnum;
     Elf64_Phdr *phdrs = (Elf64_Phdr *)kmalloc((size_t)phnum * sizeof(Elf64_Phdr));
-    if (!phdrs) { vfs_close(f); return NULL; }
+    if (!phdrs) { vfs_close(f); current->vm_areas = saved_vmas; return NULL; }
 
     f->offset = ehdr.e_phoff;
     r = vfs_read(f, phdrs, (size_t)phnum * sizeof(Elf64_Phdr));
     if (r != (ssize_t)(phnum * sizeof(Elf64_Phdr))) {
         kfree(phdrs); vfs_close(f);
+        current->vm_areas = saved_vmas;
         return NULL;
     }
 
@@ -1688,6 +1732,8 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
         entry = exec_elf_interp(path, interp_path, &stack, &new_pml4, argv, envp);
         if (!entry) {
             log_printf(LOG_LEVEL_ERR, "exec: exec_elf_interp failed for %s\n", path);
+            elf_free_vma_list(current->vm_areas);
+            current->vm_areas = saved_vmas;
             return NULL;
         }
     } else {
@@ -1700,6 +1746,8 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
         if (!entry) {
             log_printf(LOG_LEVEL_ERR, "exec: elf_load_pie failed for %s\n", path);
             /* elf_load_core freed its own page tables on failure. */
+            elf_free_vma_list(current->vm_areas);
+            current->vm_areas = saved_vmas;
             return NULL;
         }
     }
@@ -1741,6 +1789,9 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
         smp_tlb_shootdown_all();
         free_pagetable(old_pml4);
     }
+
+    /* The new image's VMAs are now installed; release the old image's. */
+    elf_free_vma_list(saved_vmas);
 
     /* 5. Reset signal handlers to default (POSIX requirement) */
     extern void signal_reset_on_exec(struct task_struct *task);

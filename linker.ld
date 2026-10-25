@@ -5,7 +5,20 @@ ENTRY(start)
 
 SECTIONS
 {
-    . = 0x100000;
+    /*
+     * FIXED (v4.7.0): the kernel used to be linked at 1 MiB, which puts the
+     * image (≈7.6 MiB) across 0x800000-0x900000 — the range OVMF reserves
+     * as ACPI NVS.  GRUB happens to survive because it writes memory
+     * directly, but a spec-compliant UEFI loader that reserves each PT_LOAD
+     * range with AllocatePages(EfiLoaderData, AllocateAddress) can never
+     * obtain that memory (EFI_NOT_FOUND), so `make uefi` could not boot on
+     * real firmware.  16 MiB sits above the firmware's low NVS block and is
+     * still inside the kernel's own 0-1 GiB identity map; the buddy
+     * allocator derives its first free page from __kernel_end, so the extra
+     * reserved window is handled automatically.
+     */
+    . = 0x2000000;
+    __kernel_start = .;
 
     .text : {
         KEEP(*(.multiboot))

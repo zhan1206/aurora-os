@@ -145,7 +145,13 @@ __attribute__((interrupt))
 static void irq_default_handler(void *frame) {
     (void)frame;
     log_printf(LOG_LEVEL_WARN, "irq: unexpected interrupt on unregistered vector\n");
+    /* FIXED (v4.7.0): a legacy PIC interrupt stays in service until the
+     * PIC receives its own EOI; sending only the LAPIC EOI left the line
+     * asserted and produced an interrupt storm.  Vector 0x20-0x27 is the
+     * master PIC, 0x28-0x2F the slave. */
     lapic_eoi();
+    outb(0x20, 0x20);
+    outb(0xA0, 0x20);
 }
 
 void irq_init(void) {

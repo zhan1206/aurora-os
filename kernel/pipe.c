@@ -398,6 +398,10 @@ static ssize_t pipe_write(struct file *filp, const void *buf, size_t count,
     return (ssize_t)total;
 }
 
+/* FIXED (v4.7.0): one retired ring is kept alive until the next pipe
+ * creation so woken waiters can never re-lock a freed block (see below). */
+static struct pipe_ring *pipe_retired_ring = NULL;
+
 static int pipe_close(struct inode *inode, struct file *filp) {
     if (!inode) return 0;
     struct pipe_ring *ring = (struct pipe_ring *)inode->priv;
@@ -446,7 +450,22 @@ static int pipe_close(struct inode *inode, struct file *filp) {
         if (ring->write_inode) ring->write_inode->priv = NULL;
         inode->priv = NULL;
         pipe_spin_unlock(&ring->lock);
-        kfree(ring);
+
+        /*
+         * FIXED (v4.7.0): do not free the ring here.
+         *
+         * A task that was blocked in pipe_read()/pipe_write() is woken by
+         * this close, but it has not RUN yet: it still holds a stale `ring`
+         * pointer and will re-acquire ring->lock as soon as it is scheduled.
+         * Freeing immediately made that re-acquisition a use-after-free (the
+         * lock word itself lives in the freed block).  The ring is retired
+         * instead and released by the next pipe_create_internal() — by then
+         * every woken task has observed ring->closed and returned.
+         */
+        if (pipe_retired_ring && pipe_retired_ring != ring) {
+            kfree(pipe_retired_ring);
+        }
+        pipe_retired_ring = ring;
     } else {
         pipe_spin_unlock(&ring->lock);
     }
@@ -486,6 +505,11 @@ static struct file_ops pipe_write_ops = {
 
 int pipe_create_internal(int *kfds) {
     if (!kfds) return -1;
+
+    if (pipe_retired_ring) {
+        kfree(pipe_retired_ring);
+        pipe_retired_ring = NULL;
+    }
     kfds[0] = -1;
     kfds[1] = -1;
 

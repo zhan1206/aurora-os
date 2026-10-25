@@ -72,6 +72,11 @@ struct journal_block_header {
 } __attribute__((packed));
 
 /* ================================================================
+ * Transaction ownership (FIXED v4.7.0: only the opening task may nest)
+ * ================================================================ */
+struct task_struct;
+
+/* ================================================================
  * Data block descriptor
  * ================================================================ */
 struct journal_data_block {
@@ -110,6 +115,13 @@ struct journal_handle {
      * in ONE crash-atomic transaction while the per-block write helper keeps
      * its simple begin/write/commit pattern. */
     int                   txn_depth;
+    /* FIXED (v4.7.0): owner of the active transaction.  journal_begin_compound()
+     * used to let ANY task join whatever transaction was open, so two tasks
+     * writing ext2 concurrently merged their block sets into one descriptor,
+     * overwrote txn_data[] pointers (heap leak) and could write the same
+     * journal slot twice.  Only the owning task may nest now; anybody else
+     * gets -1 and falls back to the direct-write path. */
+    struct task_struct   *txn_owner;
     uint32_t              txn_blocks;      /* blocks in current transaction */
     uint32_t              txn_capacity;    /* max blocks in current transaction */
     uint32_t             *txn_fs_blocks;   /* fs block numbers in current txn */

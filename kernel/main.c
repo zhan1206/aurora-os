@@ -671,7 +671,7 @@ void kernel_main(uint32_t magic, void *mb_info) {
     BOOT_STEP();
 
     /* === Phase 3.5: File System === */
-    ramdisk_init(0);  /* 16 MiB RAM disk for testing */
+    ramdisk_init(0);  /* FIXED (v4.7.0): 0 = default 1 MiB RAM disk (RAMDISK_MAX_BYTES); the comment said 16 MiB */
     fs_init();
     console_status_ok("VFS + RamFS mounted");
     BOOT_STEP();

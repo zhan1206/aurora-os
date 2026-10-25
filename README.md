@@ -9,7 +9,7 @@
      numbers are authoritative. -->
 [![Lines of Code](https://img.shields.io/badge/code-~88,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.7.1-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -24,16 +24,17 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；SYSCALL 系统调用机制（182 个 Linux ABI 编号全覆盖，含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（39 断言）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；SYSCALL 系统调用机制（182 个 Linux ABI 编号全覆盖，含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
 - [ ] 待完善：**SMP 多核任务调度**（AP 已上线并响应中断，但**不执行任务**：任务放置固定在 BSP，per-CPU 运行队列协议未完成，任务窃取未启用）；GUI 图形界面；USB 外设（键盘/鼠标之外）；真实物理网卡端到端
-- [ ] 未实现：UEFI 运行期服务；由自研 EFI loader（`boot/efi_main.c`）承担的系统启动——它现在可用 `make uefi` 构建为 PE32+ EFI 应用，但从未在固件下启动过，不属于已验证启动路径（已验证的 UEFI 启动是 GRUB→multiboot2→kernel）；KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
+- [x] 自研 EFI loader 启动链（v4.7.1）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载 `\boot\kernel.elf` 并进入内核（实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
+- [ ] 未实现：UEFI 运行期服务（loader 仍 `ExitBootServices` 后交出控制权）；KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
 
 **已知限制**：
 - 仅 x86_64 可用，QEMU 实测；aarch64/riscv64/loongarch64 为**占位骨架**（有少量启动/上下文/页表头文件，但没有可构建、可运行的移植，`ARCH=` 也不是受支持的构建入口）<!-- TODO(Lead): boot-arch 模块将给出多架构最终口径，若与本行不同请以 boot-arch 结论覆盖 -->
-- 根文件系统为 RamFS（内存文件系统），重启后数据不持久
+- 根文件系统为 RamFS（内存文件系统），重启后数据不持久（代码优先尝试 ramdisk0 上的 ext2，默认镜像为空所以必然回退 RamFS）
 - TCP 栈为动态连接池、固定缓冲的简化实现；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM 与 TCG 均通过），真实物理网卡未验证
 - SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行，但任务只由 BSP 执行——AP 不参与任务调度（多核任务调度尚未启用）
-- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；`make uefi` 产出的自研 EFI loader 是独立实验组件，未在固件下启动过
+- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + 32 MB FAT ESP 下实测启动到内核登录界面；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
@@ -237,16 +238,17 @@ qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso
 
 ### UEFI 应用（实验）
 
-> **状态：不是已验证的启动路径。** ISO 的 UEFI 启动由 GRUB（multiboot2）完成，
-> 已在 OVMF 下实测通过。本节构建的是项目自研的 EFI loader `boot/efi_main.c`：
-> 它能被构建成结构合法、可重定位的 PE32+ EFI 应用（`make uefi` 会在产物不合法时
-> 直接失败），但**从未在固件下启动过**，仅作为独立的实验组件提供构建入口。
+> **状态：已在 OVMF 下实测启动到内核登录界面（v4.7.1）。** ISO 的 UEFI 启动由
+> GRUB（multiboot2）完成；本节构建的是项目自研的 EFI loader `boot/efi_main.c`
+> （`make uefi` → `build/BOOTX64.EFI`），它现在可以独立加载 `\boot\kernel.elf`
+> 并把控制权交给内核（OVMF_CODE_4M + 32 MB FAT ESP 实测，串口见到自检结束与登录提示）。
 >
-> **构建/镜像验证（已做）**：`make uefi` 实测通过，产物经 `file`/`objdump` 确认为
-> PE32+ EFI application（entry RVA 0x10d0、4 个段、`.reloc` 非空），项目侧校验器
-> 也确认 header/入口/段/重定位结构合法。**固件加载验证（未通过/未完成）**：一次 OVMF
-> 实验中 EDK2 在打开 ESP 文件系统阶段就失败（`Cannot open filesystem`，未到达
-> `efi_main`，无法区分是 ESP 几何还是镜像加载问题），因此 loader 的运行时路径仍未验证。
+> **为此修复的四处缺陷**（2026-10-24 验证报告 §7 的 E1-E4）：SimpleFileSystem
+> GUID 笔误（`0x0964E5B2` → `0x964E5B22`）；内核固定链接地址落入 OVMF 的
+> ACPI NVS / BootServicesData（1 MiB → 32 MiB，并经 `linker.ld` 依赖确保真正重链接）；
+> `GetMemoryMap` 用裸值比较带 bit63 的状态码；内核入口按 SysV 而非 `ms_abi` 调用。
+> 若目标固件在 32 MiB 处保留了内存，loader 会打印冲突区域的内存类型与地址，此时需
+> 用另一个链接基址重新构建（loader 仍拒绝以"野拷贝"方式绕过固件内存管理）。
 
 构建：
 
@@ -415,7 +417,7 @@ AuroraOS
 - **管道**: 匿名管道，环形缓冲区（4096 字节）
 
 ### 网络栈
-- **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + SACK + NewReno 拥塞控制；TCP 为动态连接池、固定缓冲的简化实现；DHCP（DISCOVER→OFFER→REQUEST→ACK）与 TCP/UDP echo（guest 端口 7）已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM/TCG），真实物理网卡未验证
+- **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + NewReno 拥塞控制；TCP 为动态连接池、固定缓冲的简化实现（SACK 仅接收侧解析并通告，发送侧选择性重传未实现）；DHCP（DISCOVER→OFFER→REQUEST→ACK）与 TCP/UDP echo（guest 端口 7）已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM/TCG），真实物理网卡未验证
   - ARP（地址解析协议）
   - IPv4（互联网协议）
   - ICMP（互联网控制消息协议，含 ping 支持）
