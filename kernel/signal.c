@@ -18,6 +18,38 @@
 
 static spinlock_t signal_lock = {0};
 
+/*
+ * FIXED (v4.7.2): signal_lock is reachable from IRQ context (the keyboard
+ * Ctrl+C path calls do_sys_kill() from the IRQ1 handler).  MCS identifies a
+ * holder by the current *task*, which an interrupt does not change, so an
+ * IRQ that interrupted a task holding this lock was treated as a recursive
+ * acquisition and walked straight into the critical section (audit S-C3).
+ * Every acquisition now masks interrupts on the local CPU; a small per-CPU
+ * stack of saved flags keeps the plain lock/unlock call sites unchanged.
+ */
+static uint32_t sig_lock_depth[MAX_CPUS];
+static uint64_t sig_lock_flags[MAX_CPUS][8];
+
+static inline void sig_lock(void) {
+    int c = current_cpu_id();
+    if (c < 0 || c >= MAX_CPUS) c = 0;
+    uint32_t d = sig_lock_depth[c];
+    if (d >= 8) d = 7;
+    sig_lock_flags[c][d] = mcs_irq_save();
+    sig_lock_depth[c] = d + 1;
+    spin_lock(&signal_lock);
+}
+
+static inline void sig_unlock(void) {
+    int c = current_cpu_id();
+    if (c < 0 || c >= MAX_CPUS) c = 0;
+    uint32_t d = sig_lock_depth[c];
+    if (d == 0) d = 1;
+    sig_lock_depth[c] = d - 1;
+    spin_unlock(&signal_lock);
+    mcs_irq_restore(sig_lock_flags[c][d - 1]);
+}
+
 struct signal_state *signal_alloc(void) {
     struct signal_state *s = (struct signal_state *)kmalloc(sizeof(*s));
     if (!s) return NULL;
@@ -81,14 +113,14 @@ int do_sys_kill(int pid, int sig) {
     int wake = 0;
     int resume_stopped = 0;
 
-    spin_lock(&signal_lock);
+    sig_lock();
 
     if (target->sig) {
         target->sig->pending |= (1ULL << sig);
     } else {
         target->sig = signal_alloc();
         if (!target->sig) {
-            spin_unlock(&signal_lock);
+            sig_unlock();
             /* REFCOUNT (v4.2.6): Release reference held by task_get_by_pid */
             task_put(target);
             return -1;
@@ -123,7 +155,7 @@ int do_sys_kill(int pid, int sig) {
     }
     if (resume_stopped) wake = 1;
 
-    spin_unlock(&signal_lock);
+    sig_unlock();
 
     if (wake) {
         /* FIXED (v4.5.1): P0-SIG-WAKE — wake through task_wakeup(): it
@@ -163,10 +195,10 @@ int do_sys_sigaction(int signo, const struct sigaction *act,
         if (!current->sig) return -1;
     }
 
-    spin_lock(&signal_lock);
+    sig_lock();
     struct sigaction old = current->sig->actions[signo];
     if (have_new) current->sig->actions[signo] = newact;
-    spin_unlock(&signal_lock);
+    sig_unlock();
 
     if (oldact) {
         /* FIXED (v4.6.0): RPT-§7.3 — oldact write is lock-free (local copy). */
@@ -312,7 +344,7 @@ int signal_would_deliver(const struct task_struct *t) {
      * other CPUs). */
     if (!t->sig) return 0;
     int result = 0;
-    spin_lock(&signal_lock);
+    sig_lock();
     uint64_t pend = t->sig->pending & ~t->sig->blocked;
     for (int s = 1; s < NSIG; s++) {
         if (!(pend & (1ULL << s))) continue;
@@ -322,7 +354,7 @@ int signal_would_deliver(const struct task_struct *t) {
         result = 1;
         break;
     }
-    spin_unlock(&signal_lock);
+    sig_unlock();
     return result;
 }
 
@@ -354,12 +386,12 @@ void do_signal_default(int sig) {
              * a pending SIGCONT is not stopped). */
             {
                 int have_cont = 0;
-                spin_lock(&signal_lock);
+                sig_lock();
                 if (current->sig && (current->sig->pending & (1ULL << SIGCONT))) {
                     current->sig->pending &= ~(1ULL << SIGCONT);
                     have_cont = 1;
                 }
-                spin_unlock(&signal_lock);
+                sig_unlock();
                 if (have_cont) break;
             }
             log_printf(LOG_LEVEL_INFO, "signal: stopping pid=%d on SIGSTOP\n",
@@ -409,20 +441,20 @@ void check_signals(void) {
          * FIXED (v4.6.0): RPT-§7.3 — use 1ULL shifts (1U << 31 is UB) and
          * copy the handler out under the same lock (the SIG_DFL/ignore
          * disposition cannot change under our feet mid-delivery). */
-        spin_lock(&signal_lock);
+        sig_lock();
         if (!(sig->pending & (1ULL << s))) {
-            spin_unlock(&signal_lock);
+            sig_unlock();
             continue;
         }
         if (sig->blocked & (1ULL << s)) {
-            spin_unlock(&signal_lock);
+            sig_unlock();
             continue;
         }
 
         sig->pending &= ~(1ULL << s);
         sighandler_t handler = sig->actions[s].sa_handler;
         uint64_t sa_mask = sig->actions[s].sa_mask;
-        spin_unlock(&signal_lock);
+        sig_unlock();
 
         if (handler == SIG_DFL) {
             do_signal_default(s);
@@ -447,9 +479,9 @@ void check_signals(void) {
         if (sig->saved_rip != 0) {
             /* Signal already being handled — defer this signal */
             /* FIXED (v4.4.4): P1-10 — hold signal_lock for re-queue */
-            spin_lock(&signal_lock);
+            sig_lock();
             sig->pending |= (1ULL << s);  /* re-queue */
-            spin_unlock(&signal_lock);
+            sig_unlock();
             continue;
         }
 
@@ -612,7 +644,14 @@ void check_signals(void) {
          * ignoring sa_mask which allows users to specify additional signals
          * to be blocked during handler execution (POSIX requirement).
          */
-        sig->blocked |= (1ULL << s) | sa_mask;
+        /*
+         * FIXED (v4.7.2): SIGKILL and SIGSTOP can never be blocked.  A
+         * handler whose sa_mask named them made the process immune to
+         * SIGKILL for the duration of the handler (audit S-A8); sigreturn
+         * already strips them, so the two paths disagreed.
+         */
+        sig->blocked |= (1ULL << s) |
+                        (sa_mask & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP)));
 
         log_printf(LOG_LEVEL_DEBUG, "signal: delivering sig=%d handler=%p\n",
                    s, (void *)handler);
@@ -646,11 +685,11 @@ int signal_raise_current(int signo) {
         if (!current->sig) return -ENOMEM;
     }
 
-    spin_lock(&signal_lock);
+    sig_lock();
     current->sig->pending |= (1ULL << signo);
     int blocked = (current->sig->blocked & (1ULL << signo)) != 0;
     sighandler_t handler = current->sig->actions[signo].sa_handler;
-    spin_unlock(&signal_lock);
+    sig_unlock();
 
     if (blocked) return -EAGAIN;
 
@@ -660,16 +699,16 @@ int signal_raise_current(int signo) {
          * semantics are still meaningful — apply them here; a user handler
          * needs a trapframe and stays pending. */
         if (handler == SIG_DFL) {
-            spin_lock(&signal_lock);
+            sig_lock();
             current->sig->pending &= ~(1ULL << signo);
-            spin_unlock(&signal_lock);
+            sig_unlock();
             do_signal_default(signo);
             return 0;
         }
         if (handler == SIG_IGN) {
-            spin_lock(&signal_lock);
+            sig_lock();
             current->sig->pending &= ~(1ULL << signo);
-            spin_unlock(&signal_lock);
+            sig_unlock();
             return 0;
         }
         return -EAGAIN;
@@ -679,9 +718,9 @@ int signal_raise_current(int signo) {
 
     /* If it is still pending, the delivery was deferred (already inside a
      * handler, or another signal was delivered first). */
-    spin_lock(&signal_lock);
+    sig_lock();
     int delivered = (current->sig->pending & (1ULL << signo)) == 0;
-    spin_unlock(&signal_lock);
+    sig_unlock();
     return delivered ? 0 : -EAGAIN;
 }
 
@@ -731,11 +770,11 @@ void signal_reset_on_exec(struct task_struct *task) {
      * FIXED (v4.6.0): RPT-§7.3 — also drop stale handler-return context:
      * after execve there is no in-flight handler, and a stale saved_rip
      * would defer every future custom signal indefinitely. */
-    spin_lock(&signal_lock);
+    sig_lock();
     task->sig->pending = 0;
     task->sig->blocked = 0;
     task->sig->saved_rip = 0;
     task->sig->saved_rsp = 0;
     task->sig->saved_blocked = 0;
-    spin_unlock(&signal_lock);
+    sig_unlock();
 }

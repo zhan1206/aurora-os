@@ -210,9 +210,21 @@ def stop_qemu(qemu):
 
 
 def login_shell(timeout=15):
-    """Log in as root (the shell's only accepted user) and await the prompt."""
+    """Log in as the password-less `guest` account and await the prompt.
+
+    FIXED (v4.7.2): v4.7.0 gave root a password but this helper still sent
+    only the user name, so it hung at "Password:" and every shell assertion
+    in this suite silently never ran (audit S-D2).  `guest` needs no
+    password.  Set AURORA_ROOT_PASSWORD to exercise the authenticated path.
+    """
     if wait_for(re.compile(r"Username:"), timeout):
-        send_command("root")
+        root_pw = os.environ.get("AURORA_ROOT_PASSWORD")
+        if root_pw:
+            send_command("root")
+            if wait_for(re.compile(r"Password:"), timeout):
+                send_command(root_pw)
+        else:
+            send_command("guest")
         if not wait_for(re.compile(r"Welcome,"), timeout):
             return False
     elif not wait_for(re.compile(re.escape(PROMPT)), timeout):

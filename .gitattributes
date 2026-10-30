@@ -1,0 +1,37 @@
+# Line-ending policy (audit S-D13)
+#
+# The tree had 78 files with CRLF in the working tree and LF in the index,
+# which produced "LF will be replaced by CRLF" noise on every commit and made
+# zip snapshots (the verification reports use them) differ byte-wise from the
+# repository.  Sources are LF everywhere; checkouts on Windows keep LF too.
+* text=auto eol=lf
+
+*.c      text eol=lf
+*.h      text eol=lf
+*.S      text eol=lf
+*.s      text eol=lf
+*.ld      text eol=lf
+*.lds    text eol=lf
+*.md     text eol=lf
+*.sh     text eol=lf
+*.py     text eol=lf
+*.cfg    text eol=lf
+*.json   text eol=lf
+*.yml    text eol=lf
+*.yaml   text eol=lf
+Makefile text eol=lf
+Dockerfile text eol=lf
+
+# Build outputs and binary fixtures must never be converted.
+*.iso    binary
+*.img    binary
+*.fd     binary
+*.efi    binary
+*.EFI    binary
+*.so     binary
+*.o      binary
+*.a      binary
+*.ko     binary
+*.elf    binary
+*.bin    binary
+*.ppm    binary

@@ -216,6 +216,16 @@ static ssize_t ramfs_write(struct file *filp, const void *buf, size_t count,
         if (!new_data) { spin_unlock(&ramfs_lock); return -1; }
         if (n->data && n->inode.size > 0)
             memcpy(new_data, n->data, n->inode.size);
+        /*
+         * FIXED (v4.7.2): zero the hole between the old end of file and the
+         * write offset.  A sparse write (pwrite at offset 4096 on an empty
+         * file) used to expose whatever the freshly kmalloc'd block held —
+         * i.e. stale heap contents from a previous allocation (audit S-B5).
+         */
+        if ((size_t)(*offset) > n->inode.size) {
+            memset(new_data + n->inode.size, 0,
+                   (size_t)(*offset) - n->inode.size);
+        }
         if (n->data) kfree(n->data);
         n->data = new_data;
         n->inode.size = new_size;

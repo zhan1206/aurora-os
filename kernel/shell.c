@@ -52,6 +52,29 @@ extern void *elf_load_pie(const char *path, char *const argv[],
                           uint64_t *stack_out);
 
 #define PROMPT_USER  "guest"
+/*
+ * FIXED (v4.7.2): the prompt and USER env var were hard-coded to "guest",
+ * so a root session printed guest@aurora and `env` reported USER=guest
+ * (audit D-8/S-D11).  The login name is stored here instead.
+ */
+static char sh_session_user[32] = PROMPT_USER;
+
+/*
+ * FIXED (v4.7.2): constant-time comparison for the login hash and a wipe of
+ * the plaintext buffers afterwards (audit S-D10).  strcmp() on the hex
+ * digest leaks the matching prefix length through timing, and the typed
+ * password used to stay in pw[] and in the console ring buffer.
+ */
+static void sh_wipe(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+static int sh_ct_equal(const char *a, const char *b, size_t n) {
+    unsigned char diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
 #define PROMPT_HOST  "aurora"
 #define PROMPT_PATH  "~"
 
@@ -907,7 +930,7 @@ static int atoi_simple(const char *s) {
 
 static void print_prompt(void) {
     console_write_ansi(SHELL_PROMPT_USER);
-    console_write(PROMPT_USER);
+    console_write(sh_session_user);
     console_write_ansi(SHELL_PROMPT_AT);
     console_write("@");
     console_write_ansi(SHELL_PROMPT_HOST);
@@ -2012,8 +2035,11 @@ static void do_login(void) {
                     hex[i * 2 + 1] = hx[digest[i] & 0x0F];
                 }
                 hex[64] = '\0';
-                if (strcmp(hex, root_pw_hash) == 0) ok = 1;
+                if (sh_ct_equal(hex, root_pw_hash, 64)) ok = 1;
                 else console_write("  Incorrect password\n");
+                /* Do not leave the plaintext (or its salted copy) in RAM. */
+                sh_wipe(salted, sizeof(salted));
+                sh_wipe(pw, sizeof(pw));
             }
             if (ok) break;
             console_write("  Username: ");
@@ -2049,6 +2075,15 @@ static void do_login(void) {
     console_write_ansi(SGR_RESET);
     console_vpad(2);
 
+    /* FIXED (v4.7.2): remember who logged in (see print_prompt/env). */
+    {
+        size_t n = 0;
+        while (line[n] && n < sizeof(sh_session_user) - 1) {
+            sh_session_user[n] = line[n];
+            n++;
+        }
+        sh_session_user[n] = '\0';
+    }
     console_write_ansi(LOGIN_SUCCESS_FG);
     console_write("  Welcome, ");
     console_write(line);
@@ -2390,7 +2425,7 @@ static void do_env(const char *args) {
     /* Initialize some default env vars if not set */
     if (current->env_count == 0) {
         env_set("HOME", "/");
-        env_set("USER", "guest");
+        env_set("USER", sh_session_user);
         env_set("SHELL", "/bin/aurora-sh");
         env_set("PWD", "/");
         env_set("TERM", "aurora-console");

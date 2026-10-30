@@ -30,7 +30,7 @@ static int list_dir(const char *dir) {
         long pos = 0;
         while (pos < n) {
             struct dirent64 *d = (struct dirent64 *)(buf + pos);
-            if (d->d_reclen < 19 || pos + d->d_reclen > n) break;
+            if (d->d_reclen < 20 || pos + d->d_reclen > n) break;
             const char *name = d->d_name;
             if (name[0] && !(name[0] == '.' && name[1] == '\0') &&
                 !(name[0] == '.' && name[1] == '.' && name[2] == '\0')) {
@@ -63,7 +63,12 @@ int main(int argc, char **argv) {
                 path[1] = '\0';
             }
             unsigned long len = strlen(path);
-            if (len > 0 && path[len - 1] != '/') path[len++] = '/';
+            /* FIXED (v4.7.2): bounds-check BEFORE appending the separator.
+             * With a 255-char cwd, path[len++] stored the '/' in the last
+             * byte and left len == sizeof(path); the terminator write below
+             * then landed one byte past the array (audit S-D8). */
+            if (len > 0 && path[len - 1] != '/' && len + 1 < sizeof(path))
+                path[len++] = '/';
             unsigned long i = 0;
             for (; dir[i] && len + i < sizeof(path) - 1; i++)
                 path[len + i] = dir[i];

@@ -855,9 +855,14 @@ static void virtio_blk_dev_cleanup(struct virtio_blk_dev *dev) {
 
 static int virtio_blk_probe_device(struct pci_device *pci) {
     /* FIXED (v4.7.0): block devices use MMIO slots 4-7 (see virtio.h). */
+    /* FIXED (v4.7.2): linear slots 4-7 with a hard cap (see virtio_net.c). */
     static int blk_slot_next = 0;
-    int mmio_slot = 4 + (blk_slot_next & 3);
-    blk_slot_next++;
+    if (blk_slot_next >= 4) {
+        log_printf(LOG_LEVEL_WARN,
+                   "virtio-blk: more than 4 block devices; ignoring the rest\n");
+        return -1;
+    }
+    int mmio_slot = 4 + blk_slot_next++;
     struct virtio_blk_dev *dev =
         (struct virtio_blk_dev *)kmalloc(sizeof(*dev));
     if (!dev) return -1;

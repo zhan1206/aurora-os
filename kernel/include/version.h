@@ -12,7 +12,7 @@
 
 #define AURORAOS_MAJOR      4
 #define AURORAOS_MINOR      7
-#define AURORAOS_PATCH      1
+#define AURORAOS_PATCH      2
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -27,8 +27,11 @@
  * verification-report repair: user-triggerable kernel panics, the EFI
  * boot chain (now actually boots under OVMF), PS/2 keyboard delivery via
  * the IOAPIC, the echo-server lifetime, journal ring wrap and the
- * documentation/claim audit. */
-#define AURORAOS_VERSION    "AuroraOS v4.7.1"
+ * documentation/claim audit.  v4.7.2 repairs the 2026-10-30 deep-audit
+ * findings: the waitpid(-1) console hang, the doubled wall clock, the
+ * mprotect/sbrk correctness bugs, the EFI-path selftest baseline and the
+ * test/build tooling that reported success without testing anything. */
+#define AURORAOS_VERSION    "AuroraOS v4.7.2"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

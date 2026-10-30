@@ -7,9 +7,9 @@
      kernel/embedded_files.c and kernel/ext2_image.c; the test badge is the
      baseline assertion count, and the boot banner's executed/recorded
      numbers are authoritative. -->
-[![Lines of Code](https://img.shields.io/badge/code-~88,000%20lines-blue)](kernel/)
+[![Lines of Code](https://img.shields.io/badge/code-~92,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.7.2-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -24,7 +24,7 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；SYSCALL 系统调用机制（182 个 Linux ABI 编号全覆盖，含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；SYSCALL 系统调用机制（183 个 Linux ABI 编号（其中 257/325 为 AuroraOS 自定义：getenv/setenv），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
 - [ ] 待完善：**SMP 多核任务调度**（AP 已上线并响应中断，但**不执行任务**：任务放置固定在 BSP，per-CPU 运行队列协议未完成，任务窃取未启用）；GUI 图形界面；USB 外设（键盘/鼠标之外）；真实物理网卡端到端
 - [x] 自研 EFI loader 启动链（v4.7.1）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载 `\boot\kernel.elf` 并进入内核（实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [ ] 未实现：UEFI 运行期服务（loader 仍 `ExitBootServices` 后交出控制权）；KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
@@ -368,7 +368,7 @@ AuroraOS
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
 - **SMP 支持**: 多核启动与 AP 上线（2/8 核实测：所有 CPU 上线、响应中断，内核自检在多核下全量执行）；**AP 目前不执行任务**——任务放置固定在 BSP、per-CPU 运行队列协议未完成、任务窃取负载均衡未启用，即“多核启动可用、多核任务调度未启用”（v4.5.2 诚实修订，见 docs/completion_status.md #6）
 
-### 系统调用（182 个 Linux ABI 编号全覆盖）
+### 系统调用（183 个 Linux ABI 编号（其中 257/325 为 AuroraOS 自定义：getenv/setenv））
 
 | 类别 | 系统调用 |
 |------|----------|

@@ -1496,6 +1496,20 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
                 }
                 /* P1-NLINK: real on-disk hard-link count */
                 child_inode->nlink = child_info->raw.i_links_count;
+                /*
+                 * FIXED (v4.7.2): propagate size and permission bits from
+                 * the on-disk inode.  The dentry-cache lookup path left both
+                 * at 0, so every ext2 file looked like an empty 0644 file:
+                 * O_APPEND/SEEK_END used size 0, and a chmod(0000) only took
+                 * effect until the dentry was evicted (audit S-B1).  ext2
+                 * keeps the high 32 size bits in i_dir_acl for regular files.
+                 */
+                child_inode->size = (uint64_t)child_info->raw.i_size;
+                if (!child_inode->is_dir &&
+                    (child_info->raw.i_mode & EXT2_S_IFREG)) {
+                    child_inode->size |= ((uint64_t)child_info->raw.i_dir_acl << 32);
+                }
+                child_inode->mode = (int)(child_info->raw.i_mode & 0x0FFF);
                 dentry->inode = child_inode;
 
                 kfree(block_buf);
@@ -1762,7 +1776,14 @@ static struct inode *ext2_create(struct inode *dir,
     new_raw.i_gid   = 0;
     new_raw.i_size  = 0;
     new_raw.i_blocks = 0;
-    new_raw.i_links_count = 1;
+    /*
+     * FIXED (v4.7.2): a new directory starts with link count 2 (its own "."
+     * plus the parent's entry).  The old value 1 made every mkdir'd
+     * directory inconsistent on disk: e2fsck reports "directory link count
+     * wrong", and rmdir/hard-link bookkeeping misjudges emptiness
+     * (audit S-B3).
+     */
+    new_raw.i_links_count = (mode & EXT2_S_IFDIR) ? 2 : 1;
 
     if (ext2_write_inode_raw(sbi, new_ino, &new_raw) < 0) goto out_free_inode;
 
@@ -2311,6 +2332,29 @@ struct super_block *ext2_mount(struct block_device *bdev) {
         kfree(sbi->sb_raw);
         kfree(sbi);
         return NULL;
+    }
+
+    /*
+     * FIXED (v4.7.2): refuse filesystems with incompatible features we do
+     * not implement.  A mkfs.ext4 image (extents, 64bit, flex_bg) passes
+     * every geometry check and is then mis-parsed: the block maps are read
+     * with the ext2 scheme while the data is extent-based, so files come
+     * back as garbage instead of the mount failing (audit S-B9).  Known-OK
+     * bits: FILETYPE (2) is tolerated (ext2/3 both use it); everything else
+     * in s_feature_incompat is refused.
+     */
+    {
+        uint32_t incompat = sbi->sb_raw->s_feature_incompat;
+        const uint32_t known_ok = 0x2u;   /* EXT2_FEATURE_INCOMPAT_FILETYPE */
+        if (incompat & ~known_ok) {
+            log_printf(LOG_LEVEL_WARN,
+                       "ext2: unsupported incompatible features 0x%x "
+                       "(extents/64bit/etc.); refusing to mount\n",
+                       (unsigned)incompat);
+            kfree(sbi->sb_raw);
+            kfree(sbi);
+            return NULL;
+        }
     }
 
     /* ================================================================

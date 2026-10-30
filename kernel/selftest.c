@@ -200,13 +200,24 @@ static void selftest_timer_start(void) {
      * @2GHz).  Under QEMU TCG the suite's first group alone burned
      * ~21.7B ticks, tripping the timeout and panicking (observed in the
      * WSL QEMU smoke run).  Raise to 60B ticks (~30 assumed seconds). */
-    g_selftest_timeout_ticks = g_selftest_start_ticks + (uint64_t)60000000000ULL;
+    /*
+     * FIXED (v4.7.2): 60e9 TSC ticks is only ~20 s at 3 GHz, which a full
+     * 200+ assertion run under TCG can exceed (the 2026-10-30 audit saw a
+     * hard TIMEOUT on the EFI path).  This deadline is a hang detector, not
+     * a performance gate: give it ~100 s so a slow but healthy boot passes
+     * while a真 hang still aborts.
+     */
+    g_selftest_timeout_ticks = g_selftest_start_ticks + (uint64_t)300000000000ULL;
 }
 
 static int selftest_timer_check(void) {
     uint64_t now = get_ticks();
     if (now > g_selftest_timeout_ticks) {
-        log_printf(LOG_LEVEL_WARN, "selftest: TIMEOUT (>5s) at %lu ticks\n",
+        /* FIXED (v4.7.2): the message said ">5s" while the budget is
+         * 60 * 100 Hz = 30 s (audit S-D14); print the configured limit. */
+        log_printf(LOG_LEVEL_WARN,
+                   "selftest: TIMEOUT (budget %lu ticks, elapsed %lu ticks)\n",
+                   (unsigned long)(g_selftest_timeout_ticks - g_selftest_start_ticks),
                    (unsigned long)(now - g_selftest_start_ticks));
         return 1; /* timed out */
     }

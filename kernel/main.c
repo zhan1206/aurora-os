@@ -705,13 +705,33 @@ void kernel_main(uint32_t magic, void *mb_info) {
      */
     {
         uint64_t deadline = perf.uptime_ticks + 300;  /* <= ~3 s at 100 Hz */
+        /*
+         * FIXED (v4.7.2): the deadline was tick-based only.  The 2026-10-30
+         * audit caught boots that stopped right after "dhcp: no DHCP server
+         * ... giving up" and never printed the next progress step, with the
+         * vCPU alive (a HMP pause/resume unblocked it).  If the LAPIC timer
+         * stops delivering ticks in that window, uptime_ticks freezes and
+         * this loop can never reach its deadline — a permanent boot hang.
+         * A TSC-independent iteration cap guarantees progress; the warning
+         * makes the lost-timer condition visible instead of silent.
+         */
+        uint64_t spins = 0;
+        const uint64_t spin_cap = 400000000ULL;   /* ~seconds even on TCG */
         while (dhcp_is_active() && !dhcp_is_bound() &&
                perf.uptime_ticks < deadline) {
             net_poll();
             asm volatile ("pause" ::: "memory");
+            if (++spins > spin_cap) {
+                console_status_warn("DHCP wait hit the spin cap "
+                                    "(timer stalled?) — continuing");
+                break;
+            }
         }
         if (dhcp_is_bound()) {
             console_status_ok("DHCP lease acquired");
+        } else {
+            /* Watchdog breadcrumb: narrows any future stall to this point. */
+            console_status_warn("DHCP not bound; continuing boot (uptime ticks frozen?)");
         }
     }
     BOOT_STEP();

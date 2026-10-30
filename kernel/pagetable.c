@@ -1108,7 +1108,9 @@ static int clone_leaf_cow(uint64_t *src_pt, uint64_t *dst_pt, int l, uint64_t va
  *    maps it as one huge page"; an eager copy keeps both the data and the
  *    accounting exact (this only affects large writable segments, which the
  *    ELF loader creates only for >=2MB 2MB-aligned data).
- * Called with pt_lock held; returns 0 on success, -1 on OOM.
+ * Called with pt_lock held.  Returns 0 on success, 1 when the block could
+ * not be copied and was shared read-only instead (the caller must then clear
+ * PTE_RW in the parent's PDE), -1 on a hard failure.
  */
 static int clone_pde_2mb_cow(uint64_t src_pde, uint64_t *dst_pd_slot) {
     uint64_t base  = src_pde & PTE_ADDR_MASK;
@@ -1120,21 +1122,27 @@ static int clone_pde_2mb_cow(uint64_t src_pde, uint64_t *dst_pd_slot) {
         return 0;
     }
 
-    void *copy = alloc_pages(FORK_HUGE_PAGE_ORDER);
-    if (!copy) return -1;
-    /* The source page is user-accessible, so reading it from ring 0 needs
-     * an SMAP window. */
-    stac();
-    memcpy(copy, (void *)(uintptr_t)base, 0x200000);
-    clac();
-
-    uint64_t copy_phys = (uint64_t)(uintptr_t)copy & PTE_ADDR_MASK;
-    *dst_pd_slot = copy_phys | (flags & 0xFFFULL) | PTE_PRESENT | PTE_PS;
-    if (flags & PTE_NX) *dst_pd_slot |= PTE_NX;
-    return 0;
+    /*
+     * FIXED (v4.7.2): writable 2 MiB pages are shared read-only instead of
+     * being copied eagerly.
+     *
+     * The eager 2 MiB copy made clone O(size) and, under TCG, pushed the
+     * selftest past its 20 s budget (it reported TIMEOUT once the clone
+     * stopped failing early).  Sharing read-only with one extra block
+     * reference is the same protocol the read-only branch has always used,
+     * and the first store takes a protection fault that
+     * cow_try_resolve_2mb() resolves with a private 2 MiB block.  Both
+     * address spaces lose write access (the caller clears the parent's
+     * PTE_RW), so no store can leak across.
+     */
+    (void)page_ref_inc(base);
+    *dst_pd_slot = src_pde & ~(uint64_t)PTE_RW;
+    return 1;
 }
 
+
 uint64_t clone_current_pml4(void) {
+    int dbg_walked = 0, dbg_allocs = 0;
     uint64_t irq_flags = irq_save();
     spin_lock(&pt_lock);
 
@@ -1226,6 +1234,23 @@ uint64_t clone_current_pml4(void) {
          * 18 > MAX_ORDER): the reference could never be released with a
          * matching block order.  Share the entry unchanged and log it; the
          * teardown path does not try to free 1GB pages either. */
+        /*
+         * FIXED (v4.7.2): kernel mappings stay shared.
+         *
+         * Only user mappings need a private page-table subtree.  Under the
+         * EFI loader the kernel identity map covers 0-4 GiB, so PDPT[1..3]
+         * are also kernel identity (U/S=0) — the old code deep-copied them
+         * and, because they are RW 2 MiB pages, clone_pde_2mb_cow() copied
+         * every 2 MiB block: several GiB of allocations, which failed and
+         * made the selftest report "[SKIP] COW clone (allocation failed)"
+         * (204 instead of 206 assertions on that boot path, audit D-6).
+         */
+        if (!(src_pdpte & PTE_USER)) {
+            new_pdpt0[j] = src_pdpte;
+            continue;
+        }
+        dbg_walked++;
+
         if (src_pdpte & PTE_PS) {
             log_printf(LOG_LEVEL_WARN,
                        "pagetable: clone: unexpected 1GB huge page in PDPT[%d] (shared as-is)\n",
@@ -1235,6 +1260,7 @@ uint64_t clone_current_pml4(void) {
         }
 
         uint64_t new_pd_phys = alloc_table_page();
+        dbg_allocs++;
         if (!new_pd_phys) {
             /* Free the partially-built PDPT */
             free_pagetable_subtree(new_pdpt0_phys, 1);
@@ -1261,15 +1287,28 @@ uint64_t clone_current_pml4(void) {
                  * be dropped from the child: a read-only segment is shared
                  * (extra block reference), a writable one is copied so the
                  * child sees the parent's data (see clone_pde_2mb_cow). */
-                if (clone_pde_2mb_cow(src_pde, &dst_pd[k]) != 0) {
-                    free_pagetable_subtree(new_pdpt0_phys, 1);
-                    dst_pml4[0] = 0;
-                    goto fail;
+                {
+                    int crc = clone_pde_2mb_cow(src_pde, &dst_pd[k]);
+                    if (crc < 0) {
+                        free_pagetable_subtree(new_pdpt0_phys, 1);
+                        dst_pml4[0] = 0;
+                        goto fail;
+                    }
+                    if (crc == 1) {
+                        /* Shared read-only: the parent must lose write
+                         * access as well, or its stores would leak into the
+                         * child.  The VMA still allows writes, so this only
+                         * costs one fault on the next store. */
+                        src_pd[k] = src_pde & ~(uint64_t)PTE_RW;
+                        smp_tlb_shootdown(((uint64_t)j << 30) |
+                                          ((uint64_t)k << 21));
+                    }
                 }
                 continue;
             }
 
             uint64_t new_pt_phys = alloc_table_page();
+            dbg_allocs++;
             if (!new_pt_phys) {
                 free_pagetable_subtree(new_pdpt0_phys, 1);
                 /* FIXED (v4.2.5) BUG 1: Prevent free_pagetable() from freeing
@@ -1393,7 +1432,9 @@ fail:
      * the caller from using the kernel page table as the child's
      * address space, which would cause the child to share the
      * parent's address space.  (BUG-MEM-H4 / Top 10 #6) */
-    log_printf(LOG_LEVEL_ERR, "pagetable: clone_current_pml4: allocation failed\n");
+    log_printf(LOG_LEVEL_ERR,
+               "pagetable: clone_current_pml4: allocation failed "
+               "(walked PDPTE=%d, table allocs=%d)\n", dbg_walked, dbg_allocs);
     free_pagetable(new_cr3);
     spin_unlock(&pt_lock);
     irq_restore(irq_flags);
@@ -1451,8 +1492,14 @@ uint64_t clone_kernel_pml4(void) {
      * addresses 1-512GiB and must start empty. */
     uint64_t new_pdpt0_phys = alloc_table_page();
     if (!new_pdpt0_phys) {
+        /* FIXED (v4.7.2): say which allocation failed — the EFI-loader path
+         * reported a bare "[SKIP] COW clone (allocation failed)" with no
+         * further clue (audit D-6). */
         log_printf(LOG_LEVEL_WARN,
-                   "pagetable: clone_kernel_pml4: PDPT allocation failed\n");
+                   "pagetable: clone_kernel_pml4: PDPT allocation failed "
+                   "(cr3=0x%llx pml4[0]=0x%llx)\n",
+                   (unsigned long long)kernel_cr3,
+                   (unsigned long long)(phys_to_virt(kernel_cr3))[0]);
         release_table_page((uint64_t)(uintptr_t)newp);
         return 0;
     }
@@ -1615,6 +1662,101 @@ int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_
 }
 
 /*
+ * FIXED (v4.7.2): vma_set_prot_range — apply a new protection to exactly
+ * [start, end), splitting VMAs as needed.
+ *
+ * mprotect() used to walk the list *after* its PTE loop had advanced
+ * va_page to the end of the range, then test `v->vm_end <= va_page`.  For
+ * the most common call (a range that exactly covers one VMA) that test was
+ * true and the VMA was skipped entirely; for a sub-range it overwrote the
+ * whole VMA.  Either way the VMA's VM_WRITE no longer matched the PTEs, and
+ * the COW fast path — which trusts VM_WRITE — silently restored write
+ * access on the next fault, defeating mprotect (audit S-A1).
+ *
+ * Returns 0 on success, -1 when a split cannot be allocated (callers
+ * should then fail the syscall without having changed the PTEs).
+ */
+int vma_set_prot_range(struct task_struct *task, uint64_t start, uint64_t end,
+                       uint64_t perm) {
+    if (!task || start >= end) return 0;
+
+    spin_lock((spinlock_t *)&task->vma_lock);
+
+    for (struct vm_area *v = task->vm_areas; v; v = v->next) {
+        if (v->vm_end <= start || v->vm_start >= end) continue;
+
+        if (v->vm_start >= start && v->vm_end <= end) {
+            v->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
+                          | perm;
+            continue;
+        }
+
+        if (v->vm_start < start && v->vm_end > end) {
+            /* Split into keep / protected / keep. */
+            struct vm_area *mid  = (struct vm_area *)kmalloc(sizeof(*mid));
+            struct vm_area *right = (struct vm_area *)kmalloc(sizeof(*right));
+            if (!mid || !right) {
+                if (mid) kfree(mid);
+                if (right) kfree(right);
+                spin_unlock((spinlock_t *)&task->vma_lock);
+                return -1;
+            }
+            if (v->vm_file) {
+                (void)vfs_file_dup(v->vm_file);
+                (void)vfs_file_dup(v->vm_file);
+            }
+            *right = *v;
+            right->vm_start = end;
+            right->next = v->next;
+
+            *mid = *v;
+            mid->vm_start = start;
+            mid->vm_end = end;
+            mid->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
+                            | perm;
+            mid->next = right;
+
+            v->vm_end = start;
+            v->next = mid;
+            v = right;            /* continue after the three nodes */
+            continue;
+        }
+
+        struct vm_area *nn = (struct vm_area *)kmalloc(sizeof(*nn));
+        if (!nn) {
+            spin_unlock((spinlock_t *)&task->vma_lock);
+            return -1;
+        }
+        if (v->vm_file) (void)vfs_file_dup(v->vm_file);
+
+        if (v->vm_start < start) {
+            /* Tail [start, vm_end) gets the new protection. */
+            *nn = *v;
+            nn->vm_start = start;
+            nn->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
+                           | perm;
+            nn->next = v->next;
+            v->vm_end = start;
+            v->next = nn;
+            v = nn;
+        } else {
+            /* Head [vm_start, end) gets the new protection. */
+            *nn = *v;
+            nn->vm_end = end;
+            nn->next = v->next;
+            v->vm_start = end;
+            v->next = nn;
+            v->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
+                          | perm;
+        }
+        continue;
+    }
+
+    spin_unlock((spinlock_t *)&task->vma_lock);
+    return 0;
+}
+
+/*
  * FIXED (v4.7.0): vma_unmap_range — remove or trim every VMA that overlaps
  * [start, end).
  *
@@ -1745,7 +1887,11 @@ int vma_register_brk(struct task_struct *task, uint64_t new_end, uint64_t flags)
     spin_lock((spinlock_t *)&task->vma_lock);
     struct vm_area *walk = task->vm_areas;
     while (walk) {
-        if (walk->vm_flags == flags && walk->vm_start <= 0x70000000ULL) {
+        /* FIXED (v4.7.2): anchor on the exact heap base.  `<=` matched any
+         * RW VMA that happened to start below 0x70000000 (e.g. an ET_EXEC
+         * data segment), and extending it swallowed that mapping
+         * (audit S-A10). */
+        if (walk->vm_flags == flags && walk->vm_start == 0x70000000ULL) {
             /* The heap VMA covers 0x70000000: extend or keep. */
             if (walk->vm_end < new_end) walk->vm_end = new_end;
             spin_unlock((spinlock_t *)&task->vma_lock);
@@ -2260,6 +2406,15 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 return;
             }
             if (cow_try_resolve_4k(cr3, cr2, pte0, new_page) == 1) {
+                /*
+                 * FIXED (v4.7.2): the page may have become sole-mapped in
+                 * the window, in which case the helper just restores PTE_RW
+                 * and never installs our copy — free it instead of leaking
+                 * 4 KiB per race (audit S-A5).
+                 */
+                uint64_t installed = pagetable_get_pte(cr3, cr2) & PTE_ADDR_MASK;
+                if (installed != ((uint64_t)(uintptr_t)new_page & PTE_ADDR_MASK))
+                    free_page(new_page);
                 perf_inc(PERF_COW_COUNT);
                 log_printf(LOG_LEVEL_DEBUG, "COW: resolved at %p, new phys=%p\n",
                            (void *)cr2, new_page);
@@ -2289,6 +2444,11 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 return;
             }
             if (cow_try_resolve_2mb(cr3, cr2, new_block) == 1) {
+                /* FIXED (v4.7.2): same race as the 4 KiB path — release the
+                 * unused 2 MiB block if it was not installed. */
+                uint64_t installed2 = pagetable_get_pte(cr3, cr2) & PTE_ADDR_MASK;
+                if (installed2 != ((uint64_t)(uintptr_t)new_block & PTE_ADDR_MASK))
+                    free_pages(new_block, FORK_HUGE_PAGE_ORDER);
                 perf_inc(PERF_COW_COUNT);
                 log_printf(LOG_LEVEL_DEBUG, "COW: 2MB page resolved at %p\n", (void *)cr2);
             } else {

@@ -216,6 +216,14 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
         n->num_pages = needed_pages;
     }
 
+    /*
+     * FIXED (v4.7.2): remember the pre-write size so the sparse hole
+     * [old_size, offset) can be zeroed once the pages exist.  alloc_page()
+     * returns reused memory, which used to leak stale contents through a
+     * hole punched by a seek-then-write sequence (audit S-B5).
+     */
+    size_t tmpfs_old_size = n->inode.size;
+
     /* Allocate pages for the write range */
     size_t start_page = (size_t)(*offset) / PAGE_SIZE;
     size_t end_page = (new_size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -227,6 +235,21 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
                 spin_unlock(&tmpfs_lock);
                 return -1;
             }
+        }
+    }
+
+    /* Zero the hole that the seek skipped over (if any). */
+    if ((size_t)(*offset) > tmpfs_old_size) {
+        size_t hs = tmpfs_old_size;
+        size_t he = (size_t)(*offset);
+        while (hs < he) {
+            size_t pi = hs / PAGE_SIZE;
+            size_t po = hs % PAGE_SIZE;
+            size_t chunk = PAGE_SIZE - po;
+            if (chunk > he - hs) chunk = he - hs;
+            if (pi < n->num_pages && n->pages[pi])
+                memset((char *)n->pages[pi] + po, 0, chunk);
+            hs += chunk;
         }
     }
 

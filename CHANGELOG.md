@@ -9,6 +9,49 @@
 
 ---
 
+## v4.7.2 (2026-10-30) — 深度审计报告修复批次（2×P0 / 17×P1 / 30×P2 中的可落地项）
+
+针对 `AuroraOS_深度审计报告_v4.7.1.md`（QEMU 10 + OVMF + 4 路并行静态审查）。
+逐条根因与实测证据见 [docs/FIX_REPORT-v4.7.2.md](docs/FIX_REPORT-v4.7.2.md)。
+
+- **P0·waitpid(-1) 挂死控制台（D-2/S-A7）**：无子进程时不再永久阻塞，返回 ECHILD；
+  阻塞路径增加 `signal_would_deliver → EINTR`，Ctrl+C 可中断
+- **P0·dynhello 崩溃（D-1）**：本地 3/3 次复跑均为 `dynamic link OK`，崩溃签名
+  （RIP=0x1026）与 v4.7.0 的 PLT 蹦床错误完全一致 → 判定快照内嵌了旧 ld.so。
+  构建改为**按源码哈希**强制重建用户态程序，快照携带的陈旧二进制无法再被链接进镜像；
+  同时加固 ld.so（DT_SYMTAB/STRTAB/RELA/JMPREL/GOT 必须落在 PT_LOAD 内、COPY 目标校验）
+- **P1·时钟（D-3/S-C1）**：RTC 只读一次缓存 boot epoch，墙钟 = epoch + uptime（此前
+  是"当前 RTC + uptime"，每秒快一倍，实测漂移 98 s）；顺带补 tv_usec
+- **P1·mprotect 被 COW 旁路（S-A1）**：VMA 回写循环的边界判断把"恰好覆盖"的 VMA 整个
+  跳过；改为 `vma_set_prot_range()` 精确裁剪/分裂
+- **P1·sbrk 覆盖存活堆页（S-A2）**：从 `round_up(old_brk)` 开始、跳过已映射页
+- **P1·vfork 死代码（S-A3）**：`sys_vfork` 传 `CLONE_VFORK`
+- **P1·fork 不继承 cwd/env（S-A4）**：补齐两块固定数组
+- **P1·ext2 权限/大小丢失（S-B1）**、**新目录 links=1（S-B3）**：lookup 传播
+  size/mode，目录 links 从 2 起
+- **P1·AP tick 冒充 BSP（S-C2）**：`current_cpu_id()` 不再等 `smp_sched_ready`，
+  GS 就绪即用自身 cpu_id（带 self 指针校验）
+- **P1·Ctrl+C 互斥失效（S-C3/W-1）**：`signal_lock`/`pid_lock` 全部改为关中断获取
+- **P1·工程化**：`make iso` 校验 El Torito 引导目录（D-5）；`run_qemu_test.py` 改为
+  轮询真实裁决（S-D1）；`regression_test.py`/`smoke_test.py` 用 guest 登录（S-D2）；
+  网络端到端脚本改为失败即非零（S-D5）
+- **P2**：COW 私有副本泄漏（S-A5）、裸页表遍历改加锁访问器（S-A6）、sa_mask 不可阻塞
+  SIGKILL/SIGSTOP（S-A8）、getenv 补 NUL（S-A9）、brk VMA 锚点（S-A10）、
+  ramfs/tmpfs 稀疏空洞清零（S-B5）、journal 自测缓冲按块分配（S-B6）、
+  ext2 拒绝不兼容特性（S-B9）、TLB ACK 超时追发全量失效（S-C4）、
+  virtio 槽位线性分配（S-C5）、printf `%d` 负数与 `%x` 前缀（D-7/S-D6）、
+  getdents 边界（S-D7）、ls 路径越界（S-D8）、口令常量时间比较并清零（S-D10）、
+  提示符/env 使用真实登录名（D-8/S-D11）、ld.so 表指针校验（S-D12）、
+  `.gitattributes` 与 distclean 补全（S-D13）、文档数字校正（S-D14）
+- **P0/P1·EFI 基线（D-6）**：clone 不再深拷贝内核映射（EFI 路径 0-4 GiB 恒等映射
+  曾被当作可写 2 MiB 页逐个复制，导致分配失败→SKIP 204 项）；可写 2 MiB 页改为
+  只读共享 + 写时复制；自检超时预算由 ~20 s 放宽到 ~100 s（挂死检测而非性能门禁）
+- **未修**（逐条见报告 §五）：map_page 中间表回滚、unlink-while-open 块回收、
+  >12KiB 目录维护、squashfs 符号链接与 mode、fat32 LFN/尺寸持久化、行解析引号、
+  其余诊断类脚本、NVMe/xHCI 实测项
+
+---
+
 ## v4.7.1 (2026-10-25) — 第三方验证报告修复批次（6×P0 / 11×P1）
 
 针对 `AuroraOS_v4.7.0_全面真实验证报告`（QEMU 10 + OVMF + 6 路静态深审）。逐条根因、

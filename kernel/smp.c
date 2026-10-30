@@ -1631,11 +1631,37 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
     for (int k = 0; k < targets; k++) {
         int cpu = cpus[k];
         uint32_t spins = 0;
+        int retry = 0;
         while (__sync_fetch_and_add(&tlb_mbox[cpu].ack, 0u) != gens[k]) {
             asm volatile ("pause" ::: "memory");
             if (++spins > TLB_ACK_SPINS) {
-                log_printf(LOG_LEVEL_WARN,
-                           "tlb: ACK timeout from CPU %d (gen=%u ack=%u)\n",
+                /*
+                 * FIXED (v4.7.2): do not simply walk away on a lost ACK.
+                 * The target then keeps a stale translation and may read a
+                 * page that has already been unmapped and reused (privilege
+                 * violation, not just corruption).  Re-issue the request as
+                 * a full flush — a full invalidation is always a superset of
+                 * the page request — and only give up after three attempts,
+                 * loudly (audit S-C4).
+                 */
+                if (retry < 2) {
+                    retry++;
+                    log_printf(LOG_LEVEL_WARN,
+                               "tlb: ACK timeout from CPU %d (gen=%u ack=%u), "
+                               "retrying as full flush (%d/2)\n",
+                               cpu, (unsigned)gens[k],
+                               (unsigned)tlb_mbox[cpu].ack, retry);
+                    tlb_mbox[cpu].vaddr = 0;
+                    tlb_mbox[cpu].flags = TLB_FLAG_ALL;
+                    __sync_synchronize();
+                    gens[k] = __sync_add_and_fetch(&tlb_mbox[cpu].gen, 1u);
+                    smp_send_ipi(cpu, IPI_TLB_VECTOR);
+                    spins = 0;
+                    continue;
+                }
+                log_printf(LOG_LEVEL_ERR,
+                           "tlb: CPU %d never acknowledged a full flush "
+                           "(gen=%u ack=%u) — its TLB may be stale\n",
                            cpu, (unsigned)gens[k],
                            (unsigned)tlb_mbox[cpu].ack);
                 break;

@@ -121,7 +121,7 @@ static void cmd_ls(const char *path) {
         long pos = 0;
         while (pos < n) {
             struct dirent64 *d = (struct dirent64 *)(buf + pos);
-            if (d->d_reclen < 19 || pos + d->d_reclen > n) break;
+            if (d->d_reclen < 20 || pos + d->d_reclen > n) break;
             if (strcmp(d->d_name, ".") != 0 && strcmp(d->d_name, "..") != 0) {
                 printf("%s%s  ", d->d_name,
                        d->d_type == DT_DIR ? "/" : "");

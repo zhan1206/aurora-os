@@ -717,9 +717,17 @@ static int virtio_net_probe_device(struct pci_device *pci) {
 
     /* FIXED (v4.7.0): per-device MMIO slot (0-3) so a second NIC cannot
      * share the first one's BAR window. */
+    /* FIXED (v4.7.2): linear slot allocation with a hard cap.  `& 3`
+     * wrapped a fifth NIC onto slot 0, where map_page() silently rewrote the
+     * first device's windows (two devices aliasing the same registers, and
+     * the old BAR pages possibly reclaimed) — audit S-C5. */
     static int net_slot_next = 0;
-    int mmio_slot = net_slot_next & 3;
-    net_slot_next++;
+    if (net_slot_next >= 4) {
+        log_printf(LOG_LEVEL_WARN,
+                   "virtio-net: more than 4 NICs; ignoring the rest\n");
+        return -1;
+    }
+    int mmio_slot = net_slot_next++;
 
     memset(dev, 0, sizeof(*dev));
     spin_init(&dev->tx_lock);

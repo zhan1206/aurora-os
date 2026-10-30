@@ -373,7 +373,12 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
         p++;
         if (*p == '%') { emit(ctx, '%'); p++; ++total; continue; }
 
-        int pad_zero = 0, width = 0, is_long = 0, is_llong = 0;
+        int pad_zero = 0, width = 0, is_long = 0, is_llong = 0, alt_form = 0;
+        /* FIXED (v4.7.2): '#' (alternate form) was not parsed at all, so
+         * %x/%X always printed "0x" and that prefix ate two columns of the
+         * %08x zero padding (audit D-7/S-D6).  C requires the prefix only
+         * for %#x / %#X (and %p, which keeps it unconditionally). */
+        if (*p == '#') { alt_form = 1; p++; }
         if (*p == '0') { pad_zero = 1; p++; }
         while (*p >= '0' && *p <= '9') { width = width * 10 + (*p - '0'); p++; }
         if (*p == 'l') { is_long = 1; p++; if (*p == 'l') { is_llong = 1; p++; } }
@@ -401,9 +406,18 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                                                   0, pad_zero, width);
             } else {
                 int sv = __builtin_va_arg(ap, int);
-                unsigned long long uv = (unsigned long long)(unsigned int)sv;
+                /*
+                 * FIXED (v4.7.2): negate in 64-bit AFTER sign extension, not
+                 * after zero-extending the 32-bit value.  The old
+                 * `uv = (unsigned long long)(unsigned int)sv` turned -1 into
+                 * 0x00000000FFFFFFFF, and `0ULL - uv` then produced
+                 * 0xFFFFFFFF00000001, printed as -18446744069414584321
+                 * (audit D-7).  The long long branch was already correct.
+                 */
+                unsigned long long uv = (sv < 0)
+                    ? (unsigned long long)(-(long long)sv)
+                    : (unsigned long long)(unsigned int)sv;
                 int neg = sv < 0;
-                if (neg) uv = 0ULL - uv;
                 total += (unsigned long)fmt_number(emit, ctx, uv, neg, 10, 0,
                                                   0, pad_zero, width);
             }
@@ -422,7 +436,7 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
             unsigned long long uv = (is_llong || is_long)
                 ? __builtin_va_arg(ap, unsigned long long)
                 : (unsigned long long)__builtin_va_arg(ap, unsigned int);
-            prefix = 1;
+            prefix = alt_form;
             total += (unsigned long)fmt_number(emit, ctx, uv, 0, 16,
                                                (*p == 'X'), prefix,
                                                pad_zero, width);

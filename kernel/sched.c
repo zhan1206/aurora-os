@@ -188,6 +188,37 @@ static uint64_t pid_bitmap[PID_BITMAP_WORDS];
 static int next_pid = 2;  /* 0=idle, 1=init, user tasks start at 2 */
 static spinlock_t pid_lock = {0};  /* protects PID bitmap allocation */
 
+/*
+ * FIXED (v4.7.2): task_get_by_pid() (pid_lock) is called from the keyboard
+ * IRQ path via do_sys_kill().  An interrupt does not change current_task,
+ * so MCS classified the IRQ's acquisition as recursion by the interrupted
+ * holder and let both run inside the critical section (audit S-C3, W-1).
+ * Mask interrupts on every acquisition; per-CPU flag stack keeps the call
+ * sites unchanged.
+ */
+static uint32_t pid_lock_depth[MAX_CPUS];
+static uint64_t pid_lock_flags[MAX_CPUS][8];
+
+static inline void pid_lock_acq(void) {
+    int c = current_cpu_id();
+    if (c < 0 || c >= MAX_CPUS) c = 0;
+    uint32_t d = pid_lock_depth[c];
+    if (d >= 8) d = 7;
+    pid_lock_flags[c][d] = mcs_irq_save();
+    pid_lock_depth[c] = d + 1;
+    spin_lock(&pid_lock);
+}
+
+static inline void pid_lock_rel(void) {
+    int c = current_cpu_id();
+    if (c < 0 || c >= MAX_CPUS) c = 0;
+    uint32_t d = pid_lock_depth[c];
+    if (d == 0) d = 1;
+    pid_lock_depth[c] = d - 1;
+    spin_unlock(&pid_lock);
+    mcs_irq_restore(pid_lock_flags[c][d - 1]);
+}
+
 /* PID → task_struct lookup table (O(1) instead of O(n) scan) */
 static struct task_struct *pid_table[MAX_PID];
 
@@ -204,7 +235,7 @@ static inline int pid_test_bit(int pid) {
 }
 
 static int alloc_pid(void) {
-    spin_lock(&pid_lock);
+    pid_lock_acq();
 
     /* Reserve pid 0 and 1 */
     pid_set_bit(0);
@@ -216,21 +247,21 @@ static int alloc_pid(void) {
         next_pid = (pid + 1 >= MAX_PID) ? 2 : pid + 1;
         if (!pid_test_bit(pid)) {
             pid_set_bit(pid);
-            spin_unlock(&pid_lock);
+            pid_lock_rel();
             return pid;
         }
     }
-    spin_unlock(&pid_lock);
+    pid_lock_rel();
     return -1;  /* PID space exhausted */
 }
 
 static void free_pid(int pid) {
-    spin_lock(&pid_lock);
+    pid_lock_acq();
     if (pid >= 2 && pid < MAX_PID) {
         pid_clear_bit(pid);
         pid_table[pid] = NULL;  /* clear O(1) lookup entry */
     }
-    spin_unlock(&pid_lock);
+    pid_lock_rel();
 }
 
 /* Register a task in the O(1) lookup table */
@@ -260,16 +291,16 @@ struct task_struct *find_task_by_pid(int pid) {
      * DEPRECATED (v4.2.6): Use task_get_by_pid() instead.  This function
      * is kept for backward compatibility but all new callers should use
      * the task_get_by_pid() / task_put() API. */
-    spin_lock(&pid_lock);
+    pid_lock_acq();
     struct task_struct *t = pid_table[pid];
     if (t && t->state != TASK_DEAD && t->state != TASK_ZOMBIE) {
         /* Increment ref_count so the task won't be freed while
          * the caller holds the pointer */
         __sync_fetch_and_add(&t->ref_count, 1);
-        spin_unlock(&pid_lock);
+        pid_lock_rel();
         return t;
     }
-    spin_unlock(&pid_lock);
+    pid_lock_rel();
     return NULL;
 }
 
@@ -279,14 +310,14 @@ struct task_struct *find_task_by_pid(int pid) {
  * so that waitpid() can collect them. */
 struct task_struct *task_get_by_pid(int pid) {
     if (pid < 0 || pid >= MAX_PID) return NULL;
-    spin_lock(&pid_lock);
+    pid_lock_acq();
     struct task_struct *t = pid_table[pid];
     if (t && t->state != TASK_DEAD) {
         __sync_fetch_and_add(&t->ref_count, 1);
-        spin_unlock(&pid_lock);
+        pid_lock_rel();
         return t;
     }
-    spin_unlock(&pid_lock);
+    pid_lock_rel();
     return NULL;
 }
 
@@ -1645,6 +1676,23 @@ retry:
                 current->t_errno = ECHILD;
                 return -1;  /* errno ECHILD set by caller */
             }
+        } else {
+            /*
+             * FIXED (v4.7.2): waitpid(-1) with no children at all must fail
+             * with ECHILD instead of blocking forever.
+             *
+             * The v4.2.3 guard above only covered a *named* pid.  The shell's
+             * `wait` builtin calls waitpid(-1, ...) unconditionally, and the
+             * shell is a permanent kernel task: one `wait` with no children
+             * parked the only console task in TASK_BLOCKED for good
+             * (observed by the 2026-10-30 audit, D-2).  Nothing can wake it
+             * because no child exists to exit, and even SIGINT could not
+             * help: the loop re-blocks without checking pending signals.
+             */
+            if (!current->children) {
+                current->t_errno = ECHILD;
+                return -1;
+            }
         }
 
         /* If WNOHANG is set, return 0 immediately (non-blocking).
@@ -1695,6 +1743,20 @@ retry:
         spin_unlock((spinlock_t*)&current->child_lock);
         spin_unlock((spinlock_t*)&current->state_lock);
         schedule();
+
+        /*
+         * FIXED (v4.7.2): EINTR on a pending signal.
+         *
+         * After being woken (a child exited, or Ctrl+C delivered SIGINT) the
+         * old loop simply re-scanned and blocked again.  A signal that has a
+         * handler, or that arrives while another child keeps the loop alive,
+         * stayed pending forever: the process could not be interrupted from
+         * waitpid (audit S-A7/D-2).  POSIX requires EINTR here.
+         */
+        if (signal_would_deliver(current)) {
+            current->t_errno = EINTR;
+            return -1;
+        }
 
         /* Resumed: re-scan children (the ZOMBIE should now be there) */
     }

@@ -58,7 +58,7 @@
 | 30 | KGDB | kgdb.c/h | 完成 | INT3 断点、TF 单步、RSP 协议、寄存器转储、栈回溯 | 与串口输出共用（日志量大时交互慢） | 协议取舍 | 增加网口 KGDB |
 | 31 | GUI/合成器 | compositor.c, drm.c, widget.c | 部分 | 真实合成器（back buffer + 窗口树 + render/swap + 演示窗口）、GOP 驱动 | 无上位 GUI 应用；鼠标应用联动有限 | 应用生态未建设 | GUI 应用路线图 |
 | 32 | 自检框架 | selftest.c | 完成 | 54 个测试函数（TST-001..020 分组，含身份/信号/管道/网络/环境/调度/并发/故障注入/内存/边界/SMP/System V IPC/swap），参考运行（BIOS, smp=1）206 项断言全部 PASS；多核运行（smp=2/8）自检同样全量执行，executed 以该次启动横幅为准（不虚构固定数字）；内核收尾行打印真实计数 `All Tests Passed (E executed, R recorded, 0 failed)`（R-01：executed 与 recorded 分开计数，结果缓存容量 256）；/proc/selftest 同时报告 Executed/Recorded，仅在记录完整时才输出 ALL PASSED，逐条列表被 4096B 输出缓冲截断时显式标注 | 无用户态端到端覆盖（另有 syscall_test 38 项 + fault_test 互补）；多核运行 executed 数可能与单核 196 不同，以当次启动日志为准 | 双层覆盖已互为补充 | — |
-| 33 | 文档一致性 | README/CHANGELOG/LIMITATIONS/docs/本表 | 完成 | 代码同步的版本号/数量/状态（182 syscall、81c/77h、206 自检断言基线/54 函数），v4.6.0 已修正 README 徽章/安全节、LIMITATIONS 的 KASLR/SMP、test_report 的日期/SMAP/VirtIO/调度器描述；docs/test_report.md 的自检数量引用内核打印的 executed/recorded（R-01） | 遗留文档（architecture-visual/demo-guide 等）以"历史快照"标注，未逐行同步 | 视觉文档更新成本高 | 每版本差异清单复查 |
+| 33 | 文档一致性 | README/CHANGELOG/LIMITATIONS/docs/本表 | 完成 | 代码同步的版本号/数量/状态（183 syscall、79c/77h、206 自检断言基线/54 函数），v4.6.0 已修正 README 徽章/安全节、LIMITATIONS 的 KASLR/SMP、test_report 的日期/SMAP/VirtIO/调度器描述；docs/test_report.md 的自检数量引用内核打印的 executed/recorded（R-01） | 遗留文档（architecture-visual/demo-guide 等）以"历史快照"标注，未逐行同步 | 视觉文档更新成本高 | 每版本差异清单复查 |
 
 ## 二、v4.5.1 新完成的模块条目
 

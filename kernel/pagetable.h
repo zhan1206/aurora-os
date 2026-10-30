@@ -210,6 +210,9 @@ uint64_t vma_find_gap(struct task_struct *task, uint64_t start, uint64_t len,
 /* FIXED (v4.7.0): drop/trim/split VMAs overlapping [start, end) — used by
  * MAP_FIXED before installing a replacement mapping. */
 int vma_unmap_range(struct task_struct *task, uint64_t start, uint64_t end);
+/* FIXED (v4.7.2): apply a protection to exactly [start,end), splitting VMAs. */
+int vma_set_prot_range(struct task_struct *task, uint64_t start, uint64_t end,
+                       uint64_t perm);
 /* FIXED (v4.5.0): P1-VMA-WRITE — permission flags of the VMA covering addr (0 if none). */
 uint64_t vma_flags_at(struct task_struct *task, uint64_t addr);
 /* FIXED (v4.5.0): P2-GUARD-PAGE — unmap the linker-reserved stack guard page. */

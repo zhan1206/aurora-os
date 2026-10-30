@@ -921,22 +921,16 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
 
 /* Walk the page table for vaddr; return the leaf PTE, or 0 when not
  * present.  FIXED (v4.5.1): P1-MMAP-FILE helper. */
+/*
+ * FIXED (v4.7.2): this used to walk the page tables itself without pt_lock,
+ * racing with map/unmap/COW on another CPU (and with the scheduler once APs
+ * dispatch).  It is now a thin alias for the locked accessor so every
+ * existing call site is covered at once (audit S-A6).
+ */
 static uint64_t mmap_peek_pte(uint64_t cr3, uint64_t vaddr) {
-    uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
-    uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
-    uint64_t pd_idx   = (vaddr >> 21) & 0x1FF;
-    uint64_t pt_idx   = (vaddr >> 12) & 0x1FF;
-
-    uint64_t *pml4 = phys_to_virt(cr3);
-    if (!(pml4[pml4_idx] & PTE_PRESENT)) return 0;
-    uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
-    if (!(pdpt[pdpt_idx] & PTE_PRESENT)) return 0;
-    uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
-    if (!(pd[pd_idx] & PTE_PRESENT)) return 0;
-    if (pd[pd_idx] & PTE_PS) return pd[pd_idx];
-    uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-    return pt[pt_idx];
+    return pagetable_get_pte(cr3, vaddr);
 }
+
 
 /* Flush one page to the backing file if present + dirty + writable. */
 static void mmap_flush_page(struct vm_area *vma, uint64_t va) {
@@ -1512,6 +1506,33 @@ long sys_fork(int flags) {
      * allocations, and sbrk() returned the wrong base.
      */
     child->brk  = current->brk;
+
+    /*
+     * FIXED (v4.7.2): inherit the working directory and the environment.
+     * create_task() starts every task at "/" with an empty env, and the
+     * fork path copied neither, so `cd /tmp && prog` ran the child with
+     * cwd="/" (every relative path resolved to the wrong file) and with no
+     * environment at all (audit S-A4).  Both are fixed-size arrays in
+     * task_struct, so a plain copy is enough.
+     */
+    {
+        size_t n = 0;
+        while (current->cwd[n] && n < sizeof(child->cwd) - 1) {
+            child->cwd[n] = current->cwd[n];
+            n++;
+        }
+        child->cwd[n] = '\0';
+        child->env_count = current->env_count;
+        for (int e = 0; e < current->env_count && e < 16; e++) {
+            memcpy(child->env_keys[e], current->env_keys[e],
+                   sizeof(child->env_keys[e]));
+            memcpy(child->env_vals[e], current->env_vals[e],
+                   sizeof(child->env_vals[e]));
+            child->env_keys[e][sizeof(child->env_keys[e]) - 1] = '\0';
+            child->env_vals[e][sizeof(child->env_vals[e]) - 1] = '\0';
+        }
+    }
+
     child->uid  = current->uid;
     child->gid  = current->gid;
     child->euid = current->euid;
@@ -3685,32 +3706,52 @@ static long sys_sbrk(intptr_t increment) {
 
     /* Allocate pages for the heap expansion */
     if (increment > 0) {
-        size_t num_pages = ((size_t)increment + PAGE_SIZE - 1) / PAGE_SIZE;
-        /* Bug #45: track allocated pages for cleanup on failure */
-        void **alloced_pages = (void **)kmalloc(num_pages * sizeof(void *));
+        /*
+         * FIXED (v4.7.2): only map the pages that are *entirely* above the
+         * old break, and skip pages that are already mapped.
+         *
+         * The old code started at the unaligned old_brk: after the first
+         * sbrk(100) the break sits in the middle of a page, so the next
+         * sbrk() re-mapped that live page — and map_page()'s overwrite
+         * semantics (install new PTE, drop the old page's reference)
+         * silently replaced the heap contents with a fresh zero page.
+         * Heap headers/objects vanished (audit S-A2).
+         */
+        uint64_t first_va = (old_brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        size_t num_pages = 0;
+        if (new_brk > first_va) {
+            num_pages = (size_t)((new_brk - first_va + PAGE_SIZE - 1) / PAGE_SIZE);
+        }
+
+        void **alloced_pages = NULL;
+        if (num_pages > 0) {
+            alloced_pages = (void **)kmalloc(num_pages * sizeof(void *));
+            if (!alloced_pages) { current->t_errno = ENOMEM; return -1; }
+        }
         size_t alloced_count = 0;
+
         for (size_t i = 0; i < num_pages; i++) {
+            uint64_t va = first_va + i * PAGE_SIZE;
+            if (va >= new_brk) break;               /* last partial page: not ours */
+            if (pagetable_get_pte(current->cr3, va) & PTE_PRESENT) continue;
+
             void *phys = alloc_page();
             if (!phys) {
-                /* Bug #45: cleanup all pages allocated so far.
-                 * FIXED (v4.6.0): RPT-§4.5 — unmap them and drop the
-                 * allocation reference via page_ref_dec(); freeing the
-                 * physical page without unmapping left stale PTEs, and
-                 * free_page() ignored the reference count. */
                 for (size_t j = 0; j < alloced_count; j++) {
-                    unmap_page(current->cr3, old_brk + j * PAGE_SIZE);
+                    uint64_t jva = first_va + j * PAGE_SIZE;
+                    unmap_page(current->cr3, jva);
                     page_ref_dec((uint64_t)(uintptr_t)alloced_pages[j]);
                 }
                 kfree(alloced_pages);
                 current->t_errno = ENOMEM; return -1;
             }
             memset(phys, 0, PAGE_SIZE);
-            if (map_page(current->cr3, old_brk + i * PAGE_SIZE,
-                         (uint64_t)(uintptr_t)phys, PTE_USER | PTE_RW) != 0) {
+            if (map_page(current->cr3, va, (uint64_t)(uintptr_t)phys,
+                         PTE_USER | PTE_RW) != 0) {
                 page_ref_dec((uint64_t)(uintptr_t)phys);
-                /* Bug #45: cleanup all pages allocated so far */
                 for (size_t j = 0; j < alloced_count; j++) {
-                    unmap_page(current->cr3, old_brk + j * PAGE_SIZE);
+                    uint64_t jva = first_va + j * PAGE_SIZE;
+                    unmap_page(current->cr3, jva);
                     page_ref_dec((uint64_t)(uintptr_t)alloced_pages[j]);
                 }
                 kfree(alloced_pages);
@@ -3718,7 +3759,7 @@ static long sys_sbrk(intptr_t increment) {
             }
             alloced_pages[alloced_count++] = phys;
         }
-        kfree(alloced_pages);
+        if (alloced_pages) kfree(alloced_pages);
 
         /* FIXED (v4.1.4): Register VMA for expanded brk region (BUG 3.1).
          * FIXED (v4.5.1): PERF-BRK — vma_register_brk() extends the heap
@@ -3773,11 +3814,20 @@ static long sys_getenv(const char *name, char *value, size_t size) {
         if (strcmp(current->env_keys[i], kname) == 0) {
             size_t len = strlen(current->env_vals[i]);
             if (len >= size) len = size - 1;
+            /* FIXED (v4.7.2): the comment promised a NUL terminator but
+             * only `len` bytes were copied, so the caller's buffer was
+             * unterminated (and an oversized value was truncated with no
+             * terminator at all).  Copy the bytes and then an explicit
+             * '\0' (audit S-A9). */
             if (safe_copy_to_user(value, current->env_vals[i], len) != 0) {
                 current->t_errno = EFAULT; return -1;
             }
-            /* Null-terminate in user space */
-            /* copy_to_user already handles the user pointer */
+            {
+                const char nul = '\0';
+                if (safe_copy_to_user(value + len, &nul, 1) != 0) {
+                    current->t_errno = EFAULT; return -1;
+                }
+            }
             return 0;
         }
     }
@@ -6137,7 +6187,13 @@ static long sys_clone(unsigned long flags, void *stack, void *ptid,
 }
 
 static long sys_vfork(void) {
-    return sys_fork(0);
+    /*
+     * FIXED (v4.7.2): pass CLONE_VFORK.  sys_fork() implements the whole
+     * "parent sleeps until the child execs or exits" protocol under
+     * `is_vfork`, but this wrapper called sys_fork(0), so vfork() was a
+     * plain fork() and that machinery was dead code (audit S-A3).
+     */
+    return sys_fork(CLONE_VFORK);
 }
 
 /* mremap: address-space remap unsupported */

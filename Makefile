@@ -129,6 +129,31 @@ EMBED_SRC    := $(SRCDIR)/embedded_files.c
 # PIC/shared/PIE rules must not inherit the explicit non-PIC flags.
 USER_PIC_CFLAGS := $(filter-out -fno-pie -fno-pic,$(USER_CFLAGS)) -fPIC
 
+# FIXED (v4.7.2): rebuild the user-space programs whenever their SOURCE
+# CONTENT changes, not just when mtimes do.
+#
+# A zip snapshot that ships prebuilt binaries with mtimes newer than the
+# sources defeats make's timestamp rules, so an obsolete ld.so can be embedded
+# into a freshly built kernel (the 2026-10-30 audit observed exactly the
+# pre-v4.7.1 PLT crash in a tree whose kernel was current).  The stamp stores
+# a hash of every user-space source; a mismatch rewrites it, which makes all
+# USER_BINS out of date and forces a real rebuild.  Normal builds are not
+# affected: an unchanged hash leaves the stamp untouched.
+USER_SRC_HASH := $(shell cat $(wildcard userspace/*.c userspace/*.h \
+                                 userspace/ld-so/*.c userspace/ld-so/*.h) \
+                       2>/dev/null | sha256sum | cut -d' ' -f1)
+
+$(BUILDDIR)/userspace.sha: FORCE
+	@mkdir -p $(dir $@)
+	@if ! echo '$(USER_SRC_HASH)' | cmp -s - $@; then \
+	    echo '$(USER_SRC_HASH)' > $@; \
+	    echo "  USR   source hash changed: rebuilding user programs"; \
+	    rm -f $(USER_BINS); \
+	fi
+
+.PHONY: FORCE
+FORCE:
+
 userspace: $(USER_BINS)
 
 userspace/hello: userspace/hello.c userspace/libc.c
@@ -292,6 +317,10 @@ iso: $(KERNEL)
 	@if [ -f $(EFI_APP) ]; then cp $(EFI_APP) $(ISODIR)/EFI/BOOT/BOOTX64.EFI; \
 	  echo "  UEFI  $(ISODIR)/EFI/BOOT/BOOTX64.EFI"; fi
 	grub-mkrescue -o $(ISO) $(ISODIR)
+	@# FIXED (v4.7.2): grub-mkrescue exits 0 even when no platform modules
+	@# are installed (rootless prefix / minimal CI image), producing an ISO
+	@# with a protective MBR and no El Torito catalog.  Verify before use.
+	@sh scripts/verify_iso.sh $(ISO) $(ISODIR)/boot/kernel.elf
 
 run: iso
 	@echo "  QEMU  (GRUB2 multiboot2 + ISO)"
@@ -312,9 +341,15 @@ clean:
 
 distclean: clean
 	rm -rf iso os.iso build build/debug
+	# FIXED (v4.7.2): the clean list was incomplete (audit S-D13): the
+	# interpreter object, QEMU logs and the ESP test images survived
+	# `distclean` and could be packed into a snapshot.
 	rm -f userspace/hello userspace/shell userspace/syscall_test \
 	      userspace/fault_test \
 	      userspace/cat userspace/echo userspace/ls \
-	      userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
+	      userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so \
+	      userspace/ld-so/ld.so.o userspace/*.o
 	rm -f kernel/embedded_files.c
+	rm -f qemu_serial.log qemu_test.log ovmf_vars.fd nvme.img esp.img
+	rm -f build/BOOTX64.EFI
 

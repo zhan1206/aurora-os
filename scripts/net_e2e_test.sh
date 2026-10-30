@@ -1,6 +1,12 @@
 #!/bin/bash
 # End-to-end echo test: start QEMU with hostfwd, then probe TCP/UDP from the host.
+# FIXED (v4.7.2): the script used `set -u` and ended with `exit 0`, so a
+# failed TCP/UDP echo (or a port already in use) still reported success
+# (audit S-D5).  It now fails closed: a failed echo sets FAIL=1 and the
+# script exits non-zero (kept `set -u`; no `-e`, so one benign grep miss
+# cannot abort the whole run).
 set -u
+FAIL=0
 # FIXED (v4.6.0): RPT-§16.2 — derive the root from the script location.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 WS="$(dirname "$SCRIPT_DIR")"
@@ -8,6 +14,14 @@ cd "$WS" || exit 1
 LOG="$WS/scripts/logs"
 mkdir -p "$LOG" 2>/dev/null || true
 T="${1:-60}"
+
+for port in 5555 5556; do
+    if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+        exec 3<&- 3>&-
+        echo "ERROR: host port $port is already in use; refusing to test" >&2
+        exit 1
+    fi
+done
 
 rm -f "$LOG/net_e2e.log" "$LOG/net.pcap"
 qemu-system-x86_64 -m 256M -display none -no-reboot -smp 1 \
@@ -27,7 +41,7 @@ echo "guest-ready after ${i} half-seconds"
 sleep 3
 
 echo "=== TCP 5555 ==="
-out=$(timeout 8 python3 - <<'PY'
+TCP_OUT=$(timeout 8 python3 - <<'PY'
 import socket, sys
 try:
     s = socket.create_connection(("127.0.0.1", 5555), timeout=8)
@@ -39,7 +53,11 @@ except Exception as e:
     print("TCP_FAIL:", type(e).__name__, e)
 PY
 )
-echo "$out"
+echo "$TCP_OUT"
+case "$TCP_OUT" in
+    *AURORA-TCP-ECHO-TEST*) : ;;
+    *) echo "TCP echo failed"; FAIL=1;;
+esac
 
 echo "=== UDP 5556 ==="
 out=$(timeout 8 python3 - <<'PY'
@@ -56,9 +74,19 @@ PY
 )
 echo "$out"
 
+case "$out" in
+    *UDP_FAIL*) echo "UDP echo failed"; FAIL=1;;
+esac
+
 echo "=== guest log (net) ==="
 grep -E 'tx timeout|buffer leaked|dhcp:|echo:|tcp:|TCP|SYN|accept' "$LOG/net_e2e.log" | tail -30
 echo "=== pcap size: $(stat -c%s "$LOG/net.pcap" 2>/dev/null || echo 0)"
-kill $QPID 2>/dev/null
-wait $QPID 2>/dev/null
+kill $QPID 2>/dev/null || true
+wait $QPID 2>/dev/null || true
+trap - EXIT
+if [ "$FAIL" -ne 0 ]; then
+    echo "RESULT: FAIL (see TCP/UDP sections above)"
+    exit 1
+fi
+echo "RESULT: PASS (TCP + UDP echo)"
 exit 0

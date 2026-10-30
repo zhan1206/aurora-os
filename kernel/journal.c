@@ -914,18 +914,31 @@ void journal_fault_injection_test(void) {
     }
 
     const char *test_data = "test_data_for_fault_injection";
-    char data_buf[512];
-    memset(data_buf, 0, sizeof(data_buf));
-    memcpy(data_buf, test_data, strlen(test_data));
+    /*
+     * FIXED (v4.7.2): journal_write() always consumes one full block
+     * (block_size, 1024 or 4096), but this test handed it a 512-byte stack
+     * buffer: the journal copied 1-4 KiB out of a 512-byte object, i.e. an
+     * out-of-bounds stack read reachable from a product command
+     * (audit S-B6).  Allocate the block size and fill it properly.
+     */
+    uint32_t tb_size = g_journal.block_size ? g_journal.block_size : 1024U;
+    char *data_buf = (char *)kmalloc(tb_size);
+    if (!data_buf) { journal_rollback(); return; }
+    memset(data_buf, 0, tb_size);
+    if (strlen(test_data) < tb_size)
+        memcpy(data_buf, test_data, strlen(test_data));
 
     if (journal_write(0, data_buf) < 0) {
         log_printf(LOG_LEVEL_ERR, "journal: fault injection test: journal_write failed\n");
         journal_rollback();
+        kfree(data_buf);
         return;
     }
 
     /* Simulate crash by rolling back instead of committing */
     journal_rollback();
+    kfree(data_buf);
+    data_buf = NULL;
 
     /* Now attempt recovery — should detect incomplete transaction and roll back */
     int recover_ret = journal_recover();

@@ -173,8 +173,25 @@ static inline int mcs_gs_is_live(void) {
  * only the BSP can run.  Also falls back to 0 when GS is not yet live
  * (an AP inside its trampoline), instead of dereferencing a null GS. */
 static inline int current_cpu_id(void) {
-    if (!smp_sched_ready || !mcs_gs_is_live()) return 0;
-    return this_cpu()->cpu_id;
+    /*
+     * FIXED (v4.7.2): no longer gated on smp_sched_ready.
+     *
+     * APs arm their LAPIC timer and `sti` long before the BSP sets
+     * smp_sched_ready (it waits for every AP to come online), so during that
+     * window this function returned 0 on every AP: their timer ticks
+     * incremented the *BSP's* uptime, touched the BSP's time slice without
+     * atomicity and bumped the BSP's load-balance counter — exactly the
+     * cross-CPU crosstalk the scheduler was supposed to be free of
+     * (audit S-C2).  Once GS is programmed the per-CPU block is authoritative
+     * (self-pointer verified), and cpu_id is written by ap_entry before any
+     * interrupt is enabled, so the identity is valid from the first tick.
+     */
+    if (!mcs_gs_is_live()) return 0;
+    struct cpu_data *me = this_cpu();
+    if (me->self != me) return 0;              /* GS base not fully set up yet */
+    int id = me->cpu_id;
+    if (id < 0 || id >= MAX_CPUS) return 0;
+    return id;
 }
 
 /* ================================================================

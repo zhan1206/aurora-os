@@ -30,6 +30,19 @@
 
 /* Uptime tracking — incremented by PIT interrupt */
 static volatile uint64_t g_uptime_seconds = 0;
+/* Sub-second phase (0..99 at 100 Hz) for gettimeofday's tv_usec. */
+static volatile uint32_t g_tick_phase = 0;
+
+/*
+ * FIXED (v4.7.2): the wall clock was computed as "current RTC + uptime".
+ * rtc_read_time() reads the CMOS *now*, so the uptime was added to a value
+ * that already contained it: the clock ran at double speed and drifted from
+ * the real time by exactly the boot uptime (audit D-3 measured 98 s after
+ * 98 s of uptime).  The RTC is now sampled once at init and the wall clock
+ * is boot_epoch + uptime.
+ */
+static uint64_t g_boot_epoch = 0;
+static int      g_boot_epoch_valid = 0;
 
 /* RTC update flag */
 static int g_rtc_ready = 0;
@@ -62,6 +75,35 @@ void rtc_init(void) {
                is_binary ? "binary" : "BCD");
 
     g_rtc_ready = 1;
+
+    /*
+     * Cache the boot epoch now: every later wall-clock query is
+     * boot_epoch + uptime, so the CMOS is never polled per call (which was
+     * also a slow, interrupt-racy path inside gettimeofday).
+     */
+    {
+        struct rtc_time tm;
+        if (rtc_read_time(&tm) == 0) {
+            uint64_t days = 0;
+            for (uint16_t y = 1970; y < tm.year; y++) {
+                days += 365;
+                if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) days++;
+            }
+            static const uint16_t month_days[] = {0,31,59,90,120,151,181,212,243,273,304,334};
+            if (tm.month >= 1 && tm.month <= 12) {
+                days += month_days[tm.month - 1];
+                if (tm.month > 2 &&
+                    ((tm.year % 4 == 0 && tm.year % 100 != 0) || (tm.year % 400 == 0)))
+                    days++;
+                days += (tm.day > 0) ? (uint64_t)(tm.day - 1) : 0;
+                g_boot_epoch = days * 86400 + (uint64_t)tm.hour * 3600 +
+                               (uint64_t)tm.minute * 60 + (uint64_t)tm.second;
+                g_boot_epoch_valid = 1;
+                log_printf(LOG_LEVEL_INFO, "rtc: boot epoch cached (%llu)\n",
+                           (unsigned long long)g_boot_epoch);
+            }
+        }
+    }
 }
 
 int rtc_read_time(struct rtc_time *tm) {
@@ -172,6 +214,7 @@ void rtc_tick_update(void) {
     static uint32_t tick_counter = 0;
     /* Bug #38: use atomic increment to avoid race condition on SMP */
     uint32_t new_tick = __sync_add_and_fetch(&tick_counter, 1);
+    g_tick_phase = (new_tick > 100) ? 99 : new_tick;   /* for tv_usec */
     if (new_tick >= 100) {
         /* Only the CPU that crosses the threshold resets the counter */
         if (new_tick == 100) {
@@ -252,30 +295,34 @@ int rtc_format_date(char *buf, size_t bufsize) {
 void rtc_get_timeval(uint64_t *tv_sec, uint64_t *tv_usec) {
     if (!tv_sec || !tv_usec) return;
 
+    if (g_boot_epoch_valid) {
+        *tv_sec  = g_boot_epoch + g_uptime_seconds;
+        *tv_usec = (uint64_t)g_tick_phase * 10000ULL;   /* 100 Hz phase */
+        if (*tv_usec > 999999ULL) *tv_usec = 999999ULL;
+        return;
+    }
+
+    /* No cached epoch (RTC absent): fall back to uptime only, and read the
+     * RTC once as a last resort WITHOUT adding uptime to it. */
+    *tv_usec = (uint64_t)g_tick_phase * 10000ULL;
     struct rtc_time tm;
-    if (rtc_read_time(&tm) == 0) {
-        /* FIXED (v4.5.1): P2-RTC-EPOCH — the days counter started at
-         * 2020 instead of 1970, so gettimeofday() returned an epoch
-         * exactly 50 years too small and userspace decoded 1976-08-17
-         * instead of 2026-08-17.  POSIX time_t is seconds since
-         * 1970-01-01; count days from 1970. */
+    if (g_rtc_ready && rtc_read_time(&tm) == 0) {
         uint64_t days = 0;
         for (uint16_t y = 1970; y < tm.year; y++) {
             days += 365;
-            if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))
-                days++;
+            if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) days++;
         }
-        static const uint16_t month_days[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-        days += month_days[tm.month - 1];
-        if (tm.month > 2 && ((tm.year % 4 == 0 && tm.year % 100 != 0) || (tm.year % 400 == 0)))
-            days++;
-        days += tm.day - 1;
-
-        *tv_sec = days * 86400 + tm.hour * 3600 + tm.minute * 60 + tm.second;
-        *tv_sec += g_uptime_seconds;
-        *tv_usec = 0;
-    } else {
-        *tv_sec = g_uptime_seconds;
-        *tv_usec = 0;
+        static const uint16_t month_days[] = {0,31,59,90,120,151,181,212,243,273,304,334};
+        if (tm.month >= 1 && tm.month <= 12) {
+            days += month_days[tm.month - 1];
+            if (tm.month > 2 &&
+                ((tm.year % 4 == 0 && tm.year % 100 != 0) || (tm.year % 400 == 0)))
+                days++;
+            days += (tm.day > 0) ? (uint64_t)(tm.day - 1) : 0;
+            *tv_sec = days * 86400 + (uint64_t)tm.hour * 3600 +
+                      (uint64_t)tm.minute * 60 + (uint64_t)tm.second;
+            return;
+        }
     }
+    *tv_sec = g_uptime_seconds;
 }

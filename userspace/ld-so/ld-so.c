@@ -307,6 +307,10 @@ int ld_resolve_path(const char *name, char *out, int outsz) {
  * via mmap, copies segments, and sets up the ld_library struct.
  * Returns the library struct on success, NULL on failure.
  * ================================================================ */
+/* FIXED (v4.7.2): declared before use — the validation below runs while
+ * mapping a library, and ld_lib_contains is defined further down. */
+static int ld_lib_contains(struct ld_library *lib, uint64_t addr, uint64_t len);
+
 struct ld_library *ld_map_library(const char *path) {
     int fd = ld_open(path);
     if (fd < 0) return NULL;
@@ -582,6 +586,48 @@ struct ld_library *ld_map_library(const char *path) {
             }
         }
 
+        /*
+         * FIXED (v4.7.2): every table pointer taken from .dynamic must lie
+         * inside one of the image's PT_LOAD segments, and its declared size
+         * must fit there too.  Previously they were trusted blindly: a
+         * corrupt DT_SYMTAB/DT_RELA could make the linker read (and, for
+         * COPY, write) arbitrary user memory (audit S-D12).
+         */
+        if (lib->symtab && !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->symtab,
+                                            sizeof(Elf64_Sym))) {
+            ld_error("DT_SYMTAB outside image in ");
+            ld_error(lib->name);
+            return (struct ld_library *)0;
+        }
+        if (lib->strtab && !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->strtab, 1)) {
+            ld_error("DT_STRTAB outside image in ");
+            ld_error(lib->name);
+            return (struct ld_library *)0;
+        }
+        if (lib->strtab && lib->strsz > 0 &&
+            !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->strtab, lib->strsz)) {
+            ld_error("DT_STRTAB/DT_STRSZ outside image in ");
+            ld_error(lib->name);
+            return (struct ld_library *)0;
+        }
+        if (lib->rela && lib->relasz > 0 &&
+            !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->rela, lib->relasz)) {
+            ld_error("DT_RELA outside image in ");
+            ld_error(lib->name);
+            return (struct ld_library *)0;
+        }
+        if (lib->jmprel && lib->pltrelsz > 0 &&
+            !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->jmprel, lib->pltrelsz)) {
+            ld_error("DT_JMPREL outside image in ");
+            ld_error(lib->name);
+            return (struct ld_library *)0;
+        }
+        if (lib->got && !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->got, 8)) {
+            ld_error("DT_PLTGOT outside image in ");
+            ld_error(lib->name);
+            return (struct ld_library *)0;
+        }
+
         if (lib->strsz > LD_STRSZ_MAX) {
             ld_error("string table too large in ");
             ld_error(path);
@@ -835,6 +881,17 @@ int ld_relocate(struct ld_library *lib, struct ld_library *head) {
                 if (size == 0) size = fsym->st_size;
                 if (size == 0 || !ld_lib_contains(flib, value, size)) {
                     ld_error("COPY relocation source outside image in ");
+                    ld_error(lib->name);
+                    ld_fatal("");
+                }
+                /*
+                 * FIXED (v4.7.2): validate the DESTINATION too.  The source
+                 * was checked, but a forged rela entry could point r_offset
+                 * anywhere, turning COPY into an arbitrary write of up to
+                 * st_size bytes (audit S-D12).
+                 */
+                if (!ld_lib_contains(lib, target, size)) {
+                    ld_error("COPY relocation target outside image in ");
                     ld_error(lib->name);
                     ld_fatal("");
                 }

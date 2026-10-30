@@ -355,6 +355,19 @@ jobs:
           kill "$QEMU_PID" 2>/dev/null || true
           wait "$QEMU_PID" 2>/dev/null || true
           cat qemu_serial.log
+          # FIXED (v4.7.2): "grep -q All Tests Passed" alone can be satisfied by
+          # a truncated run; assert the reported numbers too (audit S-D3).
+          # scripts/ci_regression.sh --quick is the authoritative local gate.
+          if [ "$BOOTED" -eq 1 ]; then
+            LINE=$(grep -o "All Tests Passed ([0-9]* executed, [0-9]* recorded, 0 failed)" qemu_serial.log | tail -1)
+            EXEC=$(echo "$LINE" | sed -E 's/.*\(([0-9]+) executed.*/\1/')
+            REC=$(echo "$LINE" | sed -E 's/.*, ([0-9]+) recorded.*/\1/')
+            echo "selftest: executed=$EXEC recorded=$REC"
+            if [ -z "$EXEC" ] || [ "$EXEC" != "$REC" ] || [ "$EXEC" -lt 200 ]; then
+              echo "::error::selftest counts are inconsistent or below the 200-assertion baseline"
+              exit 1
+            fi
+          fi
           if [ "$BOOTED" -ne 1 ]; then
             echo "::error::Kernel did not boot to the selftest summary"
             exit 1
