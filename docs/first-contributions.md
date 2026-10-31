@@ -36,7 +36,7 @@ AuroraOS 是一个**完全从零构建**的 x86_64 hobby 操作系统，所有�
 | 内存管理 | `kernel/mem.c`, `kernel/pagetable.c` | Buddy 伙伴系统 + Slab 分配器 + COW 写时复制 |
 | 进程管理 | `kernel/sched.c` | 五状态进程模型 + 轮转调度 + fork/exec |
 | 文件系统 | `kernel/vfs.c`, `kernel/ramfs.c`, `kernel/ext2.c` | VFS 抽象层 + RamFS + Ext2 支持 |
-| 系统调用 | `kernel/syscall.c`, `kernel/syscall.h` | 182 个系统调用，兼容 Linux x86_64 ABI |
+| 系统调用 | `kernel/syscall.c`, `kernel/syscall.h` | 183 个系统调用，兼容 Linux x86_64 ABI |
 | 信号机制 | `kernel/signal.c` | POSIX 信号框架，18 种信号类型 |
 | 设备驱动 | `kernel/console.c`, `kernel/keyboard.c`, `kernel/pit.c` | VGA 控制台、PS/2 键盘、PIT 定时器 |
 | 网络 | `kernel/netdev.c`, `kernel/virtio_net.c` | 网络设备抽象 + VirtIO 网络驱动 |

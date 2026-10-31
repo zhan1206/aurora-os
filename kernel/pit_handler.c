@@ -63,6 +63,10 @@ void pit_irq_c_handler(void *rsp) {
     (void)rsp;
     /* Performance counter: count each timer interrupt (per-CPU slot). */
     perf_inc(PERF_IRQ_COUNT);
+    /* FIXED (v4.7.3): per-vector counter for /proc/interrupts.  Without this
+     * the file always printed "No interrupts recorded" while perf's aggregate
+     * counter kept climbing (audit B-07). */
+    perf_irq_inc(32, "timer");
 
     /*
      * FIXED (v4.6.0): RPT-§6.1/§15.4 — the LAPIC timer is armed on every

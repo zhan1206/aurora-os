@@ -314,24 +314,16 @@ static int read_version(char *buf, size_t size) {
  * read_mounts: Returns list of mounted filesystems.
  */
 static int read_mounts(char *buf, size_t size) {
-    if (size < 256) return -1;
-    int len = 0;
-
-    /* Get the root filesystem */
-    struct super_block *root_sb = vfs_get_root_sb();
-    if (root_sb) {
-        len += append_str(buf + len, size - (size_t)len, root_sb->fs_name);
-        len += append_str(buf + len, size - (size_t)len, " / ");
-        len += append_str(buf + len, size - (size_t)len, root_sb->fs_name);
-        len += append_str(buf + len, size - (size_t)len, " rw 0 0\n");
-    }
-
-    /* procfs itself */
-    len += append_str(buf + len, size - (size_t)len, "proc /proc proc rw 0 0\n");
-
-    if (len >= (int)size) len = (int)size - 1;
-    buf[len] = '\0';
-    return len;
+    if (!buf || size < 64) return -1;
+    /*
+     * FIXED (v4.7.3): was two hard-coded lines ("ramfs /", "proc /proc").
+     * The audit saw a system with /dev, /sys and /tmp mounted while
+     * /proc/mounts listed neither (B-07).  The VFS now records every mount
+     * and this function renders that registry.
+     */
+    int n = vfs_list_mounts(buf, size);
+    if (n < 0) return -1;
+    return n;
 }
 
 /*
@@ -658,11 +650,17 @@ static int read_filesystems(char *buf, size_t size) {
     if (size < 128) return -1;
     int len = 0;
 
+    /* FIXED (v4.7.3): list every filesystem this kernel actually carries.
+     * devtmpfs/fat32/squashfs were missing although they are mounted or
+     * readable (audit B-07). */
     len += append_str(buf + len, size - (size_t)len, "nodev   proc\n");
     len += append_str(buf + len, size - (size_t)len, "nodev   sysfs\n");
+    len += append_str(buf + len, size - (size_t)len, "nodev   devtmpfs\n");
     len += append_str(buf + len, size - (size_t)len, "nodev   tmpfs\n");
     len += append_str(buf + len, size - (size_t)len, "        ramfs\n");
     len += append_str(buf + len, size - (size_t)len, "        ext2\n");
+    len += append_str(buf + len, size - (size_t)len, "        fat32\n");
+    len += append_str(buf + len, size - (size_t)len, "        squashfs\n");
 
     if (len >= (int)size) len = (int)size - 1;
     buf[len] = '\0';

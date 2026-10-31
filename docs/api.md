@@ -1,6 +1,6 @@
 # AuroraOS 系统调用 API 文档
 
-<!-- NOTE: 182 个 Linux ABI 编号全部实现（零 ENOSYS 缺口）。本文档详细列出核心系统调用；
+<!-- NOTE: 183 个 Linux ABI 编号全部实现（零 ENOSYS 缺口）。本文档详细列出核心系统调用；
      完整/权威的编号列表在 kernel/include/syscall_numbers.h（旧文档误写为 kernel/syscall.h，
      v4.6.0 更正）。 -->
 <!-- 文档基线：核心接口在 v4.2.6 前后整理；编号与语义以 kernel/include/syscall_numbers.h
@@ -8,7 +8,7 @@
 
 ## 1. 概述
 
-AuroraOS 提供 182 个兼容 Linux x86_64 ABI 的系统调用接口（另有自定义扩展如 `sbrk`/`getenv`/`setenv`/`acpi_shutdown`）。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档列出核心系统调用，完整列表见 `kernel/include/syscall_numbers.h`。
+AuroraOS 提供 183 个兼容 Linux x86_64 ABI 的系统调用接口（另有自定义扩展如 `sbrk`/`getenv`/`setenv`/`acpi_shutdown`）。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档列出核心系统调用，完整列表见 `kernel/include/syscall_numbers.h`。
 
 ### 调用约定
 

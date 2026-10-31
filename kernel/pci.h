@@ -122,6 +122,22 @@ struct pci_device *pci_find_device(uint16_t vendor, uint16_t device);
 struct pci_device *pci_find_by_class(uint8_t class_code, uint8_t subclass);
 struct pci_device *pci_get_device_list(void);
 
+/*
+ * FIXED (v4.7.3): map a memory BAR into the kernel's high-half MMIO arena
+ * and return a dereferenceable pointer.
+ *
+ * PCI BARs live outside the 1 GiB identity map (QEMU puts NVMe/virtio BARs
+ * at 0xfebf0000 and above, and 64-bit BARs even higher).  Drivers used to
+ * cast the raw BAR value to a pointer: the first register access took a
+ * kernel #PF at CR2=BAR+offset and panicked the boot (audit B-04, the NVMe
+ * crash log).  This helper probes the BAR size with the standard
+ * write-all-ones/read-back sequence, maps exactly that many pages into a
+ * dedicated 64 MiB arena, and returns the mapped VA.
+ *
+ * Returns NULL on failure (BAR absent, I/O BAR, or mapping error).
+ */
+void *pci_map_bar_mmio(struct pci_device *dev, int bar_idx, uint64_t *size_out);
+
 uint32_t pci_read_config32(uint8_t bus, uint8_t device, uint8_t function,
                            uint8_t offset);
 uint16_t pci_read_config16(uint8_t bus, uint8_t device, uint8_t function,

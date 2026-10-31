@@ -1293,14 +1293,14 @@ static void do_cat(const char *path) {
     }
 
     /* Handle /proc/filesystems */
-    if (strcmp(path, "/proc/filesystems") == 0) {
-        console_write_ansi(CLR_INFO);
-        console_write("nodev   proc\n");
-        console_write("        ramfs\n");
-        console_write("        ext2\n");
-        console_write_ansi(SGR_RESET);
-        return;
-    }
+    /*
+     * FIXED (v4.7.3): /proc/filesystems is no longer special-cased here.
+     *
+     * The shell printed its own three-line list and never consulted procfs,
+     * so the file disagreed with the kernel's real filesystem set (and with
+     * procfs's own renderer).  Falling through to the VFS path means there
+     * is exactly one source of truth (audit B-07).
+     */
 
     /* Handle /proc/cmdline */
     if (strcmp(path, "/proc/cmdline") == 0) {
@@ -1664,7 +1664,9 @@ static void do_sysinfo(void) {
     console_draw_dash_row("Name", "AuroraOS");
     console_draw_dash_row("Version", AURORAOS_VERSION);  /* FIXED (v4.2.8): DOC-SHELL-VERSION */
     console_draw_dash_row("Architecture", "x86_64");
-    console_draw_dash_row("Build", "2026-06-20");
+    /* FIXED (v4.7.3): a hard-coded date that disagreed with `uname -a`
+     * (which prints BUILD_DATE).  One source of truth (audit D-04). */
+    console_draw_dash_row("Build", BUILD_DATE);
 
     /* Memory */
     uint64_t total, fre, used;
@@ -2678,21 +2680,37 @@ static void do_wc(const char *args) {
 /* ================================================================
  * head: Display first N lines of a file
  * ================================================================ */
+/*
+ * FIXED (v4.7.3): shared count-option parser for head/tail.
+ *
+ * Only "-n N" was accepted, so the POSIX/BSD shorthand "head -5 file" (and
+ * "ls / | head -20") treated "-5" as a file name: the shell prefixed it with
+ * the cwd and printed "cannot open /-5" (audit B-05).  Accept -N, -nN and
+ * -n N, and leave the pointer on the first non-option argument.
+ */
+static const char *sh_parse_count_opt(const char *args, int *nlines) {
+    if (!args) return args;
+    if (*args != '-') return args;
+
+    const char *p = args + 1;
+    if (*p == 'n' || *p == 'N') {
+        p++;
+        while (*p == ' ') p++;               /* "-n 5" as well as "-n5" */
+    }
+    if (*p < '0' || *p > '9') return args;    /* not a count option */
+
+    int v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    while (*p == ' ') p++;
+    *nlines = (v > 0) ? v : *nlines;
+    return p;
+}
+
 static void do_head(const char *args) {
     while (*args == ' ') args++;
 
     int nlines = 10;  /* default: 10 lines */
-    const char *filename = args;
-
-    /* Parse -n N flag */
-    if (strncmp(args, "-n", 2) == 0) {
-        args += 2;
-        while (*args == ' ') args++;
-        nlines = atoi_simple(args);
-        while (*args >= '0' && *args <= '9') args++;
-        while (*args == ' ') args++;
-        filename = args;
-    }
+    const char *filename = sh_parse_count_opt(args, &nlines);
     if (nlines <= 0) nlines = 10;
 
     char abs[256];
@@ -2728,17 +2746,7 @@ static void do_tail(const char *args) {
     while (*args == ' ') args++;
 
     int nlines = 10;  /* default: 10 lines */
-    const char *filename = args;
-
-    /* Parse -n N flag */
-    if (strncmp(args, "-n", 2) == 0) {
-        args += 2;
-        while (*args == ' ') args++;
-        nlines = atoi_simple(args);
-        while (*args >= '0' && *args <= '9') args++;
-        while (*args == ' ') args++;
-        filename = args;
-    }
+    const char *filename = sh_parse_count_opt(args, &nlines);
     if (nlines <= 0) nlines = 10;
 
     char abs[256];

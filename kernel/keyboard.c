@@ -125,6 +125,8 @@ void keyboard_c_handler(void *stack) {
 
     /* Performance counter: count each keyboard interrupt */
     perf_inc(PERF_IRQ_COUNT);
+    /* FIXED (v4.7.3): per-vector counter for /proc/interrupts (audit B-07). */
+    perf_irq_inc(33, "keyboard");
 
     uint8_t sc = inb(0x60);
 

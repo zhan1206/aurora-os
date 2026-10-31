@@ -316,7 +316,23 @@ static int panic_scan_stack(uint64_t *out, int max_out,
     limit = a + 4096;
     if (limit > hi) limit = hi;
 
+    /*
+     * FIXED (v4.7.3): never dereference an address that is not mapped.
+     *
+     * The 2026-10-30 audit caught a panic inside the panic handler: the NVMe
+     * BAR fault was reported, then this scan walked a stack range whose
+     * pages were not present and took a second #PF at CR2=0xffc8000 (which
+     * then recursed).  A crash dump that crashes is worse than none: skip
+     * to the next page when the current one is not present.
+     */
+    uint64_t scan_cr3;
+    asm volatile ("mov %%cr3, %0" : "=r"(scan_cr3));
     for (; a + 8 <= limit && count < max_out; a += 8) {
+        uint64_t pte = pagetable_get_pte(scan_cr3, a & ~(uint64_t)0xFFF);
+        if (!(pte & PTE_PRESENT)) {
+            a = (a & ~(uint64_t)0xFFF) + 0xFF8;   /* jump to the next page */
+            continue;
+        }
         uint64_t v = *(volatile uint64_t *)(uintptr_t)a;
         if (v >= text_lo && v < text_hi) {
             out[count++] = v;

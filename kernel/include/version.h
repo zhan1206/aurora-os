@@ -12,7 +12,7 @@
 
 #define AURORAOS_MAJOR      4
 #define AURORAOS_MINOR      7
-#define AURORAOS_PATCH      2
+#define AURORAOS_PATCH      3
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -30,8 +30,11 @@
  * documentation/claim audit.  v4.7.2 repairs the 2026-10-30 deep-audit
  * findings: the waitpid(-1) console hang, the doubled wall clock, the
  * mprotect/sbrk correctness bugs, the EFI-path selftest baseline and the
- * test/build tooling that reported success without testing anything. */
-#define AURORAOS_VERSION    "AuroraOS v4.7.2"
+ * test/build tooling that reported success without testing anything.
+ * v4.7.3 repairs the 2026-10-30 verification findings: scheduler starvation
+ * after exec, the NVMe BAR/queue crash, the dead hash stamp, CRLF litter,
+ * head/tail -N parsing and the unpopulated /proc files. */
+#define AURORAOS_VERSION    "AuroraOS v4.7.3"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

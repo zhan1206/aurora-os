@@ -67,3 +67,25 @@ echo "--- first 20 ---"
 head -20 "$OUT" 2>/dev/null
 echo "--- markers ---"
 grep -aiE 'aurora|efi_main|loader|kernel handoff|panic|error|failed|System Ready|All Tests|BdsDxe' "$OUT" 2>/dev/null | head -20
+
+# FIXED (v4.7.3): this script used to end here with no verdict — every run
+# was "green" no matter what the log said (audit B-06).  Require the kernel's
+# own banner, and fail on panic / empty log.
+if [ ! -s "$OUT" ]; then
+    echo "RESULT: FAIL (no serial output; OVMF could not boot the ESP)"
+    exit 1
+fi
+if grep -aqE 'KERNEL PANIC|Selftest FAILED' "$OUT"; then
+    echo "RESULT: FAIL (kernel panic / failed selftest)"
+    exit 1
+fi
+if grep -aq "All Tests Passed" "$OUT"; then
+    echo "RESULT: PASS (EFI loader booted the kernel to the selftest verdict)"
+    exit 0
+fi
+if grep -aq "Username:" "$OUT"; then
+    echo "RESULT: PASS (EFI loader booted the kernel to the login prompt)"
+    exit 0
+fi
+echo "RESULT: FAIL (loader did not hand off to the kernel)"
+exit 1

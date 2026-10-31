@@ -45,7 +45,7 @@ YELLOW = '\033[1;33m'
 NC = '\033[0m'
 
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-PROMPT = "guest@aurora:~$"
+PROMPT = "guest@aurora:/$"   # FIXED (v4.7.3): the shell prints the real cwd
 TEST_VERDICT_RE = re.compile(
     r"All Tests Passed \((\d+) executed, (\d+) recorded, 0 failed\)")
 

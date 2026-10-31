@@ -254,7 +254,7 @@ def main():
         if not sess.wait_for(r"guest@aurora|Welcome,", 60.0, "shell prompt"):
             print("WARN: no shell prompt after login (continuing anyway)")
 
-        prompt = r"guest@aurora:~\$"
+        prompt = r"guest@aurora:[^\r\n]*\$"
         for cmd in cmds:
             if time.time() - started > args.total_timeout:
                 sess.banner("\n===== [SCRIPT] total timeout reached =====\n")

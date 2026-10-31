@@ -9,9 +9,9 @@
 > SMP 改为“部分”（AP 上线并响应中断、自检全量执行，但 **AP 不执行任务**，多核任务
 > 调度未启用）；网络行补充 DHCP + TCP/UDP echo 已在 QEMU virtio-net 下端到端实测
 > （真实网卡仍未验证）；引导行明确“UEFI 启动已由 OVMF/GRUB multiboot2 实测”，而
-> 自研 EFI loader（`make uefi`）只是可构建的实验组件：构建与 PE32+ 结构已验证
-> （`file`/`objdump` 确认），但固件加载从未成功（一次 OVMF 实验在 EDK2 打开 ESP
-> 文件系统阶段失败，未到达 `efi_main`）。相关修改同时反映在 README 的
+> 自研 EFI loader（`make uefi`）在 v4.7.1 修复 SFS GUID/GetMemoryMap/内核基址/
+> ms_abi 后，已在 OVMF + FAT ESP 下实测启动到内核登录界面（自检 206/206），
+> 2026-10-30 的第三方验证再次独立复现。相关修改同时反映在 README 的
 > “当前实现状态 / 已知限制 / 核心特性 / UEFI 应用（实验）”中。
 
 > **v4.6.0 修订**：按 2026-10 深度审查报告复核本表，修正三处与代码不符的表述——
@@ -30,7 +30,7 @@
 | 4 | 分页/COW | pagetable.c/h | 完成 | 四级页表、COW 克隆、惰性分配 + VM_WRITE 强制、VMA 链表（vma_lock 全程保护）、brk VMA 幂等注册（v4.5.1）、swap 换页（匿名页换出/换入，v4.5.1） | 无 1GB 巨页协作；swap 为内核保留内存后备（非磁盘交换分区） | 设计取舍 | 磁盘 swap 分区列入后续 |
 | 5 | 调度器 | sched.c/h, sched.h | 完成 | vruntime 红黑树（min-vruntime）、五状态模型、时间片抢占、check_resched 抢占点、sleep 扫描 guard | 全局就绪队列 + 仅 BSP 调度；无 RT 优先级类 | 教学内核取舍；多核调度协议未完成 | 每 CPU 运行队列 + 任务放置策略 | 定时器轮 + 每任务唤醒器 |
 | 6 | SMP | smp.c/h | 部分 | AP 启动与上线（2/8 核实测：所有 CPU 上线、响应中断，内核自检在多核下全量执行，executed 以该次启动横幅为准）；per-CPU 数据结构与 TLB shootdown 已实现 | **AP 不执行任务**：任务放置固定在 BSP，per-CPU 运行队列协议未完成，任务窃取负载均衡未启用——即“多核启动可用、多核任务调度未启用”；无 CPU 热插拔 | 多核任务调度协议（per-CPU runqueue 一致性/放置策略）尚未完成 | 完成 per-CPU 运行队列协议并实测任务在 AP 上执行；双核压力测试 |
-| 7 | 系统调用框架 | syscall.c/h | 完成 | 182 个 Linux ABI 编号全 dispatch（含 epoll/System V IPC）、6 参 ABI（r10/r8/r9）、syscall_trap 抢占检查、-1+t_errno→-errno 回传 | 无 syscall restart 语义；部分调用参数静默忽略（见各条目） | 范围控制 | 按 API 文档逐项收紧 |
+| 7 | 系统调用框架 | syscall.c/h | 完成 | 183 个 Linux ABI 编号全 dispatch（含 epoll/System V IPC）、6 参 ABI（r10/r8/r9）、syscall_trap 抢占检查、-1+t_errno→-errno 回传 | 无 syscall restart 语义；部分调用参数静默忽略（见各条目） | 范围控制 | 按 API 文档逐项收紧 |
 | 8 | 身份/权限系统调用 | syscall.c, capability.c/h | 完成 | get/set/setre/setres uid/gid 全链真实存储与报告、fork 继承 uid/gid/euid/egid/suid/sgid/cap，fstat/st_uid 真实、cap_can_setuid/setgid/chown/kill 强制、fd 能力全链路（CAP_* MAGIC）；TST-015 行为测试（v4.5.1） | setreuid 不写 suid（按 POSIX 特权调用）| 与 Linux 语义差异已注释 | — |
 | 9 | 信号 | signal.c/h | 完成 | 18 种宏、用户态 handler + sigframe + sigreturn（%gs:208 同步）、默认动作、kill/tgkill 权限（cap_can_kill） | 无 sigaltstack；无实时信号排序 | 教学取舍 | — |
 | 10 | futex | syscall.c | 部分 | WAIT/WAIT_BITSET/WAKE/REQUEUE/CMP_REQUEUE，超时强制 + 唤醒区分（FUTEX-002，TST-016） | requeue 计数经 utime 槽传递（非标准）；CLOCK_REALTIME 按单调 tick 解释 | 无用户态线程库驱动完整语义 | 用户态 pthread 级驱动后补齐 |

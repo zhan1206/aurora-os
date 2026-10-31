@@ -10,6 +10,7 @@
 #include "mem.h"
 #include "smp.h"
 #include "include/string.h"
+#include "pagetable.h"
 #include <stdint.h>
 
 /* PCI configuration address/data ports */
@@ -45,6 +46,90 @@ static inline uint32_t pci_make_addr(uint8_t bus, uint8_t device,
            | ((uint32_t)(device & 0x1F) << 11)
            | ((uint32_t)(function & 0x07) << 8)
            | (uint32_t)(offset & 0xFC));
+}
+
+/* ================================================================
+ * PCI BAR MMIO mapping (see pci.h)
+ *
+ * Arena layout: one 64 MiB window at 0xFFFF8000E8000000, bump-allocated per
+ * BAR.  Distinct from the virtio per-device windows at 0xFFFF8000E0000000.
+ * ================================================================ */
+#define PCI_MMIO_ARENA_BASE   0xFFFF8000E8000000ULL
+#define PCI_MMIO_ARENA_SIZE   (64ULL * 1024 * 1024)
+static uint64_t pci_mmio_arena_next = 0;
+
+/* Standard BAR size probe: write all ones, read back the writable bits. */
+static uint64_t pci_probe_bar_size(uint8_t bus, uint8_t dev, uint8_t fn,
+                                   int bar_idx, int is_io,
+                                   uint32_t orig_lo, uint32_t orig_hi) {
+    uint8_t off = (uint8_t)(0x10 + bar_idx * 4);
+    pci_write_config32(bus, dev, fn, off, 0xFFFFFFFFu);
+    uint32_t lo = pci_read_config32(bus, dev, fn, off);
+    uint32_t mask_lo = lo & (is_io ? 0xFFFFFFFCu : 0xFFFFFFF0u);
+
+    uint64_t mask64 = (uint64_t)mask_lo;
+    if (!is_io && ((orig_lo & 0x6) == 0x4) && bar_idx + 1 < PCI_MAX_BARS) {
+        /* 64-bit BAR: the upper half is probed the same way. */
+        pci_write_config32(bus, dev, fn, (uint8_t)(off + 4), 0xFFFFFFFFu);
+        uint32_t hi = pci_read_config32(bus, dev, fn, (uint8_t)(off + 4));
+        mask64 |= ((uint64_t)hi << 32);
+        pci_write_config32(bus, dev, fn, (uint8_t)(off + 4), orig_hi);
+    }
+    uint64_t size = ~mask64 + 1;
+
+    pci_write_config32(bus, dev, fn, off, orig_lo);   /* restore */
+    if (size == 0 || size > (1ULL << 30)) return 0;   /* implausible */
+    return size;
+}
+
+void *pci_map_bar_mmio(struct pci_device *dev, int bar_idx, uint64_t *size_out) {
+    if (!dev || bar_idx < 0 || bar_idx >= PCI_MAX_BARS) return (void *)0;
+    if (size_out) *size_out = 0;
+
+    uint64_t bar = dev->bars[bar_idx];
+    if (bar == 0 || (bar & PCI_BAR_IO)) return (void *)0;
+
+    uint8_t off = (uint8_t)(0x10 + bar_idx * 4);
+    uint32_t orig_lo = pci_read_config32(dev->bus, dev->device, dev->function, off);
+    uint32_t orig_hi = 0;
+    if ((orig_lo & 0x6) == 0x4 && bar_idx + 1 < PCI_MAX_BARS) {
+        orig_hi = pci_read_config32(dev->bus, dev->device, dev->function,
+                                    (uint8_t)(off + 4));
+    }
+
+    uint64_t size = pci_probe_bar_size(dev->bus, dev->device, dev->function,
+                                       bar_idx, 0, orig_lo, orig_hi);
+    if (size == 0) size = 0x4000;            /* fall back to the NVMe minimum */
+    if (size < 0x1000) size = 0x1000;
+
+    uint64_t bar_base = bar & ~0xFULL;
+    uint64_t need = (size + 0xFFF) & ~0xFFFULL;
+
+    if (pci_mmio_arena_next == 0) pci_mmio_arena_next = PCI_MMIO_ARENA_BASE;
+    if (pci_mmio_arena_next + need > PCI_MMIO_ARENA_BASE + PCI_MMIO_ARENA_SIZE) {
+        log_printf(LOG_LEVEL_ERR, "pci: MMIO arena exhausted (%llu bytes)\n",
+                   (unsigned long long)need);
+        return (void *)0;
+    }
+
+    uint64_t win = pci_mmio_arena_next;
+    pci_mmio_arena_next += need;
+
+    for (uint64_t o = 0; o < need; o += 0x1000) {
+        if (map_page(get_kernel_cr3(), win + o, bar_base + o,
+                     PTE_PRESENT | PTE_RW | PTE_NX | PTE_PCD | PTE_PWT) != 0) {
+            log_printf(LOG_LEVEL_ERR, "pci: cannot map BAR%d page 0x%llx\n",
+                       bar_idx, (unsigned long long)(bar_base + o));
+            return (void *)0;
+        }
+    }
+
+    log_printf(LOG_LEVEL_INFO,
+               "pci: BAR%d mapped phys=0x%llx size=0x%llx -> 0x%llx\n",
+               bar_idx, (unsigned long long)bar_base,
+               (unsigned long long)size, (unsigned long long)win);
+    if (size_out) *size_out = size;
+    return (void *)(uintptr_t)win;
 }
 
 uint32_t pci_read_config32(uint8_t bus, uint8_t device, uint8_t function,

@@ -41,7 +41,7 @@ QEMU_MEM = os.environ.get("QEMU_MEM", "256M")
 REPORT_FILE = os.environ.get("REPORT_FILE", "test_report.json")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-PROMPT = "guest@aurora:~$"
+PROMPT = "guest@aurora:/$"   # FIXED (v4.7.3): real cwd, not the old "~" stub
 VERDICT_RE = re.compile(
     r"All Tests Passed \((\d+) executed, (\d+) recorded, 0 failed\)")
 
@@ -309,7 +309,7 @@ def shell_suite():
 
     out = run_command("cat /no_such_file_aurora")
     check("cat of a missing file reports an error", suite,
-          re.search(r"No such file|not found|cannot open", out, re.I) is not None,
+          re.search(r"No such file|not found|cannot open|open failed", out, re.I) is not None,
           repr(out[-200:]))
 
     out = run_command("pwd")

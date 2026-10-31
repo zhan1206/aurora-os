@@ -9,6 +9,45 @@
 
 ---
 
+## v4.7.3 (2026-10-31) — 验证报告修复批次（2×P0 / 6×P1 / 5×P2）
+
+针对 `AuroraOS_v4.7.2_全面真实验证报告`（QEMU 10 + OVMF，全流程实测）与随附
+`nvme_panic日志.txt`。逐条证据与未修项见 [docs/FIX_REPORT-v4.7.3.md](docs/FIX_REPORT-v4.7.3.md)。
+
+- **P0·调度饥饿（S-01）**：`min_vruntime` 只增不减——被选中任务的 vruntime ≤ 全局下限时
+  每次调度都 +1，下限以 ~300/s 膨胀到 18420，而树内真实最小值只有 9467；新 exec 的任务
+  初始化为该下限，要等运行中的任务"追平"才被调度（实测 25~60 s）。改为**双向跟踪树最小键**，
+  并去掉等值时 +1 的复利项。实测 `exec /hello` **8/8 在 0.06 s 内出结果**（此前 4/12 < 5 s）
+- **P0·NVMe 挂载即 panic（B-04）**：驱动把 BAR0 物理地址（0xfebf0000，超出 1 GiB 恒等映射）
+  直接当指针解引用 → CR2=0xfebf0014 缺页 panic。新增 `pci_map_bar_mmio()`（标准
+  write-all-ones 探测 BAR 大小 + 映射进内核高半区 64 MiB 场地），NVMe 改用它。
+  修完暴露第二层：ASQ/ACQ 是 `kmalloc` 的 slab 块，ACQ 落在 0xffc0800（非 4 KiB 对齐），
+  控制器回 CSTS.CFS 而非 RDY → 队列改用 `alloc_pages` 页对齐 DMA 内存。
+  **实测：controller enabled、namespace 1 = 131072×512 B、nvme0 注册、自检 206/206、无 panic**
+- **P1·哈希戳死代码（B-01）**：`userspace.sha` 未进依赖图，规则永不执行。改为
+  `$(USER_BINS): | $(BUILDDIR)/userspace.sha`（order-only：先跑戳、改动时删除旧二进制，
+  且不污染链接命令的 `$^`）
+- **P1·88 个 CRLF 文件（B-02）**：全库归一化为 LF；新增 `scripts/check_eol.sh` +
+  `make check-eol`、`make normalize-eol`
+- **P1·run.sh 注释（B-03）**：代码早已是 pflash 双文件，但注释仍写 `-bios OVMF_CODE_4M.fd`
+  （3.5 MB 非 2 的幂，QEMU 必拒），已改正并写明原因
+- **P1·head/tail -N（B-05）**：只认 `-n N`，`head -5 f` 把 `-5` 当文件名。新增共享解析器
+  支持 `-N`、`-nN`、`-n N`
+- **P1·procfs（B-07）**：`/proc/interrupts` 空 → perf 的 per-vector 计数器从未被调用；
+  在 PIT(32) 与键盘(33) 处理里补 `perf_irq_inc`。`/proc/mounts` 两条硬编码 → VFS 新增
+  挂载登记表 `vfs_list_mounts()`。`/proc/filesystems` 补 devtmpfs/fat32/squashfs，
+  并删掉 shell 里那份三行硬编码（统一走 procfs）
+- **P1·mkdir 假报错（B-08）**：未复现（`mkdir newdir` 走 `vfs_mkdir` 返回 0，实测无错误输出；
+  见报告 §二）
+- **P2**：测试脚本提示符正则改为真实 cwd（`guest@aurora:/$`）、`uefi_loader_test.sh` 增加
+  真实判定（此前恒 exit 0）、`regression_test.py` 的 cat 文案断言同步、
+  README 命令表补 `ping`/`gui`/`autotest`、sysinfo 的 Build 日期改用 `BUILD_DATE`
+  （此前硬编码 2026-06-20，与 uname 矛盾）、syscall 数量统一 183、
+  LIMITATIONS 用户态 Shell 口径改为"约 25 条分派（help 列 22 项）"、
+  README/ completion_status 的"loader 从未在固件下启动"矛盾文案更新
+
+---
+
 ## v4.7.2 (2026-10-30) — 深度审计报告修复批次（2×P0 / 17×P1 / 30×P2 中的可落地项）
 
 针对 `AuroraOS_深度审计报告_v4.7.1.md`（QEMU 10 + OVMF + 4 路并行静态审查）。

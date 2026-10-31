@@ -68,6 +68,9 @@ int vfs_close(struct file *filp);
 int vfs_file_dup(struct file *filp);
 struct super_block *vfs_get_root_sb(void);
 
+/* FIXED (v4.7.3): render /proc/mounts from the real mount registry. */
+int vfs_list_mounts(char *buf, size_t size);
+
 /*
  * vfs_mkdir: Create a directory at the given path.
  * The parent directory must exist and support mkdir.

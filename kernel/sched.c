@@ -1052,25 +1052,32 @@ retry_pick:
      * NOTE: min_vruntime is updated atomically via CAS loop for SMP safety.
      * The read at line 345 (new task vruntime init) is a single 64-bit load
      * and is naturally atomic on x86_64 where 64-bit aligned reads are atomic. */
-    /* FIXED (v4.4.5): P1-01 — min_vruntime CAS: advance when all tasks have same vruntime
-     * If all runnable tasks have the same vruntime, the CAS loop never updates
-     * min_vruntime, so new tasks start at vruntime=0 and starve existing tasks.
-     * Fix: If no task has vruntime > min_vruntime, advance min_vruntime by a small delta. */
-    {
-        uint64_t old, new_val;
-        /* FIXED (v4.5.0): P0-IDLE-STARVE — never let idle's UINT64_MAX
-         * vruntime poison the global min_vruntime, or every future task
-         * would start at UINT64_MAX and tie with idle again. */
-        if (next != idle_task) {
-            new_val = next->vruntime;
-            if (new_val <= min_vruntime) {
-                /* All tasks at same vruntime: advance by minimum granularity */
-                new_val = min_vruntime + 1;
-            }
-            do {
-                old = min_vruntime;
-                if (new_val <= old) break;
-            } while (!__sync_bool_compare_and_swap(&min_vruntime, old, new_val));
+    /*
+     * FIXED (v4.7.3): min_vruntime must track the tree's real minimum.
+     *
+     * The v4.4.5 version only ever moved it UP: whenever the picked task's
+     * vruntime was <= min_vruntime it did min_vruntime + 1.  Since the picked
+     * task is normally the minimum, every single schedule bumped the global
+     * floor by one.  With ~300 schedules/s the floor ran away from the real
+     * keys (audit S-01 measured min_vruntime 18420 vs a tree minimum of
+     * 9467), and every new task is initialised to that floor — so a freshly
+     * exec'd program sat ~9000 vruntime units behind and waited 25-60 s for
+     * the running task to catch up one tick at a time.
+     *
+     * next is the rb-tree minimum, i.e. the true minimum of the ready set,
+     * so the floor is set to it in BOTH directions (the +1 on equality was
+     * the compounding term and is gone: a new task placed exactly at the
+     * current minimum is standard fairness, it simply ties with the current
+     * task and is picked first because it is inserted at the left edge).
+     * idle is skipped: its UINT64_MAX vruntime would poison the floor.
+     */
+    if (next != idle_task) {
+        for (;;) {
+            uint64_t old = min_vruntime;
+            uint64_t new_val = next->vruntime;
+            if (new_val == old) break;                    /* already exact */
+            if (__sync_bool_compare_and_swap(&min_vruntime, old, new_val))
+                break;
         }
     }
 

@@ -14,8 +14,10 @@
 # 说明:
 #   * QEMU 内置 multiboot 加载器 (-kernel) 拒绝 64 位 ELF，故 Multiboot
 #     路径必须走 GRUB2 + ISO (-cdrom os.iso)。
-#   * OVMF 路径用 -bios OVMF_CODE_4M.fd (vars 易失)，从同一 ISO 的
-#     UEFI 引导菜单启动。
+#   * OVMF 路径用 pflash 双文件（CODE 只读 + VARS 可写副本）。
+#     不要改回 -bios OVMF_CODE_4M.fd：QEMU 要求 -bios 镜像是 2 的幂大小，
+#     而 4M 包里的 OVMF_CODE_4M.fd 是 3.5 MB，会直接 "could not load PC
+#     BIOS" 退出（audit B-03）；统一镜像 OVMF.fd 也引导不了该 ISO。
 # ================================================================
 set -euo pipefail
 

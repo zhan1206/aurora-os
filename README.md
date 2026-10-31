@@ -9,7 +9,7 @@
      numbers are authoritative. -->
 [![Lines of Code](https://img.shields.io/badge/code-~92,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.2-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.7.3-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -318,7 +318,7 @@ AuroraOS
 │   ├── mem.c/h       # 伙伴系统物理页分配器 + Slab 内核堆
 │   ├── pagetable.c/h # x86_64 四级页表 + COW 写时复制
 │   ├── sched.c/h     # vruntime 公平调度器（红黑树就绪队列）+ 进程树 + 五状态机
-│   ├── syscall.c/h   # 182 个 Linux ABI 系统调用 + 6 参数 ABI
+│   ├── syscall.c/h   # 183 个 Linux ABI 系统调用 + 6 参数 ABI
 │   ├── sysv_ipc.c/h  # System V IPC（共享内存/信号量/消息队列）
 │   ├── swap.c/h      # swap 换页子系统
 │   ├── signal.c/h    # 信号：18 种宏 + 用户态 handler + sigreturn
@@ -521,13 +521,16 @@ AuroraOS
 | | `cd <dir>` | 切换目录 |
 | | `mkdir <dir>` | 创建目录 |
 | | `wc <file>` | 行/词/字符计数 |
-| | `head <file>` | 查看文件头部 |
-| | `tail <file>` | 查看文件尾部 |
+| | `head [-N] <file>` | 查看文件头部（v4.7.3 起支持 `-N`/`-n N`） |
+| | `tail [-N] <file>` | 查看文件尾部（v4.7.3 起支持 `-N`/`-n N`） |
 | 内存 | `mem` | 内存使用情况 |
 | 调试 | `perf` | 性能统计 |
 | | `mod list/load` | 模块管理 |
 | | `env` | 环境变量 |
 | | `which` | 命令定位 |
+| 网络 | `ping <host>` | ICMP Echo（v4.7.0 起） |
+| 实验性 | `gui` | 启动图形界面（无 GOP 时如实报错） |
+| | `autotest` | 回放命令历史作为自动化测试 |
 | 个性化 | `theme [dark\|light\|hc]` | 切换主题 |
 | | `a11y [hc\|motion]` | 无障碍设置 |
 | | `history` | 命令历史 |
@@ -553,13 +556,14 @@ sudo dd if=os.iso of=/dev/sdX bs=4M status=progress
 ```
 **注意**: `os.iso` 支持传统 BIOS 和 UEFI 固件启动，两种方式都由 GRUB 加载
 multiboot2 内核；UEFI 路径已在 OVMF 下实测通过（内核自检通过并进入 Shell）。
-项目另有一个**实验性**的自研 UEFI loader（`boot/efi_main.c`，产物
-`build/BOOTX64.EFI`，`make uefi` 构建）：它能被构建成合法的 PE32+ EFI 应用，
-但从未在固件下启动过，**不属于**已验证的启动方式；构建与 OVMF 手动测试方法见
-[UEFI 应用（实验）](#uefi-应用实验)。
+项目另有一个自研 UEFI loader（`boot/efi_main.c`，产物 `build/BOOTX64.EFI`，
+`make uefi` 构建）：v4.7.1 起已在 OVMF + FAT ESP 下真实启动到内核登录界面，
+2026-10-30 的第三方验证（beifen11）再次独立复现（自检 206/206）。它不是 ISO 的
+默认启动方式（ISO 走 GRUB→multiboot2），但已是可用的第二条路径；构建与 OVMF
+手动测试方法见 [UEFI 应用（实验）](#uefi-应用实验)。
 
 ### Q: 如何添加新的系统调用？
-A: 1) 在 `kernel/include/syscall_numbers.h` 中添加编号（182 个 `SYS_*` 全部集中在这里，`kernel/syscall.h` 只是分发接口）；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
+A: 1) 在 `kernel/include/syscall_numbers.h` 中添加编号（183 个 `SYS_*` 全部集中在这里，`kernel/syscall.h` 只是分发接口）；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
 
 ### Q: 如何添加新的文件系统？
 A: 实现 `struct super_block_operations` 和 `struct inode_operations` 接口，在 `kernel/fs.c` 中注册。

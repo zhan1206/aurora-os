@@ -62,6 +62,9 @@ static inline void nvme_write64(volatile uint64_t *addr, uint64_t val) {
  * NVMe Queue Helpers
  * ================================================================ */
 
+static void *nvme_alloc_queue_mem(size_t bytes, uint64_t *phys_out,
+                                  uint32_t *order_out);
+
 static void nvme_queue_init(struct nvme_queue *q, uint16_t qid,
                              uint16_t num_entries) {
     memset(q, 0, sizeof(*q));
@@ -84,21 +87,15 @@ static void nvme_queue_init(struct nvme_queue *q, uint16_t qid,
     if (safe_entries > max_sq_entries) safe_entries = max_sq_entries;
     if (safe_entries > max_cq_entries) safe_entries = max_cq_entries;
 
-    /* Allocate Submission Queue */
+    /* Allocate Submission Queue (page-aligned, contiguous) */
     size_t sq_size = safe_entries * sizeof(struct nvme_sqe);
-    q->sq = (struct nvme_sqe *)kmalloc(sq_size);
-    if (q->sq) {
-        memset(q->sq, 0, sq_size);
-        q->sq_phys = (uint64_t)(uintptr_t)q->sq;
-    }
+    q->sq = (struct nvme_sqe *)nvme_alloc_queue_mem(sq_size, &q->sq_phys,
+                                                    &q->sq_order);
 
-    /* Allocate Completion Queue */
+    /* Allocate Completion Queue (page-aligned, contiguous) */
     size_t cq_size = safe_entries * sizeof(struct nvme_cqe);
-    q->cq = (struct nvme_cqe *)kmalloc(cq_size);
-    if (q->cq) {
-        memset(q->cq, 0, cq_size);
-        q->cq_phys = (uint64_t)(uintptr_t)q->cq;
-    }
+    q->cq = (struct nvme_cqe *)nvme_alloc_queue_mem(cq_size, &q->cq_phys,
+                                                    &q->cq_order);
 
     q->sq_tail = 0;
     q->sq_head = 0;
@@ -111,8 +108,28 @@ static void nvme_queue_init(struct nvme_queue *q, uint16_t qid,
  */
 static void nvme_queue_free(struct nvme_queue *q) {
     if (!q) return;
-    if (q->sq) { kfree(q->sq); q->sq = NULL; }
-    if (q->cq) { kfree(q->cq); q->cq = NULL; }
+    if (q->sq) { free_pages(q->sq, q->sq_order); q->sq = NULL; }
+    if (q->cq) { free_pages(q->cq, q->cq_order); q->cq = NULL; }
+}
+
+/*
+ * FIXED (v4.7.3): allocate a queue as page-aligned, physically contiguous
+ * memory.  kmalloc() returns slab objects: the admin CQ landed at 0xffc0800
+ * (2 KiB aligned, not 4 KiB), and the QEMU NVMe controller answered with
+ * CSTS.CFS (controller fatal status) instead of RDY — the driver reported
+ * "controller enable timeout" and the device stayed unusable (audit B-04
+ * follow-up).  Returns NULL on failure.
+ */
+static void *nvme_alloc_queue_mem(size_t bytes, uint64_t *phys_out,
+                                  uint32_t *order_out) {
+    uint32_t order = 0;
+    while ((size_t)(PAGE_SIZE << order) < bytes) order++;
+    void *p = alloc_pages(order);
+    if (!p) return NULL;
+    memset(p, 0, (size_t)PAGE_SIZE << order);
+    if (phys_out) *phys_out = (uint64_t)(uintptr_t)p;
+    if (order_out) *order_out = order;
+    return p;
 }
 
 /* ================================================================
@@ -582,7 +599,16 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
     /* FIXED (v4.2.5): BUG-NVME-BARRIER */
     __sync_synchronize();
     if (nvme_wait_csts(ctrl, NVME_CSTS_RDY, NVME_CSTS_RDY) != 0) {
-        log_printf(LOG_LEVEL_WARN, "nvme: controller enable timeout\n");
+        /* FIXED (v4.7.3): say what the controller actually reports — without
+         * this the only symptom was "enable timeout" (audit B-04 follow-up). */
+        log_printf(LOG_LEVEL_WARN,
+                   "nvme: controller enable timeout (CC=0x%x CSTS=0x%x AQA=0x%x "
+                   "ASQ=0x%x ACQ=0x%x)\n",
+                   (unsigned)nvme_read32(&bar[NVME_REG_CC / 4]),
+                   (unsigned)nvme_read32(&bar[NVME_REG_CSTS / 4]),
+                   (unsigned)nvme_read32(&bar[NVME_REG_AQA / 4]),
+                   (unsigned)(ctrl->admin_sq.sq_phys & 0xFFFFFFFFu),
+                   (unsigned)(ctrl->admin_cq.cq_phys & 0xFFFFFFFFu));
         /* FIXED (v4.2.1): Free admin queues on failure.  (BUG-DRV-H4) */
         nvme_queue_free(&ctrl->admin_sq);
         nvme_queue_free(&ctrl->admin_cq);
@@ -1092,7 +1118,29 @@ static int nvme_probe_device(struct pci_device *pci) {
      * PCI_BAR_MEM_MASK (0xFFFFFFF0U) is 32-bit and would truncate the upper
      * 32 bits of a BAR above 4GB.  Use ~0xFULL to clear only the BAR type
      * bits (bits 0-3) while preserving the full 64-bit address. */
-    ctrl->bar_addr = (volatile uint32_t *)(uintptr_t)(bar0 & ~0xFULL);
+    /*
+     * FIXED (v4.7.3): map the BAR instead of using the physical address.
+     *
+     * QEMU exposes the NVMe registers at 0xfebf0000, i.e. outside the 1 GiB
+     * identity map.  The old cast made the very first register read fault at
+     * CR2=BAR+0x14 and panic the boot (audit B-04 and the accompanying
+     * nvme_panic log).  pci_map_bar_mmio() probes the BAR size and maps it
+     * into the kernel high-half arena.
+     */
+    {
+        uint64_t bar_size = 0;
+        void *mapped = pci_map_bar_mmio(pci, 0, &bar_size);
+        if (!mapped) {
+            log_printf(LOG_LEVEL_ERR, "nvme: cannot map BAR0 (0x%llx)\n",
+                       (unsigned long long)(bar0 & ~0xFULL));
+            kfree(ctrl);
+            return -1;
+        }
+        ctrl->bar_addr = (volatile uint32_t *)mapped;
+        log_printf(LOG_LEVEL_INFO,
+                   "nvme: BAR0 mapper ready (size=0x%llx)\n",
+                   (unsigned long long)bar_size);
+    }
 
     /* Check for MSI-X capability */
     uint8_t msix_cap = pci_find_capability(pci, PCI_CAP_ID_MSIX);

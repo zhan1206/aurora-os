@@ -335,6 +335,12 @@ struct nvme_queue {
     uint16_t  sq_head;       /* Submission Queue Head */
     uint16_t  cq_head;       /* Completion Queue Head */
     uint8_t   phase;         /* Phase tag for CQ entry validity */
+    /* FIXED (v4.7.3): queues must be page-aligned and physically contiguous
+     * (NVMe base-address registers are page-granular, and the controller DMA
+     * walks them linearly).  They are now alloc_pages() blocks, so the order
+     * is remembered for the free path. */
+    uint32_t  sq_order;
+    uint32_t  cq_order;
 };
 
 /* ================================================================

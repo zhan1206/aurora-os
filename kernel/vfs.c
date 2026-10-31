@@ -354,6 +354,60 @@ struct super_block *vfs_get_root_sb(void) {
     return root_sb;
 }
 
+/* ================================================================
+ * Mount registry (FIXED v4.7.3, audit B-07)
+ *
+ * /proc/mounts used to be two hard-coded lines.  Every vfs_mount*() now
+ * records its mount point here, and /proc/mounts is rendered from this
+ * table, so the file reflects what is actually mounted (/, /proc, /dev,
+ * /sys, /tmp, ...).
+ * ================================================================ */
+#define VFS_MAX_MOUNTS 16
+struct vfs_mount_rec {
+    char path[64];
+    struct super_block *sb;
+};
+static struct vfs_mount_rec g_mounts[VFS_MAX_MOUNTS];
+static int g_mount_count = 0;
+
+static void vfs_mount_record(const char *path, struct super_block *sb) {
+    if (!path || !sb) return;
+    for (int i = 0; i < g_mount_count; i++) {
+        if (strcmp(g_mounts[i].path, path) == 0) {   /* remount: replace */
+            g_mounts[i].sb = sb;
+            return;
+        }
+    }
+    if (g_mount_count >= VFS_MAX_MOUNTS) return;
+    size_t n = 0;
+    while (path[n] && n < sizeof(g_mounts[0].path) - 1) {
+        g_mounts[g_mount_count].path[n] = path[n];
+        n++;
+    }
+    g_mounts[g_mount_count].path[n] = '\0';
+    g_mounts[g_mount_count].sb = sb;
+    g_mount_count++;
+}
+
+/* Render /proc/mounts content: "<dev> <path> <type> rw 0 0" per mount. */
+int vfs_list_mounts(char *buf, size_t size) {
+    if (!buf || size < 32) return -1;
+    size_t len = 0;
+    for (int i = 0; i < g_mount_count; i++) {
+        struct super_block *sb = g_mounts[i].sb;
+        const char *fs = (sb && sb->fs_name) ? sb->fs_name : "unknown";
+        const char *dev = strcmp(g_mounts[i].path, "/") == 0 ? "rootfs" : fs;
+        int n = 0;
+        char line[160];
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "%s %s %s rw 0 0\n",
+                      dev, g_mounts[i].path, fs);
+        if (n <= 0) continue;
+        for (int k = 0; k < n && len + 1 < size; k++) buf[len++] = line[k];
+    }
+    buf[len] = '\0';
+    return (int)len;
+}
+
 int vfs_mount_root(struct super_block *sb) {
     if (!sb || !sb->root) return -1;
     root_sb = sb;
@@ -370,6 +424,7 @@ int vfs_mount_root(struct super_block *sb) {
     sb->root->dentry = root_dentry;
     sb->root_dentry  = root_dentry;
 
+    vfs_mount_record("/", sb);
     log_printf(LOG_LEVEL_INFO, "VFS: mounted root fs '%s'\n", sb->fs_name);
     return 0;
 }
@@ -492,6 +547,7 @@ int vfs_mount(const char *path, struct super_block *sb) {
 
     vfs_iput(parent_inode);
 
+    vfs_mount_record(path, sb);
     log_printf(LOG_LEVEL_INFO, "VFS: mounted '%s' at '%s'\n", sb->fs_name, path);
     return 0;
 }

@@ -154,6 +154,13 @@ $(BUILDDIR)/userspace.sha: FORCE
 .PHONY: FORCE
 FORCE:
 
+# FIXED (v4.7.3): the hash stamp must be an actual prerequisite, otherwise
+# make never runs its recipe and the mechanism is dead code — exactly what
+# the 2026-10-30 audit found (B-01).  Order-only (`|`) is deliberate: it runs
+# the recipe first (which may delete stale binaries when the source hash
+# changed) without adding the stamp to $^ and breaking the link step.
+$(USER_BINS): | $(BUILDDIR)/userspace.sha
+
 userspace: $(USER_BINS)
 
 userspace/hello: userspace/hello.c userspace/libc.c
@@ -297,6 +304,14 @@ $(EFI_ELF): $(EFI_OBJ) boot/uefi.lds
 $(EFI_APP): $(EFI_ELF) scripts/elf2efi.py
 	python3 scripts/elf2efi.py $(EFI_ELF) $@
 	@echo "  UEFI  $(EFI_APP)  (experimental EFI loader; see README)"
+
+# ---------- 行尾门禁（audit B-02） ----------
+.PHONY: check-eol normalize-eol
+check-eol:
+	@sh scripts/check_eol.sh
+
+normalize-eol:
+	@python3 scripts/normalize_eol.py
 
 # ---------- 运行：GRUB2 + ISO 引导 ----------
 # 说明：QEMU 内置 multiboot 加载器（-kernel）拒绝 64 位 ELF 内核

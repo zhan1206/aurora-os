@@ -22,7 +22,7 @@ The following items were reported as limitations but have been verified as fixed
 | brk O(n) VMA re-register | 每次 brk 都重新注册 VMA | v4.5.1 | PERF-BRK：vma_register_brk 原地扩展/幂等，O(1) |
 | Kernel build warnings | 21 条 warning | v4.5.1 | WARN-CLEAN：acpi pkg_len 真实跳过、kaslr 死代码删除、compositor 位图 [20][2]、widget 参数标注 |
 | ld-so not integrated | "未集成到 exec" | v4.5.1 | elfloader.c: PT_INTERP + exec_elf_interp；QEMU `exec /dynhello` 实测动态链接 OK |
-| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 用户态 Shell 27 命令；内核 Shell `cmd_table` 42 个条目（含 la/ll 别名，唯一命令 40 个，v4.6.0 核对） |
+| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 用户态 Shell 约 25 条分派（help 列 22 项）；内核 Shell `cmd_table` 42 个条目（含 la/ll 别名，唯一命令 40 个，v4.6.0 核对） |
 | USB nested comments | "编译失败" | v4.4.0 | 6 files fixed |
 | seccomp "always passes" | "始终通过" | v4.3.2 | seccomp_check() in syscall entry |
 | Capability "not enforced" | "未接入" | v4.3.2 + v4.5.1 | cap_check() in setuid/setgid/chown；fd 能力全链路（v4.5.1） |
@@ -169,7 +169,7 @@ The following items were reported as limitations but have been verified as fixed
 - NVMe: BARRIER/CID/PRP 修过 6 处，未经实测
 
 ### 用户态 / ELF / 动态链接
-- 内核 Shell: 42 个命令条目（含 la/ll 别名，唯一命令 40 个）；用户态 Shell（v4.5.1 重写）27 条分派（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用）
+- 内核 Shell: 42 个命令条目（含 la/ll 别名，唯一命令 40 个）；用户态 Shell（v4.5.1 重写）约 25 条分派（help 列 22 项）（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用）
 - 动态链接器 ld-so: 自研 ~1350 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定）；v4.6.0 曾把 PLT 蹦床栈偏移写错（差 8 字节），v4.7.0 修复后 `exec /dynhello` 实测输出 `dynamic link OK (libdyn.so)`
 - 自研 libc: printf（%d/%s/%x/%p/%0Nd/%ll 等）/malloc(brk)/文件流（fopen 全模式）/errno/全套系统调用包装（mmap/munmap/msync/lseek/fstat/pipe/dup/getdents/uid/access/times/getcwd 等）；无 scanf、无 setjmp /* FIXED (v4.5.1) */
 - 用户态程序：hello、shell、syscall_test（38 项断言）、fault_test（NULL 读/取指/MAP_FIXED 回归）、cat、echo、ls、dynhello + libdyn.so + ld.so /* FIXED (v4.7.0) */
