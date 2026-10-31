@@ -513,6 +513,46 @@ void kernel_main(uint32_t magic, void *mb_info) {
     log_printf(LOG_LEVEL_INFO, "driver: initializing ACPI...\n");
     acpi_init();
     /*
+     * FIXED (v4.7.8): the self-written EFI loader now publishes the RSDP it
+     * found in the EFI configuration table (relocating it below 1 GiB when
+     * the firmware keeps it higher).  acpi_init() only scans the legacy
+     * BIOS areas and therefore finds nothing under UEFI, so adopt the
+     * loader's table here — otherwise MADT is missing and a -smp 4 boot
+     * runs on a single CPU.
+     */
+    if (is_uefi && uefi_bi) {
+        /*
+         * FIXED (v4.7.8): state which loader protocol we are talking.
+         * boot_info grew in v4.7.8 (mmap[] 256 -> 512 entries plus the ACPI
+         * handoff), so a stale BOOTX64.EFI paired with a new kernel would
+         * misread the structure.  Say so instead of silently misparsing.
+         */
+        if (uefi_bi->version != UEFI_BOOT_INFO_VERSION) {
+            log_printf(LOG_LEVEL_WARN,
+                       "uefi: boot_info version %u, kernel expects %u "
+                       "(rebuild BOOTX64.EFI and kernel.elf together)\n",
+                       (unsigned)uefi_bi->version,
+                       (unsigned)UEFI_BOOT_INFO_VERSION);
+        } else {
+            log_printf(LOG_LEVEL_INFO, "uefi: boot_info v%u (%u mmap entries)\n",
+                       (unsigned)uefi_bi->version,
+                       (unsigned)uefi_bi->mmap_num_entries);
+        }
+    }
+    if (is_uefi && uefi_bi && uefi_bi->acpi_rsdp && !acpi_get_rsdp()) {
+        struct acpi_madt *m = acpi_adopt_rsdp(
+            (struct rsdp_descriptor *)(uintptr_t)uefi_bi->acpi_rsdp);
+        log_printf(LOG_LEVEL_INFO,
+                   "acpi: adopted the loader RSDP (payload=%s, madt=%s)\n",
+                   uefi_bi->acpi_rsdp_copied ? "relocated" : "in place",
+                   m ? "found" : "missing");
+    }
+    if (is_uefi && uefi_bi && uefi_bi->mmap_truncated) {
+        log_printf(LOG_LEVEL_WARN,
+                   "phys_mem: UEFI memory map was truncated by the loader; "
+                   "some reserved regions may be treated as free\n");
+    }
+    /*
      * NOTE (R-02, v4.5.2): the ABSENT text must not claim the firmware has no
      * RSDP — under the GRUB/OVMF path the RSDP is reachable through the
      * Multiboot2 ACPI tag (smp_init logs "smp: found RSDP via Multiboot2

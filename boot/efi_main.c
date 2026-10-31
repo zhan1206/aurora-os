@@ -296,6 +296,281 @@ static void fill_boot_info_mmap(struct uefi_boot_info *bi,
     }
 }
 
+
+/* ================================================================
+ * ACPI handoff (FIXED v4.7.8)
+ *
+ * The kernel keeps exactly one identity window (0..1 GiB) and parses ACPI
+ * only through physical addresses inside it.  Under GRUB the RSDP arrives in
+ * a Multiboot2 tag; this loader had no such channel at all, so a UEFI boot
+ * through BOOTX64.EFI ran with no ACPI: no MADT (one CPU even with -smp 4)
+ * and no S5 shutdown.
+ *
+ * The RSDP is published in the EFI configuration table.  Two cases:
+ *   - RSDP, root table and MADT all live below 1 GiB  -> pass the RSDP as is;
+ *   - otherwise                                       -> copy the RSDP, a
+ *     one-entry root table (XSDT) and the MADT into loader memory below
+ *     1 GiB, fix up the addresses and recompute the checksums.
+ * The kernel then just calls acpi_adopt_rsdp() on whatever we publish.
+ * ================================================================ */
+static const EFI_GUID gAcpi20TableGuid =
+    {0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
+static const EFI_GUID gAcpi10TableGuid =
+    {0xEB9A9E24, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
+
+struct acpi_hdr_l {
+    char     sig[4];
+    uint32_t length;
+    uint8_t  revision;
+    uint8_t  checksum;
+    char     oem[6];
+    char     oem_table[8];
+    uint32_t oem_rev;
+    char     creator[4];
+    uint32_t creator_rev;
+} __attribute__((packed));
+
+struct rsdp_v1_l {
+    char     sig[8];
+    uint8_t  checksum;
+    char     oem[6];
+    uint8_t  revision;
+    uint32_t rsdt;
+} __attribute__((packed));
+
+struct rsdp_v2_l {
+    struct rsdp_v1_l v1;
+    uint32_t length;
+    uint64_t xsdt;
+    uint8_t  xchecksum;
+    uint8_t  reserved[3];
+} __attribute__((packed));
+
+static int guid_is(const EFI_GUID *a, const EFI_GUID *b) {
+    const uint8_t *x = (const uint8_t *)a;
+    const uint8_t *y = (const uint8_t *)b;
+    for (int i = 0; i < 16; i++) if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+static uint8_t sum8(const void *p, uint32_t len) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint8_t s = 0;
+    for (uint32_t i = 0; i < len; i++) s = (uint8_t)(s + b[i]);
+    return s;
+}
+
+/* Locate the RSDP through the EFI configuration table. */
+static void *find_rsdp(EFI_SYSTEM_TABLE *st) {
+    if (!st || !st->ConfigurationTable) return (void *)0;
+    for (uint64_t i = 0; i < st->NumberOfTableEntries; i++) {
+        EFI_CONFIGURATION_TABLE *e = &st->ConfigurationTable[i];
+        if (guid_is(&e->VendorGuid, &gAcpi20TableGuid) ||
+            guid_is(&e->VendorGuid, &gAcpi10TableGuid)) {
+            return e->VendorTable;
+        }
+    }
+    return (void *)0;
+}
+
+/* Is [pa, pa+len) usable by the kernel (below 1 GiB, sane length)? */
+static int table_below_limit(uint64_t pa, uint32_t len) {
+    if (pa == 0 || len < sizeof(struct acpi_hdr_l) || len > 0x100000u) return 0;
+    return pa + (uint64_t)len <= KERNEL_IDENTITY_LIMIT;
+}
+
+/* Validate an SDT: length sane, inside the window, checksum zero. */
+static int sdt_ok(uint64_t pa, uint32_t *len_out) {
+    if (pa == 0 || pa + sizeof(struct acpi_hdr_l) > KERNEL_IDENTITY_LIMIT) return 0;
+    struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)pa;
+    if (h->length < sizeof(struct acpi_hdr_l) || h->length > 0x100000u) return 0;
+    if (!table_below_limit(pa, h->length)) return 0;
+    if (sum8(h, h->length) != 0) return 0;
+    if (len_out) *len_out = h->length;
+    return 1;
+}
+
+/*
+ * Debug switch: force the relocation path even when the firmware keeps the
+ * tables below 1 GiB.  OVMF does keep them low, so this is the only way to
+ * exercise (and prove) the copy/checksum path on a normal test box.  Build
+ * with -DLOADER_FORCE_ACPI_RELOC=1 to enable.
+ */
+#ifndef LOADER_FORCE_ACPI_RELOC
+#define LOADER_FORCE_ACPI_RELOC 0
+#endif
+
+struct acpi_handoff {
+    uint64_t rsdp;      /* physical address published to the kernel */
+    uint32_t copied;    /* 1 = loader-built copy */
+    uint32_t madt_ok;   /* 1 = MADT is reachable by the kernel */
+};
+
+/*
+ * Find the MADT entry inside the root table.  Returns its physical address
+ * (or 0).  *root_len receives the root table length.
+ */
+static uint64_t find_table(uint64_t root_pa, int use_xsdt, uint32_t root_len,
+                           const char sig[4]) {
+    const uint8_t *base = (const uint8_t *)(uintptr_t)root_pa;
+    if (root_len < sizeof(struct acpi_hdr_l) + (use_xsdt ? 8 : 4)) return 0;
+    int n = (int)((root_len - sizeof(struct acpi_hdr_l)) / (use_xsdt ? 8 : 4));
+    if (n > 256) n = 256;
+    for (int i = 0; i < n; i++) {
+        uint64_t e = use_xsdt
+            ? ((const uint64_t *)(base + sizeof(struct acpi_hdr_l)))[i]
+            : (uint64_t)((const uint32_t *)(base + sizeof(struct acpi_hdr_l)))[i];
+        uint32_t len = 0;
+        if (e == 0 || e + sizeof(struct acpi_hdr_l) > KERNEL_IDENTITY_LIMIT) {
+            /* Out of the kernel window: still inspectable from the loader,
+             * which runs on the firmware page tables. */
+            struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)e;
+            if (e == 0) continue;
+            if (h->length < sizeof(struct acpi_hdr_l) || h->length > 0x100000u) continue;
+            if (sum8(h, h->length) != 0) continue;
+            if (h->sig[0] == sig[0] && h->sig[1] == sig[1] &&
+                h->sig[2] == sig[2] && h->sig[3] == sig[3])
+                return e;
+            continue;
+        }
+        if (!sdt_ok(e, &len)) continue;
+        struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)e;
+        if (h->sig[0] == sig[0] && h->sig[1] == sig[1] &&
+            h->sig[2] == sig[2] && h->sig[3] == sig[3])
+            return e;
+    }
+    return 0;
+}
+
+/* Copy @len bytes from @src into freshly allocated pages below 1 GiB. */
+static void *alloc_low(EFI_BOOT_SERVICES *bs, uint64_t bytes) {
+    uint64_t pages = (bytes + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
+    uint64_t addr = KERNEL_IDENTITY_LIMIT - PAGE_SIZE_4K;
+    EFI_STATUS st = bs->AllocatePages(AllocateMaxAddress, EfiLoaderData,
+                                      pages, &addr);
+    if (EFI_ERROR(st) || addr + pages * PAGE_SIZE_4K > KERNEL_IDENTITY_LIMIT)
+        return (void *)0;
+    zero_mem((void *)(uintptr_t)addr, pages * PAGE_SIZE_4K);
+    return (void *)(uintptr_t)addr;
+}
+
+static struct acpi_handoff acpi_prepare(EFI_BOOT_SERVICES *bs,
+                                        uint64_t rsdp_pa) {
+    struct acpi_handoff r = {0, 0, 0};
+    if (!rsdp_pa) return r;
+
+    /* The loader can read any physical address (firmware page tables). */
+    struct rsdp_v1_l *r1 = (struct rsdp_v1_l *)(uintptr_t)rsdp_pa;
+    if (r1->sig[0] != 'R' || r1->sig[1] != 'S' || r1->sig[2] != 'D' ||
+        r1->sig[3] != ' ' || r1->sig[4] != 'P' || r1->sig[5] != 'T' ||
+        r1->sig[6] != 'R' || r1->sig[7] != ' ') {
+        return r;
+    }
+    if (sum8(r1, 20) != 0) return r;
+
+    uint32_t rsdp_len = 20;
+    uint64_t xsdt = 0, rsdt = r1->rsdt;
+    if (r1->revision >= 2) {
+        struct rsdp_v2_l *r2 = (struct rsdp_v2_l *)(uintptr_t)rsdp_pa;
+        if (r2->length >= 36 && r2->length <= 4096) {
+            rsdp_len = 36;
+            xsdt = r2->xsdt;
+            if (sum8(r2, rsdp_len) != 0) return r;
+        }
+    }
+
+    /* Pick the root table (XSDT preferred) and find the MADT in it. */
+    uint32_t root_len = 0;
+    int use_xsdt = 0;
+    uint64_t root = 0;
+    if (xsdt && sdt_ok(xsdt, &root_len)) { root = xsdt; use_xsdt = 1; }
+    else if (rsdt && sdt_ok(rsdt, &root_len)) { root = rsdt; use_xsdt = 0; }
+    else {
+        uint32_t tmp = 0;
+        if (xsdt) { struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)xsdt;
+                    if (h->length >= 36 && h->length <= 0x100000u) { root = xsdt; use_xsdt = 1; root_len = h->length; } }
+        if (!root && rsdt) { struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)rsdt;
+                    if (h->length >= 36 && h->length <= 0x100000u) { root = rsdt; use_xsdt = 0; root_len = h->length; } }
+        (void)tmp;
+    }
+    if (!root) return r;
+
+    uint64_t madt = find_table(root, use_xsdt, root_len, "APIC");
+    uint64_t fadt = find_table(root, use_xsdt, root_len, "FACP");
+    if (!madt) return r;
+
+    /* Case 1: everything is already inside the kernel window. */
+    int rsdp_low = table_below_limit(rsdp_pa, rsdp_len);
+    int root_low = table_below_limit(root, root_len);
+    struct acpi_hdr_l *mh = (struct acpi_hdr_l *)(uintptr_t)madt;
+    int madt_low = table_below_limit(madt, mh->length);
+    if (rsdp_low && root_low && madt_low && !LOADER_FORCE_ACPI_RELOC) {
+        r.rsdp = rsdp_pa;
+        r.copied = 0;
+        r.madt_ok = 1;
+        return r;
+    }
+
+    /* Case 2: relocate RSDP + a small XSDT + MADT (+FADT when present). */
+    uint32_t madt_len = mh->length;
+    void *madt_copy = alloc_low(bs, madt_len);
+    uint32_t xsdt_entries = 1;
+    uint32_t fadt_len = 0;
+    void *fadt_copy = (void *)0;
+    if (fadt) {
+        struct acpi_hdr_l *fh = (struct acpi_hdr_l *)(uintptr_t)fadt;
+        if (fh->length >= sizeof(struct acpi_hdr_l) && fh->length <= 0x100000u) {
+            fadt_copy = alloc_low(bs, fh->length);
+            if (fadt_copy) { fadt_len = fh->length; xsdt_entries = 2; }
+        }
+    }
+    void *xsdt_copy = alloc_low(bs, sizeof(struct acpi_hdr_l) + xsdt_entries * 8);
+    void *rsdp_copy = alloc_low(bs, 36);
+    if (!madt_copy || !xsdt_copy || !rsdp_copy) return r;
+
+    for (uint32_t i = 0; i < madt_len; i++)
+        ((uint8_t *)madt_copy)[i] = ((const uint8_t *)(uintptr_t)madt)[i];
+    if (fadt_copy) {
+        for (uint32_t i = 0; i < fadt_len; i++)
+            ((uint8_t *)fadt_copy)[i] = ((const uint8_t *)(uintptr_t)fadt)[i];
+    }
+
+    struct acpi_hdr_l *xh = (struct acpi_hdr_l *)xsdt_copy;
+    xh->sig[0] = 'X'; xh->sig[1] = 'S'; xh->sig[2] = 'D'; xh->sig[3] = 'T';
+    xh->length = sizeof(struct acpi_hdr_l) + xsdt_entries * 8;
+    xh->revision = 1;
+    xh->checksum = 0;
+    for (int i = 0; i < 6; i++) xh->oem[i] = 'A';
+    for (int i = 0; i < 8; i++) xh->oem_table[i] = 'A';
+    for (int i = 0; i < 4; i++) xh->creator[i] = 'A';
+    xh->oem_rev = 0;
+    xh->creator_rev = 0;
+    {
+        uint64_t *ent = (uint64_t *)((uint8_t *)xsdt_copy + sizeof(struct acpi_hdr_l));
+        ent[0] = (uint64_t)(uintptr_t)madt_copy;
+        if (xsdt_entries > 1) ent[1] = (uint64_t)(uintptr_t)fadt_copy;
+    }
+    xh->checksum = (uint8_t)(0 - sum8(xh, xh->length));
+
+    struct rsdp_v2_l *rc = (struct rsdp_v2_l *)rsdp_copy;
+    for (int i = 0; i < 8; i++) rc->v1.sig[i] = r1->sig[i];
+    for (int i = 0; i < 6; i++) rc->v1.oem[i] = r1->oem[i];
+    rc->v1.revision = 2;
+    rc->v1.rsdt = 0;
+    rc->v1.checksum = 0;
+    rc->length = 36;
+    rc->xsdt = (uint64_t)(uintptr_t)xsdt_copy;
+    rc->xchecksum = 0;
+    rc->reserved[0] = rc->reserved[1] = rc->reserved[2] = 0;
+    rc->v1.checksum = (uint8_t)(0 - sum8(&rc->v1, 20));
+    rc->xchecksum = (uint8_t)(0 - sum8(rc, 36));
+
+    r.rsdp = (uint64_t)(uintptr_t)rsdp_copy;
+    r.copied = 1;
+    r.madt_ok = 1;
+    return r;
+}
+
 /*
  * Build the bootstrap identity map in the 6 pages @pt_base (physical ==
  * virtual: the firmware runs identity-mapped and the pages are reserved
@@ -361,6 +636,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     /* Frame buffer description (filled before EBS, consumed by the kernel) */
     int fb_valid = 0;
+
+    /* FIXED (v4.7.8): ACPI results, gathered while Boot Services are alive. */
+    uint64_t acpi_rsdp_pa = 0;
+    uint32_t acpi_copied  = 0;
+    uint32_t acpi_madt_ok = 0;
     uint64_t fb_addr = 0;
     uint32_t fb_width = 0, fb_height = 0, fb_pitch = 0, fb_bpp = 0;
     uint8_t fb_red_ms = 0, fb_red_mp = 0;
@@ -795,6 +1075,30 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * free, 4KiB-aligned, page-table-sized and reserved from the kernel's
      * point of view (EfiLoaderData is never handed to the buddy allocator).
      * ============================================================ */
+    /*
+     * ACPI: look the RSDP up in the EFI configuration table and make sure the
+     * kernel can actually read it (see acpi_prepare).  Must happen while Boot
+     * Services are still available (pool/page allocation).
+     */
+    {
+        void *rsdp = find_rsdp(SystemTable);
+        if (rsdp) {
+            struct acpi_handoff h = acpi_prepare(BS, (uint64_t)(uintptr_t)rsdp);
+            acpi_rsdp_pa = h.rsdp;
+            acpi_copied  = h.copied;
+            acpi_madt_ok = h.madt_ok;
+            conout(SystemTable, (CHAR16 *)L"\r\nACPI: RSDP at ");
+            conout_hex(SystemTable, (uint64_t)(uintptr_t)rsdp);
+            conout(SystemTable, h.madt_ok
+                    ? (h.copied ? (CHAR16 *)L" (relocated below 1GiB, MADT copied)"
+                                : (CHAR16 *)L" (used in place, MADT found)")
+                    : (CHAR16 *)L" (MADT not found - ACPI will be unusable)");
+            conout(SystemTable, (CHAR16 *)L"\r\n");
+        } else {
+            conout(SystemTable, (CHAR16 *)L"\r\nACPI: no RSDP in the EFI configuration table\r\n");
+        }
+    }
+
     {
         uint64_t bi_pages =
             (sizeof(struct uefi_boot_info) + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
@@ -810,7 +1114,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         boot_info = (struct uefi_boot_info *)(uintptr_t)boot_info_pa;
         zero_mem(boot_info, sizeof(struct uefi_boot_info));
         boot_info->magic = UEFI_BOOT_MAGIC;
-        boot_info->version = 1;
+        boot_info->version = UEFI_BOOT_INFO_VERSION;
 
         pt_base = KERNEL_IDENTITY_LIMIT - PAGE_SIZE_4K;
         status = BS->AllocatePages(AllocateMaxAddress, EfiLoaderData,
@@ -875,6 +1179,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * ============================================================ */
     fill_boot_info_mmap(boot_info, mmap, mmap_size, desc_size);
     boot_info->mmap_key = mmap_key;
+    /*
+     * FIXED (v4.7.8): say so when the map did not fit instead of silently
+     * dropping descriptors (the kernel would treat occupied memory as free).
+     */
+    if (desc_size && (mmap_size / desc_size) > UEFI_MMAP_MAX_ENTRIES) {
+        boot_info->mmap_truncated = 1;
+        conout(SystemTable, (CHAR16 *)L"WARNING: UEFI memory map truncated to 512 entries\r\n");
+    }
 
     boot_info->fb_valid           = (uint8_t)fb_valid;
     boot_info->fb_addr            = fb_addr;
@@ -889,6 +1201,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     boot_info->fb_blue_mask_size  = fb_blue_ms;
     boot_info->fb_blue_mask_pos   = fb_blue_mp;
     boot_info->fb_pixel_format    = fb_pixel_fmt;
+
+    /* FIXED (v4.7.8): publish the ACPI handoff (see acpi_prepare). */
+    boot_info->acpi_rsdp        = acpi_rsdp_pa;
+    boot_info->acpi_rsdp_copied = acpi_copied;
+    boot_info->acpi_madt_ok     = acpi_madt_ok;
 
     /* ============================================================
      * Step 9: Build the bootstrap page tables (they are already reserved).

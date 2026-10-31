@@ -284,6 +284,19 @@ struct acpi_madt *acpi_adopt_rsdp(struct rsdp_descriptor *rsdp) {
                    "acpi: adopted RSDP, MADT at %p, LAPIC base=0x%x\n",
                    (void *)g_madt, g_madt->lapic_address);
     }
+
+    /*
+     * FIXED (v4.7.8): also cache the FADT when the adopted root table exposes
+     * one.  Without it the boot banner claimed "MADT + FADT parsed" while
+     * g_fadt was still NULL, and S5 shutdown / FADT reset stayed unavailable
+     * on a UEFI boot even though the table was right there.
+     */
+    if (!g_fadt) {
+        struct acpi_sdt_header *fadt_hdr = acpi_find_table("FACP");
+        if (fadt_hdr && fadt_hdr->length >= sizeof(struct acpi_fadt)) {
+            g_fadt = (struct acpi_fadt *)fadt_hdr;
+        }
+    }
     return g_madt;
 }
 
@@ -307,7 +320,9 @@ void acpi_init(void) {
     /* Step 1: Find RSDP */
     g_rsdp = acpi_scan_rsdp();
     if (!g_rsdp) {
-        log_printf(LOG_LEVEL_WARN, "acpi: no RSDP found (ACPI unavailable)\n");
+        log_printf(LOG_LEVEL_INFO,
+                   "acpi: no RSDP in the legacy BIOS areas "
+                   "(another boot channel may supply one)\n");
         return;
     }
 

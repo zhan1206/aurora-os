@@ -12,7 +12,7 @@
 
 #define AURORAOS_MAJOR      4
 #define AURORAOS_MINOR      7
-#define AURORAOS_PATCH      7
+#define AURORAOS_PATCH      8
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -37,7 +37,7 @@
  * v4.7.5 completes per-CPU scheduling: every online CPU owns its run queue,
  * idle context and scheduler loop, APs really execute tasks, and work
  * stealing / affinity migration are wired and verified on -smp 1/2/4/8. */
-#define AURORAOS_VERSION    "AuroraOS v4.7.7"
+#define AURORAOS_VERSION    "AuroraOS v4.7.8"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

@@ -9,7 +9,7 @@
      numbers are authoritative. -->
 [![Lines of Code](https://img.shields.io/badge/code-~92,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.7-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.7.8-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -238,10 +238,17 @@ qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso
 
 ### UEFI 应用（实验）
 
-> **状态：已在 OVMF 下实测启动到内核登录界面（v4.7.1）。** ISO 的 UEFI 启动由
-> GRUB（multiboot2）完成；本节构建的是项目自研的 EFI loader `boot/efi_main.c`
-> （`make uefi` → `build/BOOTX64.EFI`），它现在可以独立加载 `\boot\kernel.elf`
-> 并把控制权交给内核（OVMF_CODE_4M + 32 MB FAT ESP 实测，串口见到自检结束与登录提示）。
+> **状态：已在 OVMF 下实测启动到内核登录界面（v4.7.1），v4.7.8 起支持 ACPI/SMP 交接。**
+> ISO 的 UEFI 启动由 GRUB（multiboot2）完成；本节构建的是项目自研的 EFI loader
+> `boot/efi_main.c`（`make uefi` → `build/BOOTX64.EFI`），它现在可以独立加载
+> `\boot\kernel.elf` 并把控制权交给内核（OVMF_CODE_4M + 32 MB FAT ESP 实测，
+> 串口见到自检结束与登录提示）。
+>
+> **v4.7.8 的 ACPI 交接**：loader 从 EFI 配置表取 RSDP；若 RSDP/根表/MADT 不在内核
+> 的 1 GiB 恒等窗口内，就把 RSDP、一份精简 XSDT 与 MADT(+FADT) 复制到 1 GiB 以下、
+> 修正地址并重算校验和，再把地址写进 `uefi_boot_info`。内核 `acpi_adopt_rsdp()` 接管后
+> `-smp 4` 的自研 loader 启动实测从 206 项断言（单核）变为 **208 项（4 核）**：
+> `smp: detected 4 CPU(s)`。
 >
 > **为此修复的四处缺陷**（2026-10-24 验证报告 §7 的 E1-E4）：SimpleFileSystem
 > GUID 笔误（`0x0964E5B2` → `0x964E5B22`）；内核固定链接地址落入 OVMF 的

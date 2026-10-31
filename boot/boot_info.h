@@ -15,8 +15,18 @@
 /* Magic value indicating UEFI boot (passed as first argument to kernel_main) */
 #define UEFI_BOOT_MAGIC   0xC0DEB007
 
-/* Maximum number of UEFI memory map entries we can store */
-#define UEFI_MMAP_MAX_ENTRIES  256
+/* v2 adds the ACPI handoff fields (v4.7.8).  The kernel accepts 1 and 2. */
+#define UEFI_BOOT_INFO_VERSION 2
+
+/*
+ * Maximum number of UEFI memory map entries we can store.
+ * FIXED (v4.7.8): 256 entries (~8 KiB) was silently truncating on firmware
+ * with many PCI holes; a real desktop board can exceed it.  The buffer is now
+ * 512 entries (~16 KiB, five 4 KiB pages) and the loader records whether the
+ * map still did not fit, so the kernel can say so instead of treating
+ * occupied memory as free.
+ */
+#define UEFI_MMAP_MAX_ENTRIES  512
 
 /* UEFI memory map entry (simplified from EFI_MEMORY_DESCRIPTOR) */
 struct uefi_mmap_entry {
@@ -69,6 +79,18 @@ struct uefi_boot_info {
     uint8_t  fb_blue_mask_pos;                  /* Blue mask position */
     uint8_t  fb_pixel_format;                   /* EFI_GRAPHICS_PIXEL_FORMAT */
     uint8_t  fb_valid;                          /* 1 if framebuffer is valid */
+
+    /* FIXED (v4.7.8): ACPI handoff.  The loader looks the RSDP up in the EFI
+     * configuration table and, when it is not already inside the kernel's
+     * 1 GiB identity window, relocates the RSDP plus the root table and the
+     * MADT below 1 GiB so the kernel can parse them.  Without this a UEFI
+     * boot had no ACPI at all: no MADT (so one CPU even with -smp 4), no S5.
+     */
+    uint64_t acpi_rsdp;                         /* physical RSDP address, 0 = none */
+    uint32_t acpi_rsdp_copied;                  /* 1 = loader-built copy below 1 GiB */
+    uint32_t acpi_madt_ok;                      /* 1 = MADT copied and checksum-valid */
+    uint32_t mmap_truncated;                    /* 1 = map did not fit in mmap[] */
+    uint32_t reserved0;
 };
 
 #endif /* BOOT_INFO_H */

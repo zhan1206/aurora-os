@@ -9,6 +9,35 @@
 
 ---
 
+## v4.7.8 (2026-10-31) — 自研 EFI loader 强化：ACPI/SMP 交接、内存图与协议版本
+
+自研 loader（`boot/efi_main.c`）此前只能把内核拉起来，**拿不到 ACPI**：`acpi_init()`
+只扫 EBDA/BIOS，UEFI 下必然空手而归，于是 `-smp 4` 的自研 loader 启动永远是单核，
+也没有 S5 关机。本轮把它补成一个真正的引导器。
+
+- **ACPI 交接（核心）**：从 EFI 配置表（ACPI 2.0 / 1.0 两个 GUID）取 RSDP。
+  - 若 RSDP、根表、MADT 都在内核的 1 GiB 恒等窗口内 → 直接传原地址；
+  - 否则把 **RSDP + 一份精简 XSDT + MADT(+FADT)** 复制到 1 GiB 以下，改写 `rsdt/xsdt`
+    指针、重算 RSDP 的两级校验和与 XSDT 校验和，再交给内核。
+  内核侧新增 `acpi_adopt_rsdp()` 的调用点（`main.c`），并顺带缓存 FADT。
+  **实测**：`-smp 4` 下自研 loader 启动从 206 项断言（单核）变为 **208 项**，
+  串口可见 `smp: detected 4 CPU(s)`、`acpi: adopted RSDP, MADT at 0x...`；
+  强制走重定位路径（`-DLOADER_FORCE_ACPI_RELOC=1`）同样 208/208，校验和全部通过
+- **内存图不再静默截断**：`mmap[]` 从 256 项扩到 512 项；仍放不下时置
+  `mmap_truncated` 并在 ConOut 与内核日志各报一次（旧的静默截断会把已占用内存
+  当成空闲交给 buddy）
+- **boot_info 协议版本化**：结构升到 v2（新增 ACPI 字段、扩大 mmap），内核启动时打印
+  `uefi: boot_info v2 (N mmap entries)`；版本不匹配时明确警告"loader 与 kernel 需一起重建"，
+  而不是按旧布局误读
+- **SFS GUID 宏同步**：`uefi.h` 里的 `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID` 仍是
+  v4.7.0 之前的错值（`0x0964E5B2`），`efi_main.c` 靠局部常量幸免。宏已改正，
+  避免新的代码路径再次引入"打不开文件系统"
+- **日志不再自相矛盾**：`acpi_init()` 在 UEFI 下找不到 RSDP 时不再打印
+  "ACPI unavailable"，改为"legacy BIOS 区域没有 RSDP（其它引导通道可能提供）"，
+  随后由 loader 的交接日志与 `[ OK ] ACPI` 接上
+
+---
+
 ## v4.7.7 (2026-10-31) — 假实现（stub）清理批次：15 个系统调用变为真实实现
 
 v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观测验证**的
