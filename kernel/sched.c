@@ -635,6 +635,7 @@ struct task_struct *sched_create_idle(int cpu) {
     t->t_errno    = 0;
     t->ref_count  = 1;
     t->in_ready_tree = 0;
+    t->umask_value = 022;    /* FIXED (v4.7.7): per-CPU idle needs it too */
     fpu_state_init(t);
     if (cpu == 0) {
         strncpy(t->name, "idle", sizeof(t->name) - 1);
@@ -899,6 +900,12 @@ struct task_struct *create_task(void (*fn)(void)) {
      * only task that keeps the full set (scheduler_init). */
     t->cap_effective = 0;
     t->cap_permitted = 0;
+    /* FIXED (v4.7.7): POSIX defaults for the per-process state that used to
+     * be global or missing.  umask 022 is the conventional default; the
+     * file-system ids track the effective ids until setfsuid/setfsgid. */
+    t->umask_value = 022;
+    t->fsuid = t->euid;
+    t->fsgid = t->egid;
     t->pid         = alloc_pid();
     if (t->pid < 0) {
         kernel_stack_guard(stack_page, 0);
@@ -1413,6 +1420,7 @@ retry_pick:
      * a valid initial image, so an unconditional fxrstor64 is safe even
      * for a task that has never used FPU/SSE.
      */
+
     fpu_save(prev);
     context_switch(&prev->rsp, current->rsp);
     fpu_restore(current);
@@ -1690,6 +1698,15 @@ void do_exit_current(int code) {
      * PTEs are cleared and not double-freed. */
     extern void sysv_ipc_exit(struct task_struct *t);
     sysv_ipc_exit(current);
+
+    /*
+     * FIXED (v4.7.7): honour set_tid_address() before the address space goes
+     * away: clear the word the parent may be waiting on and futex-wake it.
+     */
+    {
+        extern void sys_clear_child_tid(struct task_struct *t);
+        sys_clear_child_tid(current);
+    }
 
     /* FIXED (v4.1.4): Free all VMAs on exit (BUG 3.1) */
     vma_free_all(current);

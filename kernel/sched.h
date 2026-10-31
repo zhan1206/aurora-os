@@ -285,6 +285,22 @@ struct task_struct {
     uint64_t  cpu_affinity;    /* CPU affinity mask (sched_setaffinity) */
     uintptr_t clear_child_tid; /* set_tid_address: address to clear on exit */
 
+    /*
+     * FIXED (v4.7.7): per-process POSIX identity/state that used to be
+     * either global (umask), ignored (fsuid/fsgid/groups/arch_prctl) or
+     * simply absent, making those syscalls fake implementations.
+     */
+    uint32_t  fsuid;           /* file-system uid (setfsuid) */
+    uint32_t  fsgid;           /* file-system gid (setfsgid) */
+    uint32_t  umask_value;     /* per-process umask, consumed by create paths */
+    uint32_t  groups[16];      /* supplementary groups */
+    int       ngroups;
+    uint64_t  fs_base;         /* arch_prctl(ARCH_SET_FS) */
+    uint64_t  gs_base;         /* arch_prctl(ARCH_SET_GS), the user GS base */
+    int       sched_policy;    /* SCHED_OTHER/FIFO/RR as requested */
+    int       nice_value;      /* POSIX nice (-20..19); priority is derived */
+    uint32_t  alarm_ticks;     /* alarm() countdown, 0 = disarmed */
+
     /* REFCOUNT (v4.2.6): Process reference counting system.
      * ref_count tracks the number of live references to this task.
      * When it drops to 0 and the task is in TASK_ZOMBIE state,

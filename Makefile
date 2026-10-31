@@ -122,7 +122,7 @@ USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-Ttext-segment=0x40000000
 # The full set is restored here, with the PIC/shared/PIE rules they need.
 USER_BINS    := userspace/hello userspace/shell userspace/syscall_test \
                 userspace/cat userspace/echo userspace/ls \
-                userspace/fault_test \
+                userspace/fault_test userspace/stub_test \
                 userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
 EMBED_SRC    := $(SRCDIR)/embedded_files.c
 
@@ -175,6 +175,10 @@ userspace/shell: userspace/shell.c userspace/libc.c
 	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
 
 userspace/syscall_test: userspace/syscall_test.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+
+# FIXED (v4.7.7): regression program for the syscalls that used to be stubs.
+userspace/stub_test: userspace/stub_test.c userspace/libc.c
 	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
 
 # FIXED (v4.7.0): regression program for the user-fault / MAP_FIXED P0s.

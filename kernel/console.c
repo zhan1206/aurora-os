@@ -787,6 +787,16 @@ static int  inbuf_cursor = 0;   /* cursor position within line (0..inbuf_len) */
 /* FIXED (v4.7.0): password entry mode — see console_input_char(). */
 static int console_echo_masked = 0;
 
+/*
+ * FIXED (v4.7.7): terminal ECHO flag.  ioctl(TCSETS) used to be accepted and
+ * discarded, so `stty -echo`-style programs had no effect.  The line editor
+ * now consults this flag before echoing (console_set_echo()).
+ */
+static int console_echo_enabled = 1;
+
+void console_set_echo(int on) { console_echo_enabled = on ? 1 : 0; }
+int  console_get_echo(void)    { return console_echo_enabled; }
+
 void console_set_echo_mask(int on) {
     uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
     console_echo_masked = on ? 1 : 0;
@@ -1171,18 +1181,18 @@ submit_line:
             inbuf[inbuf_cursor] = c;
             inbuf_len++;
             inbuf_cursor++;
-            console_putc(c);
+            if (console_echo_enabled) console_putc(c);
             line_redraw_from_cursor(old_len);
         } else {
             /* Overwrite mode or at end of line */
             if (inbuf_cursor == inbuf_len) {
                 inbuf[inbuf_len++] = c;
                 inbuf_cursor = inbuf_len;
-                console_putc(c);
+                if (console_echo_enabled) console_putc(c);
             } else {
                 inbuf[inbuf_cursor] = c;
                 inbuf_cursor++;
-                console_putc(c);
+                if (console_echo_enabled) console_putc(c);
             }
         }
     }

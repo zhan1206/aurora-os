@@ -155,6 +155,10 @@ int  unix_recvfrom(struct unix_sock *sk, void *buf, int max_len,
 void unix_close(struct unix_sock *sk);
 int  unix_socket_fork(struct unix_sock *sock);  /* FIXED (v4.3.3): UNIX-001 */
 int  unix_poll(struct unix_sock *sk, int events);
+/* FIXED (v4.7.7): peer address for getpeername(). */
+int  unix_getpeername(struct unix_sock *sk, struct sockaddr_un *addr,
+                      int *addrlen);
+
 int  unix_getsockname(struct unix_sock *sk, struct sockaddr_un *addr,
                       int *addrlen);
 

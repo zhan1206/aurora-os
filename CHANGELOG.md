@@ -9,6 +9,51 @@
 
 ---
 
+## v4.7.7 (2026-10-31) — 假实现（stub）清理批次：15 个系统调用变为真实实现
+
+v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观测验证**的
+15 个改成真实现，并新增 `userspace/stub_test`（43 项断言）作为回归门禁。
+逐条证据与仍然保留的限制见 [docs/FIX_REPORT-v4.7.7.md](docs/FIX_REPORT-v4.7.7.md)。
+
+- **sendfile**：原实现用 `sys_read/sys_write` 传内核缓冲，被用户指针校验一律拒绝 →
+  恒 EFAULT。改为内核内 `vfs_read/vfs_write` 循环（64 KiB 分块），支持 `offset`
+  指针语义、CAP 型 fd 的读/写能力校验。**实测：27 字节整段复制，目标文件内容一致**
+- **getpeername**：原恒 ENOTCONN。TCP 走 `tcp_getpeername()`，AF_UNIX 新增
+  `unix_getpeername()`（返回对端绑定路径），非套接字 ENOTSOCK。**实测通过**
+- **arch_prctl**：原对任何 code 恒成功且不生效。**结论：本内核无法支持用户 TLS 基址**
+  ——内核用 `-fstack-protector-strong`，栈金丝雀在 `%fs:0x28`（FS 基址被内核占用），
+  两个 GS MSR 又被 `smp_set_gs_bases()` 用于 per-CPU 状态。尝试在切换时写
+  `IA32_FS_BASE` 会让下一个函数尾声比对用户态金丝雀并挂死整机。因此改为
+  **SET_* 返回 ENOTSUP、GET_* 返回真实基址 0**，不再假装成功
+- **capget / capset**：原恒返回 0。按 Linux `_LINUX_CAPABILITY_VERSION_3` 布局填充
+  eff/perm，capset 只允许**收窄**（任何超出 permitted 的位 → EPERM）
+- **getrusage**：原不填缓冲。现在填 utime（tick 计数换算）、majflt、nvcsw；无内核态
+  时间拆分，因此 stime 如实为 0 而不是编造
+- **syslog**：原恒返回 0。READ/READ_ALL 经内核 bounce buffer 读日志环并复制到用户，
+  SIZE_BUFFER 返回容量，CLEAR 等需权限的动作用 EPERM 明确拒绝
+- **getgroups / setgroups**：原有名无实（恒 0 / 接受后丢弃）。改为 per-task
+  `groups[16]`，setgroups 需 euid 0，getgroups 遵循 size==0 查询、size<count 的 EINVAL
+- **umask**：原来是无人消费的全局变量。改为 per-task 字段，并在 `open(O_CREAT)`、
+  `mkdir` 后按掩码收紧权限；**同时修好 `stat/fstat` 硬编码 0755 的问题**，
+  否则掩码永远观测不到（实测 0600 / 0700）
+- **getsid**：原忽略参数。改为按 pid 查会话，非法 pid → ESRCH
+- **setfsuid / setfsgid**：原只读不写。改为按 real/effective/saved 规则设置并返回旧值
+- **set_tid_address**：原只存指针，退出侧没实现。`do_exit_current()` 现在清零该字并
+  `futex_wake()`（pthread_join 语义）
+- **ioctl(console)**：原任意请求恒成功。实现 TCGETS/TCSETS/TCSETSW/TCSETSF（含 ECHO
+  开关，真的控制行编辑回显）与 FIONREAD，其余 ENOTTY；fd 0..2 未打标签时也按终端处理
+- **alarm / setitimer / getitimer**：原恒 0。ITIMER_REAL 由 100 Hz tick 驱动
+  （`alarm_ticks` 倒计时并投递 SIGALRM），虚/档计时器 EINVAL
+- **nice / getpriority / setpriority**：原来 setpriority 是"加到优先级"且忽略 which/who。
+  改为 per-task `nice_value` + `priority = 128 - nice*3` 的真实映射（权重仍由 priority
+  驱动），非本人/提权需 euid 0
+- **prctl**：补 PR_SET_NAME / PR_GET_NAME（真正写 `task_struct.name`，ps 可见）、
+  PR_GET_DUMPABLE/PR_SET_DUMPABLE 明确语义
+- **新测试**：`userspace/stub_test.c`（43 项断言，`exec /stub_test` 输出
+  `STUB-TEST: all passed`），已加入 `USER_BINS` 与嵌入镜像
+
+---
+
 ## v4.7.6 (2026-10-31) — v4.7.5 审查报告修复批次（P0×1 / P1×8 / P2×4）
 
 针对 `AuroraOS_v4.7.5_全面审查与真实验证报告.md`。逐条证据与未修项见

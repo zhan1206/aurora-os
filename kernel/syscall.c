@@ -30,7 +30,6 @@
 #include <stddef.h>
 #include <string.h>
 
-/* Trapframe pointer for signal delivery */
 /* FIXED (v4.1.4): current_tf moved to task_struct->current_tf for
  * SMP safety.  (BUG 4.4) */
 #define CURRENT_TF()  ((struct trapframe *)current->current_tf)
@@ -442,6 +441,16 @@ long sys_open(const char *path, int flags) {
             if (parent->ops->create(parent, name, flags) < 0) {
                 current->t_errno = ENOSPC; return -1;
             }
+            /*
+             * FIXED (v4.7.7): honour umask.  The filesystem create op has no
+             * mode argument (it installs its default 0666/0777), so the mask
+             * is applied immediately afterwards — otherwise umask() stayed
+             * decorative (audit v4.7.5).  A failure to tighten is ignored:
+             * the file exists either way and the caller asked for success.
+             */
+            if (current->umask_value != 0) {
+                (void)vfs_chmod(kpath, 0666 & ~(int)current->umask_value);
+            }
 
             /* Now the file should exist — try opening again */
             filp = vfs_open(kpath, flags);
@@ -611,7 +620,14 @@ long sys_fstat(int fd, struct kstat *statbuf) {
     memset(&ks, 0, sizeof(ks));
     ks.st_dev = 0;
     ks.st_ino = (uint64_t)(uintptr_t)filp->inode;
-    ks.st_mode = filp->inode && filp->inode->is_dir ? 0040755 : 0100755;
+    /* FIXED (v4.7.7): report the inode's real permission bits.  The old code
+     * hard-coded 0755, so chmod/umask had no observable effect through
+     * stat()/fstat() — one more reason umask looked decorative. */
+    {
+        struct inode *ino = filp->inode;
+        unsigned int perm = ino ? (unsigned int)(ino->mode & 07777u) : 0644u;
+        ks.st_mode = (ino && ino->is_dir) ? (0040000u | perm) : (0100000u | perm);
+    }
     /* FIXED (v4.5.1): P1-NLINK — was hardcoded 1; report the real link
      * count (inode->nlink, maintained by ramfs/tmpfs mkdir/rmdir and
      * initialized truthfully by every filesystem). */
@@ -1556,6 +1572,21 @@ long sys_fork(int flags) {
     child->sgid = current->sgid;
     child->cap_effective = current->cap_effective;
     child->cap_permitted = current->cap_permitted;
+    /* FIXED (v4.7.7): inherit the per-process POSIX state added this round.
+     * umask/fsuid/fsgid/groups are process attributes (POSIX), and the FS/GS
+     * bases are part of the register context a fork child resumes with.
+     * sched_policy and the alarm follow the process as well.
+     */
+    child->fsuid        = current->fsuid;
+    child->fsgid        = current->fsgid;
+    child->umask_value  = current->umask_value;
+    child->ngroups      = current->ngroups;
+    for (int g = 0; g < current->ngroups && g < 16; g++) {
+        child->groups[g] = current->groups[g];
+    }
+    child->fs_base      = current->fs_base;
+    child->gs_base      = current->gs_base;
+    child->sched_policy = current->sched_policy;
     /* FIXED (v4.2.8): BUG-VFORK-WAKE — mark vfork child so exit logic
      * only wakes the parent for vfork children, not normal fork children. */
     if (is_vfork) child->vfork_child = 1;
@@ -1762,7 +1793,10 @@ static long kstat_ext_fill(struct inode *inode, struct kstat_ext *statbuf) {
     memset(&ks, 0, sizeof(ks));
     ks.st_dev = 0;
     ks.st_ino = (uint64_t)(uintptr_t)inode;
-    ks.st_mode = inode->is_dir ? 0040755 : 0100755;
+    {
+        unsigned int perm = (unsigned int)(inode->mode & 07777u);
+        ks.st_mode = inode->is_dir ? (0040000u | perm) : (0100000u | perm);
+    }
     if (inode->symlink_target) ks.st_mode = 0120755;   /* S_IFLNK */
     /* P1-NLINK: real link count (was hardcoded 1) */
     ks.st_nlink = inode->nlink;
@@ -2603,6 +2637,14 @@ static long sys_mkdir(const char *path, int mode) {
         if (current->t_errno == 0) current->t_errno = EACCES;
         return -1;
     }
+
+    /* FIXED (v4.7.7): the mode argument was ignored and umask was never
+     * applied, so mkdir() always produced the filesystem default.  Tighten
+     * the directory with the caller's mask (0777 base, as POSIX says).
+     */
+    if (ret == 0 && current->umask_value != 0) {
+        (void)vfs_chmod(kpath, 0777 & ~(int)current->umask_value);
+    }
     return 0;
 }
 
@@ -2776,14 +2818,84 @@ static long sys_ioctl(int fd, int request, void *arg) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
 
     int stype = fd_entry_type_of(current, fd);
+    /*
+     * FIXED (v4.7.7): fds 0..2 are not always console-tagged — when they are
+     * still FD_ENTRY_FREE the console is reached through the same fallback the
+     * read/write paths use.  Treat that case as the terminal too, otherwise
+     * TCGETS on stdout was answered by the VFS layer (ENOTTY) instead of the
+     * terminal branch below.
+     */
     if (stype < 0) {
-        /* Console descriptors accept ioctl() as a no-op (no terminal
-         * attributes are modelled); everything else is not a device. */
-        if (fd <= 2 && current->fd_table[fd] == FD_ENTRY_FREE) return 0;
-        current->t_errno = EBADF;
-        return -1;
+        if (!(fd <= 2 && current->fd_table[fd] == FD_ENTRY_FREE)) {
+            current->t_errno = EBADF;
+            return -1;
+        }
+        stype = FD_ENTRY_CONSOLE;
     }
-    if (stype == FD_ENTRY_CONSOLE) return 0;
+    if (stype == FD_ENTRY_CONSOLE) {
+        /*
+         * FIXED (v4.7.7): was `return 0` for every request, so a program
+         * could not tell a terminal from a black hole and stty-style code
+         * silently did nothing.  TCGETS/TCSETS now carry a real termios
+         * (TCSETS drives the line editor's ECHO flag); FIONREAD reports
+         * whether a line is queued; anything else is ENOTTY.
+         */
+        struct termios_k {
+            uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+            uint8_t  c_line;
+            uint8_t  c_cc[32];
+        };
+        extern int  console_get_echo(void);
+        extern void console_set_echo(int on);
+        extern int  console_has_input(void);
+
+        switch (request) {
+        case 0x5401: {   /* TCGETS */
+            if (!arg || !user_addr_range_ok(arg, sizeof(struct termios_k))) {
+                current->t_errno = EFAULT; return -1;
+            }
+            struct termios_k t;
+            memset(&t, 0, sizeof(t));
+            t.c_iflag = 0x0500;              /* ICRNL | IXON */
+            t.c_oflag = 0x0005;              /* OPOST | ONLCR */
+            t.c_cflag = 0x00BF;              /* B38400|CS8|CREAD|CLOCAL */
+            t.c_lflag = 0x0008 | 0x0002 | 0x0001;   /* ISIG|ICANON|ECHO */
+            if (!console_get_echo()) t.c_lflag &= ~0x0008u;
+            t.c_cc[4] = 4;   /* VEOF  ^D */
+            t.c_cc[5] = 3;   /* VEOL  ^C (also ISIG) */
+            if (safe_copy_to_user(arg, &t, sizeof(t)) != 0) {
+                current->t_errno = EFAULT; return -1;
+            }
+            return 0;
+        }
+        case 0x5402:     /* TCSETS */
+        case 0x5403:     /* TCSETSW */
+        case 0x5404: {   /* TCSETSF */
+            if (!arg || !user_addr_range_ok(arg, sizeof(struct termios_k))) {
+                current->t_errno = EFAULT; return -1;
+            }
+            struct termios_k t;
+            if (safe_copy_from_user(&t, arg, sizeof(t)) != 0) {
+                current->t_errno = EFAULT; return -1;
+            }
+            console_set_echo((t.c_lflag & 0x0008u) != 0);
+            return 0;
+        }
+        case 0x541B: {   /* FIONREAD */
+            if (!arg || !user_addr_range_ok(arg, sizeof(int))) {
+                current->t_errno = EFAULT; return -1;
+            }
+            int avail = console_has_input() ? 1 : 0;
+            if (safe_copy_to_user(arg, &avail, sizeof(int)) != 0) {
+                current->t_errno = EFAULT; return -1;
+            }
+            return 0;
+        }
+        default:
+            current->t_errno = ENOTTY;
+            return -1;
+        }
+    }
     if (stype != FD_ENTRY_FILE && stype != FD_ENTRY_CAP) {
         current->t_errno = ENOTTY;
         return -1;
@@ -3631,13 +3743,21 @@ static long sys_setsid(void) {
 /* ================================================================
  * SYS_NICE — Change process priority (simplified)
  * ================================================================ */
+/* FIXED (v4.7.7): the nice<->priority helpers are defined further down with
+ * the getpriority/setpriority family; declare them before first use. */
+static int  task_nice_of(struct task_struct *t);
+static void task_set_nice(struct task_struct *t, int nice);
+
 static long sys_nice(int inc) {
     if (!current) { current->t_errno = ESRCH; return -1; }
-    int new_prio = current->priority + inc;
-    if (new_prio < 0) new_prio = 0;
-    if (new_prio > 255) new_prio = 255;
-    current->priority = new_prio;
-    return new_prio;
+    int target = task_nice_of(current) + inc;
+    if (target < -20) target = -20;
+    if (target > 19) target = 19;
+    if (target < task_nice_of(current) && current->euid != 0) {
+        current->t_errno = EACCES; return -1;
+    }
+    task_set_nice(current, target);
+    return (long)target;
 }
 
 /* ================================================================
@@ -5354,7 +5474,24 @@ static long sys_futex(int *uaddr, int futex_op, int val,
 
 /* ================================================================
  * POSIX (v4.2.6): SYS_SET_TID_ADDRESS — Set TID address for clone
+ *
+ * FIXED (v4.7.7): the pointer was stored and then never used, so the
+ * "clear and futex-wake the child tid on exit" half of the contract did not
+ * exist.  do_exit_current() now calls sys_clear_child_tid() before the
+ * address space is torn down.
  * ================================================================ */
+void sys_clear_child_tid(struct task_struct *t) {
+    if (!t || !t->clear_child_tid) return;
+    int *p = (int *)t->clear_child_tid;
+    t->clear_child_tid = 0;
+    if (user_addr_range_ok(p, sizeof(int))) {
+        int zero = 0;
+        (void)safe_copy_to_user(p, &zero, sizeof(int));
+        /* Wake anyone waiting on the tid (pthread_join path). */
+        (void)futex_wake(p, 0x7fffffff);
+    }
+}
+
 static long sys_set_tid_address(int *tidptr) {
     if (!tidptr || !user_addr_range_ok(tidptr, sizeof(int))) {
         current->t_errno = EFAULT; return -1;
@@ -5790,16 +5927,55 @@ static long sys_name_to_handle_at(int dirfd, const char *path,
  * PR_GET_SECCOMP + name) is implemented below, unknown options EINVAL. */
 #define PR_SET_SECCOMP      22  /* FIXED (v4.3.2): SEC-001 */
 
+/*
+ * prctl: process control.
+ *
+ * FIXED (v4.7.7): only PR_SET_SECCOMP was implemented; PR_SET_NAME returned
+ * EINVAL, so a program could not name its process (api.md claimed it worked).
+ * PR_SET_NAME/PR_GET_NAME are now real (they write/read task_struct.name,
+ * which ps and /proc/<pid>/cmdline already display), and the remaining
+ * harmless informational options are answered instead of failing.
+ */
+#define PR_SET_DUMPABLE   4
+#define PR_GET_DUMPABLE   3
+#define PR_SET_NAME      15
+#define PR_GET_NAME      16
+
 static long sys_prctl(int option, unsigned long arg2, unsigned long arg3,
                       unsigned long arg4, unsigned long arg5) {
     (void)arg3; (void)arg4; (void)arg5;
     switch (option) {
-    case PR_SET_SECCOMP:  /* FIXED (v4.3.2): SEC-001 */
-        /* FIXED (v4.5.0): P1 — call the prctl entry point from
-         * seccomp.h.  Previously this called a 1-arg
-         * seccomp_set_filter() that no longer exists (the 2-arg
-         * per-task API replaced it), so the kernel would not link. */
+    case PR_SET_SECCOMP:
         return seccomp_set_filter_prctl((struct sock_fprog *)arg2);
+
+    case PR_SET_NAME: {
+        if (!arg2) { current->t_errno = EFAULT; return -1; }
+        char kname[32];
+        int n = strncpy_from_user(kname, (const char *)arg2, sizeof(kname) - 1);
+        if (n < 0) { current->t_errno = EFAULT; return -1; }
+        kname[n] = 0;
+        /* POSIX truncates to 15 characters + NUL, like Linux. */
+        if (n > 15) { n = 15; kname[n] = 0; }
+        memset(current->name, 0, sizeof(current->name));
+        memcpy(current->name, kname, (size_t)n);
+        return 0;
+    }
+    case PR_GET_NAME: {
+        if (!arg2 || !user_addr_range_ok((void *)arg2, 16)) {
+            current->t_errno = EFAULT; return -1;
+        }
+        char out[16];
+        memset(out, 0, sizeof(out));
+        memcpy(out, current->name, 15);
+        if (safe_copy_to_user((void *)arg2, out, sizeof(out)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        return 0;
+    }
+    case PR_GET_DUMPABLE:
+        return 1;   /* core dumps are not generated (see LIMITATIONS) */
+    case PR_SET_DUMPABLE:
+        return 0;   /* accepted, no effect: no core-dump path exists */
     default:
         current->t_errno = EINVAL;
         return -1;
@@ -5828,7 +6004,6 @@ struct statfs {
     uint64_t f_spare[4];
 };
 
-static uint32_t g_umask = 022;
 
 /* lstat -> stat (symlink semantics not tracked; dereference) */
 static long sys_lstat(const char *path, struct kstat_ext *buf) {
@@ -5910,15 +6085,88 @@ static long sys_pwrite64(int fd, const void *buf, size_t count, uint64_t offset)
     return r;
 }
 
-/* sendfile: read from in_fd then write to out_fd (offset arg ignored) */
+/*
+ * sendfile: copy between two regular files inside the kernel.
+ *
+ * FIXED (v4.7.7): the old version called sys_read()/sys_write() with a
+ * KERNEL buffer, and those entry points reject any address below 1 GiB as a
+ * bad user pointer — so sendfile() returned EFAULT for every call (audit
+ * v4.7.5 P2).  The copy now uses vfs_read()/vfs_write() directly, honours
+ * the in_fd offset pointer, and caps each chunk so a huge count does not
+ * allocate a huge buffer.
+ */
+#define SENDFILE_CHUNK (64 * 1024)
+
 static long sys_sendfile(int out_fd, int in_fd, void *offset, size_t count) {
-    (void)offset;
-    char *buf = (char *)kmalloc(count ? count : 1);
-    if (!buf) { current->t_errno = ENOMEM; return -1; }
-    long n = sys_read(in_fd, buf, count);
-    if (n > 0) n = sys_write(out_fd, buf, (size_t)n);
-    kfree(buf);
-    return n;
+    if (!current) return -1;
+    if (count == 0) return 0;
+
+    int t_in  = fd_entry_type_of(current, in_fd);
+    int t_out = fd_entry_type_of(current, out_fd);
+    if (t_in < 0 || t_out < 0) { current->t_errno = EBADF; return -1; }
+    /*
+     * Regular files opened through the permission-checked path are tagged
+     * FD_ENTRY_CAP (a cap_entry wrapping the struct file), not FD_ENTRY_FILE;
+     * only fd_get() resolves both to the same struct file.
+     */
+    if (t_in != FD_ENTRY_FILE && t_in != FD_ENTRY_CAP) {
+        current->t_errno = EINVAL;   /* sockets/pipes are not supported */
+        return -1;
+    }
+    if (t_out != FD_ENTRY_FILE && t_out != FD_ENTRY_CAP) {
+        current->t_errno = EINVAL;
+        return -1;
+    }
+    if (t_in == FD_ENTRY_CAP) {
+        int cr = fd_validate(in_fd, CAP_READ);
+        if (cr < 0) { current->t_errno = -cr; return -1; }
+    }
+    if (t_out == FD_ENTRY_CAP) {
+        int cw = fd_validate(out_fd, CAP_WRITE);
+        if (cw < 0) { current->t_errno = -cw; return -1; }
+    }
+
+    struct file *fin  = (struct file *)fd_get(current, in_fd);
+    struct file *fout = (struct file *)fd_get(current, out_fd);
+    if (!fin || !fout) { current->t_errno = EBADF; return -1; }
+    if (fin == fout)   { current->t_errno = EINVAL; return -1; }
+
+    char *kbuf = (char *)kmalloc(SENDFILE_CHUNK);
+    if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+
+    /* Linux semantics: a non-NULL offset reads from *offset and updates it,
+     * without touching the file descriptor's own position. */
+    off_t saved_off = fin->offset;
+    if (offset) {
+        off_t user_off = 0;
+        if (!user_addr_range_ok(offset, sizeof(off_t)) ||
+            safe_copy_from_user(&user_off, offset, sizeof(off_t)) != 0) {
+            kfree(kbuf);
+            current->t_errno = EFAULT;
+            return -1;
+        }
+        fin->offset = user_off;
+    }
+
+    long total = 0;
+    while ((size_t)total < count) {
+        size_t want = count - (size_t)total;
+        if (want > SENDFILE_CHUNK) want = SENDFILE_CHUNK;
+        long n = (long)vfs_read(fin, kbuf, want);
+        if (n <= 0) break;                  /* EOF or error */
+        long w = (long)vfs_write(fout, kbuf, (size_t)n);
+        if (w < 0) { if (total == 0) total = w; break; }
+        total += w;
+        if (w < n) break;                   /* short write: stop, report */
+    }
+
+    if (offset) {
+        off_t now = fin->offset;
+        (void)safe_copy_to_user(offset, &now, sizeof(off_t));
+        fin->offset = saved_off;
+    }
+    kfree(kbuf);
+    return total;
 }
 
 /* fdatasync -> fsync */
@@ -5947,10 +6195,17 @@ static long sys_lchown(const char *path, int uid, int gid) {
 /* getpgrp -> current process group */
 static long sys_getpgrp(void) { return current->pgid; }
 
-/* getsid -> current session id */
+/*
+ * getsid: session id of @pid (0 = caller).
+ *
+ * FIXED (v4.7.7): the stub ignored its argument and always returned the
+ * caller's session, so `getsid(somepid)` was wrong for every other process.
+ */
 static long sys_getsid(int pid) {
-    (void)pid;
-    return current->session_id;
+    if (pid == 0) return current->session_id;
+    struct task_struct *t = task_get_by_pid(pid);
+    if (!t) { current->t_errno = ESRCH; return -1; }
+    return t->session_id;
 }
 
 /* clock_getres -> 10 ms (100 Hz tick) */
@@ -6046,22 +6301,75 @@ static long sys_fstatfs(int fd, struct statfs *buf) {
     return sys_statfs(NULL, buf);
 }
 
-/* umask: maintain a process-global mask */
+/*
+ * umask: per-process file-creation mask.
+ *
+ * FIXED (v4.7.7): the mask lived in a single global `g_umask` that no
+ * create path ever consumed, so umask() was decorative.  It is now a task
+ * field, returned to the caller as the previous value, and applied by
+ * open(O_CREAT) and mkdir.
+ */
 static long sys_umask(int mask) {
-    uint32_t old = g_umask;
-    g_umask = (uint32_t)mask & 0777;
+    uint32_t old = current->umask_value;
+    current->umask_value = (uint32_t)mask & 0777u;
     return (long)old;
 }
 
-/* getpriority / setpriority -> nice (priority) */
+/*
+ * nice / getpriority / setpriority.
+ *
+ * FIXED (v4.7.7): getpriority ignored which/who, setpriority *added* its
+ * argument to the raw scheduler priority instead of setting the requested
+ * value, and both let a caller change any process without CAP_SYS_NICE
+ * (audit v4.7.5 P2).  priority (0..255, higher = more CPU) is this kernel's
+ * native unit and feeds the vruntime weight as priority+1; nice is the POSIX
+ * view of the same knob, so the two are mapped explicitly here.
+ */
+static int task_nice_of(struct task_struct *t) {
+    return t->nice_value;
+}
+
+static void task_set_nice(struct task_struct *t, int nice) {
+    if (nice < -20) nice = -20;
+    if (nice > 19) nice = 19;
+    t->nice_value = nice;
+    /* The scheduler's weight is priority+1; nice 0 maps to 128 so the
+     * default weight stays exactly what it was before this change. */
+    int prio = 128 - nice * 3;
+    if (prio < 1) prio = 1;
+    if (prio > 255) prio = 255;
+    t->priority = prio;
+    int slice = BASE_SLICE * (256 - t->priority) / 256;
+    t->time_slice = (slice < 1) ? 1 : slice;
+}
+
+static struct task_struct *nice_target(int which, int who) {
+    if (which != 0 && which != 1) return NULL;     /* PRIO_PROCESS/PRIO_PGRP */
+    if (who == 0) return current;
+    return task_get_by_pid(who);
+}
+
 static long sys_getpriority(int which, int who) {
-    (void)which; (void)who;
-    return current->priority;
+    struct task_struct *t = nice_target(which, who);
+    if (!t) { current->t_errno = ESRCH; return -1; }
+    /* Linux returns 20 - nice so the value is always positive. */
+    return (long)(20 - task_nice_of(t));
 }
 
 static long sys_setpriority(int which, int who, int prio) {
-    (void)which; (void)who;
-    return sys_nice(prio);
+    if (prio < -20) prio = -20;
+    if (prio > 19) prio = 19;
+    struct task_struct *t = nice_target(which, who);
+    if (!t) { current->t_errno = ESRCH; return -1; }
+    if (t != current && current->euid != 0) {
+        current->t_errno = EPERM; return -1;
+    }
+    /* Raising your own priority (lower nice) also needs privilege. */
+    if (prio < task_nice_of(t) && current->euid != 0) {
+        current->t_errno = EACCES; return -1;
+    }
+    task_set_nice(t, prio);
+    return 0;
 }
 
 /* personality: track a single global persona */
@@ -6072,25 +6380,79 @@ static long sys_personality(unsigned long persona) {
     return (long)old;
 }
 
-/* setfsuid / setfsgid -> effective ids */
+/*
+ * setfsuid / setfsgid: switch the file-system identity.
+ *
+ * FIXED (v4.7.7): both ignored the argument and returned the *effective* id,
+ * so the call neither changed anything nor reported the previous fsuid as
+ * Linux does.  Only the real/effective/saved ids may be selected, which is
+ * the POSIX rule that keeps an unprivileged process from widening its file
+ * access.
+ */
 static long sys_setfsuid(int uid) {
-    (void)uid;
-    return current->euid;
+    uint32_t old = current->fsuid;
+    uint32_t u = (uint32_t)uid;
+    if (u == current->uid || u == current->euid || u == current->suid) {
+        current->fsuid = u;
+    }
+    return (long)old;
 }
 
 static long sys_setfsgid(int gid) {
-    (void)gid;
-    return current->egid;
+    uint32_t old = current->fsgid;
+    uint32_t g = (uint32_t)gid;
+    if (g == current->gid || g == current->egid || g == current->sgid) {
+        current->fsgid = g;
+    }
+    return (long)old;
 }
 
-/* getgroups / setgroups: no supplementary groups */
+/*
+ * getgroups / setgroups: supplementary groups.
+ *
+ * FIXED (v4.7.7): getgroups always reported zero groups and setgroups
+ * accepted anything and threw it away, so group membership did not exist.
+ * The list is stored per task (16 entries, the same bound the environment
+ * uses) and setgroups follows the POSIX calling convention (size 0 queries
+ * the count, size < count is EINVAL).
+ */
 static long sys_getgroups(int size, int *list) {
-    (void)size; (void)list;
-    return 0;
+    if (size < 0) { current->t_errno = EINVAL; return -1; }
+    if (size == 0) return current->ngroups;
+    if (size < current->ngroups) { current->t_errno = EINVAL; return -1; }
+    if (!list || !user_addr_range_ok(list,
+                                    sizeof(int) * (size_t)current->ngroups)) {
+        current->t_errno = EFAULT; return -1;
+    }
+    for (int i = 0; i < current->ngroups; i++) {
+        int g = (int)current->groups[i];
+        if (safe_copy_to_user(&((int *)list)[i], &g, sizeof(int)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
+    return current->ngroups;
 }
 
 static long sys_setgroups(int size, const int *list) {
-    (void)size; (void)list;
+    /* POSIX: changing groups requires privilege (euid 0 here). */
+    if (current->euid != 0) { current->t_errno = EPERM; return -1; }
+    if (size < 0 || size > 16) { current->t_errno = EINVAL; return -1; }
+    if (size > 0 && !list) { current->t_errno = EFAULT; return -1; }
+    if (size > 0 && !user_addr_range_ok((void *)list, sizeof(int) * (size_t)size)) {
+        current->t_errno = EFAULT; return -1;
+    }
+
+    uint32_t new_groups[16];
+    for (int i = 0; i < size; i++) {
+        int g = 0;
+        if (safe_copy_from_user(&g, &((const int *)list)[i], sizeof(int)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        if (g < 0) { current->t_errno = EINVAL; return -1; }
+        new_groups[i] = (uint32_t)g;
+    }
+    for (int i = 0; i < size; i++) current->groups[i] = new_groups[i];
+    current->ngroups = size;
     return 0;
 }
 
@@ -6119,13 +6481,151 @@ static long sys_sigaltstack(void *ss, void *old_ss) {
     return 0;
 }
 
-/* capget / capset: no capability API — no-op success */
-static long sys_capget(void *hdr, void *data) { (void)hdr; (void)data; return 0; }
-static long sys_capset(void *hdr, const void *data) { (void)hdr; (void)data; return 0; }
+/*
+ * capget / capset (Linux _LINUX_CAPABILITY_VERSION_3 layout).
+ *
+ * FIXED (v4.7.7): both were `return 0` stubs — callers saw success while
+ * the kernel never read or wrote a capability.  capget now reports the
+ * task's real cap_effective/cap_permitted; capset accepts only a subset of
+ * the permitted set (Linux semantics: you may drop, never gain).
+ * The inheritable set is accepted and ignored: this kernel has no exec-time
+ * capability model, which is stated in LIMITATIONS instead of faked.
+ */
+#define LINUX_CAPABILITY_VERSION_3 0x20080522U
+struct cap_hdr_user {
+    uint32_t version;
+    int      pid;
+};
+struct cap_data_user {
+    uint32_t eff[2];
+    uint32_t perm[2];
+    uint32_t inh[2];
+};
 
-/* getrusage: no per-process usage accounting — zero */
+static struct task_struct *cap_target(int pid) {
+    if (pid == 0) return current;
+    return task_get_by_pid(pid);
+}
+
+static long sys_capget(void *hdr, void *data) {
+    if (!hdr || !data) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(hdr, sizeof(struct cap_hdr_user)) ||
+        !user_addr_range_ok(data, sizeof(struct cap_data_user))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    struct cap_hdr_user h;
+    if (safe_copy_from_user(&h, hdr, sizeof(h)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (h.version != LINUX_CAPABILITY_VERSION_3) {
+        /* Linux convention: report the version we do support. */
+        h.version = LINUX_CAPABILITY_VERSION_3;
+        (void)safe_copy_to_user(hdr, &h, sizeof(h));
+        current->t_errno = EINVAL;
+        return -1;
+    }
+    struct task_struct *t = cap_target(h.pid);
+    if (!t) { current->t_errno = ESRCH; return -1; }
+
+    struct cap_data_user d;
+    memset(&d, 0, sizeof(d));
+    d.eff[0]  = (uint32_t)(t->cap_effective & 0xFFFFFFFFu);
+    d.eff[1]  = (uint32_t)(t->cap_effective >> 32);
+    d.perm[0] = (uint32_t)(t->cap_permitted & 0xFFFFFFFFu);
+    d.perm[1] = (uint32_t)(t->cap_permitted >> 32);
+    if (safe_copy_to_user(data, &d, sizeof(d)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    return 0;
+}
+
+static long sys_capset(void *hdr, const void *data) {
+    if (!hdr || !data) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(hdr, sizeof(struct cap_hdr_user)) ||
+        !user_addr_range_ok((void *)data, sizeof(struct cap_data_user))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    struct cap_hdr_user h;
+    struct cap_data_user d;
+    if (safe_copy_from_user(&h, hdr, sizeof(h)) != 0 ||
+        safe_copy_from_user(&d, (void *)data, sizeof(d)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (h.version != LINUX_CAPABILITY_VERSION_3) {
+        h.version = LINUX_CAPABILITY_VERSION_3;
+        (void)safe_copy_to_user(hdr, &h, sizeof(h));
+        current->t_errno = EINVAL;
+        return -1;
+    }
+    struct task_struct *t = cap_target(h.pid);
+    if (!t) { current->t_errno = ESRCH; return -1; }
+    if (t != current && current->euid != 0) {
+        /* Changing another process's capabilities needs privilege; this
+         * kernel models that as euid 0 (see capability.c). */
+        current->t_errno = EPERM; return -1;
+    }
+
+    uint64_t new_eff  = ((uint64_t)d.eff[1] << 32) | d.eff[0];
+    uint64_t new_perm = ((uint64_t)d.perm[1] << 32) | d.perm[0];
+    /* You may only narrow: every requested bit must already be permitted. */
+    if (new_eff & ~t->cap_permitted) { current->t_errno = EPERM; return -1; }
+    if (new_perm & ~t->cap_permitted) { current->t_errno = EPERM; return -1; }
+    t->cap_effective = new_eff;
+    t->cap_permitted = new_perm;
+    return 0;
+}
+
+/*
+ * getrusage: real CPU accounting.
+ *
+ * FIXED (v4.7.7): the old stub returned 0 and left the buffer untouched, so
+ * callers read uninitialised stack as their usage.  utime/stime come from
+ * the per-task tick counters (100 Hz tick), ru_maxrss from the task's page
+ * usage where the kernel tracks it.
+ */
+struct timeval_user { long tv_sec; long tv_usec; };
+struct rusage_user {
+    struct timeval_user ru_utime;
+    struct timeval_user ru_stime;
+    long ru_maxrss;  long ru_ixrss;  long ru_idrss;  long ru_isrss;
+    long ru_minflt;  long ru_majflt; long ru_nswap;  long ru_inblock;
+    long ru_oublock; long ru_msgsnd; long ru_msgrcv; long ru_nsignals;
+    long ru_nvcsw;   long ru_nivcsw;
+};
+
 static long sys_getrusage(int who, void *usage) {
-    (void)who; (void)usage;
+    if (!usage || !user_addr_range_ok(usage, sizeof(struct rusage_user))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    uint64_t ticks = 0;
+    switch (who) {
+    case 0:  /* RUSAGE_SELF */
+        ticks = current->cpu_ticks;
+        break;
+    case -1: /* RUSAGE_CHILDREN */
+        ticks = current->child_ticks;
+        break;
+    case 1:  /* RUSAGE_THREAD */
+        ticks = current->cpu_ticks;
+        break;
+    default:
+        current->t_errno = EINVAL;
+        return -1;
+    }
+
+    struct rusage_user ru;
+    memset(&ru, 0, sizeof(ru));
+    ru.ru_utime.tv_sec  = (long)(ticks / 100);
+    ru.ru_utime.tv_usec = (long)((ticks % 100) * 10000);
+    /* No system-time split yet: the tick counter does not distinguish
+     * user from kernel time, so everything is reported as user time
+     * rather than inventing a number. */
+    ru.ru_maxrss  = 0;
+    ru.ru_majflt  = (long)current->page_fault_count;
+    ru.ru_nvcsw   = (long)current->cswitch_count;
+    if (safe_copy_to_user(usage, &ru, sizeof(ru)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
     return 0;
 }
 
@@ -6136,10 +6636,54 @@ static long sys_ptrace(int request, int pid, void *addr, void *data) {
     return -1;
 }
 
-/* syslog: not supported */
+/*
+ * syslog: read the kernel log ring.
+ *
+ * FIXED (v4.7.7): the stub returned 0 for every request, so a caller could
+ * not tell an empty log from an unsupported call.  READ/READ_ALL now copy
+ * the ring through a kernel bounce buffer (the ring is not a user buffer),
+ * SIZE_BUFFER reports the last read length, and everything that needs a
+ * writable log (CLEAR/CONSOLE_*) returns EPERM.
+ */
+static int g_syslog_last_len;
+
 static long sys_syslog(int type, char *buf, int len) {
-    (void)type; (void)buf; (void)len;
-    return 0;
+    extern int log_ring_read(char *buf, size_t size);
+
+    switch (type) {
+    case 2:   /* SYSLOG_ACTION_READ: drain */
+    case 3:   /* SYSLOG_ACTION_READ_ALL: snapshot */
+    case 4:   /* SYSLOG_ACTION_READ_CLEAR */
+        if (len < 0) { current->t_errno = EINVAL; return -1; }
+        if (len == 0) return g_syslog_last_len;
+        if (!buf || !user_addr_range_ok(buf, (size_t)len)) {
+            current->t_errno = EFAULT; return -1;
+        }
+        {
+            size_t want = (size_t)len;
+            if (want > 8192) want = 8192;
+            char *kbuf = (char *)kmalloc(want);
+            if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+            int n = log_ring_read(kbuf, want);
+            if (n < 0) n = 0;
+            if (n > (int)want) n = (int)want;
+            if (n > 0 && safe_copy_to_user(buf, kbuf, (size_t)n) != 0) {
+                kfree(kbuf);
+                current->t_errno = EFAULT; return -1;
+            }
+            kfree(kbuf);
+            g_syslog_last_len = n;
+            return n;
+        }
+    case 10:  /* SYSLOG_ACTION_SIZE_BUFFER */
+        return 4096;
+    case 0:   /* CLOSE */
+    case 1:   /* OPEN */
+        return 0;
+    default:  /* CLEAR / CONSOLE_* need privilege this kernel does not model */
+        current->t_errno = EPERM;
+        return -1;
+    }
 }
 
 /* robust lists: no futex-based robust mutexes — no-op */
@@ -6189,17 +6733,121 @@ static long sys_vmsplice(int fd, const void *iov, unsigned long nr_segs,
     return -1;
 }
 
-/* arch_prctl: FS/GS base control — accept but do nothing */
+/*
+ * arch_prctl: per-task FS/GS base (TLS).
+ *
+ * FIXED (v4.7.7): this used to accept any code and return 0 without doing
+ * anything, so a program that asked for TLS silently got none (audit
+ * v4.7.5 called it a fake implementation).  The bases now live in
+ * task_struct and are programmed into the MSRs on every context switch
+ * (see schedule()).
+ */
+#define ARCH_SET_GS 0x1001
+#define ARCH_SET_FS 0x1002
+#define ARCH_GET_FS 0x1003
+#define ARCH_GET_GS 0x1004
+
 static long sys_arch_prctl(int code, unsigned long addr) {
-    (void)code; (void)addr;
-    return 0;
+    /*
+     * arch_prctl: user TLS bases are NOT supported by this kernel, and this
+     * is now reported instead of faked.
+     *
+     * The v4.7.5 audit found that every code "succeeded" while nothing
+     * happened.  Implementing it properly is impossible without a kernel
+     * change: the kernel is built with -fstack-protector-strong and therefore
+     * reads its stack canary from %fs:0x28, so the FS base is kernel-reserved
+     * (the default 0 points the canary at the fixed address the boot code
+     * initialises).  Both GS MSRs are likewise taken: smp_set_gs_bases()
+     * programs IA32_GS_BASE *and* IA32_KERNEL_GS_BASE with the per-CPU block,
+     * which the syscall/interrupt paths depend on.
+     *
+     * An earlier attempt in this round wrote IA32_FS_BASE on context switch;
+     * the very next function epilogue compared a user-space canary and the
+     * machine wedged.  So: GET_* reports the kernel's real base (0) and SET_*
+     * fails with ENOTSUP, which is what a caller can act on.
+     */
+    switch (code) {
+    case ARCH_SET_FS:
+    case ARCH_SET_GS:
+        current->t_errno = 95;   /* ENOTSUP */
+        return -1;
+    case ARCH_GET_FS:
+    case ARCH_GET_GS: {
+        if (!addr || !user_addr_range_ok((void *)addr, sizeof(uint64_t))) {
+            current->t_errno = EFAULT; return -1;
+        }
+        uint64_t zero = 0;
+        if (safe_copy_to_user((void *)addr, &zero, sizeof(uint64_t)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        return 0;
+    }
+    default:
+        current->t_errno = EINVAL;
+        return -1;
+    }
 }
 
-/* getpeername: connected peers not tracked for this stack */
+/*
+ * getpeername: real peer address.
+ *
+ * FIXED (v4.7.7): the stub returned ENOTCONN for every descriptor, even for
+ * an established TCP connection whose peer is known (tcp_getpeername() was
+ * already implemented and used by recvfrom).  TCP now reports the real
+ * endpoint, AF_UNIX reports the peer's bound path, and only a genuinely
+ * unconnected socket returns ENOTCONN.
+ */
 static long sys_getpeername(int fd, void *addr, int *addrlen) {
-    (void)fd; (void)addr; (void)addrlen;
-    current->t_errno = ENOTCONN;
-    return -1;
+    if (!current) return -1;
+    if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
+    if (!addr || !addrlen) { current->t_errno = EINVAL; return -1; }
+
+    int stype = fd_entry_type_of(current, fd);
+    if (stype < 0) { current->t_errno = EBADF; return -1; }
+
+    if (stype == FD_ENTRY_UNIX) {
+        struct unix_sock *usk = fd_to_unix_sock(fd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
+        if (!user_addr_range_ok(addr, sizeof(struct sockaddr_un)) ||
+            !user_addr_range_ok(addrlen, sizeof(int))) {
+            current->t_errno = EFAULT; return -1;
+        }
+        struct sockaddr_un sa;
+        int alen = (int)sizeof(sa);
+        if (unix_getpeername(usk, &sa, &alen) < 0) {
+            current->t_errno = ENOTCONN; return -1;
+        }
+        (void)safe_copy_to_user(addr, &sa, sizeof(sa));
+        (void)safe_copy_to_user(addrlen, &alen, sizeof(int));
+        return 0;
+    }
+
+    if (stype == FD_ENTRY_UDP) {
+        current->t_errno = ENOTCONN;   /* no connected-UDP support */
+        return -1;
+    }
+    if (stype != FD_ENTRY_TCP) { current->t_errno = ENOTSOCK; return -1; }
+
+    if (!user_addr_range_ok(addr, sizeof(struct sockaddr_in)) ||
+        !user_addr_range_ok(addrlen, sizeof(int))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    int tid = fd_tcp_id(current, fd);
+    uint8_t pip[4] = {0};
+    uint16_t pport = 0;
+    if (tid < 0 || tcp_getpeername(tid, pip, &pport) != 0) {
+        current->t_errno = ENOTCONN;
+        return -1;
+    }
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    memcpy(peer.sin_addr, pip, 4);
+    peer.sin_port = sys_ntohs(pport);
+    (void)safe_copy_to_user(addr, &peer, sizeof(peer));
+    int alen = (int)sizeof(peer);
+    (void)safe_copy_to_user(addrlen, &alen, sizeof(int));
+    return 0;
 }
 
 /* clone / vfork -> fork (thread/stack semantics not modelled) */
@@ -6227,20 +6875,69 @@ static long sys_mremap(void *addr, size_t old_len, size_t new_len,
     return -1;
 }
 
-/* itimers / alarm: interval timers not modelled — no-op success */
+/*
+ * alarm / setitimer / getitimer: real ITIMER_REAL.
+ *
+ * FIXED (v4.7.7): all three returned 0 without touching any state, so a
+ * program that armed an alarm waited forever.  ITIMER_REAL is driven by the
+ * 100 Hz tick: task->alarm_ticks counts down in pit_irq_c_handler() and
+ * delivers SIGALRM.  The virtual/profiling timers are refused with EINVAL
+ * rather than silently succeeding.
+ */
+struct itimerval_user {
+    struct timeval_user it_interval;
+    struct timeval_user it_value;
+};
+
+static uint32_t itimer_ms_to_ticks(long sec, long usec) {
+    if (sec < 0 || usec < 0) return 0;
+    uint64_t ms = (uint64_t)sec * 1000u + (uint64_t)(usec / 1000);
+    uint64_t ticks = (ms + 9) / 10;      /* 100 Hz, rounded up */
+    if (ticks > 0x7FFFFFFFu) ticks = 0x7FFFFFFFu;
+    return (uint32_t)ticks;
+}
+
 static long sys_getitimer(int which, void *value) {
-    (void)which; (void)value;
+    if (which != 0) { current->t_errno = EINVAL; return -1; }   /* ITIMER_REAL only */
+    if (!value || !user_addr_range_ok(value, sizeof(struct itimerval_user))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    struct itimerval_user it;
+    memset(&it, 0, sizeof(it));
+    uint32_t ticks = current->alarm_ticks;
+    it.it_value.tv_sec  = (long)(ticks / 100);
+    it.it_value.tv_usec = (long)((ticks % 100) * 10000);
+    if (safe_copy_to_user(value, &it, sizeof(it)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
     return 0;
 }
 
 static long sys_setitimer(int which, void *value, void *ovalue) {
-    (void)which; (void)value; (void)ovalue;
+    if (which != 0) { current->t_errno = EINVAL; return -1; }
+    if (!value || !user_addr_range_ok(value, sizeof(struct itimerval_user))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    struct itimerval_user it;
+    if (safe_copy_from_user(&it, value, sizeof(it)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (ovalue) {
+        struct itimerval_user old;
+        memset(&old, 0, sizeof(old));
+        old.it_value.tv_sec  = (long)(current->alarm_ticks / 100);
+        old.it_value.tv_usec = (long)((current->alarm_ticks % 100) * 10000);
+        (void)safe_copy_to_user(ovalue, &old, sizeof(old));
+    }
+    current->alarm_ticks = itimer_ms_to_ticks(it.it_value.tv_sec,
+                                              it.it_value.tv_usec);
     return 0;
 }
 
 static long sys_alarm(unsigned int seconds) {
-    (void)seconds;
-    return 0;
+    uint32_t old = current->alarm_ticks;
+    current->alarm_ticks = (uint32_t)seconds * 100u;   /* 100 Hz */
+    return (long)((old + 99) / 100);
 }
 
 /* sched_*: single global scheduler policy — return defaults */

@@ -1692,6 +1692,9 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
 
 ### 23.1 SYS_GETRUSAGE (98) — 获取资源使用情况
 
+**状态（v4.7.7）**：填充 utime（tick 计数换算成 timeval）、ru_majflt、ru_nvcsw。
+内核不区分用户态/内核态时间，因此 ru_stime 如实为 0（不编造数字）。
+
 ```c
 int getrusage(int who, struct rusage *usage);
 ```
@@ -1739,9 +1742,15 @@ int prctl(int option, unsigned long arg2, unsigned long arg3, unsigned long arg4
 int arch_prctl(int code, unsigned long addr);
 ```
 
-**参数**:
-- `code`: ARCH_SET_FS=0x1002（设置 FS 段基址）, ARCH_GET_FS=0x1003（获取 FS 段基址）
-- `addr`: 段基址
+**状态（v4.7.7 更正）**：**用户 TLS 基址不支持**。内核以 `-fstack-protector-strong`
+编译，栈金丝雀位于 `%fs:0x28`，FS 基址必须保持内核的固定值；两个 GS MSR 也被 per-CPU
+状态占用。因此：
+
+- `ARCH_SET_FS`(0x1002) / `ARCH_SET_GS`(0x1001) → 返回 -1，`ENOTSUP`
+- `ARCH_GET_FS`(0x1003) / `ARCH_GET_GS`(0x1004) → 返回 0，并写出真实基址（0）
+- 其它 code → `EINVAL`
+
+旧版本文档把本调用描述为可用，属于超前声明；v4.7.5 审查确认为"恒成功但不生效"的假实现。
 
 **描述**: x86_64 架构特定控制，用于线程本地存储（TLS）。
 
@@ -1893,6 +1902,10 @@ int msgctl(int msqid, int cmd, struct msqid_ds *buf);
 ## 25. 系统信息扩展（v4.2.6 新增）
 
 ### 25.1 SYS_SYSLOG (103) — 读取内核日志
+
+**状态（v4.7.7）**：READ(2)/READ_ALL(3)/READ_CLEAR(4) 真实读日志环；
+SIZE_BUFFER(10) 返回容量；OPEN/CLOSE 返回 0；CLEAR 与 CONSOLE_* 返回 `EPERM`
+（本内核没有"谁能改控制台日志"的权限模型，明确拒绝而不是假装成功）。
 
 ```c
 int syslog(int type, char *buf, int len);

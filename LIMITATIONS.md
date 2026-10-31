@@ -188,6 +188,10 @@ The following items were reported as limitations but have been verified as fixed
 - NVMe: BARRIER/CID/PRP 修过 6 处，未经实测
 
 ### 用户态 / ELF / 动态链接
+- **用户态 TLS 基址（arch_prctl）不支持**（v4.7.7 核实）：内核栈保护依赖
+  `%fs:0x28`，FS 基址必须固定；两个 GS MSR 也被 per-CPU 状态占用。`ARCH_SET_FS/GS`
+  返回 ENOTSUP，`ARCH_GET_*` 返回真实基址 0。要做真正的线程局部存储，需要先把内核
+  金丝雀改到 GS 段或关闭 `-fstack-protector`。
 - 内核 Shell: 42 个命令条目（含 la/ll 别名，唯一命令 40 个）；用户态 Shell（v4.5.1 重写）约 25 条分派（help 列 22 项）（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用）
 - 动态链接器 ld-so: 自研 ~1350 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定）；v4.6.0 曾把 PLT 蹦床栈偏移写错（差 8 字节），v4.7.0 修复后 `exec /dynhello` 实测输出 `dynamic link OK (libdyn.so)`
 - 自研 libc: printf（%d/%s/%x/%p/%0Nd/%ll 等）/malloc(brk)/文件流（fopen 全模式）/errno/全套系统调用包装（mmap/munmap/msync/lseek/fstat/pipe/dup/getdents/uid/access/times/getcwd 等）；无 scanf、无 setjmp /* FIXED (v4.5.1) */

@@ -197,6 +197,18 @@ void pit_irq_c_handler(void *rsp) {
      * the current task's time_slice and sets need_resched when
      * the time slice is exhausted.
      */
+    /*
+     * FIXED (v4.7.7): drive alarm()/setitimer(ITIMER_REAL).  Every CPU
+     * counts down the task it is running; when the counter reaches zero the
+     * task gets SIGALRM, exactly like a POSIX real-time alarm.
+     */
+    if (current && current->cpu_id == my_cpu && current->alarm_ticks > 0) {
+        if (--current->alarm_ticks == 0) {
+            extern int do_sys_kill(int pid, int sig);
+            (void)do_sys_kill(current->pid, 14 /* SIGALRM */);
+        }
+    }
+
     if (current && current->cpu_id == my_cpu) {
         schedule_tick();
 

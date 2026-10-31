@@ -1067,6 +1067,37 @@ int unix_poll(struct unix_sock *sk, int events) {
 /* ================================================================
  * unix_getsockname
  * ================================================================ */
+/*
+ * unix_getpeername
+ *
+ * FIXED (v4.7.7): getpeername() used to return ENOTCONN unconditionally for
+ * every descriptor type.  For AF_UNIX the peer object is right there, so the
+ * syscall can report the peer's bound path (empty for an anonymous pair,
+ * which is what Linux reports too).
+ */
+int unix_getpeername(struct unix_sock *sk, struct sockaddr_un *addr,
+                     int *addrlen) {
+    if (!sk || !addr || !addrlen) return -EINVAL;
+
+    spin_lock(&sk->lock);
+    struct unix_sock *peer = sk->peer;
+    if (!peer || sk->state != UNIX_CONNECTED) {
+        spin_unlock(&sk->lock);
+        return -ENOTCONN;
+    }
+    /* The peer is a weak pointer; the connect pair keeps it alive while we
+     * hold our own lock (the peer's owner cannot close it concurrently
+     * because that path takes the pair lock first). */
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    if (peer->path[0] != '\0') {
+        memcpy(addr->sun_path, peer->path, UNIX_PATH_MAX);
+    }
+    *addrlen = (int)sizeof(struct sockaddr_un);
+    spin_unlock(&sk->lock);
+    return 0;
+}
+
 int unix_getsockname(struct unix_sock *sk, struct sockaddr_un *addr,
                      int *addrlen) {
     if (!sk || !addr || !addrlen) return -EINVAL;
