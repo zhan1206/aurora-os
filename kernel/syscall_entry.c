@@ -32,47 +32,42 @@ static inline uint64_t rdmsr(uint32_t msr) {
     return ((uint64_t)high << 32) | low;
 }
 
-void syscall_init(void) {
-    /* MSR addresses */
-    const uint32_t IA32_EFER          = 0xC0000080;
-    const uint32_t IA32_STAR          = 0xC0000081;
-    const uint32_t IA32_LSTAR         = 0xC0000082;
-    const uint32_t IA32_FMASK         = 0xC0000084;
-    const uint32_t IA32_GS_BASE       = 0xC0000101;
-    const uint32_t IA32_KERNEL_GS_BASE = 0xC0000102;
+/*
+ * syscall_init_cpu: per-core SYSCALL/SYSRET MSR setup (no GS bases).
+ *
+ * FIXED (v4.7.5): these MSRs (EFER, STAR, LSTAR, FMASK) are PER-CPU.  Until
+ * now only the BSP ran them.  An AP comes out of INIT-SIPI with EFER.SCE = 0,
+ * so the first `syscall` executed by a user task scheduled on an AP raised
+ * #UD and the task died with SIGILL (QEMU: "signal: terminating pid=2 on
+ * sig=4" immediately after the first user task was placed on CPU 2).
+ * ap_entry() now calls this on every AP.
+ */
+void syscall_init_cpu(void) {
+    const uint32_t IA32_EFER  = 0xC0000080;
+    const uint32_t IA32_STAR  = 0xC0000081;
+    const uint32_t IA32_LSTAR = 0xC0000082;
+    const uint32_t IA32_FMASK = 0xC0000084;
 
     /* 1. Enable SYSCALL/SYSRET (EFER.SCE = bit 0) */
     uint64_t efer = rdmsr(IA32_EFER);
     efer |= 1;  /* SCE */
     wrmsr(IA32_EFER, efer);
 
-    /* 2. Set LSTAR to syscall entry point */
-    uint64_t addr = (uint64_t)(uintptr_t)syscall_entry;
-    wrmsr(IA32_LSTAR, addr);
+    /* 2. LSTAR = syscall entry point */
+    wrmsr(IA32_LSTAR, (uint64_t)(uintptr_t)syscall_entry);
 
-    /* 3. STAR: [63:48] = SYSRET base, [47:32] = SYSCALL CS (kernel CS)
-     *   SYSRET loads: CS = (STAR[63:48] + 16) | 3, SS = (STAR[63:48] + 8) | 3
-     *   GDT (arch/x86_64/gdt.S, FIXED v4.5.1 P0-SYSRET-SWAP):
-     *     entry 1 = kernel code 0x08, entry 2 = kernel data 0x10,
-     *     entry 3 = user DATA  0x18, entry 4 = user CODE  0x20.
-     *   With STAR[63:48] = 0x10:
-     *     SYSRET CS = (0x10+16)|3 = 0x23 (user code)  ✓
-     *     SYSRET SS = (0x10+8) |3 = 0x1B (user data)  ✓
-     *   SYSCALL CS = STAR[47:32] = 0x08 (kernel code), SS = 0x10.
-     *   The old value 0x13 produced CS=0x23(=data) / SS=0x1B(=code),
-     *   which crashed the first iretq out of an interrupt taken in
-     *   user mode with #GP(0x20) (QEMU -d int: cpl=3 IP=0023:...).
-     */
-    uint64_t star = ((uint64_t)0x10 << 48) | ((uint64_t)0x08 << 32);
-    wrmsr(IA32_STAR, star);
+    /* 3. STAR: SYSRET base 0x10, SYSCALL CS 0x08 (see syscall_init notes) */
+    wrmsr(IA32_STAR, ((uint64_t)0x10 << 48) | ((uint64_t)0x08 << 32));
 
-    /* 4. FMASK: flags to clear on syscall entry.
-     *    Bit 9  = IF (disable interrupts during syscall)
-     *    Bit 10 = DF (clear direction flag)
-     *    Bit 8  = TF (disable single-step during syscall)
-     *    Bit 18 = AC (alignment check)
-     */
+    /* 4. FMASK: clear IF, DF, TF, AC on entry */
     wrmsr(IA32_FMASK, (1 << 9) | (1 << 10) | (1 << 8) | (1 << 18));
+}
+
+void syscall_init(void) {
+    const uint32_t IA32_GS_BASE       = 0xC0000101;
+    const uint32_t IA32_KERNEL_GS_BASE = 0xC0000102;
+
+    syscall_init_cpu();
 
     /* 5. Initialize GS bases for swapgs.
      *    MSR_KERNEL_GS_BASE: base address for kernel GS segment.

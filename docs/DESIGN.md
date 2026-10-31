@@ -34,29 +34,39 @@ Use ECDSA on the NIST P-256 (secp256r1) curve for kernel module signature verifi
 - No CRL/revocation mechanism
 - No key rotation support
 
-## 2. SMP Scheduling: Starter APs, Single Scheduling CPU
+## 2. SMP Scheduling: Per-CPU Run Queues, Real AP Scheduling
 
-### Decision
-APs are started and kept alive (they take interrupts and their per-CPU data is
-initialized), but **only the BSP runs the scheduler**.  Per-CPU runqueues and
-task stealing are not wired up.
+### Decision (v4.7.5)
+Every online CPU owns a run queue and drains it with its own `schedule()` loop.
+APs are full scheduler owners, not parked interrupt sinks.
 
 ### Rationale
-- The task-placement / load-balancing protocol is not finished; pretending to
-  balance load would silently drop or duplicate runnable tasks.
-- Honest behavior beats a half-migrated task: `ap_idle_loop()` parks the AP in a
-  halt loop and the boot banner/LIMITATIONS say so.
+- A task only ever executes the kernel stack published for its CPU, so each CPU
+  must publish its own `current`, idle context, `kernel_stack` and TSS.RSP0.
+- Cross-CPU wakeups must target the owning CPU (IPI_RESCHED), and a reschedule
+  request is per-CPU (`cpu_data.resched_pending`) — a global flag lets the wrong
+  CPU reschedule while the CPU with new work keeps running.
+- Migration must never resume a live stack elsewhere: `task_struct.on_cpu`
+  marks a task that is executing (or already committed to run).  Work stealing
+  and affinity migration refuse anything with `on_cpu != 0`.
+- A donor keeps at least one runnable task; otherwise two idle CPUs steal the
+  same task back and forth without making progress.
 
 ### Implementation
-- File: `kernel/smp.c`
-- `per_cpu_rq[NCPU]` and `smp_steal_task()` exist but are **not wired** (dead code)
-- `ap_idle_loop()`: AP halts/parks and services interrupts; it does not schedule
-- IPI for TLB shootdown and reschedule is implemented
+- File: `kernel/smp.c`, `kernel/sched.c`
+- `ap_idle_loop()`: adopts the AP's own idle task and calls `schedule()`
+- `schedule()`: picks from the local rb-tree; when the CPU is about to idle it
+  calls `smp_schedule()` (pull-based steal, two rq locks in CPU-id order)
+- `task_wakeup()`: inserts on the owner CPU and sends IPI_RESCHED; honors affinity
+- `smp_migrate_task()`: atomic move of a READY task (used by `sched_setaffinity`)
+- Per-CPU MSR/CR setup in `ap_entry()`: EFER/STAR/LSTAR/FMASK and
+  CR0/CR4 (OSFXSR, SMEP/SMAP) are per-core and were previously BSP-only
 
 ### Limitations
-- No multi-core task execution (single scheduling CPU)
-- No NUMA awareness
-- No CFS-style load tracking across CPUs
+- A RUNNING task cannot be migrated (no stop-the-world IPI protocol); affinity
+  changes take effect at its next wakeup
+- No NUMA awareness, no periodic load balancer, no RT classes
+- Preemption still happens at syscall-return checkpoints, not on every IRET
 
 ## 3. TCP Congestion Control: NewReno
 

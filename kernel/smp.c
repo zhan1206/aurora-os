@@ -79,13 +79,13 @@ uint32_t mcs_slot_used[MAX_CPUS];
  * GS while this is 0. */
 volatile int gs_bases_live = 0;
 
-/* Whether APs pull tasks off their run queues.  Currently 0: APs come
- * online and take interrupts, but the per-CPU run-queue locking protocol
- * still deadlocks under concurrent scheduling (MCS LOCK PANIC stage=7 in
- * smp_schedule, reached from the timer IRQ on an AP).  Until that is
- * reworked, tasks are placed on and executed by the BSP only, so a
- * -smp N boot is stable and honest rather than hanging. */
+/* Whether APs pull tasks off their run queues.  1 once smp_init() saw more
+ * than one CPU online (v4.7.5: APs now really schedule — see ap_idle_loop).
+ * Kept as a flag because create_task()/schedule() must still work on a
+ * single-CPU boot and because the selftest pins tasks by CPU. */
 int smp_ap_sched_enabled = 0;
+/* Whether pull-based work stealing is armed (multi-CPU only). */
+int smp_balance_enabled = 0;   /* FIXED (v4.7.5): enabled with AP scheduling */
 
 /* Debug breadcrumbs for MCS invariant trips (temporary). */
 volatile const void *mcs_dbg_last_lock[MAX_CPUS];
@@ -154,6 +154,10 @@ void mcs_lock_panic_at(unsigned int word, unsigned int depth, int stage,
     n = mcs_panic_num(b, n, (uint64_t)word, 16, 1, (int)sizeof(b));
     n = mcs_panic_put(b, n, " cpu=", (int)sizeof(b));
     n = mcs_panic_num(b, n, (uint64_t)(unsigned)current_cpu_id(), 10, 1, (int)sizeof(b));
+    n = mcs_panic_put(b, n, " owner=0x", (int)sizeof(b));
+    n = mcs_panic_num(b, n,
+                      (uint64_t)(uintptr_t)mcs_current_owner(current_cpu_id()),
+                      16, 1, (int)sizeof(b));
     n = mcs_panic_put(b, n, " depth=", (int)sizeof(b));
     n = mcs_panic_num(b, n, (uint64_t)depth, 10, 1, (int)sizeof(b));
     n = mcs_panic_put(b, n, "\n", (int)sizeof(b));
@@ -214,7 +218,6 @@ static int smp_initialized = 0;
  * ================================================================ */
 static void smp_init_percpu(int cpu_id);
 static void ap_idle_loop(void);
-static int smp_steal_task(int target_cpu);
 static void smp_set_gs_bases(struct cpu_data *cpu);
 extern void ap_entry(void);
 
@@ -650,112 +653,16 @@ static void build_trampoline(uint64_t pml4_phys) {
  *   5. Jumps into the scheduler
  * ================================================================ */
 
+
 /* ================================================================
- * FIXED (v4.3.8): SMP-002 — Improved task stealing for load balancing
- *
- * Steals a task from the busiest CPU's run queue to the target CPU's
- * run queue.  Previously only stole from CPU 0, which was ineffective
- * on systems with >2 CPUs.  Now iterates all online CPUs to find the
- * one with the most stealable tasks, selecting the task with the
- * highest vruntime (least important) to minimize disruption.
+ * FIXED (v4.7.5): task stealing lives in sched.c (rq_take_ready /
+ * smp_schedule).  This file used to carry a second, independent stealer
+ * (SMP-002) that walked only the circular list, did not check the victim's
+ * state or tree membership, and skipped the donor's `current` by assuming
+ * it sat at the head.  It was never wired to anything, so it never ran; it
+ * is deleted rather than kept as a second source of truth for run-queue
+ * mutation.
  * ================================================================ */
-/* Task stealing is implemented but idle APs do not call it yet: enabling
- * concurrent run-queue access exposed a locking deadlock in the per-CPU
- * run-queue protocol (see ap_idle_loop).  Kept compiled — it is the basis
- * for re-enabling AP scheduling once that protocol is reworked. */
-static int smp_steal_task(int target_cpu) __attribute__((unused));
-static int smp_steal_task(int target_cpu) {
-    struct run_queue *dst_rq = &per_cpu_rq[target_cpu];
-    int best_cpu = -1;
-    int best_count = 0;
-
-    /* FIXED (v4.3.8): SMP-002 — Find the busiest CPU to steal from */
-    for (int i = 0; i < num_cpus; i++) {
-        if (i == target_cpu) continue;
-        if (!cpu_data[i].online) continue;
-        struct run_queue *rq = &per_cpu_rq[i];
-        if (rq->count > 1 && rq->count > best_count) {
-            best_count = rq->count;
-            best_cpu = i;
-        }
-    }
-
-    if (best_cpu < 0) return -1;  /* No CPU has stealable tasks */
-
-    struct run_queue *src_rq = &per_cpu_rq[best_cpu];
-
-    /* FIXED (v4.6.0): RPT-§6.2 — lock the two run queues in CPU-id order
-     * (the old fixed src→dst order could AB-BA deadlock against a
-     * simultaneous reverse steal) and disable interrupts while holding a
-     * run-queue lock, exactly like every other rq user. */
-    uint64_t irq = irq_save();
-    if (best_cpu < target_cpu) {
-        spin_lock(&src_rq->lock);
-        spin_lock(&dst_rq->lock);
-    } else {
-        spin_lock(&dst_rq->lock);
-        spin_lock(&src_rq->lock);
-    }
-
-    if (src_rq->count <= 1) {
-        /* Only idle task, nothing to steal */
-        spin_unlock(&dst_rq->lock);
-        spin_unlock(&src_rq->lock);
-        irq_restore(irq);
-        return -1;
-    }
-
-    /* Find the task with the highest vruntime (least important) */
-    struct task_struct *t = src_rq->head;
-    struct task_struct *victim = NULL;
-    uint64_t max_vruntime = 0;
-
-    do {
-        if (t->pid > 0 && t->vruntime > max_vruntime) {
-            max_vruntime = t->vruntime;
-            victim = t;
-        }
-        t = t->next;
-    } while (t != src_rq->head);
-
-    if (victim) {
-        /* Remove from source queue */
-        if (victim->next == victim) {
-            src_rq->head = NULL;
-        } else {
-            struct task_struct *prev = src_rq->head;
-            while (prev->next != victim) prev = prev->next;
-            prev->next = victim->next;
-            if (src_rq->head == victim) src_rq->head = victim->next;
-        }
-        src_rq->count--;
-        rb_erase(&src_rq->ready_tree, &victim->rb_node);
-        victim->in_ready_tree = 0;
-
-        /* Add to destination queue */
-        victim->next = (dst_rq->head) ? dst_rq->head : victim;
-        if (dst_rq->head) {
-            struct task_struct *last = dst_rq->head;
-            while (last->next != dst_rq->head) last = last->next;
-            last->next = victim;
-        } else {
-            dst_rq->head = victim;
-        }
-        dst_rq->count++;
-        victim->cpu_id = target_cpu;
-        victim->rb_node.key = victim->vruntime;
-        rb_insert(&dst_rq->ready_tree, &victim->rb_node);
-        victim->in_ready_tree = 1;
-
-        log_printf(LOG_LEVEL_DEBUG, "smp: stolen task %s (pid=%d) from CPU %d to CPU %d\n",
-                   victim->name, victim->pid, best_cpu, target_cpu);
-    }
-
-    spin_unlock(&dst_rq->lock);
-    spin_unlock(&src_rq->lock);
-    irq_restore(irq);
-    return (victim != NULL) ? 0 : -1;
-}
 
 /* ================================================================
  * FIXED (v4.3.4): SMP-001 — AP core idle loop with scheduling
@@ -768,28 +675,52 @@ static int smp_steal_task(int target_cpu) {
  * ================================================================ */
 static void ap_idle_loop(void) {
     int cpu_id = (int)this_cpu()->cpu_id;
-    log_printf(LOG_LEVEL_INFO, "smp: CPU %d entering idle loop\n", cpu_id);
 
-    while (1) {
-        /* Wait until SMP scheduling is fully initialized */
-        if (!smp_sched_ready) {
-            asm volatile ("sti; hlt; cli" ::: "memory");
-            continue;
-        }
+    /* Phase 1: wait for the BSP to finish bring-up (the per-CPU blocks and
+     * the run queues are only consistent once smp_sched_ready is set). */
+    while (!smp_sched_ready) {
+        asm volatile ("sti; hlt; cli" ::: "memory");
+    }
 
-        /* FIXED (v4.5.2): SMP-AP-IDLE-SAFE — the APs now come online and
-         * take interrupts, but they do NOT pull work off the run queues
-         * yet.  Running schedule()/smp_steal_task() concurrently with the
-         * BSP exposed a run-queue deadlock (MCS LOCK PANIC: stage=1 on
-         * per_cpu_rq[0].lock from create_task).  The remaining issue is in
-         * the per-CPU run-queue locking protocol, not in AP bring-up, so
-         * it is tracked separately rather than risking a boot-time hang.
-         *
-         * Until that protocol is reworked, APs park here with interrupts
-         * enabled (so they still receive IPIs and keep their LAPIC timer
-         * running).  Multi-core boot is therefore real and stable, while
-         * task execution stays on the BSP.  This is reported honestly in
-         * docs/completion_status.md rather than claimed as full SMP. */
+    /*
+     * FIXED (v4.7.4): the AP now becomes a real scheduler owner.
+     *
+     * It used to park here with `sti; hlt; cli` forever, so every task on
+     * its run queue starved (and task placement was forced onto the BSP to
+     * compensate).  `current` is per-CPU now and each CPU has its own idle
+     * task, so the AP can simply adopt its idle context and enter the same
+     * schedule() loop the BSP uses: pick the local rb-tree minimum, switch
+     * to it, and sleep in hlt when there is nothing to run.
+     */
+    /*
+     * FIXED (v4.7.4): the AP builds its own idle context here (the BSP only
+     * creates CPU 0's).  This runs on the AP after the heap and the GS base
+     * are live, and it is the last piece needed before schedule() can be
+     * called with a valid per-CPU `current`.
+     */
+    struct task_struct *idle = sched_idle_task(cpu_id);
+    if (!idle) {
+        /*
+         * FIXED (v4.7.4): do NOT allocate here.  sched_create_idle() maps and
+         * unmaps the guard page, and unmap_page() issues a TLB shootdown that
+         * waits for every other CPU's ACK.  When all APs did that at the same
+         * moment they waited on each other (and the BSP), producing the
+         * "tlb: mailbox CPU N busy" + "ACK timeout" storm seen on the first
+         * -smp 4 boot.  The BSP creates every CPU's idle task before starting
+         * the APs (see smp_init), so this path is only a hard failure.
+         */
+        for (;;) asm volatile ("sti; hlt; cli" ::: "memory");
+    }
+
+    sched_set_current(idle);
+    idle->state = TASK_RUNNING;
+    log_printf(LOG_LEVEL_INFO, "smp: CPU %d entering scheduler loop (idle context)\n",
+               cpu_id);
+
+    for (;;) {
+        /* Returns only when this CPU is scheduled again (or when there was
+         * nothing else to run).  hlt sleeps until the timer/IPI wakes us. */
+        schedule();
         asm volatile ("sti; hlt; cli" ::: "memory");
     }
 }
@@ -846,6 +777,40 @@ void ap_entry(void) {
     memset(cpu->gdt, 0, sizeof(cpu->gdt));
     memset(cpu->tss, 0, sizeof(cpu->tss));
     smp_set_gs_bases(cpu);
+
+    /*
+     * FIXED (v4.7.5): per-core SYSCALL/SYSRET and SSE enable.
+     *
+     * EFER, STAR, LSTAR, FMASK, CR0 and CR4 are all per-core registers, and
+     * an AP comes out of INIT-SIPI with EFER.SCE = 0 and CR4.OSFXSR = 0
+     * (the trampoline only sets CR4.PAE).  The first user syscall executed
+     * on an AP therefore raised #UD and the task was killed with SIGILL
+     * ("signal: terminating pid=2 on sig=4"), and the first fxrstor64 of a
+     * context switch there would have done the same.  Mirror the BSP setup
+     * from entry.S/syscall_init().
+     */
+    {
+        extern void syscall_init_cpu(void);
+        syscall_init_cpu();
+        uint64_t cr0, cr4;
+        asm volatile ("mov %%cr0, %0" : "=r"(cr0));
+        cr0 = (cr0 & ~0x4ULL) | 0x2ULL;   /* EM=0, MP=1 */
+        asm volatile ("mov %0, %%cr0" :: "r"(cr0) : "memory");
+        asm volatile ("mov %%cr4, %0" : "=r"(cr4));
+        cr4 |= 0x600ULL;                  /* OSFXSR | OSXMMEXCPT */
+        /* SMEP/SMAP are CR4 bits too: enable them per core when supported,
+         * otherwise a user task scheduled on this AP runs without the
+         * ret2usr / user-page protections the BSP enabled. */
+        {
+            uint32_t eax = 7, ebx = 0, ecx = 0, edx = 0;
+            asm volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                          : "0"(eax), "2"(ecx) : "memory");
+            if (ebx & (1U << 7))  cr4 |= (1ULL << 20);   /* SMEP */
+            if (ebx & (1U << 20)) cr4 |= (1ULL << 21);   /* SMAP */
+        }
+        asm volatile ("mov %0, %%cr4" :: "r"(cr4) : "memory");
+        asm volatile ("fninit");
+    }
 
     /* Set up our own GDT and TSS */
     smp_init_percpu(cpu_id);
@@ -1133,6 +1098,20 @@ void smp_init(void *mb_info) {
      * forever waiting for a successor that never enqueued (first hit
      * in QEMU: "MCS LOCK PANIC: stage=2 lock_word=0x1 cpu=0 depth=0"). */
     memset(cpu_data, 0, sizeof(cpu_data));
+    /*
+     * FIXED (v4.7.5): republish the BSP's current task/stack immediately.
+     *
+     * The MCS lock derives its owner identity from cpu_data[0].current_task
+     * while GS is not yet programmed (mcs_owner() falls back to the array
+     * slot).  The memset above clears that slot, so locking smp_init_lock
+     * with owner == NULL and then unlocking it after the BSP's identity was
+     * published makes spin_unlock() look up a frame for a different owner —
+     * the stage-7 "unbalanced unlock" panic that killed the first -smp 4
+     * boot right after "4 CPUs participating in scheduling".  Restoring the
+     * slot before the lock is taken keeps acquire and release consistent
+     * (the restore is idempotent and runs again once GS is live).
+     */
+    sched_bsp_restore();
     spin_init(&smp_init_lock);
     spin_lock(&smp_init_lock);
 
@@ -1254,8 +1233,12 @@ void smp_init(void *mb_info) {
                     /* Initialize cpu_data */
                     cpu_data[lapic_count].cpu_id = lapic_count;
                     cpu_data[lapic_count].lapic_id = (int)lapic->apic_id;
+                    /* FIXED (v4.7.5): do NOT clear current_task here.
+                     * The memset above already zeroed the array, and sched_bsp_restore()
+                     * published CPU 0's running task before this loop ran.  Wiping the
+                     * BSP slot again made the owner recorded by smp_init_lock's spin_lock
+                     * differ from the owner seen by its spin_unlock (stage-7 panic). */
                     cpu_data[lapic_count].online = 0;
-                    cpu_data[lapic_count].current_task = NULL;
                     log_printf(LOG_LEVEL_INFO, "smp: found CPU %d (LAPIC id=%d, flags=0x%x)\n",
                                lapic_count, lapic->apic_id, lapic->flags);
                     lapic_count++;
@@ -1380,6 +1363,21 @@ void smp_init(void *mb_info) {
     /* Set GS base for BSP */
     cpu_data[0].self = &cpu_data[0];  /* FIXED (v4.3.9): BOOT-02 — set self pointer at GS:0 */
     smp_set_gs_bases(&cpu_data[0]);
+    sched_bsp_restore();  /* FIXED (v4.7.5): idempotent; re-publish after GS */
+
+    /*
+     * FIXED (v4.7.4): create every CPU's idle task here, on the BSP, before
+     * any AP starts.  Doing it from the AP itself deadlocked the TLB
+     * shootdown protocol (sched_create_idle -> kernel_stack_guard ->
+     * unmap_page -> smp_tlb_shootdown waiting for APs that were all doing
+     * the same thing), which showed up as "tlb: mailbox busy" / "ACK timeout"
+     * storms on the first -smp 4 boot.
+     */
+    for (int i = 1; i < num_cpus && i < MAX_CPUS; i++) {
+        if (!sched_idle_task(i) && !sched_create_idle(i)) {
+            log_printf(LOG_LEVEL_ERR, "smp: cannot create idle task for CPU %d\n", i);
+        }
+    }
 
     /* Start each AP */
     for (int i = 1; i < num_cpus; i++) {
@@ -1462,11 +1460,20 @@ void smp_init(void *mb_info) {
 
     smp_sched_ready = 1;  /* Allow GS-based current_cpu_id() */
 
-    /* FIXED (v4.3.4): SMP-001 — AP cores come online with their own idle
-     * loop.  FIXED (v4.6.0): RPT-§6.2 — the comment here used to claim the
-     * APs "started scheduling"; they are actually parked in ap_idle_loop()
-     * (smp_ap_sched_enabled == 0), so the IPI only serves to wake them out
-     * of hlt.  Gate the message (and the IPI) on the real flag. */
+    /*
+     * FIXED (v4.7.5): enable real AP scheduling and pull-based balancing
+     * when more than one CPU is online.  create_task() then spreads new
+     * tasks over the online CPUs, task_wakeup() enqueues on the owner's
+     * queue with an IPI, and every CPU that is about to go idle may steal
+     * one READY task from a busier queue (smp_schedule from schedule()).
+     */
+    if (ap_online_count > 1) {
+        smp_ap_sched_enabled = 1;
+        smp_balance_enabled = 1;
+    }
+
+    /* FIXED (v4.7.4): APs really do enter the scheduler loop now; the IPI
+     * only kicks them out of `hlt` so they re-enter schedule(). */
     if (smp_ap_sched_enabled) {
         for (int i = 1; i < num_cpus; i++) {
             smp_send_ipi(i, IPI_RESCHED_VECTOR);
@@ -1474,7 +1481,7 @@ void smp_init(void *mb_info) {
         }
     } else {
         log_printf(LOG_LEVEL_INFO,
-                   "smp: AP scheduling disabled (APs parked in idle loop)\n");
+                   "smp: single CPU online, AP scheduling not needed\n");
     }
 
     smp_initialized = 1;  /* FIXED (v4.3.4): SMP-001 */

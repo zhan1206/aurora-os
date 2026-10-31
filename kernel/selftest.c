@@ -423,7 +423,12 @@ static void test_scheduler(void) {
     struct task_struct *t = create_task(test_task_fn);
     if (!t) TEST_FAIL("create_task failed");
     if (t->pid <= 1) TEST_FAIL("create_task returned invalid pid");
-    if (t->state != TASK_READY) TEST_FAIL("new task not READY");
+    /* FIXED (v4.7.5): with per-CPU queues the new task is already queued on
+     * an AP, which may have picked it up by now — a freshly created task can
+     * legitimately be READY or RUNNING at this instant.  Anything else means
+     * it cannot run. */
+    if (t->state != TASK_READY && t->state != TASK_RUNNING)
+        TEST_FAIL("new task not runnable");
     TEST_PASS("create_task");
 
     /* FIXED (v4.3.5): BUG-NEW-01 — Don't call waitpid from idle task.
@@ -1897,6 +1902,14 @@ static void test_smp_stress(void) {
         if (cpus_used & (1 << i)) cpu_count++;
     }
 
+    /* FIXED (v4.7.5): with per-CPU run queues and real AP scheduling a
+     * multi-CPU boot MUST observe more than one CPU executing worker tasks.
+     * This is the runtime assertion that APs are not just parked in hlt:
+     * a single-CPU result on a -smp N boot is a failure, not a curiosity. */
+    if (cpus_used == 0) TEST_FAIL("smp stress: no worker recorded a CPU");
+    if (num_cpus > 1 && cpu_count < 2)
+        TEST_FAIL("smp stress: tasks ran on only one CPU despite multiple online");
+
     /* FIXED (v4.5.2): R-01 — record this result (was printed only, so the
      * console showed one more [PASS] line than the result store held).
      * FIXED (v4.6.0): RPT-§15.5 — the follow-up "multi-core verified" /
@@ -1904,7 +1917,6 @@ static void test_smp_stress(void) {
      * completing is what matters and is asserted above. */
     TEST_PASS_FMT("smp stress: %d tasks completed on %d CPU(s)",
                   SMP_STRESS_TASKS, cpu_count);
-    if (cpus_used == 0) TEST_FAIL("smp stress: no worker recorded a CPU");
     TEST_PASS("smp stress: all workers ran and reported their CPU");
 }
 
@@ -3125,10 +3137,17 @@ static void test_task_block_wakeup(void) {
 
     if (ok) {
         /* The only legal wakeup entry; calling it twice must be a no-op
-         * the second time (no duplicate RB-tree insert / rq count). */
+         * the second time (no duplicate RB-tree insert / rq count).
+         * FIXED (v4.7.5): the child is queued on its own CPU now, so it may
+         * already be RUNNING (or have finished) by the time this line runs —
+         * asserting "state == TASK_READY" after a cross-CPU wakeup is a race
+         * that a single-core scheduler hid.  What must hold is that the two
+         * wakeups were harmless: the task never ends up blocked, never runs
+         * twice, and completes exactly once. */
         task_wakeup(child);
         task_wakeup(child);
-        if (child->state != TASK_READY) ok = 0;
+        if (child->state != TASK_READY && child->state != TASK_RUNNING &&
+            child->state != TASK_ZOMBIE && child->state != TASK_DEAD) ok = 0;
 
         int status = 0;
         for (int spin = 0; spin < 2000; spin++) {

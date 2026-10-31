@@ -4118,7 +4118,6 @@ static long sys_sysinfo(struct sysinfo *info) {
     /* Count tasks */
     si.procs = 0;
     {
-        extern struct task_struct *current;
         /* Simple count: just return 1+ for now */
         si.procs = 3;
     }
@@ -5411,15 +5410,24 @@ static long sys_sched_setaffinity(int pid, unsigned int cpusetsize,
     target->cpu_affinity = k_mask;
     target->cpu_mask = (int)(k_mask & 0xFF);
 
-    /* If the task is currently on a CPU not in the new mask, migrate it */
+    /* If the task currently sits on a CPU its new mask excludes, move it.
+     *
+     * FIXED (v4.7.5): the old code called smp_enqueue_task() WITHOUT
+     * dequeuing first, so the task was linked into the old CPU's run queue
+     * and the new one at the same time — two schedulers could then pick and
+     * resume the same kernel stack.  smp_migrate_task() moves a READY task
+     * atomically (both run queues locked in CPU-id order).  A RUNNING task
+     * cannot be moved without a stop-the-world protocol, so it keeps the
+     * affinity change and is moved by task_wakeup() the next time it blocks. */
     if (target->cpu_id >= 0 && target->cpu_id < MAX_CPUS) {
         if (!(k_mask & (1ULL << target->cpu_id))) {
-            /* Find an allowed CPU and migrate */
-            for (int c = 0; c < MAX_CPUS; c++) {
-                if (k_mask & (1ULL << c)) {
-                    smp_enqueue_task(target, c);
-                    log_printf(LOG_LEVEL_DEBUG, "sched: migrated pid=%d to CPU %d (affinity=0x%llx)\n",
-                               target->pid, c, (unsigned long long)k_mask);
+            for (int c = 0; c < num_cpus && c < MAX_CPUS; c++) {
+                if ((k_mask & (1ULL << c)) && cpu_data[c].online) {
+                    if (smp_migrate_task(target, c) == 0) {
+                        log_printf(LOG_LEVEL_DEBUG,
+                                   "sched: migrated pid=%d to CPU %d (affinity=0x%llx)\n",
+                                   target->pid, c, (unsigned long long)k_mask);
+                    }
                     break;
                 }
             }

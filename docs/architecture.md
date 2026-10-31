@@ -395,8 +395,10 @@ ASLR 随机化:
 - PIT 定时器中断触发 `schedule_tick()` 递减时间片
 - 时间片耗尽时设置 `need_resched` 标志，在安全点（iretq/syscall 返回）切换
 - 支持 `preempt_disable()`/`preempt_enable()` 嵌套保护临界区
-- CPU0（BSP）执行全部任务；AP 上线并响应中断，但不执行任务、也没有工作窃取负载均衡
-  （per-CPU 运行队列与 `smp_steal_task` 是未接线的死代码）
+- v4.7.5 起为 per-CPU 调度：每个在线 CPU 拥有独立运行队列（vruntime 红黑树）与调度循环
+  （BSP 在 `kernel_main()` 空闲循环，AP 在 `ap_idle_loop()`）；跨核放置、IPI 唤醒、
+  即将空闲时 pull 式窃取、就绪任务亲和性迁移。调度器核心见 sched.c，AP 启动/每核
+  状态见 smp.c，能力口径见 docs/completion_status.md #6
 
 ### 7.3 安全架构
 - 用户/内核地址空间隔离（高半核）

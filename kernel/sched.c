@@ -113,6 +113,82 @@ static inline int rq_has_runnable(struct run_queue *rq) {
     return rb_find_min(&rq->ready_tree) != NULL;
 }
 
+/*
+ * FIXED (v4.7.5): "does this CPU have a runnable task other than @self?"
+ *
+ * rq_has_runnable() cannot answer that: the per-CPU idle task lives in the
+ * same RB tree (vruntime UINT64_MAX) and schedule() leaves the calling task
+ * linked while it decides.  Work stealing must only kick in when nothing
+ * else on this CPU can run, otherwise every blocking syscall would migrate a
+ * task and churn the queues.
+ */
+static int rq_has_runnable_other(struct run_queue *rq, struct task_struct *self) {
+    struct rb_node *node = rb_find_min(&rq->ready_tree);
+    while (node) {
+        struct task_struct *t =
+            (struct task_struct *)((uintptr_t)node - offsetof(struct task_struct, rb_node));
+        if (t != self && t->pid != 0 &&
+            (t->state == TASK_READY || t->state == TASK_RUNNING)) {
+            return 1;
+        }
+        node = rb_next(node);
+    }
+    return 0;
+}
+
+/*
+ * rq_runnable_count: number of stealable (READY, not on a CPU) non-idle
+ * tasks in @rq.  Caller holds rq->lock.
+ *
+ * Used to keep the stealer from taking a donor's *last* runnable task: the
+ * donor would then go idle and steal it right back on its next schedule(),
+ * which on -smp 4 produced a permanent ping-pong between two idle CPUs
+ * (thousands of "stole task hello" lines, no progress).  Leaving at least
+ * one task behind guarantees the donor makes progress on its own.
+ */
+static int rq_runnable_count(struct run_queue *rq) {
+    int n = 0;
+    struct rb_node *node = rb_find_min(&rq->ready_tree);
+    while (node) {
+        struct task_struct *t =
+            (struct task_struct *)((uintptr_t)node - offsetof(struct task_struct, rb_node));
+        if (t->pid != 0 && t->state == TASK_READY && t->on_cpu == 0 &&
+            t->in_ready_tree) {
+            n++;
+        }
+        node = rb_next(node);
+    }
+    return n;
+}
+
+/* Unlink @t from @rq's circular list.  Caller holds rq->lock. */
+static void rq_list_unlink(struct run_queue *rq, struct task_struct *t) {
+    if (!rq->head || !t) return;
+    if (rq->head == t && t->next == t) {
+        rq->head = NULL;
+        t->next = t;
+        return;
+    }
+    struct task_struct *scan = rq->head;
+    int guard = rq->count + 1;
+    while (guard-- > 0 && scan->next != t) scan = scan->next;
+    if (scan->next != t) return;          /* not a member: nothing to do */
+    scan->next = t->next;
+    if (rq->head == t) rq->head = t->next;
+    t->next = t;
+}
+
+/* Link @t into @rq's circular list.  Caller holds rq->lock. */
+static void rq_list_link(struct run_queue *rq, struct task_struct *t) {
+    if (!rq->head) {
+        t->next = t;
+        rq->head = t;
+        return;
+    }
+    t->next = rq->head->next;
+    rq->head->next = t;
+}
+
 /* ================================================================
  * FIXED (v4.6.0): RPT-§4.7 — deferred release of the running reference.
  *
@@ -150,17 +226,49 @@ static void sched_process_exit_pending(int cpu_id) {
 /* ================================================================
  * Global state
  * ================================================================ */
-struct task_struct *current = NULL;
+/*
+ * FIXED (v4.7.4): `current` is a macro over this_cpu()->current_task (see
+ * sched.h).  boot_current is only the pre-GS fallback used by
+ * scheduler_init() before smp_init() programs the GS base.
+ */
+struct task_struct *boot_current = NULL;
 static struct task_struct *init_task = NULL;  /* pid=1, reaper for orphans */
-static struct task_struct *idle_task  = NULL;  /* pid=0, idle loop */
+/* One idle task per CPU: an AP must never resume the BSP's idle context. */
+struct task_struct *idle_tasks[MAX_CPUS];
+
+struct task_struct *sched_idle_task(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return NULL;
+    return idle_tasks[cpu];
+}
+
+/*
+ * FIXED (v4.7.5): republish the BSP's per-CPU scheduler identity.
+ *
+ * smp_init() memsets cpu_data[] (it must start from a known state before the
+ * MADT is parsed), and kernel_main()/the BSP keeps executing in the idle
+ * task's context across that call.  Up to v4.7.4 `current` was only
+ * published inside schedule(), so after the memset cpu_data[0].current_task
+ * and .kernel_stack were zero and `current` became NULL for the rest of the
+ * boot: every syscall returned early, the first exec'd user task could not
+ * be scheduled, and the machine wedged with an endless MCS budget warning
+ * (seen in QEMU on -smp 1 as well as -smp 4).  smp_init() calls this
+ * immediately after it (re)programs IA32_GS_BASE for CPU 0.
+ */
+void sched_bsp_restore(void) {
+    struct task_struct *t = boot_current;
+    cpu_data[0].current_task = t;
+    if (t && t->stack_phys) {
+        cpu_data[0].kernel_stack =
+            (uint64_t)(uintptr_t)t->stack_phys + KERNEL_STACK_SIZE;
+    }
+}
 
 /* Per-CPU run queues (SMP)
- * FIXED (v4.7.0): this comment claimed APs "participate via work
- * stealing".  They do not: smp_ap_sched_enabled is 0, APs park in
- * ap_idle_loop() and never pick a user task, and smp_steal_task() is only
- * reachable once that flag is set.  Queues exist per CPU but only the BSP
- * dispatches.  (README/LIMITATIONS describe this correctly; the comment
- * was the outlier.) */
+ * FIXED (v4.7.5): each online CPU owns one queue and drains it with its own
+ * schedule() loop (the BSP from kernel_main(), APs from ap_idle_loop()).
+ * Tasks are spread over the online CPUs at creation, woken on the CPU that
+ * owns them (IPI_RESCHED), and migrated either by affinity (smp_migrate_task)
+ * or by pull-based stealing when a CPU is about to go idle (smp_schedule). */
 struct run_queue per_cpu_rq[MAX_CPUS];
 
 /* Global minimum virtual runtime for vruntime-based fair scheduling.
@@ -488,6 +596,71 @@ void reap_init_zombies(void) {
  * Scheduler initialization
  * ================================================================ */
 
+/* ================================================================
+ * sched_create_idle: build the idle task for one CPU.
+ *
+ * FIXED (v4.7.4): the idle task used to be a single global created by
+ * scheduler_init().  With real AP scheduling each CPU needs its own idle
+ * context (own stack, own cr3, own run-queue slot) — resuming the BSP's
+ * idle on another core would switch to a stack that is live elsewhere.
+ * PID 0 belongs to the BSP's idle; AP idles are named idle1..idleN and are
+ * not reachable through the PID table (they never run user code).
+ * ================================================================ */
+struct task_struct *sched_create_idle(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return NULL;
+
+    struct task_struct *t = (struct task_struct *)kmalloc(sizeof(*t));
+    if (!t) return NULL;
+    memset(t, 0, sizeof(*t));
+
+    void *stack = alloc_pages(KERNEL_STACK_ORDER);
+    if (!stack) { kfree(t); return NULL; }
+    kernel_stack_guard(stack, 1);
+
+    t->rsp        = (uint64_t *)((uintptr_t)stack + KERNEL_STACK_SIZE);
+    t->stack_phys = stack;
+    t->cr3        = get_kernel_cr3();
+    t->pid        = 0;
+    t->state      = TASK_RUNNING;
+    t->priority   = 0;                 /* lowest priority */
+    t->time_slice = 1;
+    t->vruntime   = UINT64_MAX;        /* only runs when nothing else is ready */
+    t->cpu_mask   = 0xFF;
+    t->cpu_id     = cpu;
+    t->next       = t;
+    t->parent     = NULL;
+    t->children   = NULL;
+    t->pgid       = 0;
+    t->session_id = 0;
+    t->t_errno    = 0;
+    t->ref_count  = 1;
+    t->in_ready_tree = 0;
+    fpu_state_init(t);
+    if (cpu == 0) {
+        strncpy(t->name, "idle", sizeof(t->name) - 1);
+        pid_register(0, t);
+    } else {
+        t->name[0] = 'i'; t->name[1] = 'd'; t->name[2] = 'l';
+        t->name[3] = 'e'; t->name[4] = (char)('0' + (cpu % 10));
+        t->name[5] = '\0';
+    }
+    fd_table_init(t);
+
+    struct run_queue *rq = &per_cpu_rq[cpu];
+    uint64_t f = irq_save();
+    spin_lock(&rq->lock);
+    rq->head  = t;
+    rq->count = 1;
+    t->rb_node.key = t->vruntime;
+    rb_insert(&rq->ready_tree, &t->rb_node);
+    t->in_ready_tree = 1;
+    spin_unlock(&rq->lock);
+    irq_restore(f);
+
+    idle_tasks[cpu] = t;
+    return t;
+}
+
 void scheduler_init(void) {
     /*
      * FIXED (v4.3.2): BSS-001 — Check kernel stack canary before scheduler init.
@@ -526,61 +699,10 @@ void scheduler_init(void) {
         rb_init(&per_cpu_rq[i].ready_tree);
     }
 
-    /* Create idle task (pid=0) — placed on CPU 0's run queue */
-    current = (struct task_struct *)kmalloc(sizeof(struct task_struct));
+    /* Create the BSP idle task (pid=0) via the shared per-CPU factory. */
+    sched_set_current(sched_create_idle(0));
     ASSERT(current != NULL);
-    memset(current, 0, sizeof(*current));
-    /* FIXED (v4.3.9): BOOT-05 — Allocate a dedicated kernel stack for the idle
-     * task.  Previously rsp was NULL, meaning the idle task shared the boot
-     * stack with kernel_main.  With its own stack, the idle task's RSP is
-     * properly captured by context_switch on the first schedule() call. */
-    {
-        /* FIXED (v4.5.0): P0-TASK-STACK — order-3 stack like all tasks,
-         * with the same unmapped guard page (v4.5.2, V-01). */
-        void *idle_stack = alloc_pages(KERNEL_STACK_ORDER);
-        ASSERT(idle_stack != NULL);
-        kernel_stack_guard(idle_stack, 1);
-        /* FIXED (v4.5.0): P0-19 — task->rsp is uint64_t *; cast the
-         * computed top-of-stack address as a pointer instead of storing
-         * an integer (removes -Wint-conversion, same address bits). */
-        current->rsp        = (uint64_t *)((uintptr_t)idle_stack + KERNEL_STACK_SIZE);
-        current->stack_phys = idle_stack;
-    }
-    current->cr3        = get_kernel_cr3();
-    current->pid        = 0;
-    current->state      = TASK_RUNNING;
-    current->priority   = 0;          /* lowest priority */
-    current->time_slice = 1;
-    /* FIXED (v4.5.0): P0-IDLE-STARVE — idle had vruntime=0, identical to
-     * every newly created task (they start at min_vruntime).  rb_insert
-     * puts equal keys on the RIGHT, so rb_find_min() always returned
-     * idle first, candidate==current, and the scheduler never switched
-     * to any real task — the boot hung forever after the first
-     * create_task() (observed in QEMU).  Idle must only run when nothing
-     * else is runnable: give it the maximum vruntime. */
-    current->vruntime   = UINT64_MAX;
-    current->cpu_mask   = 0xFF;       /* all CPUs */
-    current->next       = current;
-    current->parent     = NULL;
-    current->children   = NULL;
-    /* FIXED (v4.5.1): P0-PGID — idle is its own process group/session. */
-    current->pgid       = 0;
-    current->session_id = 0;
-    current->t_errno    = 0;
-    current->ref_count  = 1;         /* REFCOUNT (v4.2.6) */
-    current->in_ready_tree = 0;      /* set by the rb_insert below */
-    fpu_state_init(current);         /* FIXED (v4.6.0): RPT-§6.1 */
-    strncpy(current->name, "idle", sizeof(current->name) - 1);
-    fd_table_init(current);
-    pid_register(0, current);
-    idle_task = current;
-
-    /* Add idle to CPU 0's run queue */
-    per_cpu_rq[0].head = current;
-    per_cpu_rq[0].count = 1;
-    current->rb_node.key = current->vruntime;
-    rb_insert(&per_cpu_rq[0].ready_tree, &current->rb_node);
-    current->in_ready_tree = 1;
+    idle_tasks[0] = current;
 
     /* Create init task (pid=1) */
     struct task_struct *init = (struct task_struct *)kmalloc(sizeof(*init));
@@ -786,16 +908,35 @@ struct task_struct *create_task(void (*fn)(void)) {
 
     /* Choose a CPU for this task.
      *
-     * FIXED (v4.5.2): SMP-AP-PARK — while APs are parked after bring-up
-     * (see ap_idle_loop), a task placed on an AP run queue would never be
-     * executed: the selftest bootstrap task landed on CPU 1 and the whole
-     * test suite silently never ran on a -smp 2 boot ("All Tests Passed"
-     * simply never appeared).  Keep placement on the BSP until AP
-     * scheduling is re-enabled. */
+     * FIXED (v4.7.4): placement is spread over the online CPUs once AP
+     * scheduling is enabled (smp_init sets smp_ap_sched_enabled when more
+     * than one CPU came up), so a new task starts on a queue that has its
+     * own scheduler loop behind it instead of queueing behind the BSP. */
     extern int smp_ap_sched_enabled;
     if (num_cpus == 0) num_cpus = 1;
-    int target_cpu = smp_ap_sched_enabled ? (t->pid % num_cpus) : 0;
-    if (target_cpu >= num_cpus) target_cpu = 0;
+    int target_cpu = 0;
+    if (smp_ap_sched_enabled) {
+        /*
+         * FIXED (v4.7.4): only place tasks on CPUs that are actually online.
+         * num_cpus comes from the MADT at boot, so `pid % num_cpus` could
+         * target a CPU that has not finished ap_entry yet — the task would
+         * sit in that queue with nobody to run it (the old "selftest never
+         * ran on -smp 2" failure).  Walk the online mask instead.
+         * FIXED (v4.7.5): and only place it where affinity allows it.
+         */
+        int online[MAX_CPUS], n = 0;
+        for (int c = 0; c < num_cpus && c < MAX_CPUS; c++) {
+            if (c == 0 || cpu_data[c].online) online[n++] = c;
+        }
+        if (n <= 0) { online[0] = 0; n = 1; }
+        uint64_t aff = t->cpu_affinity ? t->cpu_affinity : ~0ULL;
+        target_cpu = -1;
+        for (int k = 0; k < n; k++) {
+            int c = online[(t->pid + k) % n];
+            if (aff & (1ULL << c)) { target_cpu = c; break; }
+        }
+        if (target_cpu < 0) target_cpu = online[t->pid % n];
+    }
     t->cpu_id = target_cpu;  /* FIXED (v4.3.4): SMP-001 — track assigned CPU */
 
     /* Add to the target CPU's run queue.
@@ -816,6 +957,16 @@ struct task_struct *create_task(void (*fn)(void)) {
     rq_tree_insert(rq, t);   /* FIXED (v4.6.0): RPT-§6.1 — tracks tree membership */
     spin_unlock(&rq->lock);
     irq_restore(create_irq_flags);
+
+    /*
+     * FIXED (v4.7.4): the target CPU may be parked in `hlt` inside its idle
+     * loop; without an IPI the task would wait for the next timer tick.
+     * The reschedule IPI wakes it out of hlt and it re-enters schedule().
+     */
+    if (target_cpu != current_cpu_id()) {
+        smp_send_ipi(target_cpu, IPI_RESCHED_VECTOR);
+    }
+
     add_child(current, t);
 
     /* FIXED (v4.3.7): BUG-1G — reduce debug output spam */
@@ -869,7 +1020,39 @@ void schedule(void) {
     uint64_t irq_flags = irq_save();
     spin_lock(&rq->lock);
 
+    struct task_struct *local_idle = idle_tasks[cpu_id];
+    int tried_steal = 0;
+
 retry_pick:
+    /*
+     * FIXED (v4.7.5): pull-based load balancing.
+     *
+     * If this CPU has nothing else to run and is about to settle on its idle
+     * task, try to take one READY task from a busier CPU first.  The local
+     * rq lock must be dropped for that (smp_schedule() locks the donor queue
+     * in CPU-id order), and since this is the CPU going idle — not an IRQ
+     * context — the acquisition follows the normal lock discipline.
+     *
+     * `tried_steal` bounds this to one attempt per schedule() round: if a
+     * concurrent wakeup already filled the queue, retry_pick sees it and
+     * proceeds without stealing again.
+     */
+    {
+        int going_idle = (current == local_idle) ||
+                         (current->state != TASK_RUNNING &&
+                          current->state != TASK_READY);
+        if (!tried_steal && smp_balance_enabled && going_idle &&
+            !rq_has_runnable_other(rq, current)) {
+            tried_steal = 1;
+            spin_unlock(&rq->lock);
+            irq_restore(irq_flags);
+            smp_schedule(cpu_id);
+            irq_flags = irq_save();
+            spin_lock(&rq->lock);
+            goto retry_pick;
+        }
+    }
+
     /*
      * FIXED (v4.5.0): P0-STALE-KEY / FIXED (v4.6.0): RPT-§6.1
      *
@@ -920,10 +1103,21 @@ retry_pick:
 
     /* If no runnable task found (or only current), fall back to idle or round-robin */
     if (!next) {
-        if (idle_task && idle_task != current && idle_task->state == TASK_READY) {
-            next = idle_task;
-        } else if (current->state == TASK_RUNNING) {
-            /* Only one runnable task — keep it running.
+        if (local_idle && local_idle != current && local_idle->state == TASK_READY) {
+            next = local_idle;
+        } else if (current->state == TASK_RUNNING || current == local_idle) {
+            /*
+             * Only one runnable task — keep it running.
+             *
+             * FIXED (v4.7.5): `current == local_idle` is now an explicit
+             * condition.  The idle task is the fallback context: it cannot
+             * "block" and must never reach the halt path below.  A stale
+             * per-task need_resched made preempt_enable() mark the BSP idle
+             * TASK_READY and call schedule(); with no other runnable task
+             * this branch used to fall through to the halt loop, so the BSP
+             * stopped scheduling right after the first user task was created
+             * ("schedule: CPU 0 no runnable tasks, halting" forever).
+             *
              * FIXED (v4.5.0): P0-STALE-KEY — vruntime accumulated via
              * yield() was never written back to the tree when the task
              * kept winning the pick, so the tree key stayed stale and
@@ -987,7 +1181,7 @@ retry_pick:
         /* FIXED (v4.5.0): P0-IDLE-STARVE — idle's vruntime is UINT64_MAX;
          * adding a time-slice penalty would wrap it back to a tiny value
          * and make idle win every subsequent pick.  Never age idle. */
-        if (prev != idle_task) {
+        if (prev != idle_tasks[cpu_id]) {
             /* Task was preempted or yielded: add actual consumed ticks to vruntime */
             uint64_t full_slice = (uint64_t)(BASE_SLICE * (256 - prev->priority) / 256);
             if (full_slice < 1) full_slice = 1;
@@ -1021,7 +1215,7 @@ retry_pick:
          * charged the same minimal cost no matter how long it had run,
          * which made vruntime (and thus CFS fairness) meaningless.  The
          * slice is now refilled exactly when the task is switched in. */
-    } else if (prev_state == TASK_READY && prev != idle_task) {
+    } else if (prev_state == TASK_READY && prev != idle_tasks[cpu_id]) {
         /* FIXED (v4.5.0): P0-STALE-KEY-READY — yield() already added
          * vruntime and set TASK_READY; the RUNNING branch above (the
          * only re-key site) is skipped for READY tasks, so the tree key
@@ -1039,7 +1233,14 @@ retry_pick:
      * FIXED (v4.6.0): RPT-§6.1 — the erase is a no-op for tasks that
      * task_block_current() already unlinked (in_ready_tree == 0). */
     if (prev_state == TASK_BLOCKED) {
-        rq_tree_erase(rq, prev);
+        /* FIXED (v4.7.5): re-check under the lock.  With per-CPU queues a
+         * wakeup from another CPU (or an IPI-driven wake) can land after
+         * task_block_current() returned but before this point; erasing the
+         * task then would silently drop that wakeup — the task would be
+         * TASK_READY yet absent from every ready tree until something woke
+         * it again.  task_wakeup() only mutates state/tree under rq->lock,
+         * which we hold here, so this check is race-free. */
+        if (prev->state == TASK_BLOCKED) rq_tree_erase(rq, prev);
     }
     /* ZOMBIE tasks are removed from the tree in do_exit_current(). */
 
@@ -1071,7 +1272,7 @@ retry_pick:
      * task and is picked first because it is inserted at the left edge).
      * idle is skipped: its UINT64_MAX vruntime would poison the floor.
      */
-    if (next != idle_task) {
+    if (next != idle_tasks[cpu_id]) {
         for (;;) {
             uint64_t old = min_vruntime;
             uint64_t new_val = next->vruntime;
@@ -1082,6 +1283,10 @@ retry_pick:
     }
 
     next->state = TASK_RUNNING;
+    /* FIXED (v4.7.5): claim the incoming task for this CPU *before* the
+     * run-queue lock is dropped.  A cross-CPU stealer must never relocate a
+     * task whose context is about to be resumed here (see on_cpu in sched.h). */
+    next->on_cpu = cpu_id + 1;
     /* FIXED (v4.6.0): RPT-§6.1 — refill the incoming task's time slice
      * here (not in schedule_tick()), so schedule() can charge the task
      * for the ticks it actually consumed before being switched out. */
@@ -1130,8 +1335,20 @@ retry_pick:
              * the page-fault handler's iretq).  With RSP0 per-task, a
              * suspended task lives on its own stack where nothing else
              * can touch it. */
-            extern uint8_t tss[];
-            *(uint64_t *)(tss + 0x04) = kstk;
+            /*
+             * FIXED (v4.7.4): RSP0 must be programmed in the TSS that this
+             * CPU actually loaded with `ltr`.  The BSP still uses the
+             * boot-time TSS body (tss.S); each AP loads its own GDT/TSS
+             * from cpu_data[cpu] in ap_entry().  Writing the global `tss`
+             * from an AP did nothing, so a ring-3 interrupt taken on an AP
+             * would have pushed its frame at a stale RSP0.
+             */
+            if (cpu_id == 0) {
+                extern uint8_t tss[];
+                *(uint64_t *)(tss + 0x04) = kstk;
+            } else {
+                *(uint64_t *)(cpu_data[cpu_id].tss + 0x04) = kstk;
+            }
         }
     }
 
@@ -1141,7 +1358,9 @@ retry_pick:
      * the new task won't know to release it, causing a deadlock.
      */
     spin_unlock(&rq->lock);
-    current = next;
+    /* FIXED (v4.7.4): per-CPU publish (also updates boot_current for the
+     * pre-GS window).  cpu_data[cpu_id].current_task IS `current` now. */
+    sched_set_current(next);
     if (cpu_id >= 0 && cpu_id < MAX_CPUS) {
         cpu_data[cpu_id].current_task = next;
     }
@@ -1187,6 +1406,12 @@ retry_pick:
     fpu_save(prev);
     context_switch(&prev->rsp, current->rsp);
     fpu_restore(current);
+
+    /* FIXED (v4.7.5): the outgoing task's context is now fully saved on its
+     * own stack, so it may be picked up by another CPU.  This runs on the
+     * NEW task's stack (after context_switch), which is exactly why the
+     * clear is safe here and not before the switch. */
+    prev->on_cpu = 0;
     /* REFCOUNT (v4.2.6): release reference to the task we switched away from.
      * This runs on the NEW task's stack, so it's safe even if task_put
      * frees prev (the old task). */
@@ -1228,11 +1453,11 @@ void yield(void) {
 }
 
 void check_resched(void) {
-    extern volatile int need_resched;
-    int global = __sync_lock_test_and_set(&need_resched, 0);
     if (!current) return;
+    /* FIXED (v4.7.5): consume THIS CPU's request, not a global flag. */
+    int pending = sched_take_resched();
     int per_task = current->need_resched;
-    if (!global && !per_task) return;
+    if (!pending && !per_task) return;
 
     current->need_resched = 0;
     /* FIXED (v4.6.0): RPT-§6.1 — only a task that is actually RUNNING may
@@ -1260,27 +1485,16 @@ void schedule_tick(void) {
     if (!current) return;
 
     /*
-     * FIXED (v4.6.0): RPT-§6.1 — the global `current` describes the task
-     * running on the *scheduler* CPU (the BSP).  APs currently come online
-     * but are parked (smp_ap_sched_enabled == 0); their LAPIC timers still
-     * fire this handler, and without this guard an AP tick decremented the
-     * BSP task's time_slice from another core (a data race on an unrelated
-     * task) and armed need_resched globally.  A CPU that does not own the
-     * scheduler must not account ticks for a task it is not running.
+     * FIXED (v4.7.5): every CPU now accounts the task IT is running.
      *
-     * The full fix (per-CPU `current`, GS-based) is tracked as deferred
-     * because it needs the smp_init/scheduler_init ordering changed (the
-     * cpudata array is zeroed by smp_init after scheduler_init) and the
-     * `extern struct task_struct *current;` declarations removed from
-     * pit_handler.c, syscall.c and elfloader.c (not owned by sched-ipc).
+     * Up to v4.7.4 APs were parked, so schedule_tick() bailed out unless the
+     * caller was the BSP (smp_ap_sched_enabled == 0).  APs own their run
+     * queue and their `current` now, so the only remaining check is
+     * ownership: a task linked to another CPU must never be charged here.
      */
     {
         int my_cpu = current_cpu_id();
-        if (!smp_ap_sched_enabled && my_cpu != 0) return;
-        if (current->cpu_id != my_cpu) {
-            /* Task is owned by another CPU: not ours to account. */
-            return;
-        }
+        if (current->cpu_id != my_cpu) return;
     }
 
     /* Preemption is disabled — don't preempt */
@@ -1296,9 +1510,8 @@ void schedule_tick(void) {
              * the RPT-§6.1 fix there (refilling here made the vruntime
              * charge degenerate to a constant 1 tick per slice). */
             current->need_resched = 1;
-            /* Also set the global flag for backward compatibility */
-            extern volatile int need_resched;
-            __sync_lock_test_and_set(&need_resched, 1);
+            /* FIXED (v4.7.5): request the reschedule on THIS CPU only. */
+            sched_mark_resched();
         }
     }
 }
@@ -1333,8 +1546,26 @@ void preempt_disable(void) {
  * another task it needs a reschedule to notice the newly runnable one. */
 void task_wakeup(struct task_struct *t) {
     if (!t) return;
+
+    /* FIXED (v4.7.5): honor CPU affinity on wake.
+     *
+     * A task parked on a CPU that its mask no longer allows is moved before
+     * it rejoins a ready tree (smp_migrate_task() rebuilds the queue links
+     * under both rq locks).  t->cpu_id still names the queue whose
+     * circular list holds the blocked task, so that is where we start. */
+    uint64_t aff = t->cpu_affinity ? t->cpu_affinity : ~0ULL;
     int cpu = t->cpu_id;
-    if (cpu < 0 || cpu >= MAX_CPUS || cpu >= num_cpus) cpu = 0;
+    if (cpu < 0 || cpu >= MAX_CPUS || cpu >= num_cpus ||
+        !cpu_data[cpu].online) {
+        cpu = 0;
+    }
+    int target = cpu;
+    if (!(aff & (1ULL << cpu))) {
+        for (int c = 0; c < num_cpus && c < MAX_CPUS; c++) {
+            if ((aff & (1ULL << c)) && cpu_data[c].online) { target = c; break; }
+        }
+    }
+
     struct run_queue *rq = &per_cpu_rq[cpu];
 
     uint64_t flags = irq_save();
@@ -1345,6 +1576,27 @@ void task_wakeup(struct task_struct *t) {
         return;   /* already runnable/running/zombie: idempotent no-op */
     }
     t->state = TASK_READY;
+
+    if (target != cpu) {
+        spin_unlock(&rq->lock);
+        irq_restore(flags);
+        if (smp_migrate_task(t, target) == 0) {
+            if (target != current_cpu_id()) {
+                smp_send_ipi(target, IPI_RESCHED_VECTOR);
+            }
+            return;
+        }
+        /* Migration refused (target went offline): fall back to this CPU. */
+        rq = &per_cpu_rq[cpu];
+        flags = irq_save();
+        spin_lock(&rq->lock);
+        if (t->state != TASK_READY || t->cpu_id != cpu || t->in_ready_tree) {
+            spin_unlock(&rq->lock);
+            irq_restore(flags);
+            return;
+        }
+    }
+
     rq_tree_insert(rq, t);
     spin_unlock(&rq->lock);
     irq_restore(flags);
@@ -1770,217 +2022,175 @@ retry:
 }
 
 /* ================================================================
- * SMP scheduling functions
+ * SMP scheduling functions — per-CPU queues, migration, work stealing
  * ================================================================ */
 
 /*
- * smp_enqueue_task: Add a task to a specific CPU's run queue.
- * For use with CPU affinity and cross-CPU task migration.
+ * rq_take_ready: move the "least urgent" runnable task from @src to @dst.
+ *
+ * Both run-queue locks are held and interrupts are off.  Only TASK_READY
+ * tasks that are actually linked in the ready tree are eligible:
+ *   - a TASK_RUNNING task is executing (or being switched to) on its own
+ *     CPU, so resuming its stack anywhere else would corrupt it;
+ *   - a TASK_BLOCKED task is inside a block/wakeup protocol and rejoins a
+ *     queue through task_wakeup() on the CPU that owns it;
+ *   - the donor's `current` is skipped even when its state says READY
+ *     (yield() marks a task READY before schedule() runs, so state alone
+ *     does not prove it has left the CPU).
+ * The victim is the READY task with the largest vruntime — the one that
+ * would wait longest on the donor — so the donor's fair ordering survives
+ * the move.  Tasks whose affinity mask excludes @dst_cpu are left alone.
  */
-void smp_enqueue_task(struct task_struct *t, int cpu_id) {
-    if (!t || cpu_id < 0 || cpu_id >= MAX_CPUS) return;
-    if (cpu_id >= num_cpus) return;
+static struct task_struct *rq_take_ready(struct run_queue *src, int src_cpu,
+                                         struct run_queue *dst, int dst_cpu) {
+    struct task_struct *avoid = NULL;
+    if (src_cpu >= 0 && src_cpu < MAX_CPUS) avoid = cpu_data[src_cpu].current_task;
 
-    struct run_queue *rq = &per_cpu_rq[cpu_id];
-
-    /* FIXED (v4.2.4): Acquire the remote CPU's run queue lock.
-     * Without this lock, concurrent modifications to the run queue
-     * (e.g., from the remote CPU's schedule() and this enqueue)
-     * would cause data races on the linked list and RB tree.
-     * We use irq_save/irq_restore to prevent deadlocks with
-     * interrupt handlers on the same CPU.  (BUG-SMP-ENQUEUE) */
-    uint64_t irq = irq_save();
-    spin_lock(&rq->lock);
-
-    if (rq->head == NULL) {
-        t->next = t;
-        rq->head = t;
-    } else {
-        t->next = rq->head->next;
-        rq->head->next = t;
-    }
-    rq->count++;
-    /* Also insert into the red-black tree */
-    rq_tree_insert(rq, t);   /* FIXED (v4.6.0): RPT-§6.1 */
-    t->cpu_id = cpu_id;      /* FIXED (v4.6.0): RPT-§6.1 — keep cpu_id honest */
-
-    spin_unlock(&rq->lock);
-    irq_restore(irq);
-}
-
-/*
- * smp_dequeue_task: Remove a task from a specific CPU's run queue.
- * Does NOT free the task — just removes it from the queue.
- */
-void smp_dequeue_task(struct task_struct *t, int cpu_id) {
-    if (!t || cpu_id < 0 || cpu_id >= MAX_CPUS) return;
-
-    struct run_queue *rq = &per_cpu_rq[cpu_id];
-    if (rq->head == NULL || rq->count == 0) return;
-
-    /* FIXED (v4.2.5): Acquire the remote CPU's run queue lock.
-     * Without this lock, concurrent modifications to the run queue
-     * (e.g., from the remote CPU's schedule() and this dequeue)
-     * would cause data races on the linked list and RB tree.
-     * We use irq_save/irq_restore to prevent deadlocks with
-     * interrupt handlers on the same CPU.  (BUG-SMP-DEQUEUE) */
-    uint64_t irq = irq_save();
-    spin_lock(&rq->lock);
-
-    /* Handle single-task queue */
-    if (rq->head == t && t->next == t) {
-        rq->head = NULL;
-        rq->count = 0;
-        rq_tree_erase(rq, t);
-        spin_unlock(&rq->lock);
-        irq_restore(irq);
-        return;
-    }
-
-    /* Find the task before 't' in the circular list */
-    struct task_struct *prev = rq->head;
-    while (prev->next != t) {
-        prev = prev->next;
-        if (prev == rq->head) {
-            /* Task not found in this queue */
-            spin_unlock(&rq->lock);
-            irq_restore(irq);
-            return;
+    struct task_struct *best = NULL;
+    uint64_t best_vr = 0;
+    struct task_struct *t = src->head;
+    int guard = src->count + 1;
+    while (t && guard-- > 0) {
+        /* on_cpu != 0: still executing (or already committed to run) on
+         * another CPU; resuming its stack here would corrupt it. */
+        if (t->pid != 0 && t->state == TASK_READY && t->in_ready_tree &&
+            t->on_cpu == 0 && t->cpu_id == src_cpu && t != avoid) {
+            uint64_t aff = t->cpu_affinity ? t->cpu_affinity : ~0ULL;
+            if (aff & (1ULL << dst_cpu)) {
+                if (!best || t->vruntime > best_vr) {
+                    best = t;
+                    best_vr = t->vruntime;
+                }
+            }
         }
+        t = t->next;
+        if (t == src->head) break;
     }
+    if (!best) return NULL;
 
-    /* Unlink */
-    prev->next = t->next;
-    if (rq->head == t) {
-        rq->head = t->next;
-    }
-    rq->count--;
-    /* Also remove from the red-black tree */
-    rq_tree_erase(rq, t);
-
-    spin_unlock(&rq->lock);
-    irq_restore(irq);
+    rq_list_unlink(src, best);
+    rq_tree_erase(src, best);
+    if (src->count > 0) src->count--;
+    rq_list_link(dst, best);
+    rq_tree_insert(dst, best);
+    dst->count++;
+    best->cpu_id = dst_cpu;
+    return best;
 }
 
 /*
- * smp_schedule: Load-balance tasks across CPUs.
+ * smp_migrate_task: move a READY task to @dst_cpu's run queue.
  *
- * Called periodically from the timer interrupt (or reschedule IPI).
- * Migrates tasks from overloaded CPUs to idle ones.
+ * Used by sched_setaffinity() (a task pinned away from the CPU it sits on)
+ * and by task_wakeup() (a woken task whose mask no longer allows its old
+ * CPU).  The old sched_setaffinity() called smp_enqueue_task() without
+ * dequeuing first, which linked the same task into two run queues at once.
  *
- * Strategy: simple work-stealing — if this CPU's queue is empty,
- * steal a task from the busiest CPU.
+ * A running task is refused: its kernel stack is live on the source CPU,
+ * and there is no stop-the-world protocol here to move a live context.  The
+ * caller keeps the affinity change; the task is migrated the next time it
+ * becomes READY (wakeup path).
+ */
+int smp_migrate_task(struct task_struct *t, int dst_cpu) {
+    if (!t) return -1;
+    if (dst_cpu < 0 || dst_cpu >= MAX_CPUS || dst_cpu >= num_cpus) return -1;
+    if (!cpu_data[dst_cpu].online) return -1;
+
+    int src_cpu = t->cpu_id;
+    if (src_cpu < 0 || src_cpu >= MAX_CPUS) return -1;
+    if (src_cpu == dst_cpu) return 0;
+
+    struct run_queue *src_rq = &per_cpu_rq[src_cpu];
+    struct run_queue *dst_rq = &per_cpu_rq[dst_cpu];
+    /* Deterministic lock order (lower CPU id first) prevents AB-BA between
+     * two CPUs migrating in opposite directions at the same time. */
+    struct run_queue *first  = (src_cpu < dst_cpu) ? src_rq : dst_rq;
+    struct run_queue *second = (src_cpu < dst_cpu) ? dst_rq : src_rq;
+
+    uint64_t irq = irq_save();
+    spin_lock(&first->lock);
+    spin_lock(&second->lock);
+
+    int ok = 0;
+    if (t->state == TASK_READY && t->on_cpu == 0 && t->cpu_id == src_cpu &&
+        cpu_data[src_cpu].current_task != t) {
+        rq_list_unlink(src_rq, t);
+        rq_tree_erase(src_rq, t);       /* no-op if it is not linked yet */
+        if (src_rq->count > 0) src_rq->count--;
+        rq_list_link(dst_rq, t);
+        rq_tree_insert(dst_rq, t);
+        dst_rq->count++;
+        t->cpu_id = dst_cpu;
+        ok = 1;
+    }
+
+    spin_unlock(&second->lock);
+    spin_unlock(&first->lock);
+    irq_restore(irq);
+
+    if (ok && dst_cpu != current_cpu_id()) {
+        smp_send_ipi(dst_cpu, IPI_RESCHED_VECTOR);
+    }
+    return ok ? 0 : -1;
+}
+
+/*
+ * smp_schedule: pull-based load balancing — steal one READY task.
+ *
+ * Called by schedule() on the CPU that is about to go idle, after it drops
+ * the local run-queue lock and before it settles on its idle task.  That
+ * placement is deliberate: the old version was driven from the timer IRQ on
+ * the BSP, which is the path that produced "MCS LOCK PANIC stage=7" in v4.5.2
+ * (a queued-lock acquisition/ownership mismatch from interrupt context).
+ *
+ * Strategy: the donor is the busiest other online CPU; the victim is its
+ * READY task with the largest vruntime (see rq_take_ready).  Both queues are
+ * locked in CPU-id order, and the destination is re-checked under the lock
+ * so two CPUs never steal into the same queue at once.
  */
 void smp_schedule(int my_cpu_id) {
-    if (my_cpu_id < 0 || my_cpu_id >= num_cpus) return;
+    if (!smp_balance_enabled) return;
+    if (my_cpu_id < 0 || my_cpu_id >= MAX_CPUS || my_cpu_id >= num_cpus) return;
 
-    struct run_queue *my_rq = &per_cpu_rq[my_cpu_id];
+    struct run_queue *dst_rq = &per_cpu_rq[my_cpu_id];
 
-    /* If we already have tasks, nothing to do */
-    if (my_rq->count > 1) return;
-
-    /* Find the busiest CPU (excluding self) */
-    int busiest_cpu = -1;
-    int max_count = 0;
-
-    for (int i = 0; i < num_cpus; i++) {
-        if (i == my_cpu_id) continue;
-        struct run_queue *rq = &per_cpu_rq[i];
-        if (rq->count > max_count) {
-            max_count = rq->count;
-            busiest_cpu = i;
+    /* Sample the queue sizes without a lock: this only picks the donor and
+     * a stale value costs at most one failed attempt (the real decision is
+     * made under both locks below). */
+    int src_cpu = -1;
+    int best_count = 1;   /* a donor needs at least idle + one task */
+    for (int i = 0; i < num_cpus && i < MAX_CPUS; i++) {
+        if (i == my_cpu_id || !cpu_data[i].online) continue;
+        if (per_cpu_rq[i].count > best_count) {
+            best_count = per_cpu_rq[i].count;
+            src_cpu = i;
         }
     }
+    if (src_cpu < 0) return;
 
-    /* If no CPU has more than 1 task, nothing to steal */
-    if (busiest_cpu < 0 || max_count <= 1) return;
+    struct run_queue *src_rq = &per_cpu_rq[src_cpu];
+    struct run_queue *first  = (src_cpu < my_cpu_id) ? src_rq : dst_rq;
+    struct run_queue *second = (src_cpu < my_cpu_id) ? dst_rq : src_rq;
 
-    struct run_queue *src_rq = &per_cpu_rq[busiest_cpu];
+    uint64_t irq = irq_save();
+    spin_lock(&first->lock);
+    spin_lock(&second->lock);
 
-    /* Lock both queues in deterministic order (lower CPU ID first) to
-     * prevent AB-BA deadlock when multiple CPUs try to steal from each
-     * other simultaneously.
-     * CRITICAL: Disable interrupts — pit_irq_c_handler() also acquires
-     * rq->lock from timer interrupt context. */
-    uint64_t smp_irq_flags = irq_save();
-    if (my_cpu_id < busiest_cpu) {
-        spin_lock(&my_rq->lock);
-        spin_lock(&src_rq->lock);
-    } else {
-        spin_lock(&src_rq->lock);
-        spin_lock(&my_rq->lock);
+    struct task_struct *moved = NULL;
+    if (!rq_has_runnable_other(dst_rq, NULL) && src_rq->count > 1 &&
+        rq_runnable_count(src_rq) >= 2) {
+        moved = rq_take_ready(src_rq, src_cpu, dst_rq, my_cpu_id);
     }
 
-    /* Re-check counts after acquiring locks */
-    if (my_rq->count > 1 || src_rq->count <= 1) {
-        spin_unlock(&src_rq->lock);
-        spin_unlock(&my_rq->lock);
-        irq_restore(smp_irq_flags);
-        return;
+    spin_unlock(&second->lock);
+    spin_unlock(&first->lock);
+    irq_restore(irq);
+
+    if (moved) {
+        log_printf(LOG_LEVEL_DEBUG,
+                   "smp: stole task %s (pid=%d) from CPU %d to CPU %d\n",
+                   moved->name, moved->pid, src_cpu, my_cpu_id);
     }
-
-    /* Steal one task from the busiest CPU (not the head) */
-    struct task_struct *stolen = NULL;
-
-    /* Find a TASK_READY task to steal */
-    struct task_struct *candidate = src_rq->head;
-    if (candidate) {
-        struct task_struct *start = candidate;
-        do {
-            if (candidate->state == TASK_READY &&
-                candidate != src_rq->head) {
-                stolen = candidate;
-                break;
-            }
-            candidate = candidate->next;
-        } while (candidate != start);
-    }
-
-    if (stolen) {
-        /* FIXED (v4.2.7): BUG-SMP-SCHED-DEADLOCK
-         * Inline dequeue/enqueue instead of calling smp_dequeue_task /
-         * smp_enqueue_task, which would try to acquire rq->lock again
-         * (deadlock!).  Both rq locks are already held by this function. */
-
-        /* ---- Dequeue stolen task from src_rq ---- */
-        if (src_rq->head == stolen && stolen->next == stolen) {
-            /* Only task in the queue */
-            src_rq->head = NULL;
-            src_rq->count = 0;
-        } else {
-            /* Find the task before stolen in the circular list */
-            struct task_struct *prev = src_rq->head;
-            while (prev->next != stolen) prev = prev->next;
-            prev->next = stolen->next;
-            if (src_rq->head == stolen) src_rq->head = stolen->next;
-            src_rq->count--;
-        }
-        rb_erase(&src_rq->ready_tree, &stolen->rb_node);
-        stolen->in_ready_tree = 0;
-
-        /* ---- Enqueue stolen task into my_rq ---- */
-        if (my_rq->head == NULL) {
-            stolen->next = stolen;
-            my_rq->head = stolen;
-        } else {
-            stolen->next = my_rq->head->next;
-            my_rq->head->next = stolen;
-        }
-        my_rq->count++;
-        /* FIXED (v4.6.0): RPT-§6.1 — a migrated task must follow its new
-         * run queue: cpu_id stayed at the source CPU before, so later
-         * wakeups inserted it into the WRONG tree and do_exit_current()'s
-         * list walk could not find its predecessor.  Also mark the tree
-         * membership via the tracked insertion helper. */
-        stolen->cpu_id = my_cpu_id;
-        rq_tree_insert(my_rq, stolen);
-
-        log_printf(LOG_LEVEL_DEBUG, "smp: migrated task pid=%d from CPU %d to CPU %d\n",
-                   stolen->pid, busiest_cpu, my_cpu_id);
-    }
-
-    spin_unlock(&src_rq->lock);
-    spin_unlock(&my_rq->lock);
-    irq_restore(smp_irq_flags);
 }
+
 

@@ -133,12 +133,23 @@ The following items were reported as limitations but have been verified as fixed
 - Stack Protector: 工作中；栈 guard page 已真实 unmap (v4.5.0)
 
 ### 调度器与 SMP
-- CPU0（BSP）调度所有任务；AP 上线并响应中断，但 `ap_idle_loop` 只做停泊/时钟门控，
-  **不执行任务**，`schedule()` 不会在 AP 上选取任务（v4.6.0 复核）
-- per-CPU 运行队列/任务窃取（`smp_steal_task`）为未接线的死代码，文档不再宣称
-  "AP 核均参与调度 / 负载均衡已启用"
+- v4.7.5 起为**真实 per-CPU 调度**：每个在线 CPU 拥有独立运行队列（vruntime 红黑树）
+  和自己的调度循环（BSP 在 `kernel_main()` 空闲循环，AP 在 `ap_idle_loop()`）；`current`
+  是 GS 相对 per-CPU 变量，AP 拥有自己的 idle 任务、内核栈与 TSS.RSP0
+- 任务放置：`create_task()` 按 `pid % 在线CPU数` 分散到在线且允许的 CPU；跨 CPU 唤醒
+  走 `task_wakeup()` + `IPI_RESCHED`（重调度标志改为每 CPU 独立）
+- 负载均衡：`schedule()` 在即将转入 idle 前调用 `smp_schedule()` 做 pull 式窃取，
+  只窃 `TASK_READY`、`on_cpu==0`（未在别的 CPU 上执行）且亲和性允许的任务，并保留
+  源 CPU 至少一个可运行任务（避免两核互窃同一任务造成活锁）；双队列按 CPU id 顺序加锁
+- 已知边界：`TASK_RUNNING` 的任务不能被迁移（没有 stop-the-world 协议），
+  `sched_setaffinity` 对运行中的任务只记录掩码，实际迁移发生在它下次阻塞/唤醒时；
+  无 NUMA 感知、无 per-CPU CFS 负载统计、无实时优先级类
+- 抢占点不变：定时器只置每 CPU 的 `resched_pending`，实际切换发生在系统调用返回
+  （`check_resched()`）等安全点；纯内核态长循环仍不会被时间片抢占
 - 调度器就绪队列为 vruntime 红黑树（min-vruntime 优先），不存在"O(n) 扫描并计划迁移
   红黑树"的现状（v4.6.0 更正）
+- 实测（QEMU）：`-smp 1/2/4/8` 均 `All Tests Passed`（单核 206 项、多核 208 项）；
+  `smp stress` 4 个 worker 分别在 2/3/4 个 CPU 上被观测到执行，窃取在 -smp 4 实测发生
 
 ### 网络栈
 - ARP: 有10分钟超时老化机制 (v4.3.2) /* FIXED (v4.3.6) */
@@ -208,5 +219,5 @@ The following items were reported as limitations but have been verified as fixed
 | 状态 | 数量 | 说明 |
 |------|------|------|
 | CRITICAL (不可用) | 3 | GUI 应用生态、三 RISC 完整移植、UEFI 运行期服务 |
-| PARTIAL (简化/未压测) | 9 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 外设、大文件 EXT2、SMP 多核任务调度(未启用)、AF_UNIX 引用计数、DHCP、DNS 完整流程 |
+| PARTIAL (简化/未压测) | 8 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 外设、大文件 EXT2、AF_UNIX 引用计数、DHCP、DNS 完整流程 |
 | 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/FIX_REPORT-v4.6.0.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准 |

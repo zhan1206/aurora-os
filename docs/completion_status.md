@@ -5,6 +5,12 @@
 > 启动自检 / QEMU / 宿主回归中有验证路径或可静态核实的完整实现；"部分" = 有真实实现
 > 但受明确限制；"未开始" = 仅有占位/挂载点。每条限制给出原因与后续方案。
 >
+> **v4.7.5 修订（per-CPU 调度落地）**：SMP 由“部分”改为“完成”——每个在线 CPU
+> 拥有独立运行队列与调度循环，AP 真实执行任务（QEMU `-smp 2/4/8` 自检 208 项全 PASS，
+> `smp stress` 的 4 个 worker 观测到在 2/3/4 个 CPU 上执行，空闲 CPU 会 pull 式窃取）；
+> 调度器行同步改为 per-CPU 队列。仍未支持：运行中任务的 stop-the-world 迁移、NUMA、
+> 实时优先级类。旧的“AP 不执行任务”声明已被本版代码推翻，保留在历史修订记录中。
+
 > **审计 v3 修订 (v4.5.2)**：按最终验证结果修正能力声明，不夸大——
 > SMP 改为“部分”（AP 上线并响应中断、自检全量执行，但 **AP 不执行任务**，多核任务
 > 调度未启用）；网络行补充 DHCP + TCP/UDP echo 已在 QEMU virtio-net 下端到端实测
@@ -28,8 +34,8 @@
 | 2 | 物理内存（Buddy） | mem.c/h | 完成 | MAX_ORDER=10 伙伴分配器、E820/MB1/MB2 内存图、按 __kernel_end 保留内核足迹 | 无内存热插拔/稀疏内存 | 桌面/虚拟机场景不需要 | — |
 | 3 | 内核堆（Slab） | mem.c/h | 完成 | 8 个大小类（32B–4KB），kmalloc/kmalloc(0) 语义 | 无 per-CPU slab 缓存（单全局锁粒度） | SMP 负担尚未驱动 | 需要时引入 per-CPU slab |
 | 4 | 分页/COW | pagetable.c/h | 完成 | 四级页表、COW 克隆、惰性分配 + VM_WRITE 强制、VMA 链表（vma_lock 全程保护）、brk VMA 幂等注册（v4.5.1）、swap 换页（匿名页换出/换入，v4.5.1） | 无 1GB 巨页协作；swap 为内核保留内存后备（非磁盘交换分区） | 设计取舍 | 磁盘 swap 分区列入后续 |
-| 5 | 调度器 | sched.c/h, sched.h | 完成 | vruntime 红黑树（min-vruntime）、五状态模型、时间片抢占、check_resched 抢占点、sleep 扫描 guard | 全局就绪队列 + 仅 BSP 调度；无 RT 优先级类 | 教学内核取舍；多核调度协议未完成 | 每 CPU 运行队列 + 任务放置策略 | 定时器轮 + 每任务唤醒器 |
-| 6 | SMP | smp.c/h | 部分 | AP 启动与上线（2/8 核实测：所有 CPU 上线、响应中断，内核自检在多核下全量执行，executed 以该次启动横幅为准）；per-CPU 数据结构与 TLB shootdown 已实现 | **AP 不执行任务**：任务放置固定在 BSP，per-CPU 运行队列协议未完成，任务窃取负载均衡未启用——即“多核启动可用、多核任务调度未启用”；无 CPU 热插拔 | 多核任务调度协议（per-CPU runqueue 一致性/放置策略）尚未完成 | 完成 per-CPU 运行队列协议并实测任务在 AP 上执行；双核压力测试 |
+| 5 | 调度器 | sched.c/h, sched.h | 完成 | **per-CPU 运行队列**（每 CPU 一棵 vruntime 红黑树 + 独立调度循环）、五状态模型、时间片抢占、check_resched 抢占点、sleep 扫描 guard、跨核放置/IPI 唤醒/空闲 pull 式窃取、亲和性迁移（v4.7.5） | 无 RT 优先级类；运行中任务无 stop-the-world 迁移；窃取仅在即将 idle 时触发，无周期负载均衡 | 教学内核取舍；stop-the-world 需要 IPI 停机协议 | 实时调度类 / 周期均衡器 |
+| 6 | SMP | smp.c/h | 完成 | AP 启动与上线（2/8 核实测）；per-CPU `current`/idle/内核栈/TSS.RSP0；每个在线 CPU 独立调度并真实执行任务（v4.7.5：-smp 2/4/8 自检 208 项全 PASS，`smp stress` worker 观测到 2/3/4 个 CPU 参与）；AP 侧补齐每核 SYSCALL/SYSRET MSR + CR0/CR4（OSFXSR/SMEP/SMAP） | 无 CPU 热插拔；无 NUMA；无运行中任务迁移 | x86_64 单平台；SMP 协议按本项目最简正确模型实现 | 双核长时压测 + 真机验证 |
 | 7 | 系统调用框架 | syscall.c/h | 完成 | 183 个 Linux ABI 编号全 dispatch（含 epoll/System V IPC）、6 参 ABI（r10/r8/r9）、syscall_trap 抢占检查、-1+t_errno→-errno 回传 | 无 syscall restart 语义；部分调用参数静默忽略（见各条目） | 范围控制 | 按 API 文档逐项收紧 |
 | 8 | 身份/权限系统调用 | syscall.c, capability.c/h | 完成 | get/set/setre/setres uid/gid 全链真实存储与报告、fork 继承 uid/gid/euid/egid/suid/sgid/cap，fstat/st_uid 真实、cap_can_setuid/setgid/chown/kill 强制、fd 能力全链路（CAP_* MAGIC）；TST-015 行为测试（v4.5.1） | setreuid 不写 suid（按 POSIX 特权调用）| 与 Linux 语义差异已注释 | — |
 | 9 | 信号 | signal.c/h | 完成 | 18 种宏、用户态 handler + sigframe + sigreturn（%gs:208 同步）、默认动作、kill/tgkill 权限（cap_can_kill） | 无 sigaltstack；无实时信号排序 | 教学取舍 | — |

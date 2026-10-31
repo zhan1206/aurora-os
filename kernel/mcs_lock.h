@@ -114,11 +114,20 @@ typedef struct __attribute__((aligned(64))) cpu_data {
     uint64_t kernel_stack;               /* kernel stack pointer for syscall entry */
     uint64_t user_rsp_save;              /* saved user RSP during syscall */
     uint32_t mcs_depth;                  /* MCS-001: per-CPU lock nesting depth */
-    /* FIXED (v4.5.1): MCS-002 — pad so sizeof == 4 cache lines (256 B):
-     * fields reach exactly 220 bytes, so 36 bytes pad completes the
-     * line quartet.  (Previous 40-byte pad rounded sizeof up to 320,
-     * defeating the intended 256-byte array stride.) */
-    uint8_t _pad[36];
+    /* FIXED (v4.7.5): per-CPU reschedule request.
+     *
+     * need_resched used to be one global int: an AP timer tick or an
+     * IPI_RESCHED addressed to CPU N set the same flag the BSP consumed on
+     * its next syscall return, so the wrong CPU rescheduled while the CPU
+     * that actually had new work kept running.  Every CPU now owns its
+     * request bit and only reads/clears the bit of the CPU that is about to
+     * return to user mode (see check_resched() in sched.c). */
+    volatile int resched_pending;
+    /* FIXED (v4.5.1): MCS-002 — keep sizeof == 4 cache lines (256 B):
+     * fields reach 224 bytes, so this 32-byte pad completes the line
+     * quartet (GS:200 kernel_stack / GS:208 user_rsp_save offsets above are
+     * unchanged — they precede this field). */
+    uint8_t _pad[32];
 } cpu_data_t;  /* alias; existing code uses `struct cpu_data` */
 
 extern struct cpu_data cpu_data[MAX_CPUS];

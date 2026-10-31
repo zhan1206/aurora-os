@@ -94,15 +94,14 @@ extern void irq1_handler(void);
  *
  * Vector 0xFE (IPI_RESCHED_VECTOR): Reschedule IPI
  *   - Sent by smp_send_ipi() to trigger a reschedule on another CPU.
- *   - Sets need_resched and sends EOI to the local APIC.
+ *   - Marks the receiving CPU's reschedule request and sends EOI to the
+ *     local APIC.
  *
  * Vector 0xFD (IPI_TLB_VECTOR): TLB shootdown IPI
  *   - Sent by smp_tlb_shootdown() to invalidate a TLB entry on
  *     other CPUs. The target address is passed via a shared variable.
  *   - Flushes the TLB entry and sends EOI.
  * ================================================================ */
-
-extern volatile int need_resched;
 
 /*
  * ipi_resched_handler: Handler for reschedule IPI (vector 0xFE).
@@ -112,7 +111,10 @@ extern volatile int need_resched;
 __attribute__((interrupt))
 static void ipi_resched_handler(void *frame) {
     (void)frame;
-    need_resched = 1;
+    /* FIXED (v4.7.5): request a reschedule on the CPU that received the IPI
+     * (the old code set a single global flag, which the BSP consumed even
+     * when the IPI was aimed at an AP). */
+    sched_mark_resched();
     lapic_eoi();
 }
 

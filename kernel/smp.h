@@ -44,6 +44,10 @@ void smp_send_ipi(int cpu_id, int vector);
  * translation units could not test it).
  */
 extern int smp_ap_sched_enabled;
+/* FIXED (v4.7.5): pull-based work stealing is armed together with AP
+ * scheduling; smp_schedule() checks this flag before touching another
+ * CPU's run queue. */
+extern int smp_balance_enabled;
 
 /*
  * smp_tlb_shootdown: Invalidate a TLB entry on all other CPUs.

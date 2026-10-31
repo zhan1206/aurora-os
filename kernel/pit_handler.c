@@ -34,13 +34,10 @@
 /* FIXED (v4.2.8): BUG-TCP-RETRANSMIT — TCP retransmit timer */
 extern void tcp_retransmit_timer(void);
 
-/* Reschedule flag: set by interrupt handlers, checked at safe points.
- * SMP: use atomic operations to ensure visibility across cores. */
-volatile int need_resched = 0;
-
-/* SMP load balancing counter — atomic increment for correctness */
-static volatile int smp_balance_counter = 0;
-#define SMP_BALANCE_INTERVAL 100  /* every 100 ticks (~1 sec at 100 Hz) */
+/* Reschedule requests are PER-CPU: sched_mark_resched() (sched.h) writes
+ * this_cpu()->resched_pending and check_resched() consumes it on the CPU
+ * that is returning to user mode.  The old global `need_resched` let an AP
+ * tick or a cross-CPU IPI wake the BSP instead of the CPU it was aimed at. */
 
 /* Preemption tick counter for time slice accounting */
 static volatile int preempt_tick = 0;
@@ -78,13 +75,14 @@ void pit_irq_c_handler(void *rsp) {
      *   - run schedule_tick() against the BSP task from another CPU
      *     (concurrent time-slice decrement / need_resched cross-talk),
      *   - re-arm TCP retransmit timers once per CPU.
-     * Until `current` becomes a per-CPU variable (sched-ipc work), only
-     * the BSP owns the global tick; APs acknowledge their timer IRQ
-     * (irq_handler.S sends EOI) and return.
+     * FIXED (v4.7.4): `current` is per-CPU now, so the split is explicit:
+     * global, once-per-system work (uptime, RTC, sleepers, load balance,
+     * TCP retransmit) runs on the BSP only, while every CPU accounts the
+     * time slice of the task IT is running (see the tail of this function).
      */
-    if (current_cpu_id() != 0) {
-        return;
-    }
+    int my_cpu = current_cpu_id();
+
+    if (my_cpu == 0) {
 
     /* Update uptime ticks.
      * FIXED (v4.6.0): RPT-§15.4 — the old code kept the value from BEFORE
@@ -172,7 +170,7 @@ void pit_irq_c_handler(void *rsp) {
             if (wake_list[i]->state != TASK_BLOCKED) continue;
             task_wakeup(wake_list[i]);
             sleepers_dec();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
-            __sync_lock_test_and_set(&need_resched, 1);
+            sched_mark_resched();
         }
     }
 
@@ -190,37 +188,39 @@ void pit_irq_c_handler(void *rsp) {
      * The scheduler core runs on the BSP, so gate all per-task work on
      * `current` being valid, and restrict load balancing to CPU 0 until
      * AP scheduling is re-enabled. */
-    extern struct task_struct *current;
-    int sched_cpu = (current != NULL);
+    }  /* my_cpu == 0: global tick work */
 
-    /* === Preemptive Scheduling: Time Slice Accounting ===
+    /* === Preemptive Scheduling: Time Slice Accounting (every CPU) ===
+     * Each CPU charges the task it actually runs; `current` is GS-relative
+     * now, so an AP tick can no longer decrement the BSP task's slice.
      * Delegates to schedule_tick() in sched.c which decrements
      * the current task's time_slice and sets need_resched when
      * the time slice is exhausted.
      */
-    if (sched_cpu) {
+    if (current && current->cpu_id == my_cpu) {
         schedule_tick();
 
-        /* Set flag instead of calling schedule() directly.
-         * The interrupted code will check need_resched at its next
-         * safe point (iretq return path in the IRQ wrapper).
-         * Use atomic store for SMP visibility. */
-        __sync_lock_test_and_set(&need_resched, 1);
+        /* Request a reschedule ON THIS CPU; check_resched() consumes it on
+         * the next syscall return of the task that is running here. */
+        sched_mark_resched();
 
-        /* Periodically run SMP load balancing (BSP only).
-         * FIXED (v4.6.0): RPT-§15.4 — one atomic read-modify-write instead
-         * of an add-then-overwrite pair: two CPUs could both observe the
-         * threshold, reset the counter and lose each other's increments. */
-        int count = __sync_add_and_fetch(&smp_balance_counter, 1);
-        if (count >= SMP_BALANCE_INTERVAL) {
-            __sync_sub_and_fetch(&smp_balance_counter, SMP_BALANCE_INTERVAL);
-            if (current_cpu_id() == 0) {
-                smp_schedule(0);
-            }
-        }
+        /*
+         * FIXED (v4.7.5): the periodic load-balancing call was removed.
+         *
+         * It ran smp_schedule(0) from the timer IRQ on the BSP — interrupt
+         * context, where the MCS run-queue lock acquisition/ownership did not
+         * match the interrupted task (the v4.5.2 "stage=7" panic).
+         * Load balancing is pull-based now: every CPU that is about to go
+         * idle calls smp_schedule() from schedule() itself, with the local
+         * run-queue lock dropped and interrupts in their normal state.
+         */
     }
 
     /* FIXED (v4.2.8): BUG-TCP-RETRANSMIT — Call TCP retransmit timer
-     * on each tick so that timed-out TCP segments get retransmitted. */
-    tcp_retransmit_timer();
+     * on each tick so that timed-out TCP segments get retransmitted.
+     * FIXED (v4.7.4): BSP only — the timer is global state, and running it
+     * once per CPU would retransmit N times faster on an N-core machine. */
+    if (my_cpu == 0) {
+        tcp_retransmit_timer();
+    }
 }

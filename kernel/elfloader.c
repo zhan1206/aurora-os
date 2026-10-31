@@ -812,7 +812,6 @@ static uint64_t elf_setup_user_stack(uint64_t pml4, int argc,
      * with the fallback path (VM_GROWSDOWN).
      */
     {
-        extern struct task_struct *current;
         extern int vma_register(struct task_struct *task, uint64_t start,
                                 uint64_t end, uint64_t flags);
         if (current) {
@@ -1250,7 +1249,6 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
             uint64_t vma_start = page_base;
             uint64_t vma_end   = page_base + pages * 4096;
             extern int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_t flags);
-            extern struct task_struct *current;
             vma_register(current, vma_start, vma_end, vma_flags);
         }
     }
@@ -1583,7 +1581,6 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
             if (interp_phdrs[i].p_flags & PF_X) vma_flags |= VM_EXEC;
             extern int vma_register(struct task_struct *task, uint64_t start,
                                     uint64_t end, uint64_t flags);
-            extern struct task_struct *current;
             if (current) {
                 vma_register(current, page_base, page_base + pages * 4096,
                              vma_flags);

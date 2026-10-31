@@ -169,6 +169,18 @@ struct task_struct {
     int       time_slice;      /* remaining ticks in current time slice */
     int       cpu_mask;        /* allowed CPU mask (bitmap, for SMP) */
     int       cpu_id;          /* FIXED (v4.3.4): SMP-001 — CPU this task is assigned to */
+    /* FIXED (v4.7.5): on_cpu = CPU id + 1 while this task is EXECUTING on a
+     * CPU (or selected to run there and not yet switched away); 0 otherwise.
+     *
+     * state alone cannot answer this: check_resched()/yield() mark a task
+     * TASK_READY before schedule() actually saves its context, so during
+     * that window it is still running on its kernel stack while sitting in
+     * the ready tree.  A cross-CPU stealer used to pick it up in that window
+     * and resume the same stack on another core — observed on -smp 4 as
+     * "KERNEL PANIC: Unhandled exception 6 (#UD) at RIP=0x200002f" (execution
+     * ran into the multiboot header).  Work stealing and migration now
+     * require on_cpu == 0. */
+    int       on_cpu;
     uint64_t  vruntime;        /* virtual runtime for CFS/EEVDF fair scheduling */
     int       need_resched;    /* set to 1 when this task should be preempted */
     int       preempt_count;   /* preemption disable count (>0 = preemption disabled) */
@@ -352,9 +364,11 @@ void preempt_disable(void);
 void preempt_enable(void);
 
 /*
- * smp_schedule: Load-balance tasks across CPUs.
- * Migrates tasks from overloaded CPUs to idle ones.
- * Called periodically from the timer interrupt or IPI.
+ * smp_schedule: Pull-based load balancing.
+ *
+ * Called by schedule() on the CPU that is about to go idle (never from
+ * interrupt context).  Steals one READY task from the busiest other online
+ * CPU; both run queues are locked in CPU-id order.
  */
 void smp_schedule(int my_cpu_id);
 
@@ -366,17 +380,6 @@ void smp_schedule(int my_cpu_id);
  * only skips the scan when nothing is sleeping anywhere. */
 void sleepers_inc(void);
 void sleepers_dec(void);
-
-/*
- * smp_enqueue_task: Add a task to a specific CPU's run queue.
- * Used for CPU affinity and cross-CPU task migration.
- */
-void smp_enqueue_task(struct task_struct *t, int cpu_id);
-
-/*
- * smp_dequeue_task: Remove a task from a specific CPU's run queue.
- */
-void smp_dequeue_task(struct task_struct *t, int cpu_id);
 
 /* ============ Process lifecycle ============ */
 
@@ -467,9 +470,107 @@ void fd_close_all(struct task_struct *t);
 
 /* ============ Globals ============ */
 
-extern struct task_struct *current;
+/*
+ * FIXED (v4.7.4): `current` is per-CPU.
+ *
+ * It used to be a single global describing whichever task the BSP was
+ * running.  That is the last blocker for real AP scheduling: an AP calling
+ * schedule() would read/compare a pointer to somebody else's task, and the
+ * per-CPU kernel stack/TSS slots would be published for the wrong CPU.
+ *
+ * The per-CPU current_task lives in struct cpu_data (GS-relative), which is
+ * also what the MCS lock uses as its owner identity, so lock owner and
+ * `current` can no longer disagree.  Before smp_init() programs the GS base
+ * (early boot, scheduler_init), `boot_current` is the fallback.
+ */
+extern struct task_struct *boot_current;
+
+static inline int sched_gs_live(void);
+
+static inline struct task_struct *sched_current(void) {
+    if (sched_gs_live()) {
+        struct cpu_data *me = this_cpu();
+        if (me && me->self == me && me->current_task) return me->current_task;
+    }
+    return boot_current;
+}
+
+/*
+ * FIXED (v4.7.5): boot_current is only written while GS is NOT live.
+ *
+ * It used to be assigned unconditionally, so an AP adopting its idle task
+ * overwrote the BSP's pre-GS fallback.  That fallback is load-bearing right
+ * after smp_init() memsets cpu_data: the BSP keeps running in kernel_main()
+ * and its per-CPU current_task slot is briefly empty (sched_bsp_restore()
+ * republishes it), and during that window `current` must still resolve to
+ * the BSP's idle task.  Each CPU now writes only its own slot once GS is up.
+ */
+static inline void sched_set_current(struct task_struct *t) {
+    if (sched_gs_live()) {
+        struct cpu_data *me = this_cpu();
+        if (me && me->self == me) {
+            me->current_task = t;
+            return;
+        }
+    }
+    boot_current = t;
+}
+
+/*
+ * FIXED (v4.7.5): per-CPU "please reschedule me" request.
+ *
+ * Called from the timer tick and from the IPI_RESCHED handler; consumed by
+ * check_resched() on the CPU that is returning to user mode.
+ */
+static inline void sched_mark_resched(void) {
+    if (mcs_gs_is_live()) {
+        struct cpu_data *me = this_cpu();
+        if (me && me->self == me) {
+            __sync_lock_test_and_set(&me->resched_pending, 1);
+            return;
+        }
+    }
+    __sync_lock_test_and_set(&cpu_data[0].resched_pending, 1);
+}
+
+/* Take and clear this CPU's reschedule request (returns the old value). */
+static inline int sched_take_resched(void) {
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    return __sync_lock_test_and_set(&cpu_data[cpu].resched_pending, 0);
+}
+
+#define current sched_current()
 extern struct run_queue per_cpu_rq[MAX_CPUS];
 extern uint64_t min_vruntime;  /* minimum virtual runtime across all tasks */
 extern int smp_sched_ready;    /* set to 1 after smp_init configures GS */
+
+
+/*
+ * mcs_lock.h provides struct cpu_data, this_cpu() and mcs_gs_is_live().
+ * It has no includes of its own, so pulling it in here (after <stdint.h>)
+ * is safe and keeps `current` a cheap accessor rather than a call.
+ */
+#include "mcs_lock.h"
+
+static inline int sched_gs_live(void) { return mcs_gs_is_live(); }
+
+/*
+ * Idle task per CPU: schedule() falls back to the *local* idle so an AP
+ * never tries to resume the BSP's idle context (which lives on another
+ * stack and another CPU).
+ */
+extern struct task_struct *idle_tasks[MAX_CPUS];
+struct task_struct *sched_idle_task(int cpu);
+
+/* Allocate and initialise the idle task for @cpu (stack, cr3, pid 0). */
+struct task_struct *sched_create_idle(int cpu);
+
+/* Republish CPU 0's current-task/stack slot after smp_init() memsets cpu_data. */
+void sched_bsp_restore(void);
+
+/* Move a READY task (queued on its current CPU) to @dst_cpu's run queue.
+ * Returns 0 on success, -1 if the task is running or otherwise immovable. */
+int smp_migrate_task(struct task_struct *t, int dst_cpu);
 
 #endif /* SCHED_H */

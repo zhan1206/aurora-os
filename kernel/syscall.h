@@ -365,6 +365,9 @@ struct kstat_ext {
 
 /* Called from syscall_entry.c (MSR setup) */
 void syscall_init(void);
+/* FIXED (v4.7.5): per-core part of syscall_init (EFER/STAR/LSTAR/FMASK);
+ * called by every AP in ap_entry because those MSRs are per-CPU. */
+void syscall_init_cpu(void);
 
 /* System call implementations (from pipe.c) */
 int sys_pipe(int *fds);

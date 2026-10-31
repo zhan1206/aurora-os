@@ -9,6 +9,59 @@
 
 ---
 
+## v4.7.5 (2026-10-31) — per-CPU 运行队列 / AP 任务调度落地
+
+在 v4.7.4 的 per-CPU `current`、每 CPU idle 任务与 AP 调度循环骨架上补齐协议、
+修掉跨核竞态，并在 QEMU `-smp 1/2/4/8` 实测：每个在线 CPU 独立调度并真实执行任务。
+
+- **修复·BSP 身份丢失（启动即挂）**：`smp_init()` 会 `memset(cpu_data)`，v4.7.4 只在
+  `schedule()` 里发布 `current`，清零后 BSP 的 `current_task`/`kernel_stack` 变 NULL，
+  `/hello` 首个用户任务被 SIGILL、随后 MCS 预算告警刷屏（`-smp 1` 同样复现）。
+  新增 `sched_bsp_restore()` 在 memset 后立即重发布（MCS 以 `cpu_data[0].current_task`
+  作早期 owner，必须在取 `smp_init_lock` 之前恢复，否则 stage-7 解锁 panic）；
+  `sched_set_current()` 改为 GS 已生效时只写本核槽位，AP 不再覆盖 `boot_current`；
+  MADT 解析不再把 CPU0 的 `current_task` 清回 NULL
+- **修复·AP 上用户态 syscall #UD（SIGILL）**：EFER/STAR/LSTAR/FMASK 与 CR0/CR4
+  （OSFXSR、SMEP/SMAP）都是**每核**寄存器，此前只有 BSP 初始化。新增
+  `syscall_init_cpu()` 并在 `ap_entry()` 中补齐每核 MSR 与 CR0/CR4（含 fninit）；
+  用户任务在 AP 上也真正可用（`Hello from userspace!` 在 CPU2 实测）
+- **改进·每 CPU 重调度标志**：全局 `need_resched` 换成 `cpu_data.resched_pending`
+  （位于原 padding，`sizeof(cpu_data)` 仍为 256B、GS:200/208 偏移不变）；
+  定时器 tick、IPI_RESCHED 与 `check_resched()` 只读写本核请求，消除“AP 置位、
+  BSP 消费”的串扰
+- **新增·pull 式工作窃取**：`schedule()` 在即将转入 idle 前调用 `smp_schedule()`；
+  只窃 `TASK_READY` + `on_cpu == 0`（未在任何核上执行或已提交执行）+ 亲和性允许的任务，
+  取最大 vruntime，双队列按 CPU id 顺序加锁，并保留源 CPU 至少 1 个可运行任务
+  （否则两核互窃同一任务会活锁，实测出现 2942 次 ping-pong 无进展）；
+  删除 smp.c 中从未接线的第二份 `smp_steal_task()` 与无人调用的
+  `smp_enqueue_task()/smp_dequeue_task()`
+- **修复·双核执行同一内核栈（#UD panic）**：`check_resched()`/`yield()` 会先把任务标
+  `TASK_READY` 再由 `schedule()` 保存上下文，这段窗口里任务仍在原核执行；窃取器在此
+  时把同一 task 挪到另一核执行 → `KERNEL PANIC: Unhandled exception 6 (#UD) at
+  RIP=0x200002f`（执行进了 multiboot 头）。新增 `task_struct.on_cpu`（=CPU+1，切换
+  完成后在**新栈**上清零），窃取与迁移一律要求 `on_cpu == 0`
+- **修复·亲和性迁移重复入队**：`sched_setaffinity` 原先把任务 `smp_enqueue_task` 到
+  新队列却不出旧队列（同一任务同时挂在两个 rq）。新增 `smp_migrate_task()`：READY
+  任务原子搬移，RUNNING 任务只记掩码、到下次唤醒时迁移；`task_wakeup()` 也按掩码
+  改写目标 CPU
+- **修复·idle 走进 halt 路径**：陈旧 `need_resched` 让 `preempt_enable()` 把 BSP idle
+  标 READY 后调 `schedule()`，无其他可运行任务时落到 halt 循环（“CPU 0 no runnable
+  tasks”刷屏、启动停住）。`current == local_idle` 现在是显式分支，idle 永不 halt
+- **修复·跨核唤醒被擦除**：`schedule()` 的 BLOCKED 收尾在持锁状态下重新检查状态，
+  避免 task_block_current() 之后、schedule() 之前到达的唤醒被 `rq_tree_erase()` 抹掉
+- **自检**：`create_task` 断言接受 READY/RUNNING（AP 可能已抢先运行）；block/wakeup
+  不再假设跨核唤醒后立即 READY；`smp stress` 在 `num_cpus > 1` 时**断言**至少两个
+  CPU 真实参与（旧行为只打印）
+- **验证（QEMU，全部以启动日志为准）**：`-smp 1` → `All Tests Passed (206 …)`；
+  `-smp 2/4/8` → `All Tests Passed (208 …)`；`smp stress` 4 个 worker 分别在
+  2/3/4 个 CPU 上被观测执行；`-smp 4` 抓到 3 次真实窃取迁移（pid 7/11/15，
+  CPU3→CPU2/CPU1）；`-smp 4` 同时验证 `/hello` 在 AP 上运行并正常退出
+- **文档**：LIMITATIONS/README/completion_status/DESIGN/architecture 同步为
+  “真实 per-CPU 调度”，并写明剩余边界（运行中任务无 stop-the-world 迁移、无 NUMA、
+  无 RT 类、抢占点仍在系统调用返回）
+
+---
+
 ## v4.7.3 (2026-10-31) — 验证报告修复批次（2×P0 / 6×P1 / 5×P2）
 
 针对 `AuroraOS_v4.7.2_全面真实验证报告`（QEMU 10 + OVMF，全流程实测）与随附
