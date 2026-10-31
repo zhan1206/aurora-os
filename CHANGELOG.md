@@ -9,6 +9,51 @@
 
 ---
 
+## v4.7.6 (2026-10-31) — v4.7.5 审查报告修复批次（P0×1 / P1×8 / P2×4）
+
+针对 `AuroraOS_v4.7.5_全面审查与真实验证报告.md`。逐条证据与未修项见
+[docs/FIX_REPORT-v4.7.6.md](docs/FIX_REPORT-v4.7.6.md)。
+
+- **P0·UEFI 双路径 panic**：`smp_init()` 的三个单核回退分支在持有 `smp_init_lock`
+  时执行 `cpu_data[0].current_task = NULL`。v4.7.5 把 `current` 改成 per-CPU 之后，
+  MCS 的解锁校验读到 owner=NULL 而记录帧的 owner 是真实任务 → `stage=7` panic；
+  UEFI 路径必走回退分支，因此**两条 UEFI 启动路径都在 40% 崩溃**。改为
+  `sched_bsp_restore()` 重新发布 BSP 身份。**实测：OVMF+GRUB 208/208 到登录界面，
+  自研 loader 206/206，均无 panic**
+- **P1·UEFI 下 SMP 退化**：`acpi_init()` 只扫描 EBDA/BIOS，GRUB-EFI 通过 Multiboot2
+  tag 给的 RSDP 虽被 `smp_init()` 找到却从未解析 → `-smp 4` 的 UEFI 启动只有 1 核。
+  新增 `acpi_adopt_rsdp()`，在 `smp_init()` 里采用该 RSDP 解析 XSDT/RSDT 并缓存 MADT。
+  **实测：OVMF 路径从 206 项（单核）变为 208 项（多核自检）**
+- **P1·用户态 shell 空行永久挂死**：`console.c` 的唤醒一次性（唤醒即清注册）+
+  `sys_read` 读循环把"空行"（len==0）当"无数据"重复阻塞 → 一次空回车后控制台永久失联。
+  唤醒不再注销注册，读循环用 `console_has_input()` 区分两种 0，并由读方在退出时
+  `console_unregister_reader()`。**实测：`exec /shell` → 空回车 → `echo alive-2` 正常**
+- **P1·`ping <域名>` 字节序反转**：`dns_resolve()` 大端打包、shell 小端拆包 →
+  实际发往 243.147.66.172 而非 172.66.147.243。改用 `dns_query()` 的字节数组接口
+- **P1·journal_crash_test 栈越界读**：把 512B 栈缓冲传给按 `block_size`(≥1024) 拷贝的
+  `journal_write` → 每次启动都越界读栈。改 `kmalloc(block_size)` 并在两条退出路径释放
+- **P1·VMA 分裂漏取文件引用**：`vma_unmap_range()` 的 `*right = *v` 未 `vfs_file_dup`
+  → 部分 munmap 后两个节点共享一次引用，第二次 close 引用下溢（UAF）
+- **P1·shmat 回滚引用下溢**：失败回滚对**尚未 inc** 的页做 `page_ref_dec`（inc 在循环
+  之后才补）→ 跨进程 UAF。改为只 unmap
+- **P1·ARP 请求分支用带回退的接口**：只要 NIC UP 就替链路上任意 IP 回 ARP reply
+  （含 8.8.8.8）→ 无差别 ARP 欺骗。改用精确匹配 `net_if_find_by_ip_exact()`
+- **P1·纯 ACK 刷新重传门限**：`last_send_ticks` 在纯 ACK 时也被刷新，对端持续发包时
+  未确认数据永远等不到 RTO。改为仅 data/SYN/FIN 刷新
+- **P1·xHCI BAR 直接当指针**：QEMU 把 xHCI BAR 放在 0xFD000000+（1 GiB 恒等映射外），
+  首次读能力寄存器即缺页 panic。改用 v4.7.3 的 `pci_map_bar_mmio()`（此前默认配置
+  不挂 xHCI，所以从未被触发）
+- **P1·哈希戳漏 `user/`**：`USER_SRC_HASH` 只哈希 `userspace/`，改 `user/ls.c` 后
+  携带新 mtime 的旧二进制可绕过防陈旧机制。已纳入 `user/*.c`
+- **P1·冒烟脚本假通过**：`full_smoke.sh` 只打印 panic 计数与裁决、恒 exit 0。改为
+  fail-closed（无裁决行/有 panic/自检失败均非零）
+- **P2**：UEFI 路径的 `STACK OVERFLOW DETECTED! canary=0x0` 误报（canary 仅由
+  Multiboot 入口写入，0 表示未初始化）；文档口径更正——syscall 192 个 dispatch case /
+  183 编号并新增 8 个 ABI 冲突编号清单、tmpfs 为独立实现（非复用 RamFS）、
+  virtio_net 收包为 O(1) 自由链表、自检单核 206/多核 208
+
+---
+
 ## v4.7.5 (2026-10-31) — per-CPU 运行队列 / AP 任务调度落地
 
 在 v4.7.4 的 per-CPU `current`、每 CPU idle 任务与 AP 调度循环骨架上补齐协议、

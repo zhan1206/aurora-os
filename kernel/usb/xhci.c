@@ -1274,8 +1274,33 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
      * to explicitly map the MMIO pages with map_page().  For now, assume
      * the BAR is within the identity-mapped range (common on QEMU and
      * most consumer hardware). */
-    hc->mmio_base = (volatile uint32_t *)(uintptr_t)mmio_phys;
-    log_printf(LOG_LEVEL_INFO, "xHCI: MMIO base = 0x%llx\n", (unsigned long long)mmio_phys);
+    /*
+     * FIXED (v4.7.6): map the BAR instead of assuming it is identity-mapped.
+     *
+     * PCI BARs live above the 1 GiB identity map on QEMU and on real
+     * hardware (QEMU places xHCI at 0xFD000000+), so the first capability
+     * register read faulted and panicked the boot.  Same defect class that
+     * killed NVMe in v4.7.3; the fix reuses pci_map_bar_mmio().  The default
+     * configuration has no xHCI device, which is why this was never hit
+     * (audit v4.7.5 P1).
+     */
+    {
+        uint64_t bar_size = 0;
+        void *mapped = pci_map_bar_mmio(pci_dev, 0, &bar_size);
+        if (!mapped) {
+            log_printf(LOG_LEVEL_ERR, "xHCI: cannot map BAR0 (phys 0x%llx)",
+                       (unsigned long long)mmio_phys);
+            log_printf(LOG_LEVEL_ERR, "\n");
+            return -1;
+        }
+        hc->mmio_base = (volatile uint32_t *)mapped;
+        log_printf(LOG_LEVEL_INFO,
+                   "xHCI: MMIO base = 0x%llx (phys 0x%llx, bar size 0x%llx)",
+                   (unsigned long long)(uintptr_t)mapped,
+                   (unsigned long long)mmio_phys,
+                   (unsigned long long)bar_size);
+        log_printf(LOG_LEVEL_INFO, "\n");
+    }
 
     /* Read capability registers */
     hc->cap_length = xhci_read32(hc->mmio_base) & 0xFF;

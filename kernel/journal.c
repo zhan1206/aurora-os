@@ -982,18 +982,31 @@ void journal_crash_test(void) {
         return;
     }
 
-    char test_data[512];
-    memset(test_data, 0, sizeof(test_data));
+    /*
+     * FIXED (v4.7.6): allocate the journal block size, not 512 bytes on the
+     * stack.  journal_write() always copies g_journal.block_size (1024/4096)
+     * bytes, so the old 512-byte array was an out-of-bounds stack read on
+     * EVERY boot — and the stack bytes it picked up were written into the
+     * journal area (audit v4.7.5 P1).  v4.7.2 fixed the fault-injection test
+     * but missed this second copy.
+     */
+    uint32_t crash_size = g_journal.block_size ? g_journal.block_size : 1024U;
+    char *test_data = (char *)kmalloc(crash_size);
+    if (!test_data) { journal_rollback(); return; }
+    memset(test_data, 0, crash_size);
     memcpy(test_data, "test_value", 10);
 
     if (journal_write(0, test_data) < 0) {
         log_printf(LOG_LEVEL_WARN, "journal: crash test: journal_write failed\n");
         journal_rollback();
+        kfree(test_data);
         return;
     }
 
     /* 2. Simulate crash by rolling back instead of committing */
     journal_rollback();
+    kfree(test_data);
+    test_data = NULL;
 
     /* 3. Verify journal is clean after rollback */
     if (journal_is_clean()) {

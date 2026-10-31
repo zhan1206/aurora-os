@@ -9,7 +9,7 @@
      numbers are authoritative. -->
 [![Lines of Code](https://img.shields.io/badge/code-~92,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.5-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.7.6-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -24,7 +24,7 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（183 个 Linux ABI 编号（其中 257/325 为 AuroraOS 自定义：getenv/setenv），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
 - [ ] 待完善：GUI 图形界面；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
 - [x] 自研 EFI loader 启动链（v4.7.1）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载 `\boot\kernel.elf` 并进入内核（实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [ ] 未实现：UEFI 运行期服务（loader 仍 `ExitBootServices` 后交出控制权）；KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
@@ -318,7 +318,7 @@ AuroraOS
 │   ├── mem.c/h       # 伙伴系统物理页分配器 + Slab 内核堆
 │   ├── pagetable.c/h # x86_64 四级页表 + COW 写时复制
 │   ├── sched.c/h     # vruntime 公平调度器（红黑树就绪队列）+ 进程树 + 五状态机
-│   ├── syscall.c/h   # 183 个 Linux ABI 系统调用 + 6 参数 ABI
+│   ├── syscall.c/h   # 192 个 dispatch case（183 编号）+ 6 参数 ABI
 │   ├── sysv_ipc.c/h  # System V IPC（共享内存/信号量/消息队列）
 │   ├── swap.c/h      # swap 换页子系统
 │   ├── signal.c/h    # 信号：18 种宏 + 用户态 handler + sigreturn
@@ -368,7 +368,7 @@ AuroraOS
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
 - **SMP 支持**: 多核启动与 AP 上线（2/8 核实测）；v4.7.5 起为**真实 per-CPU 调度**：每个在线 CPU 拥有自己的运行队列（vruntime 红黑树）、idle 任务、内核栈/TSS.RSP0 与调度循环；`create_task` 按在线 CPU 分散放置，`task_wakeup` 用 IPI_RESCHED 唤醒属主 CPU，CPU 即将空闲时 pull 式窃取（只窃未在执行的 READY 任务、保留源 CPU 至少一个任务），`current` 为 GS 相对 per-CPU 变量。局限：运行中任务无 stop-the-world 迁移、无 NUMA、无 RT 类（见 docs/completion_status.md #6）
 
-### 系统调用（183 个 Linux ABI 编号（其中 257/325 为 AuroraOS 自定义：getenv/setenv））
+### 系统调用（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md））
 
 | 类别 | 系统调用 |
 |------|----------|
@@ -563,7 +563,7 @@ multiboot2 内核；UEFI 路径已在 OVMF 下实测通过（内核自检通过�
 手动测试方法见 [UEFI 应用（实验）](#uefi-应用实验)。
 
 ### Q: 如何添加新的系统调用？
-A: 1) 在 `kernel/include/syscall_numbers.h` 中添加编号（183 个 `SYS_*` 全部集中在这里，`kernel/syscall.h` 只是分发接口）；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
+A: 1) 在 `kernel/include/syscall_numbers.h` 中添加编号（183 个 `SYS_*` 编号全部集中在这里，`kernel/syscall.h` 只是分发接口）；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
 
 ### Q: 如何添加新的文件系统？
 A: 实现 `struct super_block_operations` 和 `struct inode_operations` 接口，在 `kernel/fs.c` 中注册。

@@ -493,6 +493,22 @@ int net_get_interface_count(void) {
     return net_if_count;
 }
 
+/*
+ * FIXED (v4.7.6): exact-match lookup for "is this address ours?".
+ *
+ * net_if_find_by_ip() falls back to "any UP interface", which is right for
+ * choosing a *route* but catastrophic when answering ARP: any UP NIC would
+ * reply for 8.8.8.8 (or any other address on the link), i.e. indiscriminate
+ * ARP spoofing.  The REPLY path already used an exact check; the REQUEST
+ * path now does too (audit v4.7.5 P1).
+ */
+static struct net_if *net_if_find_by_ip_exact(const uint8_t ip[4]) {
+    for (int i = 0; i < net_if_count; i++) {
+        if (memcmp(net_ifs[i].ip, ip, 4) == 0) return &net_ifs[i];
+    }
+    return NULL;
+}
+
 static struct net_if *net_if_find_by_ip(const uint8_t ip[4]) {
     int i;
     for (i = 0; i < net_if_count; i++) {
@@ -913,8 +929,8 @@ static void arp_handle_packet(const uint8_t *data, int len) {
     uint16_t oper = ntohs(arp->oper);
 
     if (oper == ARP_REQUEST) {
-        /* Check if this ARP request is for one of our IPs */
-        struct net_if *iface = net_if_find_by_ip(arp->tpa);
+        /* Check if this ARP request is for one of our IPs (exact match) */
+        struct net_if *iface = net_if_find_by_ip_exact(arp->tpa);
         if (!iface || !iface->netdev) return;
 
         /* Send ARP reply */
@@ -1963,9 +1979,18 @@ static int tcp_xmit(struct tcp_socket *sock, uint32_t seq, uint8_t flags,
         if (advance) sock->seq_num += consumed;
         if (seq_gt(seq + consumed, sock->snd_max)) sock->snd_max = seq + consumed;
         if (flags & TCP_FIN) sock->fin_sent = 1;
-        /* FIXED (v4.5.0): P3-TCP-RTO — record transmit time for the
-         * retransmit timer's RTO gate. */
-        sock->last_send_ticks = perf.uptime_ticks;
+        /*
+         * FIXED (v4.7.6): only data/SYN/FIN starts the RTO clock.
+         *
+         * A pure ACK (data_len == 0, no SYN/FIN) used to refresh
+         * last_send_ticks as well.  While the peer keeps sending, our ACKs
+         * kept pushing the deadline forward, so unacknowledged data could
+         * never reach the RTO gate and only 3-dup-ACK could recover it
+         * (audit v4.7.5 P1).
+         */
+        if (data_len > 0 || (flags & (TCP_SYN | TCP_FIN))) {
+            sock->last_send_ticks = perf.uptime_ticks;
+        }
     }
     return ret;
 }

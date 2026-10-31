@@ -2887,8 +2887,18 @@ static void do_ping_cmd(const char *args) {
 
     uint8_t ip[4];
     if (shell_parse_ipv4(host, ip) != 0) {
-        uint32_t ip32 = 0;
-        if (dns_resolve(host, &ip32) != 0 || ip32 == 0) {
+        /*
+         * FIXED (v4.7.6): use the byte-array DNS API.
+         *
+         * dns_resolve() packs the address big-endian (first octet in the most
+         * significant byte) but this code unpacked it little-endian, so
+         * `ping example.com` was sent to 243.147.66.172 instead of
+         * 172.66.147.243 (audit v4.7.5 P1).  dns_query() returns the four
+         * octets in wire order, which is what the ICMP path wants; http.c
+         * already used it, so the two DNS APIs no longer disagree.
+         */
+        if (dns_query(host, ip) != 0 ||
+            (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0)) {
             console_write_ansi(SHELL_CMD_ERROR);
             console_write("ping: cannot resolve host '");
             console_write(host);
@@ -2896,10 +2906,6 @@ static void do_ping_cmd(const char *args) {
             console_write_ansi(SGR_RESET);
             return;
         }
-        ip[0] = (uint8_t)(ip32 & 0xFF);
-        ip[1] = (uint8_t)((ip32 >> 8) & 0xFF);
-        ip[2] = (uint8_t)((ip32 >> 16) & 0xFF);
-        ip[3] = (uint8_t)((ip32 >> 24) & 0xFF);
     }
 
     console_write_ansi(CLR_INFO);

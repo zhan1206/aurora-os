@@ -1906,6 +1906,16 @@ int vma_unmap_range(struct task_struct *task, uint64_t start, uint64_t end) {
                 spin_unlock((spinlock_t *)&task->vma_lock);
                 return -1;
             }
+            /*
+             * FIXED (v4.7.6): take a reference for the split-off node.
+             *
+             * *right = *v copies vm_file, but the fully-covered path above
+             * closes it once, so a partial munmap left two nodes sharing one
+             * reference: the second close underflowed the file refcount
+             * (use-after-free on the next access).  vma_set_prot_range()
+             * already duplicates; this path was missed (audit v4.7.5 P1).
+             */
+            if (v->vm_file) (void)vfs_file_dup(v->vm_file);
             *right = *v;
             right->vm_start = end;
             right->next = next;

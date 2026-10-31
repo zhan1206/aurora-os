@@ -237,6 +237,57 @@ struct acpi_madt *acpi_get_madt(void) {
 }
 
 /* ================================================================
+ * acpi_adopt_rsdp: parse tables from an externally supplied RSDP
+ *
+ * FIXED (v4.7.6): acpi_init() only scans the legacy EBDA/BIOS areas, which
+ * do not exist under UEFI.  GRUB-EFI hands the RSDP over in a Multiboot2
+ * ACPI tag, and smp_init() already found it there — but acpi_get_madt()
+ * still returned NULL because the ACPI subsystem had never parsed it, so a
+ * UEFI boot silently fell back to "1 CPU" even with -smp 4.
+ *
+ * This entry point adopts that RSDP, loads the root table (XSDT preferred)
+ * and caches the MADT.  It is idempotent and leaves acpi_init()'s own
+ * discovery path untouched.
+ * ================================================================ */
+struct acpi_madt *acpi_adopt_rsdp(struct rsdp_descriptor *rsdp) {
+    if (!rsdp) return g_madt;
+    if (!g_rsdp) g_rsdp = rsdp;
+    if (g_madt) return g_madt;
+
+    if (g_rsdp->revision >= 2 && g_rsdp->xsdt_address) {
+        uint64_t xsdt_addr = g_rsdp->xsdt_address;
+        struct acpi_sdt_header *xsdt_hdr = acpi_table_header(xsdt_addr);
+        if (xsdt_hdr && acpi_table_range_ok(xsdt_addr, xsdt_hdr->length) &&
+            acpi_checksum(xsdt_hdr, xsdt_hdr->length)) {
+            g_rsdt = (struct acpi_sdt_header *)xsdt_hdr;
+            g_use_xsdt = 1;
+        }
+    }
+    if (!g_rsdt && g_rsdp->rsdt_address) {
+        uint64_t rsdt_addr = g_rsdp->rsdt_address;
+        struct acpi_sdt_header *rsdt_hdr = acpi_table_header(rsdt_addr);
+        if (rsdt_hdr && acpi_table_range_ok(rsdt_addr, rsdt_hdr->length) &&
+            acpi_checksum(rsdt_hdr, rsdt_hdr->length)) {
+            g_rsdt = rsdt_hdr;
+            g_use_xsdt = 0;
+        }
+    }
+    if (!g_rsdt) {
+        log_printf(LOG_LEVEL_WARN, "acpi: adopted RSDP has no usable XSDT/RSDT\n");
+        return g_madt;
+    }
+
+    struct acpi_sdt_header *madt_hdr = acpi_find_table("APIC");
+    if (madt_hdr && madt_hdr->length >= sizeof(struct acpi_madt)) {
+        g_madt = (struct acpi_madt *)madt_hdr;
+        log_printf(LOG_LEVEL_INFO,
+                   "acpi: adopted RSDP, MADT at %p, LAPIC base=0x%x\n",
+                   (void *)g_madt, g_madt->lapic_address);
+    }
+    return g_madt;
+}
+
+/* ================================================================
  * acpi_init: Initialize ACPI subsystem
  * ACPI (v4.2.6)
  *

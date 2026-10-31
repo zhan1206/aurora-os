@@ -169,7 +169,7 @@ The following items were reported as limitations but have been verified as fixed
 - DNS: 有 LRU cache/TTL，解析流程不完整
 - AF_UNIX: ~800行，STREAM/DGRAM/close 有，引用计数有已知问题
 - virtio_net: virtio-net-pci 驱动；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主
-  客户端端到端实测（KVM/TCG），真实物理网卡未验证；收包为 O(n) 扫描
+  客户端端到端实测（KVM/TCG），真实物理网卡未验证；收包自 v4.6.0 起为 O(1) 自由链表（v4.7.6 更正旧表述）
 
 ### 文件系统
 - EXT2: 单/双/三重间接块均已实现（v4.7.0 核对 ext2.c 的读/写/分配路径）；目录 create/mkdir/unlink/rmdir 已接入 VFS ops（v4.5.1），rename 降级返回 ENOSYS /* FIXED (v4.5.1): DOC-EXT2-WRITE */

@@ -139,8 +139,13 @@ USER_PIC_CFLAGS := $(filter-out -fno-pie -fno-pic,$(USER_CFLAGS)) -fPIC
 # a hash of every user-space source; a mismatch rewrites it, which makes all
 # USER_BINS out of date and forces a real rebuild.  Normal builds are not
 # affected: an unchanged hash leaves the stamp untouched.
+# FIXED (v4.7.6): include user/ as well — cat/echo/ls are built from
+# user/*.c, so a stale userspace/ls binary with a newer mtime could survive a
+# change to user/ls.c (exactly the zip-snapshot scenario this stamp exists
+# for; audit v4.7.5 P1).
 USER_SRC_HASH := $(shell cat $(wildcard userspace/*.c userspace/*.h \
-                                 userspace/ld-so/*.c userspace/ld-so/*.h) \
+                                 userspace/ld-so/*.c userspace/ld-so/*.h \
+                                 user/*.c user/*.h) \
                        2>/dev/null | sha256sum | cut -d' ' -f1)
 
 $(BUILDDIR)/userspace.sha: FORCE

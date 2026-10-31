@@ -8,7 +8,11 @@
 
 ## 1. 概述
 
-AuroraOS 提供 183 个兼容 Linux x86_64 ABI 的系统调用接口（另有自定义扩展如 `sbrk`/`getenv`/`setenv`/`acpi_shutdown`）。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档列出核心系统调用，完整列表见 `kernel/include/syscall_numbers.h`。
+> **ABI 冲突声明（v4.7.6）**：下列编号与 Linux x86_64 ABI 同名不同号，调用方移植时
+> 必须使用本项目的编号，不能假定与 Linux 一致：34（nice）、46/47（send/recv）、
+> 256（sbrk）、319/320（ACPI 扩展）、325（setenv）。其余编号与 Linux 一致。
+>
+AuroraOS 提供 192 个 dispatch case（183 个编号，9 个为同号别名）的 Linux x86_64 ABI 兼容接口（另有自定义扩展如 `sbrk`/`getenv`/`setenv`/`acpi_shutdown`）。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档列出核心系统调用，完整列表见 `kernel/include/syscall_numbers.h`。
 
 ### 调用约定
 

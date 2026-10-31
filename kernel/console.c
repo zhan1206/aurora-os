@@ -1087,12 +1087,20 @@ submit_line:
 
         /* FIXED (v4.5.1): P1-CONSOLE-WAKE — wake the blocked console
          * reader (if any) so sys_read(fd=0) can return the new line. */
+        /*
+         * FIXED (v4.7.6): wake WITHOUT consuming the registration.
+         *
+         * The old code cleared g_console_reader/g_console_wake the moment it
+         * woke the reader.  The woken task then re-blocked (an empty line
+         * looked like "no data" to the read loop) with no registration left,
+         * so every later line queued up with nobody to wake: `exec /shell`
+         * followed by one bare Return lost the console forever (audit
+         * v4.7.5 P1, reproduced with a gdbstub snapshot: reader=0x0,
+         * ready_count=1).  The reader owns the lifetime of its registration
+         * and clears it with console_unregister_reader() when it stops.
+         */
         if (g_console_reader && g_console_wake) {
-            void *task = g_console_reader;
-            void (*wake)(void *) = g_console_wake;
-            g_console_reader = NULL;
-            g_console_wake = NULL;
-            wake(task);
+            g_console_wake(g_console_reader);
         }
         return;
     }
@@ -1225,6 +1233,21 @@ void console_register_reader(void *task, void (*wake)(void *task)) {
     uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
     g_console_reader = task;
     g_console_wake = wake;
+    spin_unlock_irqrestore_ex(&inbuf_lock, irq);
+}
+
+/*
+ * FIXED (v4.7.6): the reader unregisters itself when it stops reading.
+ * Only the owner may clear the slot — a stale unregister from a task that
+ * was woken and then exited must not drop a newer reader's registration.
+ * Pass NULL to force-clear (boot paths / diagnostics).
+ */
+void console_unregister_reader(void *task) {
+    uint64_t irq = spin_lock_irqsave_ex(&inbuf_lock);
+    if (!task || g_console_reader == task) {
+        g_console_reader = NULL;
+        g_console_wake = NULL;
+    }
     spin_unlock_irqrestore_ex(&inbuf_lock, irq);
 }
 

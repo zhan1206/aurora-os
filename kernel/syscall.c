@@ -151,33 +151,48 @@ long sys_read(int fd, void *buf, size_t count) {
         }
         if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
         extern int console_getline(char *buf, size_t buflen);
+        extern int console_has_input(void);
         extern void console_register_reader(void *task, void (*wake)(void *task));
+        extern void console_unregister_reader(void *task);
 
         char kbuf[256];
         size_t to_read = (count > sizeof(kbuf) - 1) ? (sizeof(kbuf) - 1) : count;
 
-        /* FIXED (v4.5.1): P1-CONSOLE-WAKE — register this task as the
-         * console reader: when a line completes, task_wakeup() re-READYs
-         * it instead of leaving it blocked forever. */
+        /*
+         * FIXED (v4.7.6): distinguish "no line queued" from "the user pressed
+         * Return on an empty line".
+         *
+         * console_getline() returns 0 for BOTH cases.  The old loop treated
+         * 0 as "no data", re-blocked without re-registering (the wake path
+         * had already dropped the registration), and the task never woke
+         * again — one bare Return after `exec /shell` killed the console
+         * (audit v4.7.5 P1).  Now the queue is probed with
+         * console_has_input() (empty line = a queued line of length 0) and
+         * the registration is owned by this loop, cleared on the way out.
+         */
         console_register_reader(current, console_wake_task);
 
         int len;
-        while ((len = console_getline(kbuf, to_read)) == 0) {
-            /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol: the task
-             * is removed from the run queue and marked TASK_BLOCKED in
-             * one critical section, so the wakeup cannot race it. */
+        for (;;) {
+            if (console_has_input()) {
+                len = console_getline(kbuf, to_read);
+                break;
+            }
+            /* Atomic block protocol: unlink + TASK_BLOCKED in one section,
+             * so a line arriving right now cannot be lost. */
             task_block_current();
             schedule();
-            /* Check for pending signals */
             if (current->sig && signal_would_deliver(current)) {
-                console_register_reader(NULL, NULL);
+                console_unregister_reader(current);
                 current->t_errno = EINTR;
                 return -1;
             }
         }
-        /* Unregister: the line was consumed */
-        console_register_reader(NULL, NULL);
+        console_unregister_reader(current);
         if (len < 0) return -1;
+        /* A terminal hands the newline to the reader; an empty line must
+         * not look like EOF (read() == 0). */
+        if (len == 0) { kbuf[0] = '\n'; len = 1; }
         if (safe_copy_to_user(buf, kbuf, (size_t)len) != 0) {
             current->t_errno = EFAULT; return -1;
         }

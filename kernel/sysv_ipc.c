@@ -256,9 +256,18 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
     for (i = 0; i < npages; i++) {
         if (map_page(current->cr3, map_va + (uint64_t)i * PAGE_SIZE,
                      (uint64_t)(uintptr_t)seg->pages[i], pte_flags) != 0) {
+            /*
+             * FIXED (v4.7.6): no page_ref_dec here.
+             *
+             * map_page() does not take a reference (the attach takes one per
+             * page only AFTER the loop succeeds), so the rollback decremented
+             * references that were never incremented — underflowing the
+             * segment's page refcount and freeing it while other processes
+             * still mapped it (cross-process UAF; audit v4.7.5 P1).
+             * Unmapping is all that is required for the pages we installed.
+             */
             for (uint32_t j = 0; j < i; j++) {
                 unmap_page(current->cr3, map_va + (uint64_t)j * PAGE_SIZE);
-                (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[j]);
             }
             spin_unlock(&shm_lock);
             current->t_errno = ENOMEM;

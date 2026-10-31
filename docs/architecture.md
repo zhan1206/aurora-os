@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# AuroraOS 系统架构设计文档
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# AuroraOS 系统架构设计文档
 
 ## 1. 概述
 
@@ -167,7 +167,7 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 
 | 模块 | 文件 | 职责 |
 |------|------|------|
-| 系统调用分发 | `syscall.c` | 系统调用实现与分发（183 个 Linux ABI 系统调用） |
+| 系统调用分发 | `syscall.c` | 系统调用实现与分发（192 个 dispatch case / 183 个编号） |
 | 系统调用入口 | `syscall_entry.c` | MSR 寄存器配置 |
 | 系统调用号 | `syscall.h` | 系统调用号枚举 |
 | 汇编入口 | `arch/x86_64/syscall.S` | syscall 指令入口 |
@@ -468,7 +468,7 @@ ASLR 随机化:
 | 文件系统 | VFS + RamFS + EXT2 | VFS + procfs + pipefs + devtmpfs + squashfs | CoolPotOS 文件系统类型更丰富 |
 | 终端 | VGA + 帧缓冲 | flanterm 终端渲染 | 不同终端实现方案 |
 | 容器化 | Dockerfile | Dockerfile | 均支持可复现构建 |
-| 70+ POSIX syscall | 是 (183 个) | 是 | AuroraOS 已覆盖 183 个 Linux ABI 系统调用 |
+| 70+ POSIX syscall | 是 (192 case / 183 编号) | 是 | AuroraOS 已覆盖 183 个编号、192 个 dispatch case |
 | 多平台引导 | BIOS + UEFI | UEFI (Limine) | 启动方式不同 |
 
 ## 9. 历史里程碑与规划

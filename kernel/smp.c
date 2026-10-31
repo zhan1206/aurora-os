@@ -1169,28 +1169,58 @@ void smp_init(void *mb_info) {
         cpu_data[0].cpu_id = 0;
         cpu_data[0].lapic_id = (int)lapic_read_id();
         cpu_data[0].online = 1;
-        cpu_data[0].current_task = NULL;
-        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode
-         * FIXED (v4.5.0): P0-2 — also set IA32_KERNEL_GS_BASE (both MSRs) */
+        /*
+         * FIXED (v4.7.6): do NOT clear current_task here.
+         *
+         * `current` is per-CPU (this_cpu()->current_task) since v4.7.5, and
+         * MCS validates the unlock owner against it.  Clearing the field
+         * between spin_lock(&smp_init_lock) and spin_unlock() made the
+         * unlock see owner=NULL while the recorded frame owner was the real
+         * task -> "MCS LOCK PANIC: stage=7".  UEFI boots took exactly this
+         * path (no RSDP found), so both UEFI boot paths panicked at 40%
+         * (audit v4.7.5 P0).  Re-publish the BSP identity instead.
+         */
         smp_set_gs_bases(&cpu_data[0]);
         cpu_data[0].self = &cpu_data[0];
+        sched_bsp_restore();
         smp_initialized = 1;
         spin_unlock(&smp_init_lock);
         return;
     }
 
     struct acpi_madt *madt = acpi_get_madt();
+    /*
+     * FIXED (v4.7.6): the RSDP usually arrives in a Multiboot2 tag under
+     * GRUB-EFI, but acpi_init() only scans the legacy BIOS areas, so its
+     * MADT cache stayed empty and a -smp 4 UEFI boot silently ran on one
+     * CPU.  Adopt the RSDP we already have and parse the tables from it.
+     */
+    if (!madt && rsdp) {
+        madt = acpi_adopt_rsdp(rsdp);
+        if (madt) {
+            log_printf(LOG_LEVEL_INFO, "smp: MADT adopted from the Multiboot2 RSDP\n");
+        }
+    }
     if (!madt) {
         log_printf(LOG_LEVEL_INFO, "smp: no MADT found, single-CPU mode\n");
         num_cpus = 1;
         cpu_data[0].cpu_id = 0;
         cpu_data[0].lapic_id = (int)lapic_read_id();
         cpu_data[0].online = 1;
-        cpu_data[0].current_task = NULL;
-        /* FIXED (v4.3.9): BOOT-02 — Initialize GS base in single-CPU mode
-         * FIXED (v4.5.0): P0-2 — also set IA32_KERNEL_GS_BASE (both MSRs) */
+        /*
+         * FIXED (v4.7.6): do NOT clear current_task here.
+         *
+         * `current` is per-CPU (this_cpu()->current_task) since v4.7.5, and
+         * MCS validates the unlock owner against it.  Clearing the field
+         * between spin_lock(&smp_init_lock) and spin_unlock() made the
+         * unlock see owner=NULL while the recorded frame owner was the real
+         * task -> "MCS LOCK PANIC: stage=7".  UEFI boots took exactly this
+         * path (no RSDP found), so both UEFI boot paths panicked at 40%
+         * (audit v4.7.5 P0).  Re-publish the BSP identity instead.
+         */
         smp_set_gs_bases(&cpu_data[0]);
         cpu_data[0].self = &cpu_data[0];
+        sched_bsp_restore();
         smp_initialized = 1;
         spin_unlock(&smp_init_lock);
         return;
@@ -1282,6 +1312,9 @@ void smp_init(void *mb_info) {
          * FIXED (v4.5.0): P0-2 — also set IA32_KERNEL_GS_BASE (both MSRs) */
         smp_set_gs_bases(&cpu_data[0]);
         cpu_data[0].self = &cpu_data[0];
+        /* FIXED (v4.7.6): re-publish the BSP identity once GS is live (the
+         * scheduler reads it through GS from now on). */
+        sched_bsp_restore();
         smp_initialized = 1;
         spin_unlock(&smp_init_lock);
         return;

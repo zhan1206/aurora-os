@@ -229,6 +229,10 @@ struct rsdp_descriptor *acpi_get_rsdp(void);
  */
 struct acpi_madt *acpi_get_madt(void);
 
+/* FIXED (v4.7.6): adopt an RSDP found outside acpi_init() (Multiboot2 tag,
+ * UEFI configuration table) and parse its tables.  Returns the MADT. */
+struct acpi_madt *acpi_adopt_rsdp(struct rsdp_descriptor *rsdp);
+
 /*
  * acpi_checksum: Validate an ACPI table checksum.
  * @table: pointer to the table.

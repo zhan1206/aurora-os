@@ -673,7 +673,17 @@ void scheduler_init(void) {
      */
     extern uint64_t __stack_bottom;
     volatile uint64_t *canary = (volatile uint64_t *)&__stack_bottom;
-    if (*canary != 0xDEAD0000BEEFCAFEULL) {
+    /*
+     * FIXED (v4.7.6): only report a canary mismatch when a canary was
+     * actually planted.  entry.S writes it on the Multiboot path; a UEFI
+     * handoff (uefi_kernel_entry) never runs that code, so __stack_bottom
+     * is 0 and the old check printed "STACK OVERFLOW DETECTED! canary=0x0"
+     * on every UEFI boot — a scary, false corruption report (audit v4.7.5).
+     * 0 means "not initialised"; plant it and continue silently.
+     */
+    if (*canary == 0) {
+        *canary = 0xDEAD0000BEEFCAFEULL;
+    } else if (*canary != 0xDEAD0000BEEFCAFEULL) {
         log_printf(LOG_LEVEL_ERR, "sched: STACK OVERFLOW DETECTED! "
                    "canary=%p (expected 0xDEAD0000BEEFCAFE)\n", (void*)*canary);
         log_printf(LOG_LEVEL_ERR, "sched: BSS may be corrupted. Restoring canary.\n");
