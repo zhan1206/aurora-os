@@ -193,7 +193,7 @@ uint64_t *phys_to_virt(uint64_t pa) {
 }
 
 /* Forward declaration: used by rodata_protect and map_page */
-static uint64_t split_huge_page(uint64_t *pd, int pd_idx, uint64_t vaddr);
+static uint64_t split_huge_page(uint64_t *pd, int pd_idx);
 
 void rodata_protect(void) {
     extern uint8_t __rodata_start[];
@@ -231,7 +231,7 @@ void rodata_protect(void) {
         /* Split 2MB huge page if needed */
         if (pd[pd_idx] & PTE_PS) {
             log_printf(LOG_LEVEL_DEBUG, "pagetable: rodata_protect: splitting huge page at pd[%d]\n", (int)pd_idx);
-            if (!split_huge_page(pd, (int)pd_idx, va)) continue;
+            if (!split_huge_page(pd, (int)pd_idx)) continue;
             log_printf(LOG_LEVEL_DEBUG, "pagetable: rodata_protect: split done\n");
         }
 
@@ -273,7 +273,7 @@ void guard_page_unmap(void) {
     if (!(pd[pd_idx] & PTE_PRESENT)) return;
 
     if (pd[pd_idx] & PTE_PS) {
-        if (!split_huge_page(pd, (int)pd_idx, va)) return;
+        if (!split_huge_page(pd, (int)pd_idx)) return;
     }
 
     uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
@@ -347,7 +347,7 @@ static inline void release_table_page(uint64_t pa) {
  *    the buddy allocator already.  Refuse the split; callers either share
  *    the page as-is or COW it at 2 MiB granularity (pf_handler_c).
  */
-static uint64_t split_huge_page(uint64_t *pd, int pd_idx, uint64_t vaddr) {
+static uint64_t split_huge_page(uint64_t *pd, int pd_idx) {
     uint64_t huge_entry = pd[pd_idx];
     if (!(huge_entry & PTE_PS)) return 0;  /* not a huge page */
 
@@ -398,11 +398,15 @@ static uint64_t split_huge_page(uint64_t *pd, int pd_idx, uint64_t vaddr) {
      * for this region.  Without broadcasting the TLB invalidation, a
      * remote CPU could continue using the 2MB huge page mapping while
      * this CPU sees the new 4KB page table, leading to data corruption.
-     * (BUG-SPLIT-TLB) */
-    uint64_t split_va = vaddr & ~0x1FFFFFULL;  /* 2MB-aligned */
-    for (int i = 0; i < 512; i++) {
-        smp_tlb_shootdown(split_va + (uint64_t)i * 4096);
-    }
+     * (BUG-SPLIT-TLB)
+     * FIXED (v4.7.5): one full-flush broadcast instead of 512 per-page
+     * shootdowns.  Each shootdown waits for an ACK from every CPU, and this
+     * loop runs with pt_lock held and IF=0; on -smp 4 that kept pt_lock shut
+     * for long enough that concurrent TLB requests timed out on this CPU
+     * ("tlb: ACK timeout from CPU 3 ... its TLB may be stale").  A full flush
+     * is a superset of the 2MB range and needs a single ACK round.
+     */
+    smp_tlb_shootdown_all();
 
     return pt_phys;
 }
@@ -448,8 +452,20 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         return -1;
     }
 
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
     uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
@@ -519,7 +535,7 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         pd[pd_idx] = pt_phys | struct_flags;
     } else if (entry & PTE_PS) {
         /* 2MB huge page: split into 512 × 4KB pages */
-        pt_phys = split_huge_page(pd, (int)pd_idx, vaddr);
+        pt_phys = split_huge_page(pd, (int)pd_idx);
         if (!pt_phys) goto fail;
     } else {
         pt_phys = entry & PTE_ADDR_MASK;
@@ -551,13 +567,13 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         invlpg(vaddr);
     }
 
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return 0;
 
 fail:
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return -1;
 }
 
@@ -614,8 +630,20 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
         return -1;
     }
 
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
     uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
@@ -694,13 +722,13 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
         release_table_page(old_pt);
     }
 
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return 0;
 
 fail:
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return -1;
 }
 
@@ -738,8 +766,20 @@ fail:
 void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
     if (!pml4_phys) return;
 
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
     uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
@@ -779,7 +819,7 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
                            (void *)(uintptr_t)vaddr);
                 goto out;
             }
-            if (!split_huge_page(pd, (int)pd_idx, vaddr)) {
+            if (!split_huge_page(pd, (int)pd_idx)) {
                 /* OOM: leave the identity mapping intact (the guard page is
                  * then simply not enforced) rather than breaking the kernel
                  * direct map. */
@@ -814,9 +854,10 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
          * reference (page_ref_dec on the PDE address). */
         pd[pd_idx] = 0;
         invlpg(vaddr);
-        for (int i = 0; i < 512; i++) {
-            smp_tlb_shootdown(huge_va + (uint64_t)i * 4096);
-        }
+        /* FIXED (v4.7.5): one full-flush broadcast instead of 512 per-page
+         * shootdowns under pt_lock (same ACK-timeout reason as
+         * split_huge_page above). */
+        smp_tlb_shootdown_all();
         /* Fall through to empty-table cleanup of the upper levels (there is
          * no PT level for this entry). */
         goto cleanup_pd;
@@ -881,8 +922,8 @@ cleanup_pd:
     }
 
 out:
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
 }
 
 /* ================================================================
@@ -905,8 +946,20 @@ uint64_t pagetable_get_pte(uint64_t pml4_phys, uint64_t vaddr) {
     if (!pml4_phys) return 0;
     uint64_t result = 0;
 
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t *pml4 = phys_to_virt(pml4_phys);
     uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
@@ -923,8 +976,8 @@ uint64_t pagetable_get_pte(uint64_t pml4_phys, uint64_t vaddr) {
         }
     }
 
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return result;
 }
 
@@ -936,8 +989,20 @@ int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
     if (!pml4_phys) return 0;
     int replaced = 0;
 
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t *pml4 = phys_to_virt(pml4_phys);
     uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
@@ -959,8 +1024,8 @@ int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
         }
     }
 
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
 
     if (replaced) smp_tlb_shootdown(vaddr);
     return replaced;
@@ -981,8 +1046,20 @@ int pagetable_next_user_page(uint64_t start_va, uint64_t *out_va) {
     uint64_t va = start_va & ~0xFFFULL;
     int found = 0;
 
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t *pml4 = phys_to_virt(read_cr3());
     uint64_t i_start = (va >> 39) & 0x1FF;
@@ -1025,8 +1102,8 @@ int pagetable_next_user_page(uint64_t start_va, uint64_t *out_va) {
         }
     }
 
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return found;
 }
 
@@ -1077,7 +1154,22 @@ static int clone_leaf_cow(uint64_t *src_pt, uint64_t *dst_pt, int l, uint64_t va
         uint64_t cow_flags = (old_flags & ~PTE_RW) | PTE_PRESENT;
         src_pt[l] = phys_page | cow_flags;
         dst_pt[l] = phys_page | cow_flags;
-        smp_tlb_shootdown(va);
+        /*
+         * FIXED (v4.7.5): local invlpg, not a broadcast shootdown.
+         *
+         * This runs once per cloned 4KB page with pt_lock held and IF=0, and
+         * the old smp_tlb_shootdown(va) waited for an ACK from every CPU in
+         * that window.  On -smp 4 the fork test therefore held pt_lock shut
+         * for milliseconds, and any concurrent TLB request aimed at this CPU
+         * timed out ("tlb: ACK timeout from CPU 3", sender CPU 0 / idle
+         * reaper) — the fallback then gave up and left a potentially stale
+         * TLB.  Only the calling CPU can hold TLB entries for this address
+         * space: it belongs to exactly one task (no CLONE_VM/threads), that
+         * task cannot run on two CPUs (task_struct.on_cpu), and a migration
+         * reloads CR3 and thereby drops the old entries.  So invalidating the
+         * current CPU is sufficient and the critical section stays short.
+         */
+        invlpg(va);
         return 0;
     }
 
@@ -1143,14 +1235,26 @@ static int clone_pde_2mb_cow(uint64_t src_pde, uint64_t *dst_pd_slot) {
 
 uint64_t clone_current_pml4(void) {
     int dbg_walked = 0, dbg_allocs = 0;
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     void *newp = alloc_page();
     if (!newp) {
         log_printf(LOG_LEVEL_WARN, "pagetable: clone_current_pml4: alloc_page failed\n");
-        spin_unlock(&pt_lock);
         irq_restore(irq_flags);
+        spin_unlock(&pt_lock);
         /*
          * FIXED (v4.1.5): Return 0 on failure, not kernel_cr3.
          * Previously, returning kernel_cr3 would cause the child process
@@ -1421,8 +1525,8 @@ uint64_t clone_current_pml4(void) {
 
     log_printf(LOG_LEVEL_DEBUG, "pagetable: COW-cloned pml4 %p -> %p\n",
                (void *)(uintptr_t)current_cr3, (void *)(uintptr_t)new_cr3);
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return new_cr3;
 
 fail:
@@ -1436,8 +1540,8 @@ fail:
                "pagetable: clone_current_pml4: allocation failed "
                "(walked PDPTE=%d, table allocs=%d)\n", dbg_walked, dbg_allocs);
     free_pagetable(new_cr3);
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
     return 0;
 }
 
@@ -2028,25 +2132,37 @@ int vma_clone(struct task_struct *parent, struct task_struct *child) {
  */
 static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
                               uint64_t expected_pte, void *new_page) {
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t *pml4 = phys_to_virt(cr3);
     uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
-    if (!(e & PTE_PRESENT)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    if (!(e & PTE_PRESENT)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 0; }
     uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
     e = pdpt[(vaddr >> 30) & 0x1FF];
-    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 0; }
     uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
     e = pd[(vaddr >> 21) & 0x1FF];
-    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 0; }
     uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
     uint64_t *slot = &pt[(vaddr >> 12) & 0x1FF];
     uint64_t pte = *slot;
 
-    if (!(pte & PTE_PRESENT)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    if (!(pte & PTE_PRESENT)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 0; }
     if (new_page && expected_pte && pte != expected_pte) {
-        spin_unlock(&pt_lock); irq_restore(irq_flags); return 0;
+        irq_restore(irq_flags); spin_unlock(&pt_lock); return 0;
     }
 
     uint64_t phys_page = pte & PTE_ADDR_MASK;
@@ -2055,13 +2171,13 @@ static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
          * a concurrent fork (which also takes pt_lock before taking its
          * reference) cannot turn this into "writable while shared". */
         *slot = pte | PTE_RW;
-        spin_unlock(&pt_lock);
         irq_restore(irq_flags);
+        spin_unlock(&pt_lock);
         smp_tlb_shootdown(vaddr);
         return 1;
     }
 
-    if (!new_page) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 2; }
+    if (!new_page) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 2; }
 
     /* Shared: install the private copy under the lock. */
     stac();
@@ -2071,8 +2187,8 @@ static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
     uint64_t new_flags = (pte & (PTE_USER | PTE_NX)) | PTE_PRESENT | PTE_RW;
     uint64_t new_pte = ((uint64_t)(uintptr_t)new_page & PTE_ADDR_MASK) | new_flags;
     *slot = new_pte;
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
 
     /* Drop this mapping's reference to the shared page.  If another process
      * still maps it, the page survives there. */
@@ -2089,27 +2205,41 @@ static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
  * Return values: 0 retry, 1 resolved, 2 needs a 2MB copy.
  */
 static int cow_try_resolve_2mb(uint64_t cr3, uint64_t vaddr, void *new_block) {
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t *pml4 = phys_to_virt(cr3);
     uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
-    if (!(e & PTE_PRESENT)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    if (!(e & PTE_PRESENT)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 0; }
     uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
     e = pdpt[(vaddr >> 30) & 0x1FF];
-    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 0; }
+    if (!(e & PTE_PRESENT) || (e & PTE_PS)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 0; }
     uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
     uint64_t pde = pd[(vaddr >> 21) & 0x1FF];
     if (!(pde & PTE_PRESENT) || !(pde & PTE_PS)) {
-        spin_unlock(&pt_lock); irq_restore(irq_flags); return 0;
+        irq_restore(irq_flags); spin_unlock(&pt_lock); return 0;
     }
 
     uint64_t huge_base = pde & PTE_ADDR_MASK;
     if (page_ref_count(huge_base) <= 1) {
         pd[(vaddr >> 21) & 0x1FF] = pde | PTE_RW;
-        spin_unlock(&pt_lock);
         irq_restore(irq_flags);
-        for (int i = 0; i < 512; i++) smp_tlb_shootdown((vaddr & ~0x1FFFFFULL) + (uint64_t)i * 4096);
+        spin_unlock(&pt_lock);
+        /* FIXED (v4.7.5): one full-flush broadcast (superset of the 2MB
+         * range) instead of 512 IPI/ACK rounds. */
+        smp_tlb_shootdown_all();
         return 1;
     }
 
@@ -2124,11 +2254,12 @@ static int cow_try_resolve_2mb(uint64_t cr3, uint64_t vaddr, void *new_block) {
                        (flags & 0xFFFULL) | PTE_PRESENT | PTE_PS;
     if (flags & PTE_NX) new_pde |= PTE_NX;
     pd[(vaddr >> 21) & 0x1FF] = new_pde;
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
 
     (void)page_ref_dec(huge_base);
-    for (int i = 0; i < 512; i++) smp_tlb_shootdown((vaddr & ~0x1FFFFFULL) + (uint64_t)i * 4096);
+    /* FIXED (v4.7.5): one full-flush broadcast instead of 512 shootdowns. */
+    smp_tlb_shootdown_all();
     return 1;
 }
 
@@ -2477,7 +2608,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
          *
          * FIXED (v4.6.0): RPT-§5.2 — take pt_lock with interrupts disabled
          * (same discipline as map_page/unmap_page).  The old bare
-         * spin_lock() left interrupts enabled: a page fault taken from an
+         * spin_lock() left interrupts enabled: a page fault raised in an
          * IRQ context (or an IRQ arriving while this handler held the lock)
          * could re-enter this path on the same CPU and self-deadlock. */
         uint64_t pf_irq = irq_save();
@@ -2685,8 +2816,20 @@ void free_pagetable(uint64_t pml4_phys) {
         return;
     }
 
-    uint64_t irq_flags = irq_save();
+    /*
+     * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
+     *
+     * Every task-context page-table operation used to do irq_save() first,
+     * so a CPU queued on pt_lock waited with IF=0 and could not service a
+     * TLB-shootdown IPI.  The holder then timed out waiting for that CPU's
+     * ACK ("tlb: ACK timeout from CPU 3", sender CPU 0) and escalated to a
+     * full flush; with three timeouts in a row it gave up and left a possibly
+     * stale TLB.  Waiting with interrupts enabled lets the waiter ACK; the
+     * critical section itself is still protected by irq_save() below, so no
+     * interrupt can re-enter the page-table code while it is being mutated.
+     */
     spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
 
     uint64_t *pml4 = phys_to_virt(pml4_phys);
     uint64_t *kpml4 = phys_to_virt(get_kernel_cr3());
@@ -2712,6 +2855,6 @@ void free_pagetable(uint64_t pml4_phys) {
 
     release_table_page(pml4_phys);
 
-    spin_unlock(&pt_lock);
     irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
 }

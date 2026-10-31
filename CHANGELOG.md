@@ -52,6 +52,23 @@
 - **自检**：`create_task` 断言接受 READY/RUNNING（AP 可能已抢先运行）；block/wakeup
   不再假设跨核唤醒后立即 READY；`smp stress` 在 `num_cpus > 1` 时**断言**至少两个
   CPU 真实参与（旧行为只打印）
+- **诊断修复（v4.7.5 补丁，全部来自真实启动日志/项目门禁）**：
+  - `log_trace()` 只认 `%s/%d/%u/%x`，遇到 `%p`/`%llx` 会原样打印且**不消费参数**，
+    导致后续参数整体错位——MCS 告警曾显示 `lock %p word=0x25df04c depth=97`
+    （实际 0x25df04c 是锁地址、97 是锁字）。补齐 `%p`（64 位指针）与 `l/ll` 修饰，
+    MCS/异常日志现在输出真实值
+  - TLB shootdown 诊断：ACK 超时消息补充发送方 CPU；`pt_lock` 改为**先取锁再关中断**
+    （等待方在开中断状态下排队，可响应其他核的 shootdown IPI）；ACK 等待期间强制
+    开中断；fork 克隆页表时逐页广播改为本地 `invlpg`（地址空间只有一个任务、且
+    `on_cpu` 保证不在两核并发执行，迁移会重载 CR3）；2MB 拆分/回收/COW 的 512 次
+    逐页 shootdown 合并为一次整表刷新。自检多核下仍可能出现一次
+    `tlb: ACK timeout ... retrying as full flush`（随后降级整刷并重试成功，208 项全 PASS），
+    彻底消除需要惰性/批量失效协议，已写入 LIMITATIONS
+  - `scripts/audit_self_developed.sh`：修正 3 处把普通英文（reported/taken/derived
+    from）误判为代码来源短语的假阳性，并把 `github.com/actions`、`.review/`、
+    `docs/compliance_report.md` 标注为文档/工具引用（非代码出处）；**标准与 --strict
+    模式均通过**
+  - 行尾：7 个被本轮编辑过的文件恢复为 LF（`make normalize-eol` + `check_eol` 通过）
 - **验证（QEMU，全部以启动日志为准）**：`-smp 1` → `All Tests Passed (206 …)`；
   `-smp 2/4/8` → `All Tests Passed (208 …)`；`smp stress` 4 个 worker 分别在
   2/3/4 个 CPU 上被观测执行；`-smp 4` 抓到 3 次真实窃取迁移（pid 7/11/15，

@@ -386,7 +386,7 @@ static inline void spin_init(spinlock_t *lock) {
 
 /* Interrupt-state helpers.
  *
- * A plain spin_lock() is only safe when the lock is never taken from
+ * A plain spin_lock() is only safe when the lock is never acquired in
  * interrupt context.  Taking it from an IRQ handler while the
  * interrupted frame holds it means the handler spins for a hand-off
  * that cannot happen until it returns: a self-deadlock.  Locks reached

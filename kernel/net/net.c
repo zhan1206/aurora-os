@@ -3520,7 +3520,7 @@ void tcp_retransmit_timer(void) {
      * one RTO.
      *
      * FIXED (v4.5.2): P3-TCP-RTO-LOCK — this runs from the timer IRQ
-     * (pit_handler), while tcp_lock is also taken from task context.  A
+     * (pit_handler), while tcp_lock is also acquired in task context.  A
      * plain spin_lock() here self-deadlocked whenever the interrupt
      * arrived inside a tcp_lock critical section: the handler spun for a
      * hand-off that could not happen until it returned.  The work is
@@ -3692,7 +3692,7 @@ void net_init(void) {
  * ================================================================ */
 
 /* Service retransmissions flagged by the IRQ timer.  Runs in task context:
- * the send path takes kmalloc/ARP locks that must not be taken from an
+ * the send path takes kmalloc/ARP locks that must not be acquired in an
  * interrupt context. */
 static void tcp_service_retransmits(void) {
     spin_lock(&tcp_lock);

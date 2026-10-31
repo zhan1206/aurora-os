@@ -332,38 +332,61 @@ void log_trace(const char *fmt, ...) {
     while (*p && n < 255) {
         if (*p != '%') { b[n++] = *p++; continue; }
         p++;
+        /*
+         * FIXED (v4.7.5): optional length modifier ('l' / 'll').
+         *
+         * This formatter used to accept only bare %s/%d/%u/%x.  A call site
+         * that passed %p or %llx (MCS lock diagnostics, exception logs)
+         * therefore printed the specifier LITERALLY and consumed NO argument,
+         * shifting every following argument one slot: the MCS "wait exceeded"
+         * line showed `lock %p ... word=0x25df04c depth=97`, where 0x25df04c
+         * was actually the lock address, 97 was the lock word and the real
+         * depth was never printed.  Debug output that lies is worse than no
+         * output, so %p (64-bit pointer) and l/ll are supported now.
+         */
+        int lcount = 0;
+        while (*p == 'l' && lcount < 2) { lcount++; p++; }
         if (*p == 's') {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
             while (*s && n < 255) b[n++] = *s++;
             p++;
         } else if (*p == 'd') {
-            int v = va_arg(ap, int);
-            char tmp[16]; int tn = 0; int neg = v < 0;
-            unsigned uv = neg ? (unsigned)(-(v + 1)) + 1U : (unsigned)v;
+            long v;
+            if (lcount) v = va_arg(ap, long);
+            else        v = (long)va_arg(ap, int);
+            char tmp[24]; int tn = 0; int neg = v < 0;
+            unsigned long uv = neg ? (unsigned long)(-(v + 1)) + 1UL : (unsigned long)v;
             if (uv == 0) tmp[tn++] = '0';
             while (uv && tn < (int)sizeof(tmp)) { tmp[tn++] = (char)('0' + uv % 10); uv /= 10; }
             if (neg) log_trace_put(b, &n, '-');
             while (tn > 0) log_trace_put(b, &n, tmp[--tn]);
             p++;
         } else if (*p == 'u') {
-            unsigned v = va_arg(ap, unsigned);
-            char tmp[16]; int tn = 0;
+            unsigned long v;
+            if (lcount) v = va_arg(ap, unsigned long);
+            else        v = (unsigned long)va_arg(ap, unsigned);
+            char tmp[24]; int tn = 0;
             if (v == 0) tmp[tn++] = '0';
             while (v && tn < (int)sizeof(tmp)) { tmp[tn++] = (char)('0' + v % 10); v /= 10; }
             while (tn > 0) log_trace_put(b, &n, tmp[--tn]);
             p++;
-        } else if (*p == 'x') {
-            unsigned long v = va_arg(ap, unsigned long);
-            char tmp[16]; int tn = 0;
+        } else if (*p == 'x' || *p == 'p') {
+            uint64_t v;
+            if (*p == 'p')      v = (uint64_t)(uintptr_t)va_arg(ap, void *);
+            else if (lcount)    v = (uint64_t)va_arg(ap, unsigned long);
+            else                v = (uint64_t)va_arg(ap, unsigned);
+            char tmp[20]; int tn = 0;
             if (v == 0) tmp[tn++] = '0';
             while (v && tn < (int)sizeof(tmp)) {
                 tmp[tn++] = "0123456789abcdef"[v & 0xF]; v >>= 4;
             }
+            if (*p == 'p') { log_trace_put(b, &n, '0'); log_trace_put(b, &n, 'x'); }
             while (tn > 0) log_trace_put(b, &n, tmp[--tn]);
             p++;
         } else {
             log_trace_put(b, &n, '%');
+            for (int k = 0; k < lcount; k++) log_trace_put(b, &n, 'l');
             if (*p) log_trace_put(b, &n, *p++);
         }
     }

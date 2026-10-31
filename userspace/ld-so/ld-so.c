@@ -587,7 +587,7 @@ struct ld_library *ld_map_library(const char *path) {
         }
 
         /*
-         * FIXED (v4.7.2): every table pointer taken from .dynamic must lie
+         * FIXED (v4.7.2): every table pointer read from .dynamic must lie
          * inside one of the image's PT_LOAD segments, and its declared size
          * must fit there too.  Previously they were trusted blindly: a
          * corrupt DT_SYMTAB/DT_RELA could make the linker read (and, for

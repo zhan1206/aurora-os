@@ -1628,13 +1628,27 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
     }
     /* Local invalidation happens before waiting for the ACKs. */
     tlb_flush_local(all, vaddr);
-    irq_restore(flags);
 
     /*
-     * Wait for the ACKs with interrupts ENABLED: two CPUs doing symmetric
-     * shootdowns would otherwise never be able to deliver each other's IPI
-     * (both would spin with IF=0 and the remote handlers could not run).
+     * FIXED (v4.7.5): wait for the ACKs with interrupts FORCED enabled.
+     *
+     * The caller always enters with IF=0 (it holds pt_lock taken under
+     * irq_save()), so `irq_restore(flags)` used to leave the CPU DEAF while it
+     * waited.  Two CPUs doing page-table work at the same time then deadlocked
+     * each other's shootdowns — each waited for an ACK the other could not
+     * service — until the retry budget ran out:
+     *   MCS: lock ... (pt_lock) wait exceeded budget
+     *   tlb: ACK timeout from CPU 3 (sender CPU 0 pid 0 idle, target-pid 3)
+     *   tlb: CPU 3 never acknowledged a full flush — its TLB may be stale
+     * (reproduced on every -smp 4 boot during the page-table self-tests).
+     * The page-table mutation is complete before this wait starts, and the
+     * ACK handler never takes pt_lock, so enabling interrupts here cannot
+     * corrupt the walk.  The caller's original IF is restored afterwards, so
+     * the critical section still ends with interrupts disabled.
      */
+    uint64_t caller_flags = flags;
+    asm volatile ("sti" ::: "memory");
+
     for (int k = 0; k < targets; k++) {
         int cpu = cpus[k];
         uint32_t spins = 0;
@@ -1654,9 +1668,9 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
                 if (retry < 2) {
                     retry++;
                     log_printf(LOG_LEVEL_WARN,
-                               "tlb: ACK timeout from CPU %d (gen=%u ack=%u), "
-                               "retrying as full flush (%d/2)\n",
-                               cpu, (unsigned)gens[k],
+                               "tlb: ACK timeout from CPU %d (sender CPU %d, "
+                               "gen=%u ack=%u), retrying as full flush (%d/2)\n",
+                               cpu, my_cpu, (unsigned)gens[k],
                                (unsigned)tlb_mbox[cpu].ack, retry);
                     tlb_mbox[cpu].vaddr = 0;
                     tlb_mbox[cpu].flags = TLB_FLAG_ALL;
@@ -1668,14 +1682,17 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
                 }
                 log_printf(LOG_LEVEL_ERR,
                            "tlb: CPU %d never acknowledged a full flush "
-                           "(gen=%u ack=%u) — its TLB may be stale\n",
-                           cpu, (unsigned)gens[k],
+                           "(sender CPU %d, gen=%u ack=%u) — its TLB may be stale\n",
+                           cpu, my_cpu, (unsigned)gens[k],
                            (unsigned)tlb_mbox[cpu].ack);
                 break;
             }
         }
         tlb_mbox_release(cpu);
     }
+
+    /* Restore the caller's original interrupt state. */
+    irq_restore(caller_flags);
 }
 
 /*

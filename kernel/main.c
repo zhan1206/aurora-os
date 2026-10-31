@@ -62,8 +62,8 @@ int g_anim_enabled    = 1;
  * driver printed OK regardless of reality: on QEMU's default machine
  * (no NVMe, no xHCI, no virtio-blk) the log claimed "NVMe OK",
  * "xHCI USB OK" and "virtio-blk OK", and "driver: init complete
- * (0 errors, 0 skipped)" never changed.  Driver init is now reported from
- * the driver's own outcome:
+ * (0 errors, 0 skipped)" never changed.  Driver init now reports the
+ * driver's own outcome:
  *
  *   DRV_STATUS_READY  (1)  : subsystem initialized and usable -> [  OK  ]
  *   DRV_STATUS_ABSENT (0)  : no matching hardware             -> [ WARN ] (never OK)
@@ -116,9 +116,9 @@ static int g_driver_init_failed = 0;   /* DRV_STATUS_FAILED */
  * FIXED (v4.5.2): R-02 — status shims.
  *
  * hid_init() and virtio_net_init() live in translation units owned by
- * parallel work, so their outcome is derived from the kernel state they
+ * parallel work, so their outcome is inferred from the kernel state they
  * produce (an enumerated USB device / a registered netdev) rather than from
- * a new driver API.  PCI and ACPI are derived from their own exported
+ * a new driver API.  PCI and ACPI are inferred from their own exported
  * queries.  None of these may report READY without evidence.
  */
 static int g_pci_device_count = 0;

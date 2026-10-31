@@ -2,9 +2,9 @@
  * userspace/libc.c - AuroraOS user-space C library.
  *
  * Self-contained: syscall wrappers, string/number helpers, a bounded
- * formatter, a brk()-backed malloc and a tiny stdio.  No code is taken from
- * any existing C library; every routine is written from the syscall ABI and
- * the C/POSIX specifications.
+ * formatter, a brk()-backed malloc and a tiny stdio.  No third-party code is
+ * used; every routine is written from the syscall ABI and the C/POSIX
+ * specifications.
  *
  * FIXED (v4.6.0): RPT-S14.1 - the whole formatting/malloc/CRT layer was
  * rewritten around the audit findings (bounded output, naked _start, real

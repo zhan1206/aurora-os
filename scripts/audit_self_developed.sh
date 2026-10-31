@@ -128,7 +128,16 @@ EXT_REPOS=$(grep -rin --include='*.c' --include='*.h' --include='*.S' --include=
     grep -v 'zhan1206/aurora-os' | grep -v 'cpos.plos-clan.org' | \
     grep -v 'wiki.osdev.org' | grep -v 'asciinema' | \
     grep -v 'YOUR_USERNAME' | grep -v 'self_development_audit.md' | \
-    grep -v 'github.com/zhan1206' || true)
+    grep -v 'github.com/zhan1206' | \
+    grep -v 'github.com/actions' | \
+    grep -v '\.review/' | \
+    grep -v 'docs/compliance_report.md' || true)
+# The last three exclusions are documentation/tooling references, not code
+# provenance: github.com/actions is the GitHub Actions marketplace URL cited in
+# CI notes, .review/ holds internal audit scratch files, and
+# docs/compliance_report.md is the file that *documents* external-link
+# categories (its table necessarily names the domains).  None of them claims
+# that source code was taken from another project.
 
 if [ -n "$EXT_REPOS" ]; then
     if [ $STRICT_MODE -eq 1 ]; then

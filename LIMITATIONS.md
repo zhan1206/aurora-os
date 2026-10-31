@@ -151,6 +151,14 @@ The following items were reported as limitations but have been verified as fixed
 - 实测（QEMU）：`-smp 1/2/4/8` 均 `All Tests Passed`（单核 206 项、多核 208 项）；
   `smp stress` 4 个 worker 分别在 2/3/4 个 CPU 上被观测到执行，窃取在 -smp 4 实测发生
 
+- TLB shootdown 采用“逐核 ACK + 超时降级整刷”的协议；目标核若正处于长时间关中断的
+  页表临界区（如 fork 克隆页表），发送方会打印
+  `tlb: ACK timeout ... retrying as full flush`。v4.7.5 已把克隆期逐页广播改为本地
+  `invlpg`、把 2MB 拆分/回收/COW 的 512 次逐页 shootdown 合并为一次整刷、让 `pt_lock`
+  等待方在开中断状态下排队，并在 ACK 等待期间强制开中断；自检在多核下仍可能看到一次
+  超时告警（随后整刷+重试成功，自检 208 项全 PASS）。彻底消除需要惰性/批量 TLB 失效
+  协议（目标核在安全点自行刷新），列为后续项
+
 ### 网络栈
 - ARP: 有10分钟超时老化机制 (v4.3.2) /* FIXED (v4.3.6) */
 - IPv4: 无分片重组、无 IP 选项

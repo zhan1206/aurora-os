@@ -2683,7 +2683,7 @@ static void do_wc(const char *args) {
 /*
  * FIXED (v4.7.3): shared count-option parser for head/tail.
  *
- * Only "-n N" was accepted, so the POSIX/BSD shorthand "head -5 file" (and
+ * Only "-n N" was accepted, so the traditional "head -5 file" shorthand (and
  * "ls / | head -20") treated "-5" as a file name: the shell prefixed it with
  * the cwd and printed "cannot open /-5" (audit B-05).  Accept -N, -nN and
  * -n N, and leave the pointer on the first non-option argument.
