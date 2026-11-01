@@ -76,7 +76,7 @@ The following items were reported as limitations but have been verified as fixed
 ## 可以正常工作的功能
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
-- 内核自检（最近一次参考运行 206 项断言全 PASS；实际数字以启动横幅为准）
+- 内核自检（v4.7.9 参考：BIOS 单核 237 项、UEFI 240 项全 PASS；实际数字以启动横幅为准）
 - 内存管理 (Buddy + SLAB)
 - 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）
 - 内核Shell (必须在恢复路径运行；42 个命令条目)
@@ -148,7 +148,8 @@ The following items were reported as limitations but have been verified as fixed
   （`check_resched()`）等安全点；纯内核态长循环仍不会被时间片抢占
 - 调度器就绪队列为 vruntime 红黑树（min-vruntime 优先），不存在"O(n) 扫描并计划迁移
   红黑树"的现状（v4.6.0 更正）
-- 实测（QEMU）：`-smp 1/2/4/8` 均 `All Tests Passed`（单核 206 项、多核 208 项）；
+- 实测（QEMU）：`-smp 1/2/4/8` 均 `All Tests Passed`（上述为 v4.7.5 实测的单核 206 项、
+  多核 208 项；v4.7.9 参考值为 BIOS 单核 237 项、UEFI 240 项）；
   `smp stress` 4 个 worker 分别在 2/3/4 个 CPU 上被观测到执行，窃取在 -smp 4 实测发生
 
 - TLB shootdown 采用“逐核 ACK + 超时降级整刷”的协议；目标核若正处于长时间关中断的
@@ -205,8 +206,12 @@ The following items were reported as limitations but have been verified as fixed
 
 ### 引导与硬件初始化
 - Multiboot2: entry.S 含 MB2 头，grub.cfg 使用 multiboot2 指令 /* FIXED (v4.5.0): DOC-MB2 — 旧描述 "ISO 走 Multiboot1" 已过时 */
-- UEFI 启动: 自研 EFI loader 已在 OVMF（OVMF_CODE_4M）+ 32 MB FAT ESP 下实测启动到内核登录界面（v4.7.1）；修复了 SFS GUID 笔误、内核链接基址与固件保留内存冲突（改为 32 MiB）、GetMemoryMap 状态码比较、内核入口 ms_abi 调用约定。未在实体主板固件上验证 /* FIXED (v4.7.1) */
-- GOP framebuffer: drm_init_gop 走通，BIOS 引导不会用上
+- UEFI 启动: 自研 EFI loader 已在 OVMF（OVMF_CODE_4M）+ FAT ESP 下实测启动到内核登录界面（v4.7.1；v4.7.9 实测 240/240 项自检）；修复了 SFS GUID 笔误、内核链接基址与固件保留内存冲突（改为 32 MiB）、GetMemoryMap 状态码比较、内核入口 ms_abi 调用约定。未在实体主板固件上验证 /* FIXED (v4.7.1) */
+- UEFI 运行期服务（v4.7.9）: loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 runtime 表（boot_info v3）；内核 `kernel/efi_runtime.c` 以 ms_abi 调用层实现 `GetTime`（RTC 时间源）、`GetVariable`、`ResetSystem`（关机/重启）。OVMF 实测虚拟模式生效（`set-virtual status 0x0`）；runtime 区段必须落在 0–1 GiB 内核恒等子树内，越界时 loader 如实在日志里降级为不可用。实体固件未验证
+- UEFI 签名内核（v4.7.9）: loader 用自写 SHA-256 + RSA-2048 PKCS#1 v1.5 校验 312 字节 `AURSIG1` 分离签名（`make sign-kernel`）；固件 `SecureBoot=1` 或 `make uefi SB_FORCE=1` 时强制，失败打印 `SECURITY VIOLATION` 并拒绝交接。**签名密钥是仓库里的开发测试密钥（私钥公开，没有安全性），loader 自身未由固件平台密钥签名**，不构成真实 Secure Boot 链
+- UEFI GOP 像素格式（v4.7.9）: 内核 `kernel/fb_format.c` 支持 32bpp BGRX/RGBX、24bpp BitMask（两种字节序）、16bpp RGB565、15bpp XRGB1555、10:10:10:2 与 padded pitch；console 与 DRM 屏幕路径全部改走它。24bpp 等非 32bpp 模式的证明来自内核逐字节自检（QEMU/OVMF 不提供真实 24bpp 模式），未在真实 24bpp 硬件上验证。loader 另把 framebuffer 映射进内核半区 PML4[256] 并交接虚拟地址（修掉 exec() 地址空间只共享 0–1 GiB 恒等子树导致的用户任务缺页）
+- 多 ESP / 多路径（v4.7.9）: loader 枚举所有 SimpleFileSystem 卷并尝试 loader 同目录、`\boot\kernel.elf`、`\kernel.elf`、`\EFI\AURORA\...`、`\EFI\BOOT\...`、`\aurora\...` 及大写变体；全部失败时明确报 `kernel image not found on any SimpleFileSystem volume` 并拒绝交接。没有 `LocateHandleBuffer` 的固件回退到只用 loader 自身卷
+- GOP framebuffer: drm_init_gop 走通，BIOS 引导不会用上；v4.7.9 起固件非 32bpp 模式也走 `fb_format` 打包，不再假设 32bpp BGRA
 - HPET: acpi.c 能解析，未实际做定时器
 - TSC 校准: 使用 PIT 轮询方式，回退值 2GHz
 
@@ -230,6 +235,6 @@ The following items were reported as limitations but have been verified as fixed
 
 | 状态 | 数量 | 说明 |
 |------|------|------|
-| CRITICAL (不可用) | 3 | GUI 应用生态、三 RISC 完整移植、UEFI 运行期服务 |
-| PARTIAL (简化/未压测) | 8 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 外设、大文件 EXT2、AF_UNIX 引用计数、DHCP、DNS 完整流程 |
+| CRITICAL (不可用) | 2 | GUI 应用生态、三 RISC 完整移植 |
+| PARTIAL (简化/未压测) | 10 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 外设、大文件 EXT2、AF_UNIX 引用计数、DHCP、DNS 完整流程、UEFI 运行期服务(仅 OVMF 实测)、签名内核(开发测试密钥，loader 未固件签名) |
 | 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/FIX_REPORT-v4.6.0.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准 |

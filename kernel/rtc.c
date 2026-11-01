@@ -15,6 +15,7 @@
  *   0x0B - Status Register B
  */
 #include "rtc.h"
+#include "efi_runtime.h"   /* FIXED (v4.7.9): UEFI runtime time source */
 #include "include/portio.h"
 #include "include/log.h"
 #include "include/kstdio.h"
@@ -64,6 +65,31 @@ static uint8_t bcd_to_bin(uint8_t bcd) {
     return (bcd & 0x0F) + ((bcd >> 4) * 10);
 }
 
+/*
+ * FIXED (v4.7.9): seconds since the Unix epoch from calendar fields.
+ * Shared by the CMOS path and the new UEFI-runtime path so both sources
+ * produce the same time base (the duplicated date math in rtc_init() and
+ * rtc_get_timeval() was also folded into this helper).
+ * Callers pass a validated date (month 1..12).
+ */
+static uint64_t rtc_epoch_from_ymd(uint16_t year, uint8_t month, uint8_t day,
+                                   uint8_t hour, uint8_t minute,
+                                   uint8_t second) {
+    uint64_t days = 0;
+    for (uint16_t y = 1970; y < year; y++) {
+        days += 365;
+        if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) days++;
+    }
+    static const uint16_t month_days[] = {0,31,59,90,120,151,181,212,243,273,304,334};
+    days += month_days[month - 1];
+    if (month > 2 &&
+        ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)))
+        days++;
+    days += (day > 0) ? (uint64_t)(day - 1) : 0;
+    return days * 86400 + (uint64_t)hour * 3600 +
+           (uint64_t)minute * 60 + (uint64_t)second;
+}
+
 void rtc_init(void) {
     /* Read Status Register B to determine format */
     uint8_t status_b = rtc_read_reg(0x0B);
@@ -77,31 +103,51 @@ void rtc_init(void) {
     g_rtc_ready = 1;
 
     /*
+     * FIXED (v4.7.9): prefer the firmware's own clock when the EFI loader
+     * handed over UEFI Runtime Services.  GetTime() reads the platform clock
+     * the firmware itself maintains, unaffected by CMOS BCD/12-hour register
+     * quirks, and it is the only wall-clock source that is guaranteed to be
+     * initialised on firmware without a PC-compatible RTC.  The CMOS path
+     * below remains the fallback for the Multiboot boot path (runtime
+     * services absent) and for firmware that rejects GetTime().
+     */
+    int time_base_set = 0;
+    {
+        efi_time_t et;
+        if (efi_runtime_get_time(&et) == 0 && efi_runtime_time_valid(&et)) {
+            g_boot_epoch = rtc_epoch_from_ymd(et.year, et.month, et.day,
+                                              et.hour, et.minute, et.second);
+            g_boot_epoch_valid = 1;
+            time_base_set = 1;
+            log_printf(LOG_LEVEL_INFO,
+                       "rtc: time source = UEFI runtime services "
+                       "(%04u-%02u-%02u %02u:%02u:%02u, epoch %llu)\n",
+                       (unsigned)et.year, (unsigned)et.month, (unsigned)et.day,
+                       (unsigned)et.hour, (unsigned)et.minute,
+                       (unsigned)et.second,
+                       (unsigned long long)g_boot_epoch);
+        }
+    }
+
+    /*
      * Cache the boot epoch now: every later wall-clock query is
      * boot_epoch + uptime, so the CMOS is never polled per call (which was
      * also a slow, interrupt-racy path inside gettimeofday).
      */
-    {
+    if (!time_base_set) {
         struct rtc_time tm;
-        if (rtc_read_time(&tm) == 0) {
-            uint64_t days = 0;
-            for (uint16_t y = 1970; y < tm.year; y++) {
-                days += 365;
-                if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) days++;
-            }
-            static const uint16_t month_days[] = {0,31,59,90,120,151,181,212,243,273,304,334};
-            if (tm.month >= 1 && tm.month <= 12) {
-                days += month_days[tm.month - 1];
-                if (tm.month > 2 &&
-                    ((tm.year % 4 == 0 && tm.year % 100 != 0) || (tm.year % 400 == 0)))
-                    days++;
-                days += (tm.day > 0) ? (uint64_t)(tm.day - 1) : 0;
-                g_boot_epoch = days * 86400 + (uint64_t)tm.hour * 3600 +
-                               (uint64_t)tm.minute * 60 + (uint64_t)tm.second;
-                g_boot_epoch_valid = 1;
-                log_printf(LOG_LEVEL_INFO, "rtc: boot epoch cached (%llu)\n",
-                           (unsigned long long)g_boot_epoch);
-            }
+        if (rtc_read_time(&tm) == 0 && tm.month >= 1 && tm.month <= 12) {
+            g_boot_epoch = rtc_epoch_from_ymd(tm.year, tm.month, tm.day,
+                                              tm.hour, tm.minute, tm.second);
+            g_boot_epoch_valid = 1;
+            log_printf(LOG_LEVEL_INFO,
+                       "rtc: time source = CMOS RTC "
+                       "(boot epoch cached: %llu)\n",
+                       (unsigned long long)g_boot_epoch);
+        } else {
+            log_printf(LOG_LEVEL_WARN,
+                       "rtc: time source = none (UEFI GetTime and CMOS read "
+                       "both failed)\n");
         }
     }
 }
@@ -306,23 +352,13 @@ void rtc_get_timeval(uint64_t *tv_sec, uint64_t *tv_usec) {
      * RTC once as a last resort WITHOUT adding uptime to it. */
     *tv_usec = (uint64_t)g_tick_phase * 10000ULL;
     struct rtc_time tm;
-    if (g_rtc_ready && rtc_read_time(&tm) == 0) {
-        uint64_t days = 0;
-        for (uint16_t y = 1970; y < tm.year; y++) {
-            days += 365;
-            if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) days++;
-        }
-        static const uint16_t month_days[] = {0,31,59,90,120,151,181,212,243,273,304,334};
-        if (tm.month >= 1 && tm.month <= 12) {
-            days += month_days[tm.month - 1];
-            if (tm.month > 2 &&
-                ((tm.year % 4 == 0 && tm.year % 100 != 0) || (tm.year % 400 == 0)))
-                days++;
-            days += (tm.day > 0) ? (uint64_t)(tm.day - 1) : 0;
-            *tv_sec = days * 86400 + (uint64_t)tm.hour * 3600 +
-                      (uint64_t)tm.minute * 60 + (uint64_t)tm.second;
-            return;
-        }
+    if (g_rtc_ready && rtc_read_time(&tm) == 0 &&
+        tm.month >= 1 && tm.month <= 12) {
+        /* FIXED (v4.7.9): shared epoch helper instead of a third copy of
+         * the date math. */
+        *tv_sec = rtc_epoch_from_ymd(tm.year, tm.month, tm.day,
+                                     tm.hour, tm.minute, tm.second);
+        return;
     }
     *tv_sec = g_uptime_seconds;
 }

@@ -89,7 +89,7 @@ OBJS += $(patsubst $(SRCDIR)/%.S,$(BUILDDIR)/%.o,$(filter $(SRCDIR)/%,$(K_S_SRCS
 
 .DEFAULT_GOAL := all
 
-.PHONY: all debug run iso clean distclean embed userspace uefi modules
+.PHONY: all debug run iso clean distclean embed userspace uefi modules sign-kernel
 
 # ---------- 用户态程序与嵌入 ----------
 # 关键（F-06 / R-09）：kernel/embedded_files.c 是生成文件，且被 .gitignore
@@ -295,24 +295,62 @@ EFI_CFLAGS := -std=gnu17 -O2 -Wall -Wextra -Iboot \
               -mgeneral-regs-only -fno-stack-protector -fno-stack-check \
               -fno-asynchronous-unwind-tables -fno-unwind-tables \
               -fcf-protection=none -fno-tree-loop-distribute-patterns
+
+# FIXED (v4.7.9): the loader is now built from several translation units
+# (loader core + the self-written SHA-256/RSA verifier), so every boot/*.c
+# is compiled with the EFI flags and linked into the PE32+ image.
+EFI_CSRCS := $(wildcard boot/*.c)
+EFI_OBJS  := $(patsubst boot/%.c,$(BUILDDIR)/efi_%.o,$(EFI_CSRCS))
 EFI_LDFLAGS := -shared -Bsymbolic -z defs -m elf_x86_64 --emit-relocs \
                -T boot/uefi.lds
-EFI_OBJ := $(BUILDDIR)/efi_main.o
 EFI_ELF := $(BUILDDIR)/efi_app.elf
 EFI_APP := $(BUILDDIR)/BOOTX64.EFI
 
+# FIXED (v4.7.9): secure-boot tests need a loader built with kernel-image
+# signature enforcement forced on even when OVMF's SecureBoot variable is 0:
+#   make uefi SB_FORCE=1
+# The normal `make uefi` only enforces when the firmware reports Secure Boot.
+#
+# A flag that only changes CFLAGS is invisible to make, so switching
+# SB_FORCE=0<->1 used to link a stale loader (crypto-sb hit this: the forced
+# test silently produced the non-forced image).  A stamp file records the
+# current value; it is rewritten only when the value changes, which makes
+# every EFI object rebuild exactly once per switch.
+ifeq ($(SB_FORCE),1)
+EFI_CFLAGS += -DLOADER_FORCE_SB=1
+endif
+EFI_FLAGS_STAMP := $(BUILDDIR)/efi_flags.stamp
+$(EFI_FLAGS_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@if ! echo '$(SB_FORCE)' | cmp -s - $@ 2>/dev/null; then \
+		echo '$(SB_FORCE)' > $@; \
+	fi
+
 uefi: $(EFI_APP)
 
-$(EFI_OBJ): boot/efi_main.c boot/uefi.h boot/boot_info.h
+$(BUILDDIR)/efi_%.o: boot/%.c boot/uefi.h boot/boot_info.h $(EFI_FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(EFI_CFLAGS) -c $< -o $@
 
-$(EFI_ELF): $(EFI_OBJ) boot/uefi.lds
-	$(LD) $(EFI_LDFLAGS) -o $@ $(EFI_OBJ)
+$(EFI_ELF): $(EFI_OBJS) boot/uefi.lds
+	$(LD) $(EFI_LDFLAGS) -o $@ $(EFI_OBJS)
 
 $(EFI_APP): $(EFI_ELF) scripts/elf2efi.py
 	python3 scripts/elf2efi.py $(EFI_ELF) $@
 	@echo "  UEFI  $(EFI_APP)  (experimental EFI loader; see README)"
+
+# ---------- Signed kernel image (self-written RSA-2048/SHA-256) ----------
+# The loader verifies build/kernel.elf.sig next to the kernel image when
+# Secure Boot is on (or when built with SB_FORCE=1).  The signing key is a
+# development TEST key; see docs/FIX_REPORT-v4.7.9.md for how to replace it.
+SB_SIGN_KEY ?= tools/keys/aurora_test_signing_key.json
+SB_SIGNATURE := $(BUILDDIR)/kernel.elf.sig
+
+sign-kernel: $(SB_SIGNATURE)
+
+$(SB_SIGNATURE): $(KERNEL) tools/sign_kernel.py $(SB_SIGN_KEY)
+	python3 tools/sign_kernel.py --key $(SB_SIGN_KEY) \
+		--kernel $(KERNEL) --out $(SB_SIGNATURE)
 
 # ---------- 行尾门禁（audit B-02） ----------
 .PHONY: check-eol normalize-eol

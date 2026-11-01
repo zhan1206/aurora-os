@@ -52,9 +52,17 @@ enum vga_color {
 /* Initialize VGA text mode console */
 void console_init(void);
 
-/* Initialize framebuffer-based console (for UEFI GOP boot) */
+/* Initialize framebuffer-based console (for UEFI GOP boot).
+ *
+ * FIXED (v4.7.9): the real GOP mode can be 24bpp or an arbitrary BitMask
+ * layout; the loader publishes the channel masks/positions, the pixel format
+ * and the true pitch, and the console must honour them instead of assuming
+ * 32bpp BGRA (v4.7.5 report §6.6). */
 void console_init_fb(uint64_t fb_addr, uint32_t width, uint32_t height,
-                     uint32_t pitch, uint32_t bpp);
+                     uint32_t pitch, uint32_t bpp, uint8_t pixel_format,
+                     uint8_t red_mask_size, uint8_t red_mask_pos,
+                     uint8_t green_mask_size, uint8_t green_mask_pos,
+                     uint8_t blue_mask_size, uint8_t blue_mask_pos);
 
 void console_putc(char c);
 void console_write(const char *s);

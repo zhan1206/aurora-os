@@ -5,11 +5,11 @@
 <!-- FIXED (v4.6.0): RPT-§16.4 — line/test/version badges were stale.  The
      line count is the handwritten C/H/S total excluding the generated
      kernel/embedded_files.c and kernel/ext2_image.c; the test badge is the
-     baseline assertion count, and the boot banner's executed/recorded
-     numbers are authoritative. -->
+     v4.7.9 UEFI single-core baseline assertion count (BIOS single-core is
+     237), and the boot banner's executed/recorded numbers are authoritative. -->
 [![Lines of Code](https://img.shields.io/badge/code-~92,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-206%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.8-blue)](CHANGELOG.md)
+[![Self Tests](https://img.shields.io/badge/tests-240%20baseline-brightgreen)](kernel/selftest.c)
+[![Version](https://img.shields.io/badge/version-v4.7.9-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -24,17 +24,19 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（BIOS 单核基线 206 项断言，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（v4.7.9 实测：BIOS 单核 237 项、UEFI 240 项，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
 - [ ] 待完善：GUI 图形界面；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
-- [x] 自研 EFI loader 启动链（v4.7.1）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载 `\boot\kernel.elf` 并进入内核（实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
-- [ ] 未实现：UEFI 运行期服务（loader 仍 `ExitBootServices` 后交出控制权）；KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
+- [x] 自研 EFI loader 启动链（v4.7.1，v4.7.9 增强）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载内核（多 ESP/多路径回退，实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
+- [x] UEFI 运行期服务（v4.7.9）：loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 `EFI_RUNTIME_SERVICES`，内核 `kernel/efi_runtime.c` 用 ms_abi 调用层接管——`GetTime` 作 RTC 时间源、`GetVariable` 读固件变量、`ResetSystem` 接关机/重启；OVMF 实测虚拟模式生效（`set-virtual status 0x0`）
+- [x] 签名内核 + GOP 像素格式（v4.7.9）：自写 SHA-256 + RSA-2048 PKCS#1 v1.5 验签（`make sign-kernel`、`make uefi SB_FORCE=1`）；`kernel/fb_format.c` 支持 24bpp/16bpp/15bpp/BitMask 等布局，framebuffer 经内核半区映射（PML4[256]）在用户任务上下文也可用
+- [ ] 未实现：KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
 
 **已知限制**：
 - 仅 x86_64 可用，QEMU 实测；aarch64/riscv64/loongarch64 为**占位骨架**（有少量启动/上下文/页表头文件，但没有可构建、可运行的移植，`ARCH=` 也不是受支持的构建入口）<!-- TODO(Lead): boot-arch 模块将给出多架构最终口径，若与本行不同请以 boot-arch 结论覆盖 -->
 - 根文件系统为 RamFS（内存文件系统），重启后数据不持久（代码优先尝试 ramdisk0 上的 ext2，默认镜像为空所以必然回退 RamFS）
 - TCP 栈为动态连接池、固定缓冲的简化实现；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM 与 TCG 均通过），真实物理网卡未验证
 - SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行；v4.7.5 起为真实 per-CPU 调度——每个在线 CPU 独立运行队列与调度循环，任务跨核放置、IPI 唤醒、空闲时 pull 式窃取，`sched_setaffinity` 对就绪任务真实迁移（运行中任务推迟到下次唤醒）
-- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + 32 MB FAT ESP 下实测启动到内核登录界面；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
+- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.7.9：UEFI 240/240 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 等非 32bpp GOP 模式只有内核逐字节自检，未在真实 24bpp 硬件上验证；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
@@ -179,6 +181,7 @@ make BUILD_TYPE=debug iso   # 用 debug 内核生成 ISO（只跑 make debug 不
 make iso           # 构建 + 生成 bootable ISO（os.iso）
 make run           # 构建 ISO + 在 QEMU 中运行（-cpu max、hostfwd 仅绑定 127.0.0.1）
 make uefi          # 构建自研 UEFI loader（实验）：build/BOOTX64.EFI（PE32+ EFI 应用）
+make sign-kernel   # 为 build/kernel.elf 生成 312 字节分离签名 build/kernel.elf.sig
 make modules       # 构建示例内核模块：build/modules/mod_hello.ko
 make userspace     # 只构建用户态程序（hello/shell/syscall_test/dynhello/libdyn.so/ld.so）
 make embed         # 生成 kernel/embedded_files.c（把用户态程序嵌入 ramfs）
@@ -189,6 +192,8 @@ make distclean     # clean + 删除 iso/ 与全部生成物
 > `make uefi` 与前几个目标相互独立：已验证的启动路径始终是 `make iso`
 > （BIOS 或 UEFI 固件下都由 GRUB 加载 multiboot2 内核）。`make uefi` 只构建
 > `boot/efi_main.c` 这个实验性 loader，见 [UEFI 应用（实验）](#uefi-应用实验)。
+> `make uefi SB_FORCE=1` 构建的是"强制校验内核签名"的 loader（模拟固件 Secure Boot
+> 开启），配合 `make sign-kernel` 使用；签名密钥是仓库里的开发测试密钥，没有安全性。
 >
 > Debug 与 Release 使用独立的中间目录（`build/debug` 与 `build`），所以 `make` 与
 > `make debug` 不会互相复用不匹配的目标文件；但生成 ISO 时必须显式传
@@ -238,11 +243,11 @@ qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso
 
 ### UEFI 应用（实验）
 
-> **状态：已在 OVMF 下实测启动到内核登录界面（v4.7.1），v4.7.8 起支持 ACPI/SMP 交接。**
+> **状态：已在 OVMF 下实测启动到内核登录界面（v4.7.1）；v4.7.8 起支持 ACPI/SMP 交接，v4.7.9 起支持运行期服务、签名内核、多 ESP 回退与任意 GOP 像素格式。**
 > ISO 的 UEFI 启动由 GRUB（multiboot2）完成；本节构建的是项目自研的 EFI loader
-> `boot/efi_main.c`（`make uefi` → `build/BOOTX64.EFI`），它现在可以独立加载
-> `\boot\kernel.elf` 并把控制权交给内核（OVMF_CODE_4M + 32 MB FAT ESP 实测，
-> 串口见到自检结束与登录提示）。
+> `boot/efi_main.c`（`make uefi` → `build/BOOTX64.EFI`），它现在可以独立加载内核
+> （默认 `\boot\kernel.elf`，v4.7.9 起多卷多路径回退）并把控制权交给内核
+> （OVMF_CODE_4M + FAT ESP 实测，串口见到自检结束与登录提示）。
 >
 > **v4.7.8 的 ACPI 交接**：loader 从 EFI 配置表取 RSDP；若 RSDP/根表/MADT 不在内核
 > 的 1 GiB 恒等窗口内，就把 RSDP、一份精简 XSDT 与 MADT(+FADT) 复制到 1 GiB 以下、
@@ -256,6 +261,32 @@ qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso
 > `GetMemoryMap` 用裸值比较带 bit63 的状态码；内核入口按 SysV 而非 `ms_abi` 调用。
 > 若目标固件在 32 MiB 处保留了内存，loader 会打印冲突区域的内存类型与地址，此时需
 > 用另一个链接基址重新构建（loader 仍拒绝以"野拷贝"方式绕过固件内存管理）。
+>
+> **v4.7.9 的四项收官**：
+>
+> 1. **多 ESP / 多路径**：loader 枚举所有 SimpleFileSystem 卷（自身卷优先），依次尝试
+>    loader 同目录、`\boot\kernel.elf`、`\kernel.elf`、`\EFI\AURORA\kernel.elf`、
+>    `\EFI\BOOT\kernel.elf`、`\aurora\kernel.elf` 及大写变体；任何卷都找不到内核时打印
+>    `kernel image not found on any SimpleFileSystem volume` 并拒绝交接（不会跳进野内存）。
+> 2. **UEFI 运行期服务**：loader 收集 `EfiRuntimeServicesCode/Data` 区段，在
+>    `ExitBootServices` 之后以恒等虚拟映射调用 `SetVirtualAddressMap()`，把 runtime 表与
+>    区段写进 `uefi_boot_info` v3；内核 `kernel/efi_runtime.c` 用 ms_abi 函数指针调用
+>    `GetTime` / `GetVariable` / `ResetSystem`（`rtc.c` 的时间源、`acpi.c` 的关机/重启）。
+>    OVMF 实测 `set-virtual status 0x0`（虚拟模式生效），`GetTime` 与
+>    `GetVariable("PlatformLang")` 真实返回；v1/v2 boot_info 前缀未变，旧 loader 仍能启动新内核。
+> 3. **签名内核**：`make sign-kernel` 生成 312 字节 `AURSIG1` 分离签名（自写 SHA-256 +
+>    RSA-2048 PKCS#1 v1.5 验签）；固件 `SecureBoot=1` 或 `make uefi SB_FORCE=1` 时强制校验，
+>    失败打印 `SECURITY VIOLATION` + reason code 并拒绝交接。**实测四种策略场景：签名内核
+>    `verified=yes` 启动并跑完 240/240、未签名被拒（reason 1）、篡改被拒（reason 3）、
+>    策略关闭时未签名内核照常启动**。密钥是仓库里的开发测试密钥
+>    （私钥公开、没有安全性），loader 自身仍需平台密钥签名才能通过真实固件的 Secure Boot。
+> 4. **GOP 像素格式**：`kernel/fb_format.c` 按真实 bpp/通道 mask/pitch 打包像素，支持
+>    32bpp BGRX/RGBX、24bpp BitMask（两种字节序）、16bpp RGB565、15bpp XRGB1555、
+>    10:10:10:2；console 与 DRM/compositor 全部改走它。loader 还会把 framebuffer 映射进
+>    内核半区 `PML4[256]`（VA `0xffff800000000000`）并交接该虚拟地址——`exec()` 的地址
+>    空间只共享 0–1 GiB 内核恒等子树，直接写 1 GiB 以上的物理 framebuffer 会在用户任务
+>    第一次输出时缺页（v4.7.9 修复的既有 P0）。**v4.7.9 实测：UEFI 240/240 项自检全 PASS
+>    到登录提示，GOP 控制台以 QMP 截图验证（1280x800，像素/版式 12/12 PASS）。**
 
 构建：
 
@@ -294,9 +325,10 @@ qemu-system-x86_64 -m 256M \
   -nographic -no-reboot
 ```
 
-`efi_main.c` 会从同一卷的 `\boot\kernel.elf` 加载内核、解析 ELF 符号表中的
-`uefi_kernel_entry`（ms_abi 桥接）并跳入内核。该运行时握手尚未在固件下验证过；
-若启动失败，请附上完整的 QEMU 串口日志开 issue。
+`efi_main.c` 会从第一个找到内核的 SimpleFileSystem 卷加载 ELF、解析符号表中的
+`uefi_kernel_entry`（ms_abi 桥接）并跳入内核；该运行时握手已在 OVMF 下实测
+（v4.7.1 起，v4.7.9 实测 240/240 项自检到登录提示）。若启动失败，请附上完整的
+QEMU 串口日志开 issue。
 
 ### 调试模式
 
@@ -332,7 +364,7 @@ AuroraOS
 │   ├── vfs.c/h       # VFS 层 + dentry 缓存 + LRU 驱逐
 │   ├── console.c/h   # VGA 文本模式 + ANSI + 行编辑
 │   ├── keyboard.c    # PS/2 键盘驱动 + E0 键处理
-│   ├── selftest.c    # 内核自测试（基线 206 项断言，以启动横幅为准）
+│   ├── selftest.c    # 内核自测试（v4.7.9 参考：BIOS 单核 237 / UEFI 240 项断言，以启动横幅为准）
 │   ├── acpi.c/h      # ACPI 表解析 + DSDT _S5 关机支持（v4.2.7）
 │   ├── kgdb.c/h      # KGDB 内核调试器 + GDB RSP 协议（v4.2.7）
 │   ├── usb/          # USB 子系统（xHCI 驱动 + USB 核心 + HID）（v4.2.7）
@@ -346,7 +378,7 @@ AuroraOS
 ├── user/             # 静态测试程序
 ├── modules/          # 可加载内核模块（modules/mod_hello.c）
 ├── tools/            # 辅助工具（模块签名等）
-├── boot/             # 自研 UEFI loader（efi_main.c/uefi.h/uefi.lds，实验性：make uefi，未在固件下启动过）
+├── boot/             # 自研 UEFI loader（efi_main.c/uefi.h/uefi.lds + sb_*.c 签名模块，实验性：make uefi，已在 OVMF 下启动）
 ├── build/            # 构建产物目录（debug 在 build/debug）
 ├── iso/              # ISO 暂存目录（make clean 会清理）
 ├── docs/             # 设计文档 + API 文档 + 调试报告
@@ -565,7 +597,8 @@ sudo dd if=os.iso of=/dev/sdX bs=4M status=progress
 multiboot2 内核；UEFI 路径已在 OVMF 下实测通过（内核自检通过并进入 Shell）。
 项目另有一个自研 UEFI loader（`boot/efi_main.c`，产物 `build/BOOTX64.EFI`，
 `make uefi` 构建）：v4.7.1 起已在 OVMF + FAT ESP 下真实启动到内核登录界面，
-2026-10-30 的第三方验证（beifen11）再次独立复现（自检 206/206）。它不是 ISO 的
+2026-10-30 的第三方验证（beifen11）再次独立复现（自检 206/206，为当时的数字；
+v4.7.9 实测 240/240）。它不是 ISO 的
 默认启动方式（ISO 走 GRUB→multiboot2），但已是可用的第二条路径；构建与 OVMF
 手动测试方法见 [UEFI 应用（实验）](#uefi-应用实验)。
 
@@ -650,8 +683,8 @@ AuroraOS/
 ### 内核自测试
 
 内核内置自测试框架（`kernel/selftest.c`），在启动时自动运行。**断言数量以内核自己
-打印的收尾行为准**，下面的 206 是最近一次参考运行的基线值（当前自检函数 62 个；
-缓存容量 256，记录不完整时内核不会打印 "All Tests Passed"）：
+打印的收尾行为准**，v4.7.9 参考运行：BIOS 单核 237 项、UEFI 单核 240 项（多核启动
+再加 2 项 SMP stress 断言；缓存容量 384，记录不完整时内核不会打印 "All Tests Passed"）：
 
 ```
 ======== Kernel Self-Test ========
@@ -677,7 +710,7 @@ AuroraOS/
 --- Pipe Tests ---
   [PASS] sys_pipe create
   [PASS] pipe write + read roundtrip
-======== All Tests Passed (206 executed, 206 recorded, 0 failed) ========
+======== All Tests Passed (237 executed, 237 recorded, 0 failed) ========
 ```
 
 多核运行（`-smp 2/4/8`）时自检同样全量执行（v4.7.5 实测 208 项全 PASS），`executed`

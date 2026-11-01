@@ -81,3 +81,4 @@ tools/__pycache__/
 # Internal review/remediation workspace (audit report, module fix reports,
 # build/run logs). Not part of the source tree.
 /.review/
+/.ci/

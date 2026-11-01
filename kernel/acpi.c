@@ -15,6 +15,7 @@
  */
 
 #include "acpi.h"
+#include "efi_runtime.h"   /* FIXED (v4.7.9): firmware ResetSystem() */
 #include "include/log.h"
 #include "include/portio.h"
 #include "include/hpet.h"
@@ -695,6 +696,22 @@ int acpi_parse_s5(uint8_t *aml, size_t len, int *slp_typa_out, int *slp_typb_out
  * Returns: -1 if FADT not available; does not return on success.
  * ================================================================ */
 int acpi_shutdown(void) {
+    /*
+     * FIXED (v4.7.9): when the EFI loader handed UEFI Runtime Services over,
+     * the firmware's own ResetSystem(EFI_RESET_SHUTDOWN) is the authoritative
+     * way to power the machine off.  It knows the platform's power/sleep
+     * registers, works even when nothing in this file could parse a usable
+     * FADT/PM1a_CNT, and covers boards whose S5 path is not the PC-compatible
+     * one.  The call only returns when the firmware rejects the request, so
+     * reaching the ACPI S5 code below means the fallback is still needed.
+     */
+    if (efi_runtime_available()) {
+        efi_runtime_reset_system(EFI_RESET_SHUTDOWN);
+        log_printf(LOG_LEVEL_WARN,
+                   "acpi: firmware shutdown did not take effect; "
+                   "falling back to ACPI S5\n");
+    }
+
     if (!g_fadt) {
         log_printf(LOG_LEVEL_ERR, "acpi: shutdown failed - no FADT\n");
         return -1;
@@ -789,6 +806,20 @@ static void acpi_write_gas(const uint8_t *gas, uint8_t value) {
  * ================================================================ */
 void acpi_reboot(void) {
     log_printf(LOG_LEVEL_INFO, "acpi: rebooting...\n");
+
+    /*
+     * FIXED (v4.7.9): use the firmware's ResetSystem(EFI_RESET_COLD) when
+     * UEFI Runtime Services were handed over; it resets through the platform
+     * reset descriptor the firmware itself owns.  Only if the firmware
+     * rejects it (the call returns) do the ACPI RESET_REG / keyboard
+     * controller / triple-fault fallbacks below run.
+     */
+    if (efi_runtime_available()) {
+        efi_runtime_reset_system(EFI_RESET_COLD);
+        log_printf(LOG_LEVEL_WARN,
+                   "acpi: firmware reset returned; using ACPI/legacy reset "
+                   "methods\n");
+    }
 
     /* Method 1: ACPI reset via RESET_REG.
      * FIXED (v4.6.0): RPT-§11.3 — RESET_REG/reset_value only exist in

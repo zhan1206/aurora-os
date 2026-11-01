@@ -12,7 +12,7 @@
 
 #define AURORAOS_MAJOR      4
 #define AURORAOS_MINOR      7
-#define AURORAOS_PATCH      8
+#define AURORAOS_PATCH      9
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -36,8 +36,14 @@
  * head/tail -N parsing and the unpopulated /proc files.
  * v4.7.5 completes per-CPU scheduling: every online CPU owns its run queue,
  * idle context and scheduler loop, APs really execute tasks, and work
- * stealing / affinity migration are wired and verified on -smp 1/2/4/8. */
-#define AURORAOS_VERSION    "AuroraOS v4.7.8"
+ * stealing / affinity migration are wired and verified on -smp 1/2/4/8.
+ * v4.7.9 closes the four remaining UEFI items from the v4.7.8 report: the
+ * Runtime Services handoff (SetVirtualAddressMap + a real kernel call layer),
+ * GOP pixel formats other than 32bpp BGRA (24bpp/16bpp/BitMask, plus a
+ * kernel-half framebuffer mapping so drawing keeps working after exec()),
+ * self-written signed-kernel verification (SHA-256 + RSA-2048) and
+ * multi-ESP/multi-path kernel discovery in the loader. */
+#define AURORAOS_VERSION    "AuroraOS v4.7.9"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

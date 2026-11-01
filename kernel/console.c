@@ -5,6 +5,7 @@
  * When booted via UEFI GOP, uses framebuffer-based console.
  */
 #include "console.h"
+#include "fb_format.h"
 #include "include/log.h"
 #include "include/portio.h"
 #include "include/theme.h"
@@ -63,15 +64,15 @@ int console_redirect_active(void) {
 
 /* ================================================================
  * Framebuffer state (for UEFI GOP boot)
+ *
+ * FIXED (v4.7.9): the raw geometry (address/width/height/pitch/bpp) is no
+ * longer duplicated here — g_fb_fmt is the single source of truth and every
+ * pixel operation goes through fb_format.c, which understands bpp, masks and
+ * pitch.  Only the text-cell grid stays separate.
  * ================================================================ */
-static int      g_use_fb = 0;           /* 1 = framebuffer, 0 = VGA */
-static uint32_t *g_fb_addr = (void *)0;  /* framebuffer base (virtual) */
-static uint32_t  g_fb_width = 0;         /* pixels */
-static uint32_t  g_fb_height = 0;        /* pixels */
-static uint32_t  g_fb_pitch = 0;         /* bytes per scanline */
-static uint32_t  g_fb_bpp = 0;           /* bits per pixel */
-static uint32_t  g_fb_cols = 80;         /* text columns */
-static uint32_t  g_fb_rows = 25;         /* text rows */
+static int      g_use_fb = 0;            /* 1 = framebuffer, 0 = VGA */
+static uint32_t g_fb_cols = 80;          /* text columns */
+static uint32_t g_fb_rows = 25;          /* text rows */
 
 /* Font dimensions */
 #define FB_FONT_W  8
@@ -181,27 +182,27 @@ static const uint8_t font_8x16[95][16] = {
     /* 126 '~' */ {0x00,0x00,0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
 };
 
-/* ================================================================
- * Framebuffer helper: draw a single pixel
- * ================================================================ */
-static void fb_put_pixel(uint32_t x, uint32_t y, uint32_t color) {
-    if (x >= g_fb_width || y >= g_fb_height) return;
-    uint32_t *pixel = (uint32_t *)((uint8_t *)g_fb_addr + y * g_fb_pitch + x * 4);
-    *pixel = color;
+/*
+ * Framebuffer helpers.
+ *
+ * FIXED (v4.7.9): the drawing primitives are the generic, format-aware ones
+ * from fb_format.c.  The console used to write raw 32-bit words at
+ * x * 4 and copy 32-bit words when scrolling, which is only correct for
+ * 32bpp BGRA: on a real machine that boots GOP in 24bpp every pixel was
+ * written at the wrong offset (rows drifted) and the scroll copied the
+ * wrong bytes (v4.7.5 report §6.6).  fb_format.c understands bpp, the
+ * channel masks and the pitch, so the same console code now renders
+ * correctly on 32bpp, 24bpp and 16bpp GOP modes.
+ */
+static struct fb_format g_fb_fmt;   /* active GOP framebuffer layout */
+
+static void con_fb_put_pixel(uint32_t x, uint32_t y, uint32_t color) {
+    fb_put_pixel(&g_fb_fmt, x, y, color);
 }
 
-/* ================================================================
- * Framebuffer helper: draw a filled rectangle
- * ================================================================ */
-static void fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
-    if (x >= g_fb_width || y >= g_fb_height) return;
-    if (x + w > g_fb_width) w = g_fb_width - x;
-    if (y + h > g_fb_height) h = g_fb_height - y;
-    for (uint32_t row = 0; row < h; row++) {
-        for (uint32_t col = 0; col < w; col++) {
-            fb_put_pixel(x + col, y + row, color);
-        }
-    }
+static void con_fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                             uint32_t color) {
+    fb_fill_rect(&g_fb_fmt, x, y, w, h, color);
 }
 
 /* ================================================================
@@ -212,7 +213,7 @@ static void fb_draw_char(int col, int row, char c, uint32_t fg, uint32_t bg) {
     int py = row * FB_FONT_H;
 
     /* Draw background */
-    fb_fill_rect((uint32_t)px, (uint32_t)py, FB_FONT_W, FB_FONT_H, bg);
+    con_fb_fill_rect((uint32_t)px, (uint32_t)py, FB_FONT_W, FB_FONT_H, bg);
 
     if (c < 32 || c > 126) return;
 
@@ -221,7 +222,7 @@ static void fb_draw_char(int col, int row, char c, uint32_t fg, uint32_t bg) {
         uint8_t row_bits = glyph[gy];
         for (int gx = 0; gx < FB_FONT_W; gx++) {
             if (row_bits & (0x80 >> gx)) {
-                fb_put_pixel((uint32_t)(px + gx), (uint32_t)(py + gy), fg);
+                con_fb_put_pixel((uint32_t)(px + gx), (uint32_t)(py + gy), fg);
             }
         }
     }
@@ -231,23 +232,7 @@ static void fb_draw_char(int col, int row, char c, uint32_t fg, uint32_t bg) {
  * Framebuffer helper: scroll up one line
  * ================================================================ */
 static void fb_scroll_up(void) {
-    uint32_t line_h = FB_FONT_H;
-
-    /* Copy all lines up by one */
-    for (uint32_t row = 0; row < g_fb_rows - 1; row++) {
-        uint8_t *dst = (uint8_t *)g_fb_addr + row * line_h * g_fb_pitch;
-        uint8_t *src = (uint8_t *)g_fb_addr + (row + 1) * line_h * g_fb_pitch;
-        for (uint32_t y = 0; y < line_h; y++) {
-            for (uint32_t x = 0; x < g_fb_cols * FB_FONT_W; x++) {
-                uint32_t *dp = (uint32_t *)(dst + y * g_fb_pitch + x * 4);
-                uint32_t *sp = (uint32_t *)(src + y * g_fb_pitch + x * 4);
-                *dp = *sp;
-            }
-        }
-    }
-
-    /* Clear the last line */
-    fb_fill_rect(0, (g_fb_rows - 1) * FB_FONT_H, g_fb_cols * FB_FONT_W, FB_FONT_H, 0x00000000);
+    fb_console_scroll_up(&g_fb_fmt, FB_FONT_H, g_fb_rows, g_fb_cols, 0x00000000);
 }
 
 /* ================================================================
@@ -262,15 +247,31 @@ static void fb_update_cursor(void) {
  * Framebuffer: initialize console
  * ================================================================ */
 void console_init_fb(uint64_t fb_addr, uint32_t width, uint32_t height,
-                     uint32_t pitch, uint32_t bpp) {
-    (void)bpp;  /* assume 32-bit BGRA */
+                     uint32_t pitch, uint32_t bpp, uint8_t pixel_format,
+                     uint8_t red_mask_size, uint8_t red_mask_pos,
+                     uint8_t green_mask_size, uint8_t green_mask_pos,
+                     uint8_t blue_mask_size, uint8_t blue_mask_pos) {
+    fb_format_init(&g_fb_fmt, fb_addr, width, height, pitch, bpp,
+                   pixel_format, red_mask_size, red_mask_pos,
+                   green_mask_size, green_mask_pos,
+                   blue_mask_size, blue_mask_pos);
+
+    if (!fb_format_valid(&g_fb_fmt)) {
+        /*
+         * The firmware gave a mode the kernel cannot draw through a linear
+         * framebuffer (e.g. PixelBltOnly, or a bpp the layer does not
+         * support).  Do not scribble a guessed layout into it: keep the
+         * serial console and say why.
+         */
+        g_use_fb = 0;
+        log_printf(LOG_LEVEL_WARN,
+                   "console: unsupported GOP pixel format (bpp=%u fmt=%u); "
+                   "serial console only\n",
+                   (unsigned)bpp, (unsigned)pixel_format);
+        return;
+    }
 
     g_use_fb = 1;
-    g_fb_addr = (uint32_t *)(uintptr_t)fb_addr;
-    g_fb_width = width;
-    g_fb_height = height;
-    g_fb_pitch = pitch;
-    g_fb_bpp = 32;
 
     /* Calculate text dimensions.
      * FIXED (v4.6.0): RPT-§15.1 — the old code forced fb consoles up to
@@ -285,15 +286,22 @@ void console_init_fb(uint64_t fb_addr, uint32_t width, uint32_t height,
     if (g_fb_rows == 0) g_fb_rows = 1;
 
     /* Clear screen to black */
-    fb_fill_rect(0, 0, width, height, 0x00000000);
+    fb_clear_screen(&g_fb_fmt, 0x00000000);
 
     cursor_row = 0;
     cursor_col = 0;
     current_attr = 0x07;
     cursor_visible = 1;
 
-    log_printf(LOG_LEVEL_INFO, "console: framebuffer %dx%d, %dx%d text cells\n",
-               (int)width, (int)height, (int)g_fb_cols, (int)g_fb_rows);
+    log_printf(LOG_LEVEL_INFO,
+               "console: framebuffer %ux%u %ubpp pitch=%u fmt=%u "
+               "(R%u@%u G%u@%u B%u@%u), %dx%d text cells\n",
+               (unsigned)width, (unsigned)height, (unsigned)bpp,
+               (unsigned)pitch, (unsigned)pixel_format,
+               (unsigned)red_mask_size, (unsigned)red_mask_pos,
+               (unsigned)green_mask_size, (unsigned)green_mask_pos,
+               (unsigned)blue_mask_size, (unsigned)blue_mask_pos,
+               (int)g_fb_cols, (int)g_fb_rows);
 }
 
 /* ================================================================
@@ -465,7 +473,7 @@ void console_show_cursor(void) {
  * ================================================================ */
 void console_clear(void) {
     if (g_use_fb) {
-        fb_fill_rect(0, 0, g_fb_width, g_fb_height, 0x00000000);
+        fb_clear_screen(&g_fb_fmt, 0x00000000);
         cursor_row = 0; cursor_col = 0;
         return;
     }

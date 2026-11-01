@@ -146,28 +146,40 @@ static struct drm_framebuffer *drm_get_fb(int fb_id) {
     return NULL;
 }
 
-/* Set a pixel in a framebuffer */
+/*
+ * Describe a DRM framebuffer for the generic pixel-format layer.
+ *
+ * FIXED (v4.7.9): framebuffer 1 is the GOP scanout, so it must be described
+ * with the REAL hardware layout (bpp / channel masks / pitch from the
+ * loader).  Kernel-created framebuffers keep the fixed internal conventions
+ * documented in fb_format.h (32bpp BGRX words, 24bpp BGR, 16bpp RGB565), so
+ * client code does not have to care about the hardware mode.
+ */
+static void drm_fb_format(const struct drm_framebuffer *fb, struct fb_format *out) {
+    if (!fb || !out || !fb->buffer) return;
+    if (drm_dev.gop_available && fb->buffer == drm_dev.gop_fb) {
+        *out = drm_dev.gop_fmt;
+        return;
+    }
+    fb_format_default(out, (uint64_t)(uintptr_t)fb->buffer,
+                      fb->width, fb->height, fb->pitch, fb->bpp);
+}
+
+/* Set a pixel in a framebuffer, honouring its real pixel layout. */
 static void drm_fb_set_pixel(struct drm_framebuffer *fb, int x, int y, uint32_t color) {
     if (!fb || !fb->buffer) return;
     /* FIXED (v4.3.0): NEW-20 DRM-PIXEL — bounds check prevents OOB
      * framebuffer access from malformed coordinates. */
     if (x < 0 || y < 0 || (uint32_t)x >= fb->width || (uint32_t)y >= fb->height) return;
 
-    uint32_t offset = (uint32_t)y * fb->pitch + (uint32_t)x * (fb->bpp / 8);
-    uint8_t *dst = (uint8_t *)fb->buffer + offset;
-
-    if (fb->bpp == 32) {
-        *(uint32_t *)dst = color;
-    } else if (fb->bpp == 24) {
-        dst[0] = (uint8_t)(color & 0xFF);
-        dst[1] = (uint8_t)((color >> 8) & 0xFF);
-        dst[2] = (uint8_t)((color >> 16) & 0xFF);
-    } else if (fb->bpp == 16) {
-        uint16_t c16 = (uint16_t)(((color >> 19) & 0x1F) << 11) |
-                       (uint16_t)(((color >> 10) & 0x3F) << 5) |
-                       (uint16_t)((color >> 3) & 0x1F);
-        *(uint16_t *)dst = c16;
-    }
+    /* FIXED (v4.7.9): the old code wrote a raw uint32 for 32bpp and fixed
+     * B,G,R bytes for 24bpp regardless of the GOP channel order: a BitMask
+     * RGB mode or a 16bpp screen got wrong colors, and the GOP framebuffer
+     * itself (24bpp on many real machines) was only ever written as 32bpp.
+     * Packing through the descriptor fixes both. */
+    struct fb_format fmt;
+    drm_fb_format(fb, &fmt);
+    fb_put_pixel(&fmt, (uint32_t)x, (uint32_t)y, color);
 }
 
 /* ================================================================
@@ -201,16 +213,44 @@ void drm_init(void) {
 
 /* ================================================================
  * drm_init_gop: Initialize DRM with UEFI GOP framebuffer
+ *
+ * FIXED (v4.7.9): takes the full pixel-format descriptor (bpp, channel
+ * masks, pitch) from the loader instead of assuming 32bpp BGRA, so a real
+ * machine booting GOP in 24bpp is described correctly.
  * ================================================================ */
-void drm_init_gop(void *fb_addr, uint32_t width, uint32_t height,
-                  uint32_t pitch, uint32_t bpp) {
+void drm_init_gop(const struct fb_format *fmt_desc) {
+    if (!fmt_desc) return;
     if (!drm_initialized) drm_init();
+
+    /*
+     * FIXED (v4.7.9): never advertise a scanout the pixel-format layer cannot
+     * draw.  blt-only modes, an unsupported bpp or a framebuffer outside the
+     * loader's 0..4 GiB identity map would fault (or be drawn with a guessed
+     * layout) on the first present; DRM stays disabled instead and the
+     * console independently falls back to serial/VGA.
+     */
+    drm_dev.gop_fmt = *fmt_desc;
+    if (!fb_format_valid(&drm_dev.gop_fmt)) {
+        log_printf(LOG_LEVEL_WARN,
+                   "drm: unsupported GOP pixel format (addr=0x%llx %ux%u %ubpp fmt=%u); DRM disabled\n",
+                   (unsigned long long)fmt_desc->addr,
+                   (unsigned)fmt_desc->width, (unsigned)fmt_desc->height,
+                   (unsigned)fmt_desc->bpp, (unsigned)fmt_desc->pixel_format);
+        return;
+    }
+
+    void *fb_addr = (void *)(uintptr_t)fmt_desc->addr;
+    uint32_t width = fmt_desc->width;
+    uint32_t height = fmt_desc->height;
+    uint32_t pitch = fmt_desc->pitch;
+    uint32_t bpp = fmt_desc->bpp;
 
     drm_dev.gop_fb = fb_addr;
     drm_dev.gop_width = width;
     drm_dev.gop_height = height;
     drm_dev.gop_pitch = pitch;
     drm_dev.gop_bpp = bpp;
+    drm_dev.gop_fmt = *fmt_desc;
     drm_dev.gop_available = 1;
 
     /* Create a framebuffer pointing to the GOP framebuffer */
@@ -227,14 +267,16 @@ void drm_init_gop(void *fb_addr, uint32_t width, uint32_t height,
         drm_dev.num_fbs++;
     }
 
-    /* Allocate back buffer for double buffering */
-    if (drm_dev.gop_available) {
-        drm_dev.back_buffer = kmalloc((size_t)pitch * height);
-        if (drm_dev.back_buffer) {
-            memset(drm_dev.back_buffer, 0, (size_t)pitch * height);
-            drm_dev.using_double_buf = 1;
-        }
-    }
+    /*
+     * FIXED (v4.7.9): the old double-buffer staging buffer (a second full
+     * resolution copy, e.g. 4 MiB at 1280x800) is gone.  drm_fb_present() now
+     * converts/writes the scanout in one pass and the compositor owns its own
+     * GOP-layout back buffer, so this allocation only wasted RAM — at
+     * 1280x800 the kernel log showed alloc_pages(order=10) failures for both
+     * this buffer and the compositor one, which disabled the GUI entirely.
+     */
+    drm_dev.back_buffer = NULL;
+    drm_dev.using_double_buf = 0;
 
     /* Set up the connector with the GOP display mode */
     drm_dev.connectors[0].connected = DRM_MODE_CONNECTED;
@@ -386,22 +428,15 @@ void drm_fb_fill_rect(int fb_id, int x, int y, int w, int h, uint32_t color) {
     if (y0 + h0 > (int64_t)fb->height) h0 = (int64_t)fb->height - y0;
     if (w0 <= 0 || h0 <= 0) return;
 
-    if (fb->bpp == 32) {
-        for (int64_t row = 0; row < h0; row++) {
-            uint32_t *dst = (uint32_t *)((uint8_t *)fb->buffer +
-                             (uint32_t)(y0 + row) * fb->pitch +
-                             (uint32_t)x0 * 4);
-            for (int64_t col = 0; col < w0; col++) {
-                dst[col] = color;
-            }
-        }
-    } else {
-        for (int64_t row = 0; row < h0; row++) {
-            for (int64_t col = 0; col < w0; col++) {
-                drm_fb_set_pixel(fb, (int)(x0 + col), (int)(y0 + row), color);
-            }
-        }
-    }
+    /*
+     * FIXED (v4.7.9): fill through the generic layer so the GOP framebuffer
+     * is written in its real layout (24bpp/16bpp/BitMask included) instead of
+     * the old raw-uint32 loop that sheared rows on a non-32bpp scanout.
+     */
+    struct fb_format fmt;
+    drm_fb_format(fb, &fmt);
+    fb_fill_rect(&fmt, (uint32_t)x0, (uint32_t)y0,
+                 (uint32_t)w0, (uint32_t)h0, color);
 }
 
 /* ================================================================
@@ -460,28 +495,25 @@ void drm_fb_draw_text(int fb_id, int x, int y, const char *text,
 void drm_fb_present(int fb_id) {
     struct drm_framebuffer *fb = drm_get_fb(fb_id);
     if (!fb || !fb->buffer) return;
+    if (!drm_dev.gop_available || !drm_dev.gop_fb) return;
 
-    /* If double buffering is enabled, copy to GOP framebuffer */
-    if (drm_dev.using_double_buf && drm_dev.gop_available && drm_dev.back_buffer) {
-        /* Copy fb to back buffer, then to GOP fb */
-        size_t copy_size = fb->size;
-        if (copy_size > (size_t)drm_dev.gop_pitch * drm_dev.gop_height) {
-            copy_size = (size_t)drm_dev.gop_pitch * drm_dev.gop_height;
-        }
+    /* The GOP framebuffer is the scanout itself: nothing to copy. */
+    if (fb->buffer == drm_dev.gop_fb) return;
 
-        /* Copy fb to back buffer first */
-        memcpy(drm_dev.back_buffer, fb->buffer, copy_size);
-
-        /* Then copy back buffer to GOP framebuffer */
-        memcpy(drm_dev.gop_fb, drm_dev.back_buffer, copy_size);
-    } else if (drm_dev.gop_available && fb->buffer != drm_dev.gop_fb) {
-        /* No double buffering: copy directly to GOP fb */
-        size_t copy_size = fb->size;
-        if (copy_size > (size_t)drm_dev.gop_pitch * drm_dev.gop_height) {
-            copy_size = (size_t)drm_dev.gop_pitch * drm_dev.gop_height;
-        }
-        memcpy(drm_dev.gop_fb, fb->buffer, copy_size);
-    }
+    /*
+     * FIXED (v4.7.9): present through the pixel-format layer.  The old code
+     * raw-memcpy'd fb->size bytes into the GOP framebuffer, which is only
+     * correct when both sides share the very same 32bpp layout AND pitch: a
+     * client framebuffer presented on a 24bpp GOP screen sheared every row,
+     * and a wider client framebuffer copied a pitch-mismatched image.
+     *
+     * fb_blit() clips the visible top-left rectangle against both surfaces and
+     * keeps the legacy row-memcpy fast path when both sides are 32bpp BGRX, so
+     * a 32bpp GOP screen behaves exactly as before.
+     */
+    struct fb_format src;
+    drm_fb_format(fb, &src);
+    fb_blit(&drm_dev.gop_fmt, 0, 0, &src, 0, 0, fb->width, fb->height);
 }
 
 /* ================================================================
@@ -577,12 +609,25 @@ static struct drm_compositor g_compositor;
 static int g_compositor_initialized = 0;
 static int g_input_initialized = 0;
 
+/*
+ * FIXED (v4.7.9): pixel layout of the compositor back buffer.  It is a copy
+ * of the GOP descriptor with the address/pitch of the kmalloc'ed back buffer,
+ * so the compositor can render 24bpp/16bpp modes natively and the swap is a
+ * plain copy (the hardware scanout and the back buffer share one layout).
+ */
+static struct fb_format g_compositor_fmt;
+
 /* ================================================================
  * GUI (v4.2.6) — Internal helpers
  * ================================================================ */
 
 /*
- * Set a pixel on a raw 32bpp framebuffer.
+ * Set a pixel on a GUI surface.
+ *
+ * FIXED (v4.7.9): @fmt is the surface's real pixel layout.  The compositor
+ * back buffer is allocated in the GOP layout (see drm_compositor_init), so
+ * drawing into it must pack colors through fb_format; passing a NULL @fmt
+ * means "kernel-internal 32bpp BGRX word" (window client framebuffers).
  *
  * FIXED (v4.6.0): RPT-§12.2 — the surface dimensions are now passed in and
  * checked, so no drawing primitive can write outside the surface.  The old
@@ -591,9 +636,14 @@ static int g_input_initialized = 0;
  * of the kmalloc'ed framebuffer.
  */
 static void gui_set_pixel(void *fb, int pitch, int width, int height,
-                          int x, int y, uint32_t color) {
+                          int x, int y, uint32_t color,
+                          const struct fb_format *fmt) {
     if (!fb || pitch <= 0) return;
     if (x < 0 || y < 0 || x >= width || y >= height) return;
+    if (fmt) {
+        fb_put_pixel(fmt, (uint32_t)x, (uint32_t)y, color);
+        return;
+    }
     uint32_t *dst = (uint32_t *)((uint8_t *)fb + (uint32_t)y * (uint32_t)pitch
                      + (uint32_t)x * 4);
     *dst = color;
@@ -637,15 +687,23 @@ static int win_client_hit(struct drm_window *w, int px, int py) {
             py < w->y + DRM_WIN_TITLE_HEIGHT + w->height);
 }
 
-/* Blit a 32bpp client framebuffer to the screen framebuffer, clipped to the
- * screen in both axes.
+/*
+ * Blit a 32bpp client framebuffer to the compositor back buffer, clipped to
+ * the screen in both axes.
+ *
+ * FIXED (v4.7.9): the back buffer now has the GOP pixel layout (which may be
+ * 24bpp/16bpp), so the client's 32bpp BGRX pixels are converted through
+ * fb_format instead of memcpy'ing uint32 rows into a possibly narrower
+ * scanout.  When the GOP layout is 32bpp BGRX the conversion is a row memcpy
+ * fast path (fb_blit), i.e. the old behaviour.
  *
  * FIXED (v4.6.0): RPT-§12.2 — a window moved partially or fully off-screen
  * used to make this loop write rows/columns outside screen_fb (a kmalloc'ed
  * backing store), corrupting the kernel heap.  Off-screen parts are now
  * skipped instead. */
 static void gui_blit_fb(struct drm_window *w, void *screen_fb,
-                        int screen_w, int screen_h, int screen_pitch) {
+                        int screen_w, int screen_h, int screen_pitch,
+                        const struct fb_format *fmt) {
     if (!w || !w->framebuffer || !screen_fb) return;
 
     int src_pitch = w->width * 4;
@@ -663,6 +721,19 @@ static void gui_blit_fb(struct drm_window *w, void *screen_fb,
 
     if (start_col >= end_col || start_row >= end_row) return;
 
+    if (fmt) {
+        const uint8_t *src = (const uint8_t *)w->framebuffer +
+                             (uint32_t)start_row * (uint32_t)src_pitch +
+                             (uint32_t)start_col * 4;
+        fb_blit_32bpp(fmt,
+                      (uint32_t)(dst_x + start_col),
+                      (uint32_t)(dst_y + start_row),
+                      src, (uint32_t)src_pitch,
+                      (uint32_t)(end_col - start_col),
+                      (uint32_t)(end_row - start_row));
+        return;
+    }
+
     size_t row_bytes = (size_t)(end_col - start_col) * 4;
     for (int row = start_row; row < end_row; row++) {
         const uint32_t *src = (const uint32_t *)((const uint8_t *)w->framebuffer
@@ -675,10 +746,12 @@ static void gui_blit_fb(struct drm_window *w, void *screen_fb,
     }
 }
 
-/* Draw a single character on the screen framebuffer (pixels outside the
- * surface are clipped individually). */
+/* Draw a single character on a GUI surface (pixels outside the surface are
+ * clipped individually).  @fmt is the surface layout, or NULL for a
+ * kernel-internal 32bpp BGRX buffer. */
 static void gui_draw_char(void *fb, int pitch, int surface_w, int surface_h,
-                          int x, int y, char c, uint32_t fg) {
+                          int x, int y, char c, uint32_t fg,
+                          const struct fb_format *fmt) {
     if (!fb) return;
     int glyph_index = (unsigned char)c;
     if (glyph_index < 32 || glyph_index > 126) glyph_index = 32;
@@ -689,7 +762,7 @@ static void gui_draw_char(void *fb, int pitch, int surface_w, int surface_h,
         for (int col = 0; col < DRM_FONT_WIDTH; col++) {
             if ((glyph[row] >> (7 - col)) & 1) {
                 gui_set_pixel(fb, pitch, surface_w, surface_h,
-                              x + col, y + row, fg);
+                              x + col, y + row, fg, fmt);
             }
         }
     }
@@ -726,7 +799,11 @@ static void compositor_insert_sorted(struct drm_compositor *comp, struct drm_win
 }
 
 /*
- * Clipped rectangle fill on an explicit surface.
+ * Clipped rectangle fill on an explicit GUI surface.
+ *
+ * FIXED (v4.7.9): @fmt is the surface layout, or NULL for a kernel-internal
+ * 32bpp BGRX buffer (window client framebuffers).  The compositor back
+ * buffer carries the GOP layout, so its fills pack through fb_format.
  *
  * FIXED (v4.6.0): RPT-§12.2 — every GUI rectangle is now clipped against
  * the real surface dimensions (negative origin, overflow past the right/
@@ -736,7 +813,8 @@ static void compositor_insert_sorted(struct drm_compositor *comp, struct drm_win
  * buffers); all compositor drawing uses this bounded version.
  */
 static void gui_fill_rect(void *fb, int pitch, int surface_w, int surface_h,
-                          int x, int y, int w, int h, uint32_t color) {
+                          int x, int y, int w, int h, uint32_t color,
+                          const struct fb_format *fmt) {
     if (!fb || pitch <= 0 || w <= 0 || h <= 0) return;
 
     int64_t x0 = x, y0 = y, w0 = w, h0 = h;
@@ -747,6 +825,12 @@ static void gui_fill_rect(void *fb, int pitch, int surface_w, int surface_h,
     if (x0 + w0 > (int64_t)surface_w) w0 = (int64_t)surface_w - x0;
     if (y0 + h0 > (int64_t)surface_h) h0 = (int64_t)surface_h - y0;
     if (w0 <= 0 || h0 <= 0) return;
+
+    if (fmt) {
+        fb_fill_rect(fmt, (uint32_t)x0, (uint32_t)y0,
+                     (uint32_t)w0, (uint32_t)h0, color);
+        return;
+    }
 
     for (int64_t row = 0; row < h0; row++) {
         uint32_t *dst = (uint32_t *)((uint8_t *)fb
@@ -777,19 +861,38 @@ void drm_compositor_init(void) {
         log_printf(LOG_LEVEL_WARN, "drm: compositor requires GOP framebuffer\n");
         return;
     }
+    if (!fb_format_valid(&dev->gop_fmt)) {
+        log_printf(LOG_LEVEL_WARN,
+                   "drm: compositor disabled: unsupported GOP pixel format\n");
+        return;
+    }
 
     memset(&g_compositor, 0, sizeof(g_compositor));
     g_compositor.screen_width = (int)dev->gop_width;
     g_compositor.screen_height = (int)dev->gop_height;
     g_compositor.screen_pitch = (int)dev->gop_pitch;
 
-    size_t fb_size = (size_t)dev->gop_pitch * dev->gop_height;
-    g_compositor.screen_fb = kmalloc(fb_size);
+    /*
+     * FIXED (v4.7.9): render straight into the loader's framebuffer mapping
+     * instead of kmalloc'ing a full-resolution back buffer.
+     *
+     * The old code allocated gop_pitch * gop_height (4 MiB at 1280x800, an
+     * order-10 block) and on UEFI boots both that allocation and the legacy
+     * DRM double buffer failed with "alloc_pages: out of memory (order=10)",
+     * disabling the compositor and spamming the log on every boot.  The
+     * loader now maps the scanout into the kernel half (PML4[256]) and copies
+     * that mapping into every process address space, so drawing directly is
+     * correct from both kernel and user-task context, costs no memory and
+     * needs no present copy.
+     */
+    g_compositor.screen_fb = (void *)(uintptr_t)dev->gop_fmt.addr;
     if (!g_compositor.screen_fb) {
-        log_printf(LOG_LEVEL_ERR, "drm: failed to allocate compositor back buffer\n");  /* FIXED (v4.4.2): BUILD-07 — LOG_LEVEL_ERROR → LOG_LEVEL_ERR */
+        log_printf(LOG_LEVEL_WARN, "drm: compositor disabled: no scanout mapping\n");
         return;
     }
-    memset(g_compositor.screen_fb, 0, fb_size);
+
+    /* The drawing surface is the scanout itself: same layout, same pitch. */
+    g_compositor_fmt = dev->gop_fmt;
 
     g_compositor.cursor_x = g_compositor.screen_width / 2;
     g_compositor.cursor_y = g_compositor.screen_height / 2;
@@ -798,8 +901,9 @@ void drm_compositor_init(void) {
     g_compositor.initialized = 1;
     g_compositor_initialized = 1;
 
-    log_printf(LOG_LEVEL_INFO, "drm: compositor initialized (%dx%d)\n",
-               g_compositor.screen_width, g_compositor.screen_height);
+    log_printf(LOG_LEVEL_INFO, "drm: compositor initialized (%dx%d, %ubpp GOP layout, direct scanout)\n",
+               g_compositor.screen_width, g_compositor.screen_height,
+               (unsigned)dev->gop_fmt.bpp);
 }
 
 void drm_compositor_render(void) {
@@ -810,7 +914,7 @@ void drm_compositor_render(void) {
 
     /* Clear screen to background color */
     gui_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
-                  sw, sh, 0, 0, sw, sh, GUI_COLOR_BG);
+                  sw, sh, 0, 0, sw, sh, GUI_COLOR_BG, &g_compositor_fmt);
 
     /* Render each window from bottom to top */
     struct drm_window *w = g_compositor.windows;
@@ -818,7 +922,7 @@ void drm_compositor_render(void) {
         if (w->visible) {
             drm_draw_window_frame(w);
             gui_blit_fb(w, g_compositor.screen_fb, sw, sh,
-                        g_compositor.screen_pitch);
+                        g_compositor.screen_pitch, &g_compositor_fmt);
         }
         w = w->next;
     }
@@ -839,12 +943,14 @@ void drm_compositor_render(void) {
                             gui_set_pixel(g_compositor.screen_fb,
                                           g_compositor.screen_pitch, sw, sh,
                                           cx + col + dx, cy + row + dy,
-                                          GUI_COLOR_CURSOR_OUTLINE);
+                                          GUI_COLOR_CURSOR_OUTLINE,
+                                          &g_compositor_fmt);
                         }
                     }
                     /* Draw cursor pixel */
                     gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
-                                  sw, sh, cx + col, cy + row, GUI_COLOR_CURSOR);
+                                  sw, sh, cx + col, cy + row, GUI_COLOR_CURSOR,
+                                  &g_compositor_fmt);
                 }
             }
         }
@@ -856,6 +962,14 @@ void drm_compositor_swap(void) {
 
     struct drm_device *dev = drm_get_device();
     if (!dev || !dev->gop_available || !dev->gop_fb) return;
+
+    /*
+     * FIXED (v4.7.9): the compositor renders straight into the scanout
+     * mapping, so the present is a no-op when the surface IS the scanout.
+     * The copy is kept only as the safe fallback if a future caller gives the
+     * compositor a separate back buffer again.
+     */
+    if (g_compositor.screen_fb == dev->gop_fb) return;
 
     size_t copy_size = (size_t)dev->gop_pitch * dev->gop_height;
     memcpy(dev->gop_fb, g_compositor.screen_fb, copy_size);
@@ -899,8 +1013,9 @@ struct drm_window *drm_window_create(int x, int y, int w, int h, const char *tit
     }
     memset(win->framebuffer, 0, fb_size);
 
-    /* Fill with default background */
-    gui_fill_rect(win->framebuffer, w * 4, w, h, 0, 0, w, h, GUI_COLOR_SURFACE);
+    /* Fill with default background (client buffer: kernel-internal 32bpp BGRX) */
+    gui_fill_rect(win->framebuffer, w * 4, w, h, 0, 0, w, h,
+                  GUI_COLOR_SURFACE, NULL);
 
     /* Assign z_order and insert into compositor list */
     win->z_order = g_compositor.next_z_order++;
@@ -972,11 +1087,11 @@ void drm_window_resize(struct drm_window *window, int w, int h) {
     /* Fill new area with background */
     if (w > window->width) {
         gui_fill_rect(new_fb, new_pitch, w, h, window->width, 0,
-                      w - window->width, h, GUI_COLOR_SURFACE);
+                      w - window->width, h, GUI_COLOR_SURFACE, NULL);
     }
     if (h > window->height) {
         gui_fill_rect(new_fb, new_pitch, w, h, 0, window->height,
-                      w, h - window->height, GUI_COLOR_SURFACE);
+                      w, h - window->height, GUI_COLOR_SURFACE, NULL);
     }
 
     kfree(window->framebuffer);
@@ -1141,7 +1256,7 @@ void drm_draw_rect(int x, int y, int w, int h, uint32_t color) {
     if (!g_compositor.initialized || !g_compositor.screen_fb) return;
     gui_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
                   g_compositor.screen_width, g_compositor.screen_height,
-                  x, y, w, h, color);
+                  x, y, w, h, color, &g_compositor_fmt);
 }
 
 void drm_draw_line(int x1, int y1, int x2, int y2, uint32_t color) {
@@ -1161,7 +1276,7 @@ void drm_draw_line(int x1, int y1, int x2, int y2, uint32_t color) {
         int y = y1;
         for (int x = x1; ; x += sx) {
             gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
-                          sw, sh, x, y, color);
+                          sw, sh, x, y, color, &g_compositor_fmt);
             if (x == x2) break;
             err -= abs_dy;
             if (err < 0) { y += sy; err += abs_dx; }
@@ -1171,7 +1286,7 @@ void drm_draw_line(int x1, int y1, int x2, int y2, uint32_t color) {
         int x = x1;
         for (int y = y1; ; y += sy) {
             gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
-                          sw, sh, x, y, color);
+                          sw, sh, x, y, color, &g_compositor_fmt);
             if (y == y2) break;
             err -= abs_dx;
             if (err < 0) { x += sx; err += abs_dy; }
@@ -1191,7 +1306,7 @@ void drm_draw_text(int x, int y, const char *text, uint32_t color) {
             continue;
         }
         gui_draw_char(g_compositor.screen_fb, g_compositor.screen_pitch,
-                      sw, sh, cx, y, text[i], color);
+                      sw, sh, cx, y, text[i], color, &g_compositor_fmt);
         cx += DRM_FONT_WIDTH;
     }
 }
@@ -1218,21 +1333,22 @@ void drm_draw_window_frame(struct drm_window *window) {
      * off-screen can no longer write outside screen_fb.
      */
     gui_fill_rect(fb, pitch, sw, sh,
-                  window->x, window->y, total_w, total_h, border_color);
+                  window->x, window->y, total_w, total_h, border_color,
+                  &g_compositor_fmt);
 
     gui_fill_rect(fb, pitch, sw, sh,
                   window->x + DRM_WIN_BORDER,
                   window->y + DRM_WIN_BORDER,
                   total_w - 2 * DRM_WIN_BORDER,
                   DRM_WIN_TITLE_HEIGHT - DRM_WIN_BORDER,
-                  title_color);
+                  title_color, &g_compositor_fmt);
 
     gui_fill_rect(fb, pitch, sw, sh,
                   window->x + DRM_WIN_BORDER,
                   window->y + DRM_WIN_TITLE_HEIGHT,
                   total_w - 2 * DRM_WIN_BORDER,
                   total_h - DRM_WIN_TITLE_HEIGHT - DRM_WIN_BORDER,
-                  GUI_COLOR_BG);
+                  GUI_COLOR_BG, &g_compositor_fmt);
 
     /* Draw title text (centered vertically in title bar) */
     int title_y = window->y + (DRM_WIN_TITLE_HEIGHT - DRM_FONT_HEIGHT) / 2;

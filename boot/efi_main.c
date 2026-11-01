@@ -29,6 +29,8 @@
 
 #include "uefi.h"
 #include "boot_info.h"
+#include "sb_sha256.h"
+#include "sb_verify.h"
 
 /* ================================================================
  * Minimal ELF64 definitions (for loading the kernel ELF)
@@ -100,6 +102,7 @@ typedef struct {
 #define PAGE_SIZE_2M    0x200000ULL
 #define PTE_PRESENT     0x001ULL
 #define PTE_RW          0x002ULL
+#define PTE_PWT         0x008ULL  /* write-through (MMIO framebuffer) */
 #define PTE_PS          0x080ULL  /* 2MB page size */
 
 /*
@@ -122,7 +125,26 @@ typedef struct {
  * copies them into a process address space.
  */
 #define BOOT_IDENTITY_SIZE     0x100000000ULL  /* 4 GiB */
-#define PAGE_TABLE_PAGES       6ULL            /* PML4 + PDPT + 4 PD */
+/*
+ * FIXED (v4.7.9): the page tables now also map the GOP linear framebuffer
+ * into the kernel half (PML4[256]) so the kernel console survives exec().
+ * Layout below: PML4 + identity PDPT + 4 identity PDs + framebuffer PDPT +
+ * framebuffer PD (+ slack).
+ */
+#define PAGE_TABLE_PAGES       10ULL
+/*
+ * FIXED (v4.7.9): PML4[256]'s base is 256 << 39 = 0xFFFF800000000000.
+ * (The first draft of this constant was 0xFFFFFF8000000000, which is
+ * PML4[511]; the page tables were populated at index 256 but the kernel was
+ * handed a PML4[511] address, so its first framebuffer write page-faulted.)
+ */
+#define FB_VA_BASE             0xFFFF800000000000ULL  /* PML4[256] */
+#define FB_MAX_SIZE            0x40000000ULL          /* one 1 GiB PD covers it */
+
+/* UEFI error code: EFI_SECURITY_VIOLATION = ENCODE_ERROR(26).  boot/uefi.h
+ * defines the bare value 26; this is the bit-63-encoded status the loader
+ * returns, so name it differently and do not shadow the header's macro. */
+#define EFI_STATUS_SECURITY_VIOLATION 0x800000000000001AULL
 
 /* ================================================================
  * Known GUID instances
@@ -571,8 +593,275 @@ static struct acpi_handoff acpi_prepare(EFI_BOOT_SERVICES *bs,
     return r;
 }
 
+/* ================================================================
+ * Kernel image location (FIXED v4.7.9): multi-ESP / multi-path fallback
+ *
+ * The loader used to open only the volume that loaded it (LoadedImage->
+ * DeviceHandle) and try exactly two paths.  On real machines the kernel may
+ * legitimately live on a second ESP, in the loader's own directory, or under
+ * one of the common layout names, so every SimpleFileSystem volume is
+ * enumerated and an ordered candidate list is tried on each.
+ * ================================================================ */
+#define KERNEL_CANDIDATE_MAX 10
+#define KERNEL_PATH_MAX      96
+
+/* Copy the directory part of the loader's own device-path file node:
+ * "\EFI\BOOT\BOOTX64.EFI" -> "\EFI\BOOT\".  Returns 1 on success. */
+static int loader_dir_from_device_path(void *file_path, char *out, uint64_t cap) {
+    const uint8_t *node = (const uint8_t *)file_path;
+    if (!node || !out || cap < 2) return 0;
+
+    for (int guard = 0; guard < 64; guard++) {
+        uint8_t type = node[0];
+        uint8_t subtype = node[1];
+        uint16_t len = (uint16_t)((uint16_t)node[2] | ((uint16_t)node[3] << 8));
+        if (len < 4) break;
+        if (type == 0x7F) break;                     /* end of device path */
+
+        if (type == 4 && subtype == 4) {             /* MEDIA_FILEPATH_DP */
+            const CHAR16 *name = (const CHAR16 *)(const void *)(node + 4);
+            uint64_t nchars = (len - 4u) / 2u;
+            uint64_t last_sep = 0;
+            for (uint64_t i = 0; i < nchars && name[i]; i++) {
+                if (name[i] == (CHAR16)'\\') last_sep = i;
+            }
+            if (last_sep == 0 || last_sep + 1 >= cap) return 0;
+            for (uint64_t i = 0; i <= last_sep; i++) {
+                if (name[i] < 0x20 || name[i] > 0x7E) return 0;
+                out[i] = (char)name[i];
+            }
+            out[last_sep + 1] = '\0';
+            return 1;
+        }
+        node += len;
+    }
+    return 0;
+}
+
+/* dst = a + b, bounded; returns the resulting length. */
+static uint64_t str_copy_cat(char *dst, const char *a, const char *b, uint64_t cap) {
+    uint64_t n = 0;
+    if (cap == 0) return 0;
+    while (a && *a && n + 1 < cap) dst[n++] = *a++;
+    while (b && *b && n + 1 < cap) dst[n++] = *b++;
+    dst[n] = '\0';
+    return n;
+}
+
 /*
- * Build the bootstrap identity map in the 6 pages @pt_base (physical ==
+ * Try to open the kernel image on one SimpleFileSystem volume: open the
+ * volume root, then try every candidate path in order.  On success the
+ * caller owns *out_file and *out_root (both must be closed).
+ */
+static EFI_STATUS open_kernel_on_volume(EFI_BOOT_SERVICES *bs, EFI_HANDLE volume,
+                                        char (*candidates)[KERNEL_PATH_MAX],
+                                        int candidate_count,
+                                        EFI_FILE_PROTOCOL **out_file,
+                                        EFI_FILE_PROTOCOL **out_root,
+                                        int *out_path_index) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = (void *)0;
+    EFI_FILE_PROTOCOL *root = (void *)0;
+
+    *out_file = (void *)0;
+    *out_root = (void *)0;
+    *out_path_index = -1;
+
+    EFI_STATUS st = bs->HandleProtocol(volume, (EFI_GUID *)&gSfsGuid,
+                                       (void **)&sfs);
+    if (EFI_ERROR(st) || !sfs) return st;
+
+    st = sfs->OpenVolume(sfs, &root);
+    if (EFI_ERROR(st) || !root) return st;
+
+    for (int ci = 0; ci < candidate_count; ci++) {
+        CHAR16 wpath[KERNEL_PATH_MAX];
+        EFI_FILE_PROTOCOL *f = (void *)0;
+
+        ascii_to_wide(wpath, candidates[ci]);
+        st = root->Open(root, &f, wpath, EFI_FILE_MODE_READ, 0);
+        if (!EFI_ERROR(st) && f) {
+            *out_file = f;
+            *out_root = root;
+            *out_path_index = ci;
+            return EFI_SUCCESS;
+        }
+    }
+
+    root->Close(root);
+    return EFI_NOT_FOUND;
+}
+
+/*
+ * Compare two byte ranges (the loader is freestanding: no libc memcmp).
+ */
+static int bytes_equal(const void *a, const void *b, uint64_t n) {
+    const uint8_t *x = (const uint8_t *)a;
+    const uint8_t *y = (const uint8_t *)b;
+    for (uint64_t i = 0; i < n; i++) {
+        if (x[i] != y[i]) return 0;
+    }
+    return 1;
+}
+
+/*
+ * Kernel image authentication (FIXED v4.7.9) — signed loading / Secure Boot.
+ *
+ * When the firmware reports SecureBoot=1 (or the loader was built with
+ * -DLOADER_FORCE_SB=1 for testing) a kernel image without a valid detached
+ * signature is refused instead of being handed off.  The signature file is
+ * "<kernel path>.sig" on the same volume, format v1 (see sb_verify.h):
+ *   - the file's SHA-256 must equal the SHA-256 of the whole kernel ELF;
+ *   - the embedded RSA-2048 PKCS#1 v1.5 SHA-256 signature must verify against
+ *     the compiled-in public key registry (boot/sb_pubkey.h).
+ * Both the hash and the RSA verification are self-written (sb_sha256.c /
+ * sb_rsa.c); no external crypto library is involved.
+ */
+static int read_secure_boot_variable(EFI_RUNTIME_SERVICES *rt) {
+    static CHAR16 var_name[] = {
+        'S','e','c','u','r','e','B','o','o','t', 0
+    };
+    static const EFI_GUID global_variable_guid =
+        {0x8BE4DF61, 0x93CA, 0x11D2,
+         {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
+    uint8_t value = 0;
+    uint64_t size = sizeof(value);
+    uint32_t attributes = 0;
+
+    if (!rt || !rt->GetVariable) return 0;
+    EFI_STATUS st = rt->GetVariable(var_name, (EFI_GUID *)&global_variable_guid,
+                                    &attributes, &size, &value);
+    if (EFI_ERROR(st)) return 0;   /* variable absent: no Secure Boot configured */
+    return value ? 1 : 0;
+}
+
+/* Stream the whole kernel file through SHA-256 (file position is rewound). */
+static int hash_kernel_file(EFI_FILE_PROTOCOL *file,
+                            uint8_t out[SB_SHA256_DIGEST_SIZE]) {
+    static uint8_t chunk[16384];
+    struct sb_sha256_ctx ctx;
+
+    if (!file || EFI_ERROR(file->SetPosition(file, 0))) return 0;
+
+    sb_sha256_init(&ctx);
+    for (;;) {
+        uint64_t n = sizeof(chunk);
+        EFI_STATUS st = file->Read(file, &n, chunk);
+        if (EFI_ERROR(st)) return 0;
+        if (n == 0) break;
+        sb_sha256_update(&ctx, chunk, n);
+        if (n < sizeof(chunk)) break;
+    }
+    sb_sha256_final(&ctx, out);
+    return 1;
+}
+
+/*
+ * Read and parse "<kernel_path>.sig" from the same volume.
+ * Returns 1 = valid signature file, 0 = file missing, -1 = present but invalid.
+ */
+static int load_kernel_signature(EFI_FILE_PROTOCOL *root, const char *kernel_path,
+                                 struct sb_signature_header *out) {
+    uint8_t raw[SB_SIGNATURE_FILE_SIZE];
+    char sig_path[KERNEL_PATH_MAX + 8];
+    CHAR16 wpath[KERNEL_PATH_MAX + 8];
+    EFI_FILE_PROTOCOL *file = (void *)0;
+
+    if (!root || !kernel_path) return 0;
+    str_copy_cat(sig_path, kernel_path, ".sig", sizeof(sig_path));
+    ascii_to_wide(wpath, sig_path);
+
+    EFI_STATUS st = root->Open(root, &file, wpath, EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(st) || !file) return 0;          /* no signature file */
+
+    zero_mem(raw, sizeof(raw));
+    uint64_t size = sizeof(raw);
+    st = file->Read(file, &size, raw);
+    file->Close(file);
+    if (EFI_ERROR(st) || size != SB_SIGNATURE_FILE_SIZE) return -1;
+    return (sb_parse_signature(raw, size, out) == 0) ? 1 : -1;
+}
+
+/*
+ * Runtime Services handoff (FIXED v4.7.9)
+ *
+ * Collect the EfiRuntimeServicesCode/Data ranges from the firmware memory
+ * map into boot_info (the kernel reserves them, they are never Conventional
+ * memory) and check that every range is inside the 0..1 GiB kernel identity
+ * subtree that every address space carries.  The 1..4 GiB part of the
+ * loader's identity map is NOT present in exec()-created address spaces
+ * (clone_kernel_pml4 keeps only the 0..1 GiB subtree), and runtime calls can
+ * be issued from user task context (e.g. ResetSystem during shutdown), so a
+ * runtime range above 1 GiB would be a latent page fault.  Return 0 if any
+ * runtime range is outside that window: in that case the table is published
+ * as "unavailable" instead of letting the kernel fault later.
+ */
+static int collect_runtime_regions(EFI_MEMORY_DESCRIPTOR *map, uint64_t map_size,
+                                   uint64_t desc_size, struct uefi_boot_info *bi) {
+    int all_mapped = 1;
+    uint32_t n = 0;
+    if (!map || desc_size < sizeof(EFI_MEMORY_DESCRIPTOR)) return 0;
+
+    uint64_t count = map_size / desc_size;
+    for (uint64_t i = 0; i < count; i++) {
+        EFI_MEMORY_DESCRIPTOR *d =
+            (EFI_MEMORY_DESCRIPTOR *)(void *)((uint8_t *)map + i * desc_size);
+        if (d->Type != EfiRuntimeServicesCode &&
+            d->Type != EfiRuntimeServicesData) continue;
+
+        uint64_t start = (uint64_t)d->PhysicalStart;
+        uint64_t end = start + (uint64_t)d->NumberOfPages * PAGE_SIZE_4K;
+        if (end > KERNEL_IDENTITY_LIMIT) all_mapped = 0;
+
+        if (n < UEFI_RT_MAX_REGIONS) {
+            bi->rt_regions[n].start = start;
+            bi->rt_regions[n].pages = d->NumberOfPages;
+            bi->rt_regions[n].type = d->Type;
+            bi->rt_regions[n].attributes = (uint32_t)d->Attribute;
+            n++;
+        }
+    }
+    bi->rt_region_count = n;
+    return all_mapped && n > 0;
+}
+
+/*
+ * Tell the firmware that Runtime Services are now called through virtual
+ * addresses.  Must run after ExitBootServices() (EDK2 rejects it before
+ * that).  The loader's page tables map 0..4 GiB with virtual == physical, so
+ * the identity map below is a legal virtual address map and the published
+ * EFI_RUNTIME_SERVICES pointer keeps working unchanged in the kernel.
+ *
+ * If the firmware rejects the map the handoff degrades to physical mode
+ * (rt_mode == 1), where runtime calls at physical addresses are still legal
+ * because they are identical to the virtual addresses here.
+ */
+static void install_runtime_virtual_map(EFI_RUNTIME_SERVICES *rt,
+                                        EFI_MEMORY_DESCRIPTOR *map,
+                                        uint64_t map_size, uint64_t desc_size,
+                                        uint32_t desc_version,
+                                        struct uefi_boot_info *bi) {
+    if (!rt || !rt->SetVirtualAddressMap || !map ||
+        desc_size < sizeof(EFI_MEMORY_DESCRIPTOR)) {
+        bi->rt_mode = 0;
+        bi->rt_set_virtual_status = 0x8000000000000003ULL;  /* EFI_UNSUPPORTED */
+        return;
+    }
+
+    uint64_t count = map_size / desc_size;
+    for (uint64_t i = 0; i < count; i++) {
+        EFI_MEMORY_DESCRIPTOR *d =
+            (EFI_MEMORY_DESCRIPTOR *)(void *)((uint8_t *)map + i * desc_size);
+        d->VirtualStart = d->PhysicalStart;
+    }
+
+    EFI_STATUS st = rt->SetVirtualAddressMap(map_size, desc_size,
+                                             desc_version, map);
+    bi->rt_set_virtual_status = (uint64_t)st;
+    bi->rt_mode = EFI_ERROR(st) ? 1u : 2u;
+}
+
+/*
+ * Build the bootstrap identity map in the first pages @pt_base (physical ==
  * virtual: the firmware runs identity-mapped and the pages are reserved
  * below 1GiB).
  */
@@ -596,6 +885,57 @@ static void build_identity_paging(uint64_t pt_base) {
     pml4[0] = (uint64_t)(uintptr_t)pdpt | PTE_PRESENT | PTE_RW;
 }
 
+/*
+ * Map the GOP linear framebuffer into the kernel half of the page tables
+ * (FIXED v4.7.9).
+ *
+ * Why this is necessary: the kernel identity map is only 0..1 GiB in every
+ * address-space created for a user process (clone_kernel_pml4() installs a
+ * private PDPT0 whose entry [0] is the 0..1 GiB kernel subtree and leaves
+ * entries [1..511] empty, because user virtual addresses start at 1 GiB).
+ * GOP framebuffers, however, normally sit far above 1 GiB (OVMF: 0xFD000000).
+ * Drawing to the identity address from user task context therefore page
+ * faulted as soon as the first user task printed anything, and the panic
+ * handler's attempt to print recurred through the same fault.
+ *
+ * PML4[256] (0xFFFF800000000000) is copied verbatim into every process
+ * address space by clone_current_pml4() and clone_kernel_pml4(), so a mapping
+ * installed here is visible in kernel context on every address space.  The
+ * kernel receives the virtual address in boot_info->fb_addr and needs no
+ * further changes.
+ *
+ * Returns the virtual address to draw through, or 0 on failure.
+ */
+static uint64_t build_fb_mapping(uint64_t pt_base, uint64_t fb_pa,
+                                 uint64_t fb_size) {
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)pt_base;
+    uint64_t *pdpt = pml4 + 512;
+    uint64_t *pds  = pdpt + 512;            /* 4 identity PD pages */
+    uint64_t *fb_pdpt = pds + 4 * 512;      /* framebuffer PDPT page */
+    uint64_t *fb_pd   = fb_pdpt + 512;      /* framebuffer PD page */
+
+    if (fb_pa == 0 || fb_size == 0) return 0;
+    if (fb_size > FB_MAX_SIZE) return 0;
+    if (fb_pa + fb_size < fb_pa) return 0;          /* overflow */
+
+    uint64_t page_off = fb_pa & (PAGE_SIZE_2M - 1);
+    uint64_t first_pa = fb_pa & ~(PAGE_SIZE_2M - 1);
+    uint64_t pages = (page_off + fb_size + PAGE_SIZE_2M - 1) / PAGE_SIZE_2M;
+    if (pages == 0 || pages > 512) return 0;
+
+    pml4[256] = (uint64_t)(uintptr_t)fb_pdpt | PTE_PRESENT | PTE_RW;
+    fb_pdpt[0] = (uint64_t)(uintptr_t)fb_pd | PTE_PRESENT | PTE_RW;
+
+    for (uint64_t i = 0; i < pages; i++) {
+        /* PTE_PWT: the framebuffer is MMIO; write-through avoids leaving
+         * pixel writes sitting in a write-back cache line. */
+        fb_pd[i] = (first_pa + i * PAGE_SIZE_2M) |
+                   PTE_PRESENT | PTE_RW | PTE_PWT | PTE_PS;
+    }
+
+    return FB_VA_BASE + page_off;
+}
+
 /* ================================================================
  * UEFI entry point
  * ================================================================ */
@@ -604,7 +944,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
 
     EFI_LOADED_IMAGE_PROTOCOL *LoadedImage = (void *)0;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *SFS = (void *)0;
     EFI_FILE_PROTOCOL *Root = (void *)0;
     EFI_FILE_PROTOCOL *KernelFile = (void *)0;
 
@@ -637,6 +976,30 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     /* Frame buffer description (filled before EBS, consumed by the kernel) */
     int fb_valid = 0;
 
+    /*
+     * FIXED (v4.7.9): kernel discovery across every SimpleFileSystem
+     * volume, plus the runtime-services handoff state.
+     */
+    EFI_HANDLE *volumes = (void *)0;
+    uint64_t volume_count = 0;
+    int volumes_allocated = 0;
+    int chosen_volume = -1;
+    int chosen_path_index = -1;
+    char chosen_path_str[KERNEL_PATH_MAX];
+    char loader_dir[KERNEL_PATH_MAX];
+    int loader_dir_ok = 0;
+    char candidates[KERNEL_CANDIDATE_MAX][KERNEL_PATH_MAX];
+    int candidate_count = 0;
+    EFI_RUNTIME_SERVICES *RT = SystemTable->RuntimeServices;
+    int rt_ready = 0;
+
+    /* FIXED (v4.7.9): signed-kernel authentication result (published in
+     * boot_info v3; the kernel logs it instead of assuming a policy). */
+    int sb_secure_boot = 0;
+    int sb_policy = 0;
+    int sb_verified = 0;
+    uint32_t sb_fail_reason = 0;
+
     /* FIXED (v4.7.8): ACPI results, gathered while Boot Services are alive. */
     uint64_t acpi_rsdp_pa = 0;
     uint32_t acpi_copied  = 0;
@@ -666,38 +1029,106 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     /* ============================================================
-     * Step 2: Open the filesystem volume and the kernel file
+     * Step 2: Find the kernel image on any SimpleFileSystem volume.
+     *
+     * FIXED (v4.7.9): the old code opened only LoadedImage->DeviceHandle
+     * and tried exactly \boot\kernel.elf then \kernel.elf.  On a real
+     * machine the kernel may live on a second ESP, in the loader's own
+     * directory, or under another common layout name, so every
+     * SimpleFileSystem volume is enumerated (own volume first) and an
+     * ordered candidate list is tried on each.
      * ============================================================ */
-    status = BS->HandleProtocol(LoadedImage->DeviceHandle, (EFI_GUID *)&gSfsGuid,
-                                (void **)&SFS);
-    if (EFI_ERROR(status) || !SFS) {
-        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot open filesystem\r\n");
-        return status;
-    }
-
-    status = SFS->OpenVolume(SFS, &Root);
-    if (EFI_ERROR(status) || !Root) {
-        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot open root volume\r\n");
-        Root = (void *)0;
-        return status;
-    }
-
-    /* grub-mkrescue places the kernel at \boot\kernel.elf on the ESP. */
     {
-        CHAR16 fname[64];
-        ascii_to_wide(fname, "\\boot\\kernel.elf");
-        status = Root->Open(Root, &KernelFile, fname, EFI_FILE_MODE_READ, 0);
-        if (EFI_ERROR(status) || !KernelFile) {
-            CHAR16 legacy[64];
-            ascii_to_wide(legacy, "\\kernel.elf");
-            status = Root->Open(Root, &KernelFile, legacy, EFI_FILE_MODE_READ, 0);
+        loader_dir_ok = loader_dir_from_device_path(LoadedImage->FilePath,
+                                                    loader_dir,
+                                                    sizeof(loader_dir));
+        if (loader_dir_ok && candidate_count < KERNEL_CANDIDATE_MAX) {
+            str_copy_cat(candidates[candidate_count], loader_dir, "kernel.elf",
+                         KERNEL_PATH_MAX);
+            candidate_count++;
         }
-    }
-    if (EFI_ERROR(status) || !KernelFile) {
-        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot open \\boot\\kernel.elf\r\n");
-        KernelFile = (void *)0;
-        status = EFI_LOAD_ERROR;
-        goto fail;
+        {
+            static const char *const default_paths[] = {
+                "\\boot\\kernel.elf",
+                "\\kernel.elf",
+                "\\EFI\\AURORA\\kernel.elf",
+                "\\EFI\\BOOT\\kernel.elf",
+                "\\aurora\\kernel.elf",
+                "\\boot\\KERNEL.ELF",
+                "\\EFI\\BOOT\\KERNEL.ELF",
+            };
+            for (uint64_t i = 0;
+                 i < sizeof(default_paths) / sizeof(default_paths[0]) &&
+                 candidate_count < KERNEL_CANDIDATE_MAX;
+                 i++) {
+                str_copy_cat(candidates[candidate_count], default_paths[i], "",
+                             KERNEL_PATH_MAX);
+                candidate_count++;
+            }
+        }
+
+        status = BS->LocateHandleBuffer(2 /* ByProtocol */,
+                                        (EFI_GUID *)&gSfsGuid, (void *)0,
+                                        &volume_count, &volumes);
+        if (!EFI_ERROR(status) && volumes && volume_count > 0) {
+            volumes_allocated = 1;
+        } else {
+            /* Firmware without LocateHandleBuffer (or no matching handles):
+             * fall back to the pre-v4.7.9 behaviour — the volume that loaded
+             * this image.  The rest of the loop then works on one entry. */
+            static EFI_HANDLE fallback_volume[1];
+            volumes = fallback_volume;
+            fallback_volume[0] = LoadedImage->DeviceHandle;
+            volume_count = 1;
+            volumes_allocated = 0;
+        }
+
+        /* Put the loader's own volume first, then try all of them. */
+        for (uint64_t vi = 0; vi < volume_count; vi++) {
+            if (volumes[vi] == LoadedImage->DeviceHandle) {
+                EFI_HANDLE tmp = volumes[0];
+                volumes[0] = volumes[vi];
+                volumes[vi] = tmp;
+                break;
+            }
+        }
+
+        for (uint64_t vi = 0; vi < volume_count && !KernelFile; vi++) {
+            EFI_STATUS ost = open_kernel_on_volume(BS, volumes[vi], candidates,
+                                                   candidate_count, &KernelFile,
+                                                   &Root, &chosen_path_index);
+            if (!EFI_ERROR(ost) && KernelFile) {
+                chosen_volume = (int)vi;
+                str_copy_cat(chosen_path_str,
+                             candidates[chosen_path_index >= 0 ? chosen_path_index : 0],
+                             "", sizeof(chosen_path_str));
+                break;
+            }
+        }
+
+        if (volumes_allocated && volumes) {
+            BS->FreePool(volumes);
+            volumes = (void *)0;
+            volumes_allocated = 0;
+        }
+
+        if (!KernelFile) {
+            conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel image not found on any SimpleFileSystem volume\r\n");
+            conout(SystemTable, (CHAR16 *)L"       tried the loader's own ESP and every other volume\r\n");
+            status = EFI_LOAD_ERROR;
+            goto fail;
+        }
+
+        conout(SystemTable, (CHAR16 *)L"\r\nKernel: loaded from ");
+        conout(SystemTable, (CHAR16 *)(chosen_volume == 0
+                                           ? L"own ESP: "
+                                           : L"alternate ESP: "));
+        {
+            CHAR16 wpath[KERNEL_PATH_MAX];
+            ascii_to_wide(wpath, chosen_path_str);
+            conout(SystemTable, wpath);
+        }
+        conout(SystemTable, (CHAR16 *)L"\r\n");
     }
 
     /* ============================================================
@@ -955,6 +1386,78 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         goto fail;
     }
 
+    /* ============================================================
+     * Step 5b: authenticate the kernel image (FIXED v4.7.9).
+     *
+     * Secure Boot / signed loading.  The policy is: if the firmware reports
+     * SecureBoot=1 (or this loader was built with -DLOADER_FORCE_SB=1 for
+     * testing), the kernel must carry a valid detached signature; otherwise
+     * refuse to hand off.  When Secure Boot is off the signature is still
+     * checked (and reported) when present, but absence is not fatal.
+     *
+     * Self-written crypto: SHA-256 over the whole ELF + RSA-2048 PKCS#1 v1.5
+     * verification (boot/sb_sha256.c, boot/sb_rsa.c, boot/sb_verify.c).
+     * The loader itself must still be signed by the platform key for real
+     * Secure Boot; this closes the kernel-image link of the chain.
+     * ============================================================ */
+    {
+        int secure = read_secure_boot_variable(RT);
+        int forced = 0;
+#ifdef LOADER_FORCE_SB
+        forced = 1;
+#endif
+        int have_sig = 0;
+        int verified = 0;
+
+        sb_secure_boot = (secure > 0) ? 1 : 0;
+        sb_policy = (sb_secure_boot || forced) ? 1 : 0;
+
+        if (KernelFile && Root) {
+            uint8_t digest[SB_SHA256_DIGEST_SIZE];
+            struct sb_signature_header sig;
+
+            if (!hash_kernel_file(KernelFile, digest)) {
+                sb_fail_reason = 5u;   /* kernel file could not be hashed */
+            } else {
+                int ls = load_kernel_signature(Root, chosen_path_str, &sig);
+                if (ls == 1) {
+                    have_sig = 1;
+                    if (!bytes_equal(sig.sha256, digest, SB_SHA256_DIGEST_SIZE)) {
+                        sb_fail_reason = 3u;   /* file digest mismatch */
+                    } else if (!sb_verify_digest(&sig, digest)) {
+                        sb_fail_reason = 4u;   /* RSA verification failed */
+                    } else {
+                        verified = 1;
+                        sb_fail_reason = 0;
+                    }
+                } else {
+                    sb_fail_reason = (ls == 0) ? 1u : 2u;
+                }
+            }
+        }
+        sb_verified = verified;
+
+        conout(SystemTable, (CHAR16 *)L"\r\nSECBOOT: firmware secure boot=");
+        conout(SystemTable, sb_secure_boot ? (CHAR16 *)L"1" : (CHAR16 *)L"0");
+        conout(SystemTable, (CHAR16 *)L", enforcement=");
+        conout(SystemTable, sb_policy ? (CHAR16 *)L"on" : (CHAR16 *)L"off");
+        conout(SystemTable, (CHAR16 *)L", signature=");
+        conout(SystemTable, have_sig ? (CHAR16 *)L"present" : (CHAR16 *)L"absent");
+        conout(SystemTable, (CHAR16 *)L", verified=");
+        conout(SystemTable, verified ? (CHAR16 *)L"yes" : (CHAR16 *)L"no");
+        conout(SystemTable, (CHAR16 *)L"\r\n");
+
+        if (sb_policy && !verified) {
+            conout(SystemTable, (CHAR16 *)L"SECURITY VIOLATION: kernel image is not signed by a trusted key\r\n");
+            conout(SystemTable, (CHAR16 *)L"       reason code=");
+            conout_hex(SystemTable, sb_fail_reason);
+            conout(SystemTable, (CHAR16 *)L" (1 missing .sig, 2 bad .sig, 3 file digest mismatch, 4 RSA verify failed)\r\n");
+            conout(SystemTable, (CHAR16 *)L"       refusing to hand off to the kernel\r\n");
+            status = EFI_STATUS_SECURITY_VIOLATION;
+            goto fail;
+        }
+    }
+
     /* The kernel file is no longer needed.  Close it now (before EBS) and
      * make sure no error path can close it a second time.
      *
@@ -1050,16 +1553,25 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             }
 
             /*
-             * The kernel can only draw through the shared 0..1GiB window
-             * (see KERNEL_IDENTITY_LIMIT).  GOP frame buffers usually sit
-             * above 1GiB (e.g. 0xFD000000 under OVMF); passing such an
-             * address would make the console page-fault the moment the
-             * first user address space is active.  Degrade honestly.
+             * FIXED (v4.7.9): the framebuffer is mapped into the kernel half
+             * of the bootstrap page tables (PML4[256], see
+             * build_fb_mapping) instead of being reached through the 0..1 GiB
+             * identity map.  exec()-created address spaces only keep the
+             * 0..1 GiB identity subtree, so drawing through a physical
+             * framebuffer address (OVMF: 0xFD000000) from user task context
+             * used to page fault.  Any physical framebuffer that fits the
+             * mapping window is now supported.
              */
-            if (fb_addr < PAGE_SIZE_4K ||
-                fb_addr + (uint64_t)fb_pitch * fb_height > KERNEL_IDENTITY_LIMIT) {
-                conout(SystemTable, (CHAR16 *)L"\r\nWARNING: GOP framebuffer is outside the kernel identity window; using serial console\r\n");
+            if (fb_addr < PAGE_SIZE_4K) {
                 fb_valid = 0;
+            } else {
+                uint64_t fb_size = (uint64_t)fb_pitch * fb_height;
+                if (fb_size == 0 || fb_size > FB_MAX_SIZE) {
+                    conout(SystemTable, (CHAR16 *)L"\r\nWARNING: GOP framebuffer is too large to map; using serial console\r\n");
+                    fb_valid = 0;
+                } else {
+                    conout(SystemTable, (CHAR16 *)L"\r\nKernel: GOP framebuffer will be mapped into the kernel half (PML4[256])\r\n");
+                }
             }
         }
     }
@@ -1207,10 +1719,72 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     boot_info->acpi_rsdp_copied = acpi_copied;
     boot_info->acpi_madt_ok     = acpi_madt_ok;
 
+    /* FIXED (v4.7.9): publish the image-authentication verdict. */
+    boot_info->secure_boot    = (uint32_t)sb_secure_boot;
+    boot_info->sb_policy      = (uint32_t)sb_policy;
+    boot_info->sb_verified    = (uint32_t)sb_verified;
+    boot_info->sb_fail_reason = sb_fail_reason;
+
+    /*
+     * FIXED (v4.7.9): publish the runtime-services handoff.
+     *
+     * The table pointer and the EfiRuntimeServicesCode/Data ranges are
+     * recorded here (plain memory writes; no boot services).  The actual
+     * SetVirtualAddressMap() call must happen after ExitBootServices() —
+     * EDK2 rejects it before — and runs in Step 11 before the kernel jump.
+     * When a runtime range lies outside the loader's 0..4 GiB identity map
+     * the kernel would fault the first time it executed firmware code, so
+     * degrade to "runtime unavailable" instead of handing over a trap.
+     */
+    boot_info->rt_table = (uint64_t)(uintptr_t)RT;
+    boot_info->rt_mode = 0;
+    boot_info->rt_set_virtual_status = 0;
+    if (RT && RT->GetTime && RT->GetVariable && RT->ResetSystem) {
+        if (collect_runtime_regions(mmap, mmap_size, desc_size, boot_info)) {
+            boot_info->rt_mode = 1;   /* physical until Step 11 upgrades it */
+            rt_ready = 1;
+            conout(SystemTable, (CHAR16 *)L"RT: runtime services at ");
+            conout_hex(SystemTable, (uint64_t)(uintptr_t)RT);
+            conout(SystemTable, (CHAR16 *)L", regions=");
+            conout_hex(SystemTable, (uint64_t)boot_info->rt_region_count);
+            conout(SystemTable, (CHAR16 *)L" (all inside the 0-1GiB kernel identity window)\r\n");
+        } else {
+            conout(SystemTable, (CHAR16 *)L"RT: runtime code/data lies above 1GiB (not reachable from exec address spaces); runtime calls disabled\r\n");
+        }
+    } else {
+        conout(SystemTable, (CHAR16 *)L"RT: firmware exposes no usable runtime table\r\n");
+    }
+
     /* ============================================================
      * Step 9: Build the bootstrap page tables (they are already reserved).
      * ============================================================ */
     build_identity_paging(pt_base);
+
+    /*
+     * FIXED (v4.7.9): map the linear GOP framebuffer into the kernel half
+     * (PML4[256]) and hand the kernel the virtual address.  See
+     * build_fb_mapping() for why the identity address is not usable from
+     * user task context.
+     */
+    if (fb_valid) {
+        uint64_t fb_pa = fb_addr;
+        uint64_t fb_size = (uint64_t)fb_pitch * fb_height;
+        uint64_t fb_va = build_fb_mapping(pt_base, fb_pa, fb_size);
+        if (fb_va) {
+            fb_addr = fb_va;
+            boot_info->fb_addr = fb_va;
+            conout(SystemTable, (CHAR16 *)L"FB: mapped physical ");
+            conout_hex(SystemTable, fb_pa);
+            conout(SystemTable, (CHAR16 *)L" -> kernel VA ");
+            conout_hex(SystemTable, fb_va);
+            conout(SystemTable, (CHAR16 *)L"\r\n");
+        } else {
+            conout(SystemTable, (CHAR16 *)L"WARNING: cannot map the GOP framebuffer; using serial console\r\n");
+            fb_valid = 0;
+            boot_info->fb_valid = 0;
+            boot_info->fb_addr = 0;
+        }
+    }
 
     /* The loader's own code, stack and data must be reachable through the
      * new CR3.  Everything below 4GiB is; refuse to switch otherwise. */
@@ -1257,11 +1831,20 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * Step 11: Post-EBS hand-off.
      *
      * Boot Services are gone: no allocation, no handle use, no output.
-     * Mask maskable interrupts (the firmware may have left its timer
-     * running; our IDT is not installed yet) and install the identity map
-     * that was built above.  Everything after this point runs from memory
-     * that the new page table maps.
+     * First tell the firmware that runtime services will be called through
+     * virtual addresses (FIXED v4.7.9): the loader's own page tables map
+     * 0..4 GiB identity, so "virtual == physical" is a legal virtual map and
+     * the published EFI_RUNTIME_SERVICES table keeps working unchanged in
+     * the kernel.  Then mask maskable interrupts (the firmware may have left
+     * its timer running; our IDT is not installed yet) and install the
+     * identity map that was built above.  Everything after this point runs
+     * from memory that the new page table maps.
      * ============================================================ */
+    if (rt_ready) {
+        install_runtime_virtual_map(RT, mmap, mmap_size, desc_size,
+                                    desc_version, boot_info);
+    }
+
     asm volatile ("cli" ::: "memory");
     asm volatile ("mov %0, %%cr3" : : "r"(pml4_pa) : "memory");
 
@@ -1274,6 +1857,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
 fail:
     /* Every error path above runs with Boot Services still active. */
+    if (volumes_allocated && volumes) BS->FreePool(volumes);
     if (KernelFile) KernelFile->Close(KernelFile);
     if (Root) Root->Close(Root);
     if (syms) BS->FreePool(syms);

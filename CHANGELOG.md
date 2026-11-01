@@ -9,6 +9,57 @@
 
 ---
 
+## v4.7.9 (2026-11-01) — 四项 UEFI 遗留项收尾：运行期服务、GOP 像素格式、签名内核、多 ESP 回退
+
+v4.7.8 报告的「仍未做」表里还剩四项 UEFI 工作，本轮把它们全部做完；打开 GOP 控制台
+的过程中又暴露并修掉一个既有 P0。逐条证据、验证矩阵与仍存在的限制见
+[docs/FIX_REPORT-v4.7.9.md](docs/FIX_REPORT-v4.7.9.md)。
+
+- **新增·UEFI Runtime Services 交接**：loader 在 Boot Services 存活时收集
+  `EfiRuntimeServicesCode/Data` 区段并发布 runtime 表；`ExitBootServices` 之后以
+  恒等虚拟映射调用 `SetVirtualAddressMap()`（固件拒绝则如实降级为物理模式）。内核新增
+  `kernel/efi_runtime.c` 调用层（ms_abi 函数指针、`RUNTSERV` 表头校验），`rtc.c` 改用
+  `GetTime()` 作时间源（带合理性校验，失败回退 CMOS），`acpi.c` 关机/重启优先
+  `ResetSystem()`。boot_info 升到 v3，v1/v2 前缀逐字节不变。**实测 OVMF：`set-virtual
+  status 0x0`（虚拟模式生效）、`GetTime` 与 `GetVariable("PlatformLang")` 真实返回**
+- **新增·签名内核加载**：自写 SHA-256（FIPS 180-4，流式）+ RSA-2048 PKCS#1 v1.5 验签
+  （Montgomery CIOS）与 312 字节分离签名文件 `<kernel>.sig`；`make sign-kernel` 签名，
+  固件 `SecureBoot=1` 或 `make uefi SB_FORCE=1` 时强制校验，失败打印
+  `SECURITY VIOLATION` + reason code 并拒绝交接。**实测：C 验签器宿主自测 40/40 全过
+  （含 1,000,000×'a' FIPS KAT、11 个 RSA 负例、真实内核镜像 e2e、Python hashlib/pow
+  交叉验证），同一镜像两次签名字节一致。**四种策略场景实跑通过：签名内核
+  `verified=yes` 启动并跑完 240/240、未签名（reason 1）与篡改（reason 3）被拒、
+  策略关闭时未签名内核照常启动**
+- **新增·多 ESP / 多路径内核回退**：loader 枚举所有 SimpleFileSystem 卷（自身卷优先），
+  依次尝试 loader 同目录、`\boot\kernel.elf`、`\kernel.elf`、`\EFI\AURORA\...`、
+  `\EFI\BOOT\...`、`\aurora\...` 及大写变体；全失败时明确报
+  `kernel image not found on any SimpleFileSystem volume` 并拒绝跳转
+- **新增·通用 GOP 像素格式层**：`kernel/fb_format.c` 支持 32bpp BGRX/RGBX、24bpp
+  BitMask（两种字节序）、16bpp RGB565、15bpp XRGB1555、10:10:10:2、padded pitch、
+  裁剪与格式无关滚动；console 与 DRM/compositor 屏幕路径全部改走它，客户窗口表面仍是
+  内核内部 32bpp BGRX。**新增 30 项逐字节自检断言**
+- **修复·P0（打开 GOP 控制台时暴露的既有缺陷）**：`exec()` 地址空间只复制 0–1 GiB
+  内核恒等子树，而 framebuffer 在 1 GiB 之上 → 用户任务第一次输出即缺页，panic 打印器
+  经同一故障递归、32 层 MCS 锁槽锁死（`MCS LOCK PANIC: stage=3`）。loader 改为把
+  framebuffer 映射进内核半区 `PML4[256]`（VA `0xffff800000000000`，2 MiB 写直达页）
+  并交接该 VA；旧的"framebuffer 必须在 1 GiB 以下"限制随之消失。**实测：QMP 截图为
+  1280x800 的完整控制台（像素/版式分析 12/12 PASS），同一启动 240/240 项自检到登录提示**
+- **修复·`mcopy` 覆盖提示 / mtools offset 语法把验收队列卡死 14+ 分钟**：
+  `scripts/uefi_loader_test.sh` 加 `exec </dev/null`，回读 ESP 改为先 `dd` 抽分区到
+  `/tmp` 再由 mtools 操作；两个 `verify_v479_*.sh` 沿用
+- **改进·构建**：EFI loader 改为多翻译单元编译（`boot/*.c` → `build/efi_*.o`），并加
+  `build/efi_flags.stamp` 记录 `SB_FORCE` 值——只改 CFLAGS 的开关 make 看不见，旧行为
+  会在切换 `SB_FORCE` 后链接陈旧的非强制 loader（强制策略测试会假通过）；新增
+  `make sign-kernel` 目标（详见 [docs/FIX_REPORT-v4.7.9.md](docs/FIX_REPORT-v4.7.9.md) §2）
+- **改进·自检**：结果缓存 256 → 384 项；新增 30 项 `fb:` 断言 + `efi-rt` 记账
+  （BIOS/multiboot 路径 1 项 "not applicable"，UEFI 路径 4 项真调用断言），
+  **实测 BIOS 单核 237 项、UEFI 单核 240 项**（按平台分别为 206+31 / 206+34），
+  仍以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准
+- **文档**：README/LIMITATIONS 同步（运行期服务、签名内核、多 ESP、GOP 格式与"仍未做"
+  边界）；v4.7.8 报告 §四 的四项已完成
+
+---
+
 ## v4.7.8 (2026-10-31) — 自研 EFI loader 强化：ACPI/SMP 交接、内存图与协议版本
 
 自研 loader（`boot/efi_main.c`）此前只能把内核拉起来，**拿不到 ACPI**：`acpi_init()`

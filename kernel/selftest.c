@@ -45,8 +45,18 @@
 #include "elf.h"
 #include "seccomp.h"   /* FIXED (v4.6.0): RPT-§4.20 — BPF boundary regression test */
 #include "smp.h"       /* FIXED (v4.3.8): SMP-003 — for num_cpus, current_cpu_id */
+#include "fb_format.h"   /* FIXED (v4.7.9): GOP pixel-format tests */
+#include "efi_runtime.h" /* FIXED (v4.7.9): UEFI runtime-services tests */
 #include <string.h>
 #include <stdint.h>
+
+/*
+ * FIXED (v4.7.9): subsystem self-tests implemented next to the subsystem
+ * itself (pixel packing in fb_format.c, runtime handoff in efi_runtime.c).
+ * They record their checks through selftest_check(), so the executed/
+ * recorded contract from R-01 stays intact.
+ */
+extern int fb_format_selftest(void);
 
 /*
  * FIXED (v4.6.0): RPT-§4.1/§15.5 — kernel-internal pipe creation used by
@@ -80,7 +90,14 @@ extern int pipe_create_internal(int *kfds);
  *   g_selftest_result_count   : entries stored in the cache (<= capacity)
  *   g_selftest_overflow_count : executed but not stored (cache full)
  */
-#define MAX_SELFTEST_RESULTS 256
+/*
+ * FIXED (v4.7.9): the suite grew with the new subsystem tests (GOP pixel
+ * formats, UEFI runtime services, loader policy), so the result cache was
+ * raised from 256 to 384 entries.  The R-01 contract is unchanged: a full
+ * cache can only ever show up as "recorded < executed" (INCOMPLETE), never
+ * as a silent "ALL PASSED".
+ */
+#define MAX_SELFTEST_RESULTS 384
 
 struct selftest_result {
     char name[64];
@@ -134,6 +151,21 @@ const struct selftest_result *selftest_get_result(int index) {
  */
 int selftest_get_result_count(void) {
     return g_selftest_result_count;
+}
+
+/*
+ * FIXED (v4.7.9): shared check helper for tests implemented in other
+ * translation units (fb_format_selftest, efi_runtime_selftest).  Keeps the
+ * rule from R-01 intact: every printed PASS/FAIL line IS recorded.
+ */
+int selftest_check(const char *name, int passed) {
+    selftest_record_result(name, passed ? 1 : 0);
+    if (passed) {
+        log_printf(LOG_LEVEL_INFO, "  [PASS] %s\n", name);
+    } else {
+        log_printf(LOG_LEVEL_ERR, "  [FAIL] %s\n", name);
+    }
+    return passed ? 1 : 0;
 }
 
 /* FIXED (v4.4.3): P2-2.2 — Track results in g_selftest_results array */
@@ -3300,6 +3332,16 @@ skip_sched_tests:
      * VFS kernel-staging contract (see test_sysfs_write). */
     test_sysfs_write();
     test_module_export();
+
+    /*
+     * FIXED (v4.7.9): self-tests for the two subsystems added in this
+     * release — GOP pixel packing for 24bpp/16bpp/mask layouts and the UEFI
+     * Runtime Services handoff (the latter runs its checks only when the
+     * loader actually published a runtime table; on the Multiboot path it
+     * records a single explicit SKIP line).
+     */
+    fb_format_selftest();
+    efi_runtime_selftest();
 
     /*
      * FIXED (v4.3.2): BSS-001 — Check stack canary AFTER all tests.

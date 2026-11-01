@@ -44,6 +44,8 @@
 #include "virtio.h"  /* FIXED (v4.5.0): P1-DEADLINKS */
 #include "usb/xhci.h"
 #include "usb/hid.h"
+#include "fb_format.h"
+#include "efi_runtime.h"
 #include "../boot/boot_info.h"
 
 /* ================================================================
@@ -351,9 +353,34 @@ void kernel_main(uint32_t magic, void *mb_info) {
     }
 
     /* === Phase 1: Boot Splash Screen === */
-    if (is_uefi && uefi_bi->fb_valid) {
+    struct fb_format fb_fmt;
+    int have_fb = (is_uefi && uefi_bi->fb_valid);
+    if (have_fb) {
+        /*
+         * FIXED (v4.7.9): hand the console and DRM the REAL GOP pixel layout
+         * (bpp, channel masks, pixel format, pitch).  The loader has always
+         * published these fields, but the kernel wrote every pixel as a
+         * 32-bit BGRA word; on a real machine that boots GOP in 24bpp the
+         * console rows drifted by 25% (v4.7.5 report §6.6).
+         *
+         * FIXED (v4.7.9): fb_addr is now a kernel virtual address that the
+         * loader mapped into the kernel half (PML4[256]) of the shared page
+         * tables — using the physical GOP address here page-faulted as soon
+         * as the first user task printed to the console.
+         */
+        fb_format_init(&fb_fmt, uefi_bi->fb_addr,
+                       uefi_bi->fb_width, uefi_bi->fb_height,
+                       uefi_bi->fb_pitch, uefi_bi->fb_bpp,
+                       uefi_bi->fb_pixel_format,
+                       uefi_bi->fb_red_mask_size, uefi_bi->fb_red_mask_pos,
+                       uefi_bi->fb_green_mask_size, uefi_bi->fb_green_mask_pos,
+                       uefi_bi->fb_blue_mask_size, uefi_bi->fb_blue_mask_pos);
         console_init_fb(uefi_bi->fb_addr, uefi_bi->fb_width, uefi_bi->fb_height,
-                        uefi_bi->fb_pitch, uefi_bi->fb_bpp);
+                        uefi_bi->fb_pitch, uefi_bi->fb_bpp,
+                        uefi_bi->fb_pixel_format,
+                        uefi_bi->fb_red_mask_size, uefi_bi->fb_red_mask_pos,
+                        uefi_bi->fb_green_mask_size, uefi_bi->fb_green_mask_pos,
+                        uefi_bi->fb_blue_mask_size, uefi_bi->fb_blue_mask_pos);
     } else {
         console_init();
     }
@@ -361,10 +388,8 @@ void kernel_main(uint32_t magic, void *mb_info) {
     console_hide_cursor();
 
     /* Initialize DRM/KMS with UEFI GOP framebuffer if available */
-    if (is_uefi && uefi_bi->fb_valid) {
-        drm_init_gop((void *)(uintptr_t)uefi_bi->fb_addr,
-                     uefi_bi->fb_width, uefi_bi->fb_height,
-                     uefi_bi->fb_pitch, uefi_bi->fb_bpp);
+    if (have_fb) {
+        drm_init_gop(&fb_fmt);
     } else {
         drm_init();
     }
@@ -485,6 +510,35 @@ void kernel_main(uint32_t magic, void *mb_info) {
     page_table_init();
     console_status_ok("Page tables (4-level, NX enabled)");
     BOOT_STEP();
+
+    /*
+     * FIXED (v4.7.9): adopt the UEFI Runtime Services handoff.
+     *
+     * The self-written loader keeps the runtime table alive across
+     * ExitBootServices(), calls SetVirtualAddressMap() with an identity
+     * virtual map and publishes the table plus every EfiRuntimeServices
+     * code/data range in uefi_boot_info v3.  The loader only hands the table
+     * over when every runtime range is inside the 0..1 GiB kernel identity
+     * subtree that all exec() address spaces carry, so the calls are safe
+     * from task context too (shutdown/reset can run while a user PML4 is
+     * active).  GetTime, GetVariable and ResetSystem are wired from here on.
+     * Guarded by the version check: a v1/v2 loader never wrote this tail.
+     */
+    if (is_uefi && uefi_bi && uefi_bi->version >= 3) {
+        efi_runtime_init(uefi_bi);
+    }
+
+    /*
+     * FIXED (v4.7.9): log the loader's image-authentication verdict.  The
+     * loader refuses to hand off when enforcement is active and the kernel
+     * signature does not verify, so reaching this line with sb_policy=1
+     * means sb_verified=1; anything else is reported instead of assumed.
+     */
+    if (is_uefi && uefi_bi && uefi_bi->version >= 3 && uefi_bi->sb_policy) {
+        log_printf(uefi_bi->sb_verified ? LOG_LEVEL_INFO : LOG_LEVEL_ERR,
+                   "uefi: Secure Boot policy active, kernel image signature %s\n",
+                   uefi_bi->sb_verified ? "verified" : "NOT verified");
+    }
 
     /*
      * FIXED (v4.5.1): P0-GDT-USER — The boot GDT from entry.S has only

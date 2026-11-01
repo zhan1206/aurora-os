@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "fb_format.h"
 
 /* Maximum number of framebuffers, CRTCs, and connectors */
 #define DRM_MAX_FBS        8
@@ -70,7 +71,14 @@ struct drm_mode {
     char     name[32];      /* human-readable mode name */
 };
 
-/* Framebuffer */
+/* Framebuffer.
+ *
+ * FIXED (v4.7.9): framebuffer 1 is the GOP scanout and carries the hardware
+ * pixel layout (bpp/pitch may be 24/16bpp); every framebuffer created through
+ * drm_fb_create() keeps the fixed kernel-internal conventions documented in
+ * fb_format.h (32bpp BGRX words by default, so client code is independent of
+ * the real GOP mode).  Drawing always goes through fb_format, never through a
+ * raw 32-bit word assume. */
 struct drm_framebuffer {
     uint32_t fb_id;         /* unique framebuffer ID */
     uint32_t width;
@@ -123,8 +131,16 @@ struct drm_device {
     uint32_t gop_bpp;
     int      gop_available;
 
-    /* Double buffering */
-    void    *back_buffer;    /* back buffer for page flipping */
+    /* FIXED (v4.7.9): full GOP pixel layout (24bpp / BitMask aware). */
+    struct fb_format gop_fmt;
+
+    /* Double buffering.  FIXED (v4.7.9): the compositor owns its own back
+     * buffer (see struct drm_compositor.screen_fb) and renders it in the GOP
+     * layout; drm_fb_present() converts/writes the scanout in one pass.  The
+     * legacy full-resolution staging buffer was removed — it was never used
+     * and its 4 MiB allocation failed at 1280x800, which also starved the
+     * compositor allocation.  The fields stay for the DRM interface. */
+    void    *back_buffer;    /* legacy double-buffer staging buffer (unused) */
     int      using_double_buf;
 };
 
@@ -145,8 +161,12 @@ struct drm_device {
 void drm_init(void);
 
 /* Initialize DRM with UEFI GOP framebuffer info. */
-void drm_init_gop(void *fb_addr, uint32_t width, uint32_t height,
-                  uint32_t pitch, uint32_t bpp);
+/*
+ * FIXED (v4.7.9): the GOP descriptor now carries the real pixel layout
+ * (bpp, channel masks, pitch) instead of a hard-coded assumption that the
+ * screen is 32bpp BGRA.  See fb_format.h.
+ */
+void drm_init_gop(const struct fb_format *fmt);
 
 /* Create a framebuffer. Returns fb_id or -1 on failure. */
 int drm_fb_create(uint32_t width, uint32_t height, uint32_t bpp);
@@ -227,10 +247,17 @@ struct drm_window {
 struct drm_compositor {
     struct drm_window *windows;     /* linked list head, sorted by z_order ascending */
     struct drm_window *active_window; /* currently focused window */
-    void *screen_fb;                /* screen back buffer (32bpp) */
+    /* FIXED (v4.7.9): the compositor draws straight into the loader's
+     * framebuffer mapping (see boot/boot_info.h fb_addr): the scanout may be
+     * a kernel-half virtual address and is shared into every address space, so
+     * rendering works from user-task context too.  No back-buffer allocation
+     * is made any more (the old order-10 4 MiB allocation failed on UEFI boots
+     * and spammed "alloc_pages: out of memory"); drawing goes through
+     * fb_format, and drm_compositor_swap() is a no-op for this surface. */
+    void *screen_fb;                /* scanout surface (GOP layout) */
     int screen_width;               /* screen width in pixels */
     int screen_height;              /* screen height in pixels */
-    int screen_pitch;               /* screen pitch in bytes */
+    int screen_pitch;               /* screen pitch in bytes (GOP pitch) */
     int dirty_region_x;             /* dirty rectangle x */
     int dirty_region_y;             /* dirty rectangle y */
     int dirty_region_w;             /* dirty rectangle width */
