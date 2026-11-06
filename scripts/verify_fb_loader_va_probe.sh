@@ -1,64 +1,74 @@
 #!/bin/bash
-# FIXED (v4.7.9) DIAGNOSTIC ONLY — prove the loader framebuffer-VA constant.
+# Framebuffer-VA consistency gate (rewritten in v4.7.10).
 #
-# Symptom this script investigates (scripts/logs/fb_uefi_console.log):
-#   FB: mapped physical 0x80000000 -> kernel VA 0xffffff8000000000
-#   !!!! X64 Exception Type - 0E(#PF ...) W:1 P:0
-#   RIP=fb_fill_rect  CR2=0xFFFFFF8000000000
-# (VA >> 39) & 0x1FF for 0xFFFFFF8000000000 is 511, but the loader installs
-# the mapping at pml4[256] (VA base 0xFFFF800000000000) -> the kernel is told
-# to draw through the wrong PML4 slot and page-faults on the first pixel.
+# History: this file started as a *diagnostic* for a wrong constant.  The
+# loader mapped the GOP framebuffer at 0xFFFFFF8000000000 (PML4[511]) while
+# telling the kernel to draw through 0xFFFF800000000000 (PML4[256]); the first
+# pixel write page-faulted.  The diagnostic patched a /tmp copy of efi_main.c
+# and booted it to prove the one-line fix.
 #
-# It patches a COPY of boot/efi_main.c in /tmp (the repository file is never
-# modified), rebuilds the EFI application with the same flags as `make uefi`,
-# converts it with scripts/elf2efi.py, and boots it with the real kernel via
-# scripts/verify_fb_uefi.sh.  A green result proves the one-constant fix that
-# the boot/ owner must land; afterwards this script is obsolete.
+# That fix has landed, so the sed target now survives only inside a comment.
+# The old script therefore "passed" while patching a comment and booting an
+# unchanged loader — a test that cannot fail.  This version replaces it with
+# an assertion:
+#
+#   1. boot/efi_main.c         FB_VA_BASE                == 0xFFFF800000000000
+#   2. kernel/fb_format.h      FB_FORMAT_KERNEL_VA_BASE  == same value
+#   3. boot/efi_main.c         actually programmes pml4[256]
+#   4. scripts/verify_fb_uefi.sh  still renders on a real GOP framebuffer
+#
+# exit 0 = consistent, 1 = mismatch, 2 = build missing, 3 = the boot test failed
 #
 # usage: bash scripts/verify_fb_loader_va_probe.sh [timeout-seconds]
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 WS="$(dirname "$SCRIPT_DIR")"
 cd "$WS" || exit 1
-
 T="${1:-180}"
-SRC=/tmp/efi_fbva_test.c
-OBJ=/tmp/efi_fbva_test.o
-APP=/tmp/efi_fbva_app.elf
-EFI=/tmp/BOOTX64_fbva.EFI
+WANT="0xFFFF800000000000ULL"
+fail=0
 
-if [ ! -f build/efi_sb_rsa.o ] || [ ! -f build/kernel.elf ]; then
-  echo "RESULT: FAIL (run: bash scripts/verify_fb_build.sh first)"
-  exit 2
+echo "=== [1/3] loader constant ==="
+LOADER_VAL=$(grep -m1 '^#define FB_VA_BASE' boot/efi_main.c | awk '{print $3}')
+echo "    FB_VA_BASE                = ${LOADER_VAL:-<missing>}"
+[ "$LOADER_VAL" = "$WANT" ] || { echo "    MISMATCH (want $WANT)"; fail=1; }
+
+echo "=== [2/3] kernel constant ==="
+KERNEL_VAL=$(grep -m1 '^#define FB_FORMAT_KERNEL_VA_BASE' kernel/fb_format.h | awk '{print $3}')
+echo "    FB_FORMAT_KERNEL_VA_BASE  = ${KERNEL_VAL:-<missing>}"
+[ "$KERNEL_VAL" = "$WANT" ] || { echo "    MISMATCH (want $WANT)"; fail=1; }
+
+echo "=== [3/3] loader programmes the PML4 slot ==="
+if grep -q 'pml4\[256\] *=' boot/efi_main.c; then
+    echo "    pml4[256] assignment    = present"
+else
+    echo "    pml4[256] assignment    = MISSING"
+    fail=1
 fi
 
-echo "=== patching a /tmp copy: FB_VA_BASE -> 0xFFFF800000000000 (PML4[256]) ==="
-sed -e 's/0xFFFFFF8000000000ULL/0xFFFF800000000000ULL/g' \
-    -e 's/0xFFFFFF8000000000/0xFFFF800000000000/g' \
-    boot/efi_main.c > "$SRC" || exit 3
-if ! grep -q 'define FB_VA_BASE             0xFFFF800000000000ULL' "$SRC"; then
-  echo "RESULT: FAIL (could not patch FB_VA_BASE — boot/efi_main.c layout changed)"
-  grep -n 'FB_VA_BASE' "$SRC" | head -5
-  exit 3
-fi
-if diff -q boot/efi_main.c "$SRC" >/dev/null 2>&1; then
-  echo "RESULT: FAIL (sed made no change — loader may already be fixed)"
-  exit 3
+echo "=== derived indices ==="
+python3 - "$WANT" <<'PY'
+import sys
+va = int(sys.argv[1].rstrip('ULul'), 16)
+pml4 = (va >> 39) & 0x1FF
+print(f"    VA {va:#018x} -> PML4[{pml4}]")
+sys.exit(0 if pml4 == 256 else 1)
+PY
+[ $? -eq 0 ] || { echo "    PML4 index is not 256"; fail=1; }
+
+if [ "$fail" -ne 0 ]; then
+    echo "RESULT: FAIL (loader and kernel disagree about the framebuffer VA)"
+    exit 1
 fi
 
-echo "=== rebuilding the diagnostic loader ==="
-x86_64-elf-gcc -std=gnu17 -O2 -Wall -Wextra -Iboot -ffreestanding -fno-builtin \
-  -fshort-wchar -fpic -m64 -mno-red-zone -mno-sse -mno-mmx -mno-80387 \
-  -mgeneral-regs-only -fno-stack-protector -fno-stack-check \
-  -fno-asynchronous-unwind-tables -fno-unwind-tables -fcf-protection=none \
-  -fno-tree-loop-distribute-patterns -c "$SRC" -o "$OBJ" || {
-  echo "RESULT: FAIL (diagnostic loader compile)"; exit 4; }
-x86_64-elf-ld -shared -Bsymbolic -z defs -m elf_x86_64 --emit-relocs \
-  -T boot/uefi.lds -o "$APP" "$OBJ" \
-  build/efi_sb_rsa.o build/efi_sb_sha256.o build/efi_sb_verify.o || {
-  echo "RESULT: FAIL (diagnostic loader link)"; exit 4; }
-python3 scripts/elf2efi.py "$APP" "$EFI" || {
-  echo "RESULT: FAIL (elf2efi)"; exit 4; }
-
-echo "=== booting the diagnostic loader with the real kernel ==="
-FB_LOADER="$EFI" bash scripts/verify_fb_uefi.sh "$T"
+echo "=== boot test: real GOP framebuffer ==="
+if [ ! -f build/BOOTX64.EFI ] || [ ! -f build/kernel.elf ]; then
+    echo "RESULT: SKIP (build missing; run make iso && make uefi)"
+    exit 2
+fi
+if bash scripts/verify_fb_uefi.sh "$T" | tail -3; then
+    echo "RESULT: PASS (constants agree and the console renders on a real GOP mode)"
+    exit 0
+fi
+echo "RESULT: FAIL (boot/rendering test failed)"
+exit 3

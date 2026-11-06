@@ -9,6 +9,33 @@
 
 ---
 
+## v4.7.10 (2026-11-06) — v4.7.9 四项 UEFI 特性的独立验证 + 3 处修正
+
+对 `ec93418`（v4.7.9）的运行时服务、GOP 像素格式、签名内核、多 ESP 四项做独立验证，
+不改动其设计。完整报告见 [docs/VERIFY-v4.7.9.md](docs/VERIFY-v4.7.9.md)。
+
+**验证结论（全部实测，非引用作者脚本）**
+
+- **Runtime Services 真实可用**：`SetVirtualAddressMap` 返回 `0x0`、模式=virtual、
+  4 个运行时区通过校验；`GetTime` 返回真实时间并被 RTC 采纳；
+  `GetVariable("PlatformLang")` 读到 3 字节。`-smp 4` 自研 loader 启动 242/242
+- **签名内核的 RSA 真的在算**：只翻转签名字节（摘要不变）→ 拒绝且 `reason 0x4`；
+  只翻转摘要 → `reason 0x3`；有效签名可启动。主机侧 KAT 36/36
+- **多 ESP 跨卷可用**：内核只放在第二个 FAT 卷时 `loaded from alternate ESP` 并正常启动
+- **24bpp**：内核侧为通用像素格式化，24bpp 有逐字节断言；真实 GOP 端到端只覆盖 32bpp
+  （OVMF 不提供 24bpp 模式，作者文档已如实声明）
+
+**修正**
+
+- `scripts/verify_fb_loader_va_probe.sh` 已成空测试：它 sed 的目标常量现在只存在于
+  注释中，补丁无效、启动的是同一个 loader，永远 PASS。重写为**常量一致性门禁**
+  （loader/kernel 的 framebuffer VA 必须相等且为 PML4[256]，并实跑真实 GOP 渲染）
+- `collect_runtime_regions()` 在运行时区超过数组上限时静默截断，内核会接受不完整列表。
+  改为失败关闭（超过上限即判定不可用）
+- `docs/architecture.md` 累积 41 个 UTF-8 BOM，清除为 1 个
+
+---
+
 ## v4.7.9 (2026-11-01) — 四项 UEFI 遗留项收尾：运行期服务、GOP 像素格式、签名内核、多 ESP 回退
 
 v4.7.8 报告的「仍未做」表里还剩四项 UEFI 工作，本轮把它们全部做完；打开 GOP 控制台

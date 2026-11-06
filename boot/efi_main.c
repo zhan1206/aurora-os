@@ -818,6 +818,16 @@ static int collect_runtime_regions(EFI_MEMORY_DESCRIPTOR *map, uint64_t map_size
             bi->rt_regions[n].type = d->Type;
             bi->rt_regions[n].attributes = (uint32_t)d->Attribute;
             n++;
+        } else {
+            /*
+             * FIXED (v4.7.10): more runtime ranges than the handoff array
+             * holds.  Silently truncating used to publish a partial list that
+             * the kernel still accepted, so the missing ranges were neither
+             * validated nor reported.  Refuse the handoff instead: the
+             * kernel then says "runtime calls disabled" and no one calls into
+             * unverified firmware memory.
+             */
+            all_mapped = 0;
         }
     }
     bi->rt_region_count = n;
