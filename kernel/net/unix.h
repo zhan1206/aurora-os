@@ -153,6 +153,13 @@ int  unix_sendto(struct unix_sock *sk, const void *data, int len,
 int  unix_recvfrom(struct unix_sock *sk, void *buf, int max_len,
                    struct sockaddr_un *addr, int *addrlen);
 void unix_close(struct unix_sock *sk);
+/* M3: cross-connect two fresh sockets (socketpair) under the single global
+ * socket-lock order.  Both objects must be unconnected; ownership of each
+ * stays with the caller. */
+void unix_link_pair(struct unix_sock *a, struct unix_sock *b);
+/* M3: create/destroy sockets in a loop to prove the close path never
+ * deadlocks (called from the kernel self-test). */
+int  unix_close_stress(int iterations);
 int  unix_socket_fork(struct unix_sock *sock);  /* FIXED (v4.3.3): UNIX-001 */
 int  unix_poll(struct unix_sock *sk, int events);
 /* FIXED (v4.7.7): peer address for getpeername(). */

@@ -153,6 +153,65 @@ void page_table_init(void) {
 
     asm volatile ("mov %0, %%cr4" :: "r"(cr4) : "memory");
     log_printf(LOG_LEVEL_INFO, "pagetable: SMEP+SMAP configured (CR4=0x%llx)\n", cr4);
+
+    /* M9: firmware runtime services may live above the 1 GiB identity map. */
+    kernel_window_init();
+}
+
+/*
+ * M9: map physical 0..4 GiB into the high kernel window with 2 MiB pages.
+ *
+ * 2048 huge pages = 4 PDPT entries + 4 PD pages (20 KiB), all in the
+ * kernel half of the PML4, so clone_kernel_pml4()/exec() inherit it.
+ * Executable on purpose: after SetVirtualAddressMap() the firmware's own
+ * ResetSystem/GetTime code runs from these virtual addresses.
+ */
+void kernel_window_init(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+
+    uint64_t cr3 = get_kernel_cr3();
+
+    /*
+     * The Multiboot entry code (kernel/entry.S) already installs this
+     * window before the first C instruction: the BIOS/VBE framebuffer lives
+     * at 0xFD000000 and the splash console draws to it long before the page
+     * allocator exists.  Only build it here on boot paths that did not
+     * (currently none, but keep the check so a future loader cannot end up
+     * with two different mappings of the same VA range).
+     */
+    {
+        uint64_t *pml4 = phys_to_virt(cr3);
+        int idx = (int)((KERNEL_WINDOW_BASE >> 39) & 511);
+        if (pml4[idx] & PTE_PRESENT) {
+            log_printf(LOG_LEVEL_INFO,
+                       "pagetable: runtime window 0x%llx already mapped by the "
+                       "entry code\n", (unsigned long long)KERNEL_WINDOW_BASE);
+            return;
+        }
+    }
+
+    int mapped = 0;
+    for (uint64_t pa = 0; pa < KERNEL_WINDOW_SIZE; pa += 0x200000ULL) {
+        if (map_huge_page_2mb(cr3, KERNEL_WINDOW_BASE + pa, pa,
+                              PTE_RW) != 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "pagetable: runtime window mapping stopped at %llu MiB\n",
+                       (unsigned long long)(pa >> 20));
+            return;
+        }
+        mapped++;
+    }
+    log_printf(LOG_LEVEL_INFO,
+               "pagetable: runtime window 0x%llx..0x%llx mapped (%d x 2MiB)\n",
+               (unsigned long long)KERNEL_WINDOW_BASE,
+               (unsigned long long)KERNEL_WINDOW_END, mapped);
+}
+
+void *kernel_window_ptr(uint64_t phys) {
+    if (phys >= KERNEL_WINDOW_SIZE) return NULL;
+    return (void *)(uintptr_t)(KERNEL_WINDOW_BASE + phys);
 }
 
 uint64_t get_kernel_cr3(void) {

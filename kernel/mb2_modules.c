@@ -197,6 +197,70 @@ int mb2_modules_capture(uint32_t magic, const void *mb_info) {
     return modules;
 }
 
+/* ================================================================
+ * M8: Multiboot2 framebuffer tag (type 8)
+ * ================================================================ */
+#define MB2_TAG_FRAMEBUFFER  8u
+#define MB2_FB_MIN_SIZE      32u    /* through framebuffer_type + reserved */
+#define MB2_FB_PALETTE_HDR   4u     /* palette_num_colors + 1 pad, after 32 */
+
+int mb2_framebuffer_capture(uint32_t magic, const void *mb_info,
+                            struct mb2_fb_info *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (magic != MB2_BOOT_MAGIC || !mb_info) return 0;
+
+    uint8_t *base = (uint8_t *)(uintptr_t)mb_info;
+    uint32_t total = *(const uint32_t *)(uintptr_t)base;
+    if (total < MB2_HEADER_SIZE || total > (16u << 20)) return 0;
+
+    uint32_t off = MB2_HEADER_SIZE;
+    for (int guard = 0; guard < 256; guard++) {
+        if (off + MB2_HEADER_SIZE > total) break;
+        const uint32_t *tag = (const uint32_t *)(uintptr_t)(base + off);
+        uint32_t type = tag[0];
+        uint32_t size = tag[1];
+        if (type == MB2_TAG_END) break;
+        if (size < MB2_HEADER_SIZE || off + size > total) break;
+
+        if (type == MB2_TAG_FRAMEBUFFER && size >= MB2_FB_MIN_SIZE) {
+            const uint8_t *p = (const uint8_t *)tag;
+            out->addr   = *(const uint64_t *)(const void *)(p + 8);
+            out->pitch  = *(const uint32_t *)(const void *)(p + 16);
+            out->width  = *(const uint32_t *)(const void *)(p + 20);
+            out->height = *(const uint32_t *)(const void *)(p + 24);
+            out->bpp    = p[28];
+            out->type   = p[29];
+            if (out->type == 1 && size >= MB2_FB_MIN_SIZE + 6) {
+                out->red_pos   = p[32];
+                out->red_size  = p[33];
+                out->green_pos = p[34];
+                out->green_size= p[35];
+                out->blue_pos  = p[36];
+                out->blue_size = p[37];
+            }
+            (void)MB2_FB_PALETTE_HDR;
+            out->valid = (out->type == 1 && out->addr != 0 &&
+                          out->width >= 320 && out->height >= 200 &&
+                          out->pitch >= out->width * 2 &&
+                          out->bpp >= 15 && out->bpp <= 32);
+            log_printf(LOG_LEVEL_INFO,
+                       "mb2: framebuffer %ux%u %ubpp type=%u pitch=%u addr=0x%llx "
+                       "(masks r%d@%u g%d@%u b%d@%u)\n",
+                       out->width, out->height, out->bpp, out->type,
+                       out->pitch, (unsigned long long)out->addr,
+                       out->red_size, out->red_pos, out->green_size,
+                       out->green_pos, out->blue_size, out->blue_pos);
+            return out->valid;
+        }
+
+        uint32_t advance = (size + MB2_TAG_ALIGN - 1u) & ~(MB2_TAG_ALIGN - 1u);
+        if (advance < MB2_HEADER_SIZE) break;
+        off += advance;
+    }
+    return 0;
+}
+
 int mb2_squashfs_present(void) {
     return g_sqfs_present;
 }

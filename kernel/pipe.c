@@ -27,6 +27,7 @@
 /* FIXED (v4.3.6): UA-001 */
 #include "include/user_access.h"
 #include "include/errno.h"
+#include "include/selftest.h"
 #include "mem.h"
 #include <string.h>
 #include <stdint.h>
@@ -89,7 +90,50 @@ struct pipe_ring {
     struct pipe_blocked_node *blocked_writers;  /* linked list of blocked writers */
     struct inode *read_inode;   /* FIXED (v4.2.0): back-pointer to read inode */
     struct inode *write_inode;  /* FIXED (v4.2.0): back-pointer to write inode */
+    /* FIXED (M5): lifetime is now reference counted.
+     *
+     * The old design kept ONE closed ring alive in a static "retired"
+     * pointer until the next pipe_create(), so every pipe creation freed
+     * the previous retired ring and the window in which a woken task could
+     * still touch a freed ring was merely narrowed, not closed; with more
+     * than one pipe closed in flight the ring could also be freed while a
+     * woken reader still re-acquired its lock.
+     *
+     *   refs = one per inode that still points at the ring
+     *        + one per pipe_read()/pipe_write()/pipe_close() in flight
+     *
+     * A blocked task holds its call reference across schedule(), so the
+     * ring it will re-lock is guaranteed to be alive, and 0 means nobody
+     * can name the ring any more.  Guarded by pipe_global_lock. */
+    int      refs;
 };
+
+/* Protects inode->priv publication and ring->refs.  Lock order:
+ *   pipe_global_lock -> ring->lock   (never the other way round). */
+static spinlock_t pipe_global_lock = { 0 };
+
+/* Publish-safe acquire: returns a ring with one reference held, or NULL
+ * when the inode's end was already closed. */
+static struct pipe_ring *pipe_ring_acquire(struct inode *inode) {
+    if (!inode) return NULL;
+    spin_lock(&pipe_global_lock);
+    struct pipe_ring *ring = (struct pipe_ring *)inode->priv;
+    if (ring) ring->refs++;
+    spin_unlock(&pipe_global_lock);
+    return ring;
+}
+
+/* Drop a reference; frees the ring when it was the last one.  Never call
+ * with ring->lock held. */
+static void pipe_ring_release(struct pipe_ring *ring) {
+    if (!ring) return;
+    int freed = 0;
+    spin_lock(&pipe_global_lock);
+    ring->refs--;
+    if (ring->refs <= 0) freed = 1;
+    spin_unlock(&pipe_global_lock);
+    if (freed) kfree(ring);
+}
 
 /* ================================================================
  * FIXED (v4.6.0): RPT-§4.8 — waiter-list helpers.
@@ -142,12 +186,10 @@ static int pipe_open(struct inode *inode, struct file *filp) {
     return 0;
 }
 
-static ssize_t pipe_read(struct file *filp, void *buf, size_t count,
-                         off_t *offset) {
+/* Body runs with one ring reference already held by the caller (M5). */
+static ssize_t pipe_read_body(struct pipe_ring *ring, void *buf, size_t count,
+                              off_t *offset) {
     (void)offset;
-    if (!filp || !filp->inode) return -1;
-    struct pipe_ring *ring = (struct pipe_ring *)filp->inode->priv;
-    if (!ring) return -1;
 
     /*
      * FIXED (v4.6.0): RPT-§7.1 — EOF/EPIPE semantics.
@@ -231,12 +273,22 @@ static ssize_t pipe_read(struct file *filp, void *buf, size_t count,
     }
 }
 
-static ssize_t pipe_write(struct file *filp, const void *buf, size_t count,
-                          off_t *offset) {
-    (void)offset;
-    if (!filp || !filp->inode) return -1;
-    struct pipe_ring *ring = (struct pipe_ring *)filp->inode->priv;
+/* M5: the entry point owns a ring reference for the whole call, including
+ * the blocked intervals, so a concurrent close() can retire the inodes but
+ * can never free the ring under this task's feet. */
+static ssize_t pipe_read(struct file *filp, void *buf, size_t count,
+                         off_t *offset) {
+    struct pipe_ring *ring = pipe_ring_acquire(filp ? filp->inode : NULL);
     if (!ring) return -1;
+    ssize_t ret = pipe_read_body(ring, buf, count, offset);
+    pipe_ring_release(ring);
+    return ret;
+}
+
+/* Body runs with one ring reference already held by the caller (M5). */
+static ssize_t pipe_write_body(struct pipe_ring *ring, const void *buf,
+                               size_t count, off_t *offset) {
+    (void)offset;
 
     /*
      * FIXED (v4.6.0): RPT-§7.1 — the blanket ring->closed check is gone:
@@ -398,14 +450,29 @@ static ssize_t pipe_write(struct file *filp, const void *buf, size_t count,
     return (ssize_t)total;
 }
 
-/* FIXED (v4.7.0): one retired ring is kept alive until the next pipe
- * creation so woken waiters can never re-lock a freed block (see below). */
-static struct pipe_ring *pipe_retired_ring = NULL;
+static ssize_t pipe_write(struct file *filp, const void *buf, size_t count,
+                          off_t *offset) {
+    struct pipe_ring *ring = pipe_ring_acquire(filp ? filp->inode : NULL);
+    if (!ring) return -1;
+    ssize_t ret = pipe_write_body(ring, buf, count, offset);
+    pipe_ring_release(ring);
+    return ret;
+}
 
 static int pipe_close(struct inode *inode, struct file *filp) {
     if (!inode) return 0;
+
+    /* M5: detach the inode from the ring under the publication lock, take a
+     * working reference, and drop the inode's own reference.  From here on
+     * no new reader/writer can acquire the ring (inode->priv is NULL), so
+     * refs can only fall to zero after this function's reference is gone. */
+    spin_lock(&pipe_global_lock);
     struct pipe_ring *ring = (struct pipe_ring *)inode->priv;
-    if (!ring) return 0;
+    if (!ring) { spin_unlock(&pipe_global_lock); return 0; }
+    inode->priv = NULL;
+    ring->refs++;              /* working reference for this call */
+    ring->refs--;              /* inode's ownership reference */
+    spin_unlock(&pipe_global_lock);
 
     /* Spinlock for SMP safety: prevent concurrent close from both ends */
     pipe_spin_lock(&ring->lock);
@@ -441,36 +508,15 @@ static int pipe_close(struct inode *inode, struct file *filp) {
         pipe_wake_all(&ring->blocked_writers);
     }
 
-    /* If both ends closed, free the ring.
-     * FIXED (v4.2.0): Set both inode->priv to NULL to prevent
-     * caller from accessing freed memory via the other inode.
-     * (BUG-FS-H1 / Top 10 #5) */
-    if (!ring->read_open && !ring->write_open) {
-        if (ring->read_inode)  ring->read_inode->priv  = NULL;
-        if (ring->write_inode) ring->write_inode->priv = NULL;
-        inode->priv = NULL;
-        pipe_spin_unlock(&ring->lock);
-
-        /*
-         * FIXED (v4.7.0): do not free the ring here.
-         *
-         * A task that was blocked in pipe_read()/pipe_write() is woken by
-         * this close, but it has not RUN yet: it still holds a stale `ring`
-         * pointer and will re-acquire ring->lock as soon as it is scheduled.
-         * Freeing immediately made that re-acquisition a use-after-free (the
-         * lock word itself lives in the freed block).  The ring is retired
-         * instead and released by the next pipe_create_internal() — by then
-         * every woken task has observed ring->closed and returned.
-         */
-        if (pipe_retired_ring && pipe_retired_ring != ring) {
-            kfree(pipe_retired_ring);
-        }
-        pipe_retired_ring = ring;
-    } else {
-        pipe_spin_unlock(&ring->lock);
-    }
+    /* M5: the ring is NOT freed here.  The reference dropped at the end of
+     * this function (and, for the other end, in its own close) is what
+     * decides the lifetime.  A task woken by the wake_all above still holds
+     * its call reference until it has re-locked the ring and observed
+     * ring->closed, so the re-acquisition can never touch freed memory. */
+    pipe_spin_unlock(&ring->lock);
 
     (void)filp;
+    pipe_ring_release(ring);   /* working reference */
     return 0;
 }
 
@@ -506,10 +552,6 @@ static struct file_ops pipe_write_ops = {
 int pipe_create_internal(int *kfds) {
     if (!kfds) return -1;
 
-    if (pipe_retired_ring) {
-        kfree(pipe_retired_ring);
-        pipe_retired_ring = NULL;
-    }
     kfds[0] = -1;
     kfds[1] = -1;
 
@@ -519,6 +561,7 @@ int pipe_create_internal(int *kfds) {
     memset(ring, 0, sizeof(*ring));
     ring->read_open  = 1;
     ring->write_open = 1;
+    ring->refs       = 2;   /* M5: one reference per end inode */
 
     /* Create read-end inode */
     struct inode *rinode = (struct inode *)kmalloc(sizeof(*rinode));
@@ -558,18 +601,23 @@ int pipe_create_internal(int *kfds) {
     int rfd = fd_alloc(current, rfilp);
     int wfd = fd_alloc(current, wfilp);
     if (rfd < 0 || wfd < 0) {
-        if (rfd >= 0) fd_close(current, rfd);
+        int closed = 0;
+        if (rfd >= 0) { fd_close(current, rfd); closed++; }
         else if (rfilp) { kfree(rfilp); rfilp = NULL; }
-        if (wfd >= 0) fd_close(current, wfd);
+        if (wfd >= 0) { fd_close(current, wfd); closed++; }
         else if (wfilp) { kfree(wfilp); wfilp = NULL; }
         /*
-         * FIXED (v4.2.0): Only free ring if pipe_close didn't already
-         * free it (i.e., both ends weren't closed).  Check inode->priv
-         * to determine if the ring was already freed by pipe_close.
-         * Also clear inode->priv to prevent dangling pointers.
-         * (BUG-FS-H1 / Top 10 #5)
+         * At most one of the two descriptors can have been allocated here
+         * (rfd<0 or wfd<0), so at most one pipe_close() ran and dropped one
+         * of the two initial references: the ring is still alive and this
+         * function still owns it.  Detach the remaining end explicitly and
+         * free the ring once.
          */
-        if (rinode->priv) kfree(rinode->priv);
+        if (closed) {
+            rinode->priv = NULL;
+            winode->priv = NULL;
+        }
+        kfree(ring);
         kfree(rinode); kfree(winode);
         return -1;
     }
@@ -619,5 +667,45 @@ int sys_pipe(int *fds) {
         return -1;
     }
 
+    return 0;
+}
+
+/* ================================================================
+ * M5: pipe lifetime self-test.
+ *
+ * The old design could keep at most one closed ring alive; the 256-entry
+ * static retired array version refused new pipes once it filled.  Creating
+ * and destroying far more pipes than the old table could hold proves the
+ * reference-counted lifetime is really unbounded.
+ * ================================================================ */
+int pipe_lifetime_selftest(void) {
+    int ok = 1;
+    for (int i = 0; i < 100000; i++) {
+        int fds[2];
+        if (pipe_create_internal(fds) != 0) { ok = 0; break; }
+        fd_close(current, fds[0]);
+        fd_close(current, fds[1]);
+    }
+    selftest_check("M5: 100000 pipe create/destroy cycles", ok);
+
+    /* Data still flows through a pipe that coexists with churn.  The VFS
+     * entry points are used directly: sys_read()/sys_write() validate their
+     * buffer as a user pointer (the kernel stack is not one). */
+    int fds[2];
+    if (pipe_create_internal(fds) == 0) {
+        struct file *wf = (struct file *)fd_get(current, fds[1]);
+        struct file *rf = (struct file *)fd_get(current, fds[0]);
+        const char *wbuf = "M5OK";
+        char rbuf[8];
+        memset(rbuf, 0, sizeof(rbuf));
+        ssize_t wn = wf ? vfs_write(wf, wbuf, 4) : -1;
+        ssize_t rn = rf ? vfs_read(rf, rbuf, 4) : -1;
+        selftest_check("M5: data intact after pipe churn",
+                       wn == 4 && rn == 4 && memcmp(wbuf, rbuf, 4) == 0);
+        fd_close(current, fds[0]);
+        fd_close(current, fds[1]);
+    } else {
+        selftest_check("M5: data intact after pipe churn", 0);
+    }
     return 0;
 }

@@ -26,6 +26,7 @@
 #include "rtc.h"
 #include "acpi.h"
 #include "sysv_ipc.h"
+#include "include/selftest.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -2962,6 +2963,9 @@ static long sys_ioctl(int fd, int request, void *arg) {
 /* ================================================================
  * SYS_POLL — Wait for events on file descriptors
  * ================================================================ */
+/* M1: defined next to the epoll code below; poll() uses the same probe. */
+static short fd_poll_probe(int fd, short events);
+
 static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
     if (!fds || nfds <= 0) { current->t_errno = EINVAL; return -1; }
 
@@ -2997,28 +3001,13 @@ static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
                     ready++;
                 }
             } else if (kfds[i].fd > 0) {
-                /* AF_UNIX (v4.2.6): Check for Unix domain socket */
-                struct unix_sock *usk = fd_to_unix_sock(kfds[i].fd);
-                if (usk) {
-                    int rev = unix_poll(usk, kfds[i].events);
-                    if (rev) {
-                        kfds[i].revents |= (short)rev;
-                        ready++;
-                    }
-                    continue;
-                }
-
-                struct file *filp = (struct file *)fd_get(current, kfds[i].fd);
-                if (filp) {
-                    if (filp->inode && filp->offset < (off_t)filp->inode->size) {
-                        kfds[i].revents |= POLLIN;
-                        ready++;
-                    }
-                    if (kfds[i].events & POLLOUT) {
-                        if (filp->inode && !(filp->flags & O_RDONLY)) {
-                            kfds[i].revents |= POLLOUT;
-                        }
-                    }
+                /* M1: one shared probe for AF_UNIX, TCP, UDP and files, so
+                 * poll() and epoll_wait() can never disagree about a
+                 * descriptor's readiness. */
+                short rev = fd_poll_probe(kfds[i].fd, kfds[i].events);
+                if (rev) {
+                    kfds[i].revents |= rev;
+                    ready++;
                 }
             }
         }
@@ -3083,7 +3072,12 @@ struct eventpoll {
 static struct eventpoll g_epolls[MAX_EPOLLS];
 
 /* Readiness probe with the same semantics as sys_poll's inner loop.
- * Returns the ready POLLIN/POLLOUT bits for fd, or 0 if not ready. */
+ * Returns the ready POLLIN/POLLOUT bits for fd, or 0 if not ready.
+ *
+ * M1: TCP and UDP descriptors are wired in here.  Before this the probe
+ * only understood console, AF_UNIX and regular files, so epoll_wait()
+ * reported nothing for a socket and a single-threaded event loop had to
+ * busy-poll recv(). */
 static short fd_poll_probe(int fd, short events) {
     if (fd < 0 || fd >= MAX_FDS) return 0;
 
@@ -3091,6 +3085,29 @@ static short fd_poll_probe(int fd, short events) {
         extern int console_has_input(void);
         if (console_has_input()) return POLLIN;
         return 0;
+    }
+
+    int stype = fd_entry_type_of(current, fd);
+
+    if (stype == FD_ENTRY_TCP) {
+        int id = fd_tcp_id(current, fd);
+        if (id < 0) return POLLHUP;
+        short nrev = tcp_poll_ready(id);
+        short rev = 0;
+        if (nrev & NET_POLL_IN)  rev |= POLLIN;
+        if ((nrev & NET_POLL_OUT) && (events & POLLOUT)) rev |= POLLOUT;
+        if (nrev & NET_POLL_HUP) rev |= POLLHUP;
+        if (nrev & NET_POLL_ERR) rev |= POLLERR;
+        return rev;
+    }
+
+    if (stype == FD_ENTRY_UDP) {
+        uint16_t port = fd_udp_port(current, fd);
+        short nrev = udp_poll_ready(port);
+        short rev = 0;
+        if (nrev & NET_POLL_IN)  rev |= POLLIN;
+        if ((nrev & NET_POLL_OUT) && (events & POLLOUT)) rev |= POLLOUT;
+        return rev;
     }
 
     struct unix_sock *usk = fd_to_unix_sock(fd);
@@ -3211,10 +3228,10 @@ static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
     struct epoll_event revs[MAX_EPITEMS];
     int timeout_ms = timeout;
     int timeout_neg = (timeout < 0);
-    int waited = 0;
+    int64_t elapsed_ms = 0;
     int nready = 0;
 
-    do {
+    for (;;) {
         nready = 0;
         for (int i = 0; i < MAX_EPITEMS && nready < maxevents; i++) {
             if (!ep->items[i].used) continue;
@@ -3228,16 +3245,65 @@ static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
         }
 
         if (nready > 0 || timeout_ms == 0) break;
+        if (!timeout_neg && elapsed_ms >= timeout_ms) break;
 
-        if (timeout_neg || waited < timeout_ms) {
-            /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
-            current->sleep_until = perf.uptime_ticks + 1;
-            task_block_current();
-            schedule();
-            waited += 10;
-            if (!timeout_neg && waited >= timeout_ms) break;
+        /* M1: park on the net readiness queue instead of re-scanning the
+         * interest list every 10 ms.  net_poll_wakeup_all() is called by
+         * net_poll() whenever it drained a frame, so a packet arriving on
+         * any of the monitored sockets wakes this task exactly once. */
+        int registered = (net_poll_waiter_add(current) == 0);
+
+        /* Close the registration race: a frame may have been processed
+         * between the scan above and the enqueue, and the wakeup for it is
+         * already gone.  Re-scan after registering, and let the stack make
+         * progress once before sleeping. */
+        net_poll();
+        nready = 0;
+        for (int i = 0; i < MAX_EPITEMS && nready < maxevents; i++) {
+            if (!ep->items[i].used) continue;
+            short rev = fd_poll_probe(ep->items[i].fd,
+                                      (short)ep->items[i].event.events);
+            if (rev) {
+                revs[nready].events = (uint32_t)rev;
+                revs[nready].data = ep->items[i].event.data;
+                nready++;
+            }
         }
-    } while (nready == 0 && (timeout_neg || waited < timeout_ms));
+        if (nready > 0) {
+            if (registered) net_poll_waiter_remove(current);
+            break;
+        }
+
+        uint64_t t0 = perf.uptime_ticks;
+        if (!timeout_neg) {
+            int remaining = timeout_ms - (int)elapsed_ms;
+            uint64_t ticks = (uint64_t)((remaining + 9) / 10);
+            if (ticks == 0) ticks = 1;
+            current->sleep_until = t0 + ticks;
+            sleepers_inc();          /* PERF-SLEEP-GUARD */
+        } else {
+            current->sleep_until = 0;
+        }
+        if (!registered) {
+            /* Waiter table full: degrade to a 10 ms timed re-scan rather
+             * than sleeping where no wakeup can ever reach us. */
+            current->sleep_until = t0 + 1;
+            sleepers_inc();
+        }
+
+        /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
+        task_block_current();
+        schedule();
+        if (registered) net_poll_waiter_remove(current);
+
+        uint64_t delta = perf.uptime_ticks - t0;
+        if (delta > 0) elapsed_ms += (int64_t)delta * 10;
+
+        if (current->sig && signal_would_deliver(current)) {
+            current->t_errno = EINTR;
+            return -1;
+        }
+    }
 
     if (nready > 0) {
         if (safe_copy_to_user(events, revs,
@@ -4676,15 +4742,12 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2]) {
         struct unix_sock *sk2 = unix_socket_create(type);
         if (!sk2) { unix_close(sk1); current->t_errno = ENOMEM; return -1; }
 
-        /* Cross-connect the two sockets */
-        spin_lock(&sk1->lock);
-        spin_lock(&sk2->lock);
-        sk1->peer = sk2;
-        sk2->peer = sk1;
-        sk1->state = UNIX_CONNECTED;
-        sk2->state = UNIX_CONNECTED;
-        spin_unlock(&sk2->lock);
-        spin_unlock(&sk1->lock);
+        /* Cross-connect the two sockets.  M3: this used to take sk1 then
+         * sk2 in creation order, which is not the address order that
+         * unix_close()'s unix_lock_pair() uses; a concurrent close of the
+         * pair could therefore deadlock.  unix_link_pair() applies the
+         * single global order. */
+        unix_link_pair(sk1, sk2);
 
         /* FIXED (v4.6.0): RPT-§9.1 — install through the typed helper
          * (AF_UNIX entries stay untagged raw pointers for net/unix.c)
@@ -5335,26 +5398,78 @@ static int futex_requeue(int *src, int max_wake, int *dst, int max_requeue) {
 }
 
 /* Register a waiter.  Returns 0 on success, -1 when the global waiter
- * table is full (the caller must not block in that case). */
-static int futex_wait_add(int *uaddr, struct task_struct *task, uint32_t bitset,
-                          uint64_t deadline) {
-    int ok = -1;
-    uint64_t key = futex_key(uaddr);
+ * table is full (the caller must not block in that case).
+ * Retained for FUTEX_REQUEUE-style bookkeeping and kernel selftests; the
+ * blocking path itself uses futex_wait_atomic() (M4). */
+
+/*
+ * M4: lost-wakeup-free wait.
+ *
+ * The old sequence was "read value -> enqueue -> block" with the read and
+ * the enqueue in separate critical sections.  A waker that stored the new
+ * value and called FUTEX_WAKE in that window found an empty waiter table,
+ * returned 0, and the waiter then blocked forever on a value that had
+ * already changed (classic lost wakeup).
+ *
+ * The whole protocol now runs under futex_lock, which is also the lock
+ * futex_wake()/futex_requeue() take:
+ *
+ *   1. re-read *uaddr            -> changed: EAGAIN, nothing enqueued
+ *   2. enqueue + mark BLOCKED    -> any later FUTEX_WAKE sees us
+ *   3. release futex_lock
+ *
+ * A waker that runs before step 2 is ordered before it by the lock, so its
+ * store is visible to the re-read in step 1.  A waker that runs after step 2
+ * finds the waiter and task_wakeup()s it (the task is already off the run
+ * queue and cannot miss the wakeup).
+ *
+ * Returns: 0 blocked (and later woken/timed out), 1 value changed (EAGAIN),
+ * -1 waiter table full, -2 uaddr unreadable (EFAULT).
+ */
+static int futex_wait_atomic(int *uaddr, int val, uint32_t bitset,
+                             uint64_t deadline, int has_timeout) {
     spin_lock(&futex_lock);
-    for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
-        if (!futex_waiters[i].used) {
-            futex_waiters[i].key = key;
-            futex_waiters[i].task = task;
-            futex_waiters[i].bitset = bitset;
-            futex_waiters[i].deadline = deadline;
-            futex_waiters[i].was_woken = 0;
-            futex_waiters[i].used = 1;
-            ok = 0;
-            break;
-        }
+
+    int cur_val;
+    if (safe_copy_from_user(&cur_val, uaddr, sizeof(int)) != 0) {
+        spin_unlock(&futex_lock);
+        return -2;
     }
+    if (cur_val != val) {
+        spin_unlock(&futex_lock);
+        return 1;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
+        if (!futex_waiters[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        spin_unlock(&futex_lock);
+        return -1;              /* caller reports EAGAIN */
+    }
+
+    futex_waiters[slot].key      = futex_key(uaddr);
+    futex_waiters[slot].task     = current;
+    futex_waiters[slot].bitset   = bitset;
+    futex_waiters[slot].deadline = deadline;
+    futex_waiters[slot].was_woken = 0;
+    futex_waiters[slot].used     = 1;
+
+    if (has_timeout) {
+        current->sleep_until = deadline;
+        sleepers_inc();         /* PERF-SLEEP-GUARD */
+    } else {
+        /* An infinite wait must not inherit a stale deadline. */
+        current->sleep_until = 0;
+    }
+
+    /* Atomic with the enqueue: the task leaves the run queue while
+     * futex_lock is still held, so no waker can observe a registered but
+     * still-runnable waiter and no waker can miss a blocked one. */
+    task_block_current();
     spin_unlock(&futex_lock);
-    return ok;
+    return 0;
 }
 
 /* FUTEX-002: was this task released by futex_wake (rather than a
@@ -5438,23 +5553,26 @@ static long sys_futex(int *uaddr, int futex_op, int val,
             deadline = perf.uptime_ticks + target_ticks;
         }
 
-        /* FIXED (v4.6.0): RPT-§9.1 — if the waiter table is full, fail
-         * the wait instead of blocking a task that nobody can wake. */
-        if (futex_wait_add(uaddr, current, bitset, deadline) != 0) {
+        /* M4: enqueue + block in one critical section (see
+         * futex_wait_atomic).  The value is re-read after enqueueing, so a
+         * wakeup that raced with the enqueue turns into EAGAIN instead of a
+         * permanent sleep. */
+        int wait_rc = futex_wait_atomic(uaddr, val, bitset, deadline,
+                                        timeout != NULL);
+        if (wait_rc == 1) {          /* value changed before we blocked */
             current->t_errno = EAGAIN;
             return -1;
         }
-        if (timeout) {
-            current->sleep_until = deadline;
-            sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
-        } else {
-            /* FUTEX-002: an infinite wait must not inherit a stale
-             * deadline from an earlier sleep — the PIT scan wakes any
-             * BLOCKED task with a past non-zero deadline. */
-            current->sleep_until = 0;
+        if (wait_rc == -1) {         /* waiter table full */
+            current->t_errno = EAGAIN;
+            return -1;
         }
+        if (wait_rc == -2) {         /* uaddr unreadable */
+            current->t_errno = EFAULT;
+            return -1;
+        }
+
         /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
-        task_block_current();
         schedule();
         /* FUTEX-002: distinguish the wake reason before unlinking. */
         int woken_by_wake = (timeout != NULL) ? futex_was_woken(current) : 1;
@@ -5489,6 +5607,103 @@ static long sys_futex(int *uaddr, int futex_op, int val,
 
     current->t_errno = ENOSYS;
     return -1;
+}
+
+/* ================================================================
+ * M1 / M4 self-tests.
+ *
+ * Run from kernel/selftest.c through a weak hook, exactly like the S1..S10
+ * subsystem hooks: the test lives next to the code it exercises.
+ * ================================================================ */
+int m_abi_selftest(void) {
+    void *phys = alloc_page();
+    if (!phys) { selftest_check("M1: alloc_page for user mapping", 0); return 0; }
+    uint64_t uva = 0x70400000ULL;   /* above the 1 GiB identity map */
+    if (map_user_page(get_kernel_cr3(), uva, (uint64_t)(uintptr_t)phys,
+                      PTE_RW) != 0) {
+        free_page(phys);
+        selftest_check("M1: map_user_page for event buffer", 0);
+        return 0;
+    }
+
+    /* The buffers are USER pages: with SMAP enabled (QEMU -cpu max) the
+     * kernel may only touch them through the stac/clac-safe copy helpers.
+     * Direct stores here faulted with a real SMAP violation on the first
+     * -cpu max run, which is itself worth recording as a fixed bug. */
+    void *uev  = (void *)(uintptr_t)uva;
+    void *uout = (void *)(uintptr_t)(uva + 128);
+    void *ufw  = (void *)(uintptr_t)(uva + 256);
+    void *uts  = (void *)(uintptr_t)(uva + 320);
+
+    /* ---------------- M1: epoll readiness on a TCP descriptor --------- */
+    int tid = tcp_test_open_established(40001, 40002, 7000, 9000);
+    int fd = (tid >= 0) ? fd_socket_install(current, FD_ENTRY_TCP, tid) : -1;
+    selftest_check("M1: install established test TCP socket", fd >= 0);
+
+    if (fd >= 0) {
+        int epfd = (int)sys_epoll_create1(8, 0);
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = POLLIN;
+        ev.data = (uint64_t)fd;
+        (void)safe_copy_to_user(uev, &ev, sizeof(ev));
+
+        selftest_check("M1: epoll_ctl ADD on TCP fd",
+                       epfd >= 0 &&
+                       sys_epoll_ctl(epfd, EPOLL_CTL_ADD, fd,
+                                     (struct epoll_event *)uev) == 0);
+
+        selftest_check("M1: idle TCP socket not reported ready",
+                       sys_epoll_wait(epfd, (struct epoll_event *)uout, 1, 0) == 0);
+
+        /* The timeout path must really sleep (the M1 acceptance criterion is
+         * "no busy polling"): a 100 ms wait on an idle socket has to consume
+         * roughly 100 ms of wall time, not return immediately. */
+        uint64_t t0 = perf.uptime_ticks;
+        long n_to = sys_epoll_wait(epfd, (struct epoll_event *)uout, 1, 100);
+        uint64_t dt = perf.uptime_ticks - t0;
+        selftest_check("M1: epoll_wait(timeout) sleeps instead of spinning",
+                       n_to == 0 && dt >= 8 && dt <= 40);   /* ~80-400 ms */
+
+        const uint8_t lo[4] = { 127, 0, 0, 1 };
+        (void)tcp_test_inject(lo, 40002, lo, 40001, 7000, 9000,
+                              TCP_ACK | TCP_PSH, "M1", 2);
+        long n_rdy = sys_epoll_wait(epfd, (struct epoll_event *)uout, 1, 50);
+        struct epoll_event out;
+        memset(&out, 0, sizeof(out));
+        (void)safe_copy_from_user(&out, uout, sizeof(out));
+        selftest_check("M1: TCP data makes epoll report POLLIN",
+                       n_rdy == 1 && (out.events & POLLIN));
+    }
+
+    /* ---------------- M4: futex wait protocol ------------------------- */
+    int v = 5;
+    (void)safe_copy_to_user(ufw, &v, sizeof(v));
+    long r = sys_futex((int *)ufw, FUTEX_WAIT, 4, NULL, NULL, 0);
+    selftest_check("M4: FUTEX_WAIT with mismatched value -> EAGAIN",
+                   r == -1 && current->t_errno == EAGAIN);
+
+    /* Enqueue + block + PIT deadline: the value never changes, so the only
+     * way out is the timeout — proof that the waiter was actually enqueued
+     * and that the timeout path still works after the atomic rework. */
+    v = 7;
+    (void)safe_copy_to_user(ufw, &v, sizeof(v));
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 20 * 1000 * 1000;      /* 20 ms */
+    (void)safe_copy_to_user(uts, &ts, sizeof(ts));
+    uint64_t ft0 = perf.uptime_ticks;
+    r = sys_futex((int *)ufw, FUTEX_WAIT, 7, (struct timespec *)uts, NULL, 0);
+    uint64_t fdt = perf.uptime_ticks - ft0;
+    selftest_check("M4: FUTEX_WAIT enqueues and times out",
+                   r == -1 && current->t_errno == ETIMEDOUT && fdt >= 1);
+
+    /* A wake with no waiter must not corrupt the table nor report work. */
+    selftest_check("M4: FUTEX_WAKE with no waiter returns 0",
+                   sys_futex((int *)ufw, FUTEX_WAKE, 1, NULL, NULL, 0) == 0);
+
+    free_page(phys);
+    return 0;
 }
 
 /* ================================================================

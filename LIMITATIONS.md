@@ -1,5 +1,22 @@
 # AuroraOS 已知限制 (v4.8.0)
 
+## M 系列修订说明（2026-11-07，未打 tag）
+
+`docs/RELEASE-1.0-BACKLOG.md` 的 M1–M10 已逐项实现并实测，证据见
+`docs/evidence/M-SERIES.md`。本节只记录**仍然成立**的限制，避免旧文与新实现冲突。
+
+| 项 | 仍存在的限制 |
+|---|---|
+| M1 | guest 内 127.0.0.1 的 TCP 回环连接能建立，但 `write()` 立即 `ECONNRESET`（SYN-ACK 源地址走了物理网卡地址）。验收改用 QEMU user-net 的真实远端对端 |
+| M3 | 用户态每轮 `socketpair+close` 约 10 ms（一次系统调用周转≈一个 tick），10 万次改在内核态完成；用户态做 850 轮（含 50 轮两进程并发关闭同一对） |
+| M4 | 无 `CLONE_VM`；SysV `shmget/shmat` 的段是创建者专属（fork 子进程 `shmat` 返回 `EINVAL`），两进程无法共享 futex 字 → **pthread 级双进程压力测试未完成** |
+| M6 | 容器内无 dosfstools、mtools 的 `mcheck` 是 `mdir` 软链 → fsck 用自写 `tools/fat32_check.py`（不复用外部工具） |
+| M8 | OVMF 的 GOP 只给 32bpp → **24bpp GOP 环境未找到**，改用 GRUB/VBE 真实 24bpp 扫描输出 + 截图；**16bpp 端到端未达成**（GRUB 2.12 无论请求 16bpp 都回落 24bpp），仅像素层 32 项断言覆盖 |
+| M9 | 高位窗口固定镜像 0..4 GiB；运行时区若被固件放在 4 GiB 以上仍会如实禁用 |
+| M10 | 默认超时已翻倍并保持"见 verdict 即退出"；TCG 下 291 项自检约 60–90 s，仍建议 CI 用 KVM |
+
+
+
 ## v4.8.0 修订说明（1.0 S 级差距全清）
 
 v4.8.0 完成了 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 S 级差距，本文件相应更正了
@@ -285,11 +302,8 @@ The following items were reported as limitations but have been verified as fixed
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
 <!-- DOC-NUMBERS: subset checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=278
-uefi_smp1=279
-kernel_shell_cmds=45
-ushell_cmds=32
-kernel_version=v4.8.0
+bios_smp1=291
+uefi_smp1=292
 <!-- /DOC-NUMBERS -->
 
 完整机器可读块在 README.md；本文件只声明与限制说明直接相关的子集。

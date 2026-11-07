@@ -48,6 +48,22 @@
  */
 #define EFI_RT_IDENTITY_LIMIT    0x100000000ULL
 
+/* M9: when the firmware placed runtime code/data above the 1 GiB identity
+ * map, the loader publishes addresses inside the kernel's 0..4 GiB high
+ * window instead (kernel/pagetable.h).  Both forms are legal; a mixed
+ * handoff is not, so every address is checked against exactly one of them. */
+#define EFI_RT_WINDOW_BASE       0xFFFF808000000000ULL
+#define EFI_RT_WINDOW_SIZE       0x100000000ULL
+
+static int efi_rt_addr_ok(uint64_t va, uint64_t len) {
+    if (va < 0x1000) return 0;
+    if (va + len < va) return 0;
+    if (va + len <= EFI_RT_IDENTITY_LIMIT) return 1;      /* legacy identity */
+    if (va >= EFI_RT_WINDOW_BASE &&
+        va + len <= EFI_RT_WINDOW_BASE + EFI_RT_WINDOW_SIZE) return 1;
+    return 0;
+}
+
 /* Static UTF-16 name buffer for GetVariable.  UEFI variable names are short
  * (well under 64 characters in practice); over-long names are rejected. */
 #define EFI_RT_NAME_CHARS        64u
@@ -201,12 +217,11 @@ void efi_runtime_init(struct uefi_boot_info *bi) {
     }
 
     uint64_t table = bi->rt_table;
-    if (table < 0x1000 ||
-        table > EFI_RT_IDENTITY_LIMIT - sizeof(efi_runtime_services_t) ||
+    if (!efi_rt_addr_ok(table, sizeof(efi_runtime_services_t)) ||
         (table & 7ULL) != 0) {
         log_printf(LOG_LEVEL_ERR,
-                   "efi-rt: runtime table 0x%llx is outside the loader's "
-                   "0..4GiB identity window or misaligned; refusing the handoff\n",
+                   "efi-rt: runtime table 0x%llx is outside the identity map "
+                   "and the high window, or misaligned; refusing the handoff\n",
                    (unsigned long long)table);
         g_rt_rejected = 1;
         return;
@@ -291,10 +306,8 @@ void efi_runtime_init(struct uefi_boot_info *bi) {
         int valid = 1;
         if (r.pages == 0) {
             valid = 0;
-        } else if (r.start >= EFI_RT_IDENTITY_LIMIT) {
-            valid = 0;
-        } else if (r.pages > (EFI_RT_IDENTITY_LIMIT - r.start) / 4096ULL) {
-            valid = 0;   /* end address would leave the identity window */
+        } else if (!efi_rt_addr_ok(r.start, (uint64_t)r.pages * 4096ULL)) {
+            valid = 0;   /* outside both the identity map and the window */
         } else if (r.type != UEFI_MMAP_RUNTIME_CODE &&
                    r.type != UEFI_MMAP_RUNTIME_DATA) {
             valid = 0;
@@ -465,7 +478,8 @@ int efi_runtime_selftest(void) {
     {
         int consistent =
             (g_rt_mode == 1 || g_rt_mode == 2) &&
-            ((uint64_t)(uintptr_t)g_rt < EFI_RT_IDENTITY_LIMIT) &&
+            efi_rt_addr_ok((uint64_t)(uintptr_t)g_rt,
+                           sizeof(efi_runtime_services_t)) &&
             (efi_runtime_virtual() == (g_rt_mode == 2)) &&
             (g_rt_mode != 2 || g_rt_set_virtual_status == EFI_SUCCESS) &&
             g_rt_regions_ok;

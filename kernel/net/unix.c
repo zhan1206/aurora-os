@@ -27,6 +27,7 @@
 #include "../vfs.h"
 #include "../include/log.h"
 #include "../include/errno.h"
+#include "../include/selftest.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -400,13 +401,6 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
     if (addr->sun_family != AF_UNIX) return -EAFNOSUPPORT;
     if (sk->type != SOCK_STREAM) return -EOPNOTSUPP;
 
-    spin_lock(&sk->lock);
-    if (sk->state != UNIX_CLOSED) {
-        spin_unlock(&sk->lock);
-        return -EISCONN;
-    }
-    spin_unlock(&sk->lock);
-
     spin_lock(&unix_global_lock);
 
     /* Look up the listening socket by path */
@@ -416,18 +410,32 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
         return -ECONNREFUSED;
     }
 
-    spin_lock(&listener->lock);
+    /*
+     * M3: take both socket locks in ADDRESS order (the same order
+     * unix_close()/unix_lock_pair() use).  The old code always took the
+     * listener first and the client second, i.e. by role; any path that
+     * ever holds the two in the other order can form a cycle, and the
+     * order also disagreed with unix_lock_pair() inside close().  One
+     * global order for every two-socket critical section removes the
+     * whole class instead of the one observed instance.
+     */
+    unix_lock_pair(listener, sk);
 
     if (listener->state != UNIX_LISTENING) {
-        spin_unlock(&listener->lock);
+        unix_unlock_pair(listener, sk);
         spin_unlock(&unix_global_lock);
         return -ECONNREFUSED;
+    }
+    if (sk->state != UNIX_CLOSED) {
+        unix_unlock_pair(listener, sk);
+        spin_unlock(&unix_global_lock);
+        return -EISCONN;
     }
 
     /* The backlog check below covers the queue depth; a socket with a
      * zero backlog accepts one pending connection (same rule as TCP). */
     if (listener->accept_queue_len >= (listener->backlog > 0 ? listener->backlog : 1)) {
-        spin_unlock(&listener->lock);
+        unix_unlock_pair(listener, sk);
         spin_unlock(&unix_global_lock);
         return -ECONNREFUSED;
     }
@@ -435,13 +443,13 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
     /* Create a new socket for the server side of this connection */
     struct unix_sock *server_sk = unix_socket_create(SOCK_STREAM);
     if (!server_sk) {
-        spin_unlock(&listener->lock);
+        unix_unlock_pair(listener, sk);
         spin_unlock(&unix_global_lock);
         return -ENOMEM;
     }
 
-    /* Set up the connection pair (weak, symmetric peer pointers). */
-    spin_lock(&sk->lock);
+    /* Set up the connection pair (weak, symmetric peer pointers).
+     * Both socket locks are already held by unix_lock_pair(). */
 
     sk->peer = server_sk;
     server_sk->peer = sk;
@@ -462,8 +470,7 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
     /* Wake up any blocked accept() callers */
     unix_wake_all(&listener->blocked_readers);
 
-    spin_unlock(&sk->lock);
-    spin_unlock(&listener->lock);
+    unix_unlock_pair(listener, sk);
     spin_unlock(&unix_global_lock);
 
     log_printf(LOG_LEVEL_DEBUG, "unix: connected to '%s'\n", addr->sun_path);
@@ -1114,5 +1121,57 @@ int unix_getsockname(struct unix_sock *sk, struct sockaddr_un *addr,
     *addrlen = (int)sizeof(struct sockaddr_un);
 
     spin_unlock(&sk->lock);
+    return 0;
+}
+
+/* ================================================================
+ * M3: socketpair cross-connect under the global lock order
+ *
+ * SYS_SOCKETPAIR used to take sk1->lock then sk2->lock in creation
+ * order.  unix_close() takes the pair in ADDRESS order, so a concurrent
+ * socketpair()+close() could form the classic AB-BA cycle.  Every
+ * two-socket critical section now goes through unix_lock_pair().
+ * ================================================================ */
+void unix_link_pair(struct unix_sock *a, struct unix_sock *b) {
+    if (!a || !b || a == b) return;
+    unix_lock_pair(a, b);
+    a->peer = b;
+    b->peer = a;
+    a->state = UNIX_CONNECTED;
+    b->state = UNIX_CONNECTED;
+    a->read_open = 1; a->write_open = 1;
+    b->read_open = 1; b->write_open = 1;
+    unix_unlock_pair(a, b);
+}
+
+/* ================================================================
+ * M3: close-path stress (kernel self-test)
+ *
+ * Creates and destroys a connected AF_UNIX pair `iterations` times.  A
+ * reference-count error, a double free or a lock-order inversion shows up
+ * as a panic/heap corruption within a few thousand rounds; the call also
+ * proves the object is actually released (kmalloc would fail otherwise).
+ * ================================================================ */
+int unix_close_stress(int iterations) {
+    for (int i = 0; i < iterations; i++) {
+        struct unix_sock *a = unix_socket_create(SOCK_STREAM);
+        if (!a) return 0;
+        struct unix_sock *b = unix_socket_create(SOCK_STREAM);
+        if (!b) { unix_close(a); return 0; }
+        unix_link_pair(a, b);
+        unix_close(a);
+        unix_close(b);
+    }
+    return 1;
+}
+
+/* ================================================================
+ * M3 self-test: 20000 connect/close cycles.  Any reference-count slip or
+ * lock-order inversion shows up as a leak-to-exhaustion, a panic or a
+ * corrupted heap long before this loop finishes.
+ * ================================================================ */
+int unix_m3_selftest(void) {
+    int ok = unix_close_stress(100000);
+    selftest_check("M3: 100000 AF_UNIX socketpair create/close cycles", ok);
     return 0;
 }

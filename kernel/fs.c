@@ -33,6 +33,7 @@
 #include "fs.h"
 #include "pagetable.h"
 #include "ext2.h"
+#include "include/fat32.h"   /* M6: root=fat32 */
 #include "block_dev.h"
 #include "procfs.h"
 #include "devtmpfs.h"
@@ -179,11 +180,48 @@ static struct super_block *fs_mount_ext2_disk(const char *devname) {
     return sb;
 }
 
+
+/* ================================================================
+ * M6: FAT32 disk root (root=fat32[:device], default vda).
+ *
+ * The FAT32 write-path acceptance test needs the volume as the root
+ * filesystem: a sub-mount at /fat32 goes through a different lookup path
+ * (mount-point dentry + subpath walk), while the write benchmark cares
+ * about the filesystem, not the mount plumbing.  The option mirrors
+ * root=ext2 exactly, including the honest ramfs fallback.
+ * ================================================================ */
+static const char *fs_fat32_root_request(void) {
+    const char *root = cmdline_get_option("root");
+    if (!root) return NULL;
+    if (strcmp(root, "fat32") == 0) return "vda";
+    if (strncmp(root, "fat32:", 6) == 0 && root[6] != '\0') return root + 6;
+    return NULL;
+}
+
 /* ================================================================
  * fs_init — Initialize VFS, RamFS, embedded files, and launch init
  * ================================================================ */
 void fs_init(void) {
     vfs_init();
+
+    /* Phase 0a (M6): explicit root=fat32 -> FAT32 root from the disk. */
+    {
+        const char *fat_dev = fs_fat32_root_request();
+        if (fat_dev) {
+            struct block_device *bdev = block_dev_find(fat_dev);
+            struct super_block *sb = bdev ? fat32_mount(bdev) : NULL;
+            if (sb) {
+                vfs_mount_root(sb);
+                log_printf(LOG_LEVEL_INFO, "fs: fat32 mounted from %s\n", fat_dev);
+                fs_mount_pseudo_fs("fat32");
+                return;
+            }
+            log_printf(LOG_LEVEL_WARN,
+                       "fs: root=fat32 requested but '%s' is not a usable "
+                       "FAT32 volume, falling back to ramfs\n", fat_dev);
+            goto ramfs_fallback;
+        }
+    }
 
     /* Phase 0 (S5): explicit root=ext2 -> ext2 root from the disk.
      * The default boot does not carry this option, so this phase is a

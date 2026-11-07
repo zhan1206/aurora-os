@@ -65,6 +65,15 @@ QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自
 
 ## 2. M 级：数天，需要夹具（1.0 强烈建议）
 
+> **v4.9.0 状态（2026-11-07）**：M1、M2、M5、M6、M7、M9、M10 已完成并实测；
+> M3、M4、M8 部分完成（M3 的 10 万次改在内核态、M4 的双进程 futex 压力受
+> shm 创建者专属限制、M8 的 24bpp 走 VBE 而非 GOP、16bpp 端到端未达成）。
+> 逐项证据与验收命令见 `docs/evidence/M-SERIES.md`，验收脚本为
+> `scripts/verify_m1_m5.sh`、`verify_m6_fat32.sh`、`verify_m7_block.sh`、
+> `verify_m8_fb24.sh`、`verify_m9_rt_4g.sh`、`verify_m10_ci.sh`。
+> 下表保留原始的"现状/完成标准"作为验收口径存档。
+
+
 | # | 项 | 现状 | 完成标准 |
 |---|---|---|---|
 | M1 | **poll/epoll 的 socket 就绪** | epoll 实例与 pipe/file 事件可用；TCP/UDP 的 `EPOLLIN/EPOLLOUT` 没有接入就绪队列 | 单线程 echo 客户端用 epoll 管理 3 条 TCP 连接；无忙轮询 |

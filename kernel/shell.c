@@ -35,6 +35,7 @@
 #include "mem.h"
 #include "perf.h"
 #include "module.h"
+#include "block_dev.h"   /* M7: blktest/blkverify */
 #include "rtc.h"
 #include "tz.h"              /* S7: local time / UTC formatting */
 #include "syscall.h"
@@ -229,6 +230,10 @@ static void do_ping6_cmd(const char *args);  /* 1.0 backlog S3: IPv6 ping6 */
 static void do_gui_cmd(const char *args);    /* FIXED (v4.3.7): BUG-3F */
 static void do_autotest_cmd(const char *args); /* FIXED (v4.3.7): BUG-3G */
 static void do_df_cmd(const char *args);
+static void do_blktest_cmd(const char *args);
+static void do_blkverify_cmd(const char *args);
+static void do_bigwrite_cmd(const char *args);
+static void do_bigread_cmd(const char *args);
 static void do_wc_cmd(const char *args);
 static void do_head_cmd(const char *args);
 static void do_tail_cmd(const char *args);
@@ -255,6 +260,10 @@ static const struct cmd_entry cmd_table[] = {
     { "cp",      do_cp_cmd,    "Copy a file" },
     { "date",    do_date_cmd,  "Show current date/time (date -u for UTC)" },
     { "df",      do_df_cmd,    "Display disk space usage" },
+    { "blktest", do_blktest_cmd,"Block device write+readback (blktest [dev])" },
+    { "blkverify",do_blkverify_cmd,"Verify a blktest pattern survived reboot (blkverify [dev])" },
+    { "bigwrite", do_bigwrite_cmd,"Write a large patterned file (bigwrite <path> <MiB>) — M6" },
+    { "bigread",  do_bigread_cmd, "Verify a bigwrite file (bigread <path> <MiB>) — M6" },
     { "echo",    do_echo,      "Print text to console" },
     { "env",     do_env_cmd,   "Show environment variables" },
     { "exec",    do_exec,      "Execute an ELF program" },
@@ -3216,6 +3225,223 @@ static void do_autotest_cmd(const char *args) {
     console_write("autotest: complete\n");
     console_write_ansi(SGR_RESET);
 }
+
+/* ================================================================
+ * M7: block-device write / read-back acceptance.
+ *
+ * `blktest [dev]` writes a deterministic 4 KiB pattern to two scratch
+ * sectors (8..15 and the last 16 sectors), reads it back through the
+ * driver and compares.  `blkverify [dev]` re-reads the same pattern after
+ * a reboot, which is what proves the write actually reached the medium
+ * (and not just a RAM buffer).  Default device: vdb.
+ * ================================================================ */
+/* shell output helper (the shell has no kprintf) */
+#define BLK_MSG(...) do { \
+    char _blk_buf[192]; \
+    snprintf(_blk_buf, sizeof(_blk_buf), __VA_ARGS__); \
+    console_write(_blk_buf); } while (0)
+
+#define BLK_SCRATCH_SECTOR  8
+#define BLK_SCRATCH_BYTES   4096
+
+static void blk_fill_pattern(uint8_t *p, int n) {
+    uint32_t s = 0x13572468u;
+    for (int i = 0; i < n; i++) {
+        s = s * 1664525u + 1013904223u;
+        p[i] = (uint8_t)(s >> 24);
+    }
+}
+
+static uint32_t blk_crc32(const uint8_t *p, int n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (int i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int b = 0; b < 8; b++) {
+            c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1)));
+        }
+    }
+    return ~c;
+}
+
+static struct block_device *blk_pick(const char *args) {
+    char name[32];
+    int n = 0;
+    while (args && *args == ' ') args++;
+    while (args && *args && *args != ' ' && n < (int)sizeof(name) - 1) {
+        name[n++] = *args++;
+    }
+    name[n] = '\0';
+    if (n == 0) {
+        const char *def = "vdb";
+        while (*def) name[n++] = *def++;
+        name[n] = '\0';
+    }
+    return block_dev_find(name);
+}
+
+static void do_blktest_cmd(const char *args) {
+    struct block_device *b = blk_pick(args);
+    if (!b) {
+        BLK_MSG("blktest: no such block device (try 'df')\n");
+        return;
+    }
+    uint32_t bs = b->block_size ? b->block_size : 512;
+    int cnt = (int)(BLK_SCRATCH_BYTES / bs);
+    if (cnt < 1 || b->total_sectors < (uint64_t)(BLK_SCRATCH_SECTOR + cnt) * 2) {
+        BLK_MSG("blktest: %s too small\n", b->name);
+        return;
+    }
+
+    uint8_t *w = (uint8_t *)kmalloc(BLK_SCRATCH_BYTES);
+    uint8_t *r = (uint8_t *)kmalloc(BLK_SCRATCH_BYTES);
+    if (!w || !r) { if (w) kfree(w); if (r) kfree(r); BLK_MSG("blktest: ENOMEM\n"); return; }
+
+    blk_fill_pattern(w, BLK_SCRATCH_BYTES);
+    uint32_t want = blk_crc32(w, BLK_SCRATCH_BYTES);
+
+    uint64_t tail = b->total_sectors > (uint64_t)cnt ? b->total_sectors - (uint64_t)cnt : 0;
+    int ok = 1;
+    const uint64_t spots[2] = { BLK_SCRATCH_SECTOR, tail };
+    for (int k = 0; k < 2; k++) {
+        if (block_dev_write(b, w, spots[k], cnt, BLK_SCRATCH_BYTES) != 0) {
+            BLK_MSG("blktest: write failed at sector %llu\n", (unsigned long long)spots[k]);
+            ok = 0; continue;
+        }
+        memset(r, 0, BLK_SCRATCH_BYTES);
+        if (block_dev_read(b, r, spots[k], cnt, BLK_SCRATCH_BYTES) != 0) {
+            BLK_MSG("blktest: read failed at sector %llu\n", (unsigned long long)spots[k]);
+            ok = 0; continue;
+        }
+        uint32_t got = blk_crc32(r, BLK_SCRATCH_BYTES);
+        if (got != want || memcmp(w, r, BLK_SCRATCH_BYTES) != 0) {
+            BLK_MSG("blktest: MISMATCH at sector %llu (want %08x got %08x)\n",
+                    (unsigned long long)spots[k], want, got);
+            ok = 0;
+        }
+    }
+    BLK_MSG("blktest: %s write+readback %s (%u bytes @ sector %d and %llu, crc=%08x)\n",
+            b->name, ok ? "OK" : "FAILED", BLK_SCRATCH_BYTES,
+            BLK_SCRATCH_SECTOR, (unsigned long long)tail, want);
+    kfree(w); kfree(r);
+}
+
+static void do_blkverify_cmd(const char *args) {
+    struct block_device *b = blk_pick(args);
+    if (!b) { BLK_MSG("blkverify: no such block device\n"); return; }
+    uint32_t bs = b->block_size ? b->block_size : 512;
+    int cnt = (int)(BLK_SCRATCH_BYTES / bs);
+    if (cnt < 1) { BLK_MSG("blkverify: bad block size\n"); return; }
+
+    uint8_t *w = (uint8_t *)kmalloc(BLK_SCRATCH_BYTES);
+    uint8_t *r = (uint8_t *)kmalloc(BLK_SCRATCH_BYTES);
+    if (!w || !r) { if (w) kfree(w); if (r) kfree(r); BLK_MSG("blkverify: ENOMEM\n"); return; }
+    blk_fill_pattern(w, BLK_SCRATCH_BYTES);
+    uint32_t want = blk_crc32(w, BLK_SCRATCH_BYTES);
+
+    uint64_t tail = b->total_sectors > (uint64_t)cnt ? b->total_sectors - (uint64_t)cnt : 0;
+    int ok = 1;
+    const uint64_t spots[2] = { BLK_SCRATCH_SECTOR, tail };
+    for (int k = 0; k < 2; k++) {
+        memset(r, 0, BLK_SCRATCH_BYTES);
+        if (block_dev_read(b, r, spots[k], cnt, BLK_SCRATCH_BYTES) != 0) { ok = 0; continue; }
+        if (blk_crc32(r, BLK_SCRATCH_BYTES) != want) ok = 0;
+    }
+    BLK_MSG("blkverify: %s persisted pattern %s (crc=%08x)\n",
+            b->name, ok ? "OK" : "MISSING", want);
+    kfree(w); kfree(r);
+}
+
+
+/* ================================================================
+ * M6: FAT32 large-file write / verify from the kernel shell.
+ *
+ * The user-space route is unusable here on purpose: with root=fat32 the
+ * embedded demo programs live in the (unmounted) ramfs, so there is no
+ * /fatx to exec.  These two commands drive the same VFS + FAT32 write
+ * path through vfs_open()/vfs_write(), with a 64 KiB kernel buffer and a
+ * deterministic per-block pattern, and report byte counts so the harness
+ * can assert the full 200 MiB went through.
+ * ================================================================ */
+#define BIG_BLOCK 65536
+
+/* p[i] = (i + index * 257) & 0xFF.
+ *
+ * The additive pattern is deliberately rotation-friendly: the 64 KiB block
+ * of ((i) & 0xFF) rotated by (index * 257) & 0xFF is byte-identical to the
+ * block the writer produced.  The host-side checker (tools/fat32_check.py)
+ * can therefore re-derive all 200 MiB with O(1) work per block instead of
+ * emulating the generator byte by byte. */
+static void big_fill(uint8_t *p, uint32_t index) {
+    uint32_t off = (index * 257u) & 0xFFu;
+    for (uint32_t i = 0; i < BIG_BLOCK; i++) {
+        p[i] = (uint8_t)((i + off) & 0xFFu);
+    }
+}
+
+static void big_cmd(const char *args, int writing) {
+    char path[256], mib_s[32];
+    const char *p = args;
+    if (sh_next_token(&p, path, sizeof(path)) != 0 ||
+        sh_next_token(&p, mib_s, sizeof(mib_s)) != 0) {
+        console_write(writing ? "usage: bigwrite <path> <MiB>\n"
+                              : "usage: bigread <path> <MiB>\n");
+        return;
+    }
+    int mib = 0;
+    for (const char *q = mib_s; *q >= '0' && *q <= '9'; q++) mib = mib * 10 + (*q - '0');
+    if (mib <= 0 || mib > 4096) { console_write("big: bad size\n"); return; }
+
+    if (writing) (void)sh_touch_path(path);
+
+    struct file *f = vfs_open(path, writing ? 2 /* O_RDWR */ : 0);
+    if (!f) { console_write("big: open failed\n"); return; }
+    f->offset = 0;
+
+    uint8_t *buf = (uint8_t *)kmalloc(BIG_BLOCK);
+    if (!buf) { vfs_close(f); console_write("big: ENOMEM\n"); return; }
+
+    uint32_t blocks = (uint32_t)((uint64_t)mib * 1024 * 1024 / BIG_BLOCK);
+    uint32_t bad = 0;
+    ssize_t total = 0;
+    for (uint32_t i = 0; i < blocks; i++) {
+        big_fill(buf, i);
+        if (writing) {
+            ssize_t n = vfs_write(f, buf, BIG_BLOCK);
+            if (n != BIG_BLOCK) {
+                BLK_MSG("bigwrite: short write at block %u (n=%ld)\n", i, (long)n);
+                break;
+            }
+            total += n;
+        } else {
+            uint8_t *expect = (uint8_t *)kmalloc(BIG_BLOCK);
+            if (!expect) { bad++; break; }
+            big_fill(expect, i);
+            ssize_t n = vfs_read(f, buf, BIG_BLOCK);
+            if (n != BIG_BLOCK) {
+                BLK_MSG("bigread: short read at block %u (n=%ld)\n", i, (long)n);
+                kfree(expect);
+                bad++;
+                break;
+            }
+            if (memcmp(buf, expect, BIG_BLOCK) != 0) bad++;
+            kfree(expect);
+            total += n;
+        }
+        if (writing && (i % 512) == 0) {
+            BLK_MSG("bigwrite: %u/%u blocks\n", i, blocks);
+        }
+    }
+    kfree(buf);
+    vfs_close(f);
+    BLK_MSG("big%s: %s bytes=%ld blocks=%u bad=%u\n",
+            writing ? "write" : "read",
+            (bad == 0 && total == (ssize_t)blocks * BIG_BLOCK) ? "OK" : "FAILED",
+            (long)total, blocks, bad);
+}
+
+static void do_bigwrite_cmd(const char *args) { big_cmd(args, 1); }
+static void do_bigread_cmd(const char *args)  { big_cmd(args, 0); }
+
 static void do_df_cmd(const char *args)      { do_df(args); }
 static void do_wc_cmd(const char *args)      { do_wc(args); }
 static void do_head_cmd(const char *args)    { do_head(args); }

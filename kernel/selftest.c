@@ -89,6 +89,13 @@ extern int squashfs_mount_selftest(void) __attribute__((weak));
 extern int timezone_selftest(void)       __attribute__((weak));
 extern int proc_efi_selftest(void)       __attribute__((weak));
 
+/* 1.0 backlog M1..M5 (2026-11-07) — same pattern: each test lives next to
+ * the subsystem it exercises. */
+extern int m_abi_selftest(void)          __attribute__((weak));  /* M1/M4 */
+extern int tcp_rst_selftest(void)        __attribute__((weak));  /* M2 */
+extern int unix_m3_selftest(void)        __attribute__((weak));  /* M3 */
+extern int pipe_lifetime_selftest(void)  __attribute__((weak));  /* M5 */
+
 static void selftest_run_1_0_hooks(void) {
     static int (*const hooks[])(void) = {
         drm_input_selftest,
@@ -99,6 +106,11 @@ static void selftest_run_1_0_hooks(void) {
         squashfs_mount_selftest,
         timezone_selftest,
         proc_efi_selftest,
+        /* M series (v4.9.0) */
+        m_abi_selftest,
+        tcp_rst_selftest,
+        unix_m3_selftest,
+        pipe_lifetime_selftest,
     };
     for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         if (hooks[i]) (void)hooks[i]();

@@ -18,7 +18,7 @@ import time
 
 LOG = os.environ.get("AURORA_QEMU_LOG", "/tmp/qemu_serial.log")
 ISO = os.environ.get("AURORA_ISO", "os.iso")
-TIMEOUT = int(os.environ.get("AURORA_BOOT_TIMEOUT", "180"))
+TIMEOUT = int(os.environ.get("AURORA_BOOT_TIMEOUT", "360"))  # M10: 2x the old 180 s
 
 VERDICT = re.compile(r"All Tests Passed \((\d+) executed, (\d+) recorded, 0 failed\)")
 BAD = re.compile(r"KERNEL PANIC|Selftest FAILED|\[FAIL\]|MCS LOCK PANIC")

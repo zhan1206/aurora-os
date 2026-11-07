@@ -323,6 +323,9 @@ static spinlock_t fat32_dir_lock_ = {0};
  * Scans the FAT table for a cluster marked as free (0x00000000).
  * Returns the cluster number, or 0 on failure.
  */
+static void fat32_fsinfo_adjust(struct fat32_sb_info *sbi, int32_t delta_free,
+                                uint32_t next_free);
+
 uint32_t fat32_find_free_cluster(struct fat32_sb_info *sbi) {
     uint32_t cluster;
 
@@ -334,6 +337,9 @@ uint32_t fat32_find_free_cluster(struct fat32_sb_info *sbi) {
             /* Mark as end-of-chain */
             fat32_set_cluster(sbi, cluster, FAT32_CLUSTER_EOC_MAX);
             fat32_alloc_unlock();
+            /* M6: single allocation point — every caller (append, first
+             * cluster, directory growth) is accounted for here. */
+            fat32_fsinfo_adjust(sbi, -1, cluster + 1);
             return cluster;
         }
     }
@@ -367,8 +373,59 @@ static uint32_t fat32_append_cluster(struct fat32_sb_info *sbi,
     if (fat32_cluster_ok(sbi, last_cluster)) {
         fat32_set_cluster(sbi, last_cluster, new_cluster);
     }
-
     return new_cluster;
+}
+
+/* ================================================================
+ * M6: FSInfo maintenance.
+ *
+ * The driver allocated and freed clusters but never touched the FSInfo
+ * sector, so after a 200 MiB write the volume claimed 16378 free clusters
+ * while the FAT had 9975 — a power-loss test fails right there (fsck.fat,
+ * Windows and the project's own tools/fat32_check.py all report it).
+ * Adjust the free count and the next-free hint on every allocation/free.
+ * ================================================================ */
+static inline uint32_t fat_get_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void fat_put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void fat32_fsinfo_adjust(struct fat32_sb_info *sbi, int32_t delta_free,
+                                uint32_t next_free) {
+    if (!sbi || !sbi->fsinfo_sector) return;
+
+    uint8_t *buf = (uint8_t *)kmalloc(sbi->bytes_per_sector);
+    if (!buf) return;
+    if (read_sectors(sbi->bdev, sbi->fsinfo_sector, 1, buf,
+                     sbi->bytes_per_sector) < 0) {
+        kfree(buf);
+        return;
+    }
+    if (memcmp(buf, "RRaA", 4) != 0 || memcmp(buf + 484, "rrAa", 4) != 0) {
+        kfree(buf);          /* signatures absent: not an FSInfo sector */
+        return;
+    }
+
+    uint32_t freec = fat_get_le32(buf + 488);
+    if (freec != 0xFFFFFFFFu) {
+        int64_t v = (int64_t)freec + delta_free;
+        if (v < 0) v = 0;
+        if (v > 0xFFFFFFF0LL) v = 0xFFFFFFF0LL;
+        fat_put_le32(buf + 488, (uint32_t)v);
+    }
+    if (next_free >= 2 && next_free <= sbi->total_clusters + 1) {
+        fat_put_le32(buf + 492, next_free);
+    }
+    (void)write_sectors(sbi->bdev, sbi->fsinfo_sector, 1, buf,
+                        sbi->bytes_per_sector);
+    kfree(buf);
 }
 
 /*
@@ -387,15 +444,18 @@ int fat32_free_cluster_chain(struct fat32_sb_info *sbi,
      * modification against concurrent access.  (BUG-FAT32-LOCK) */
     fat32_chain_lock_acq();
 
+    uint32_t freed = 0;
     while (fat32_cluster_ok(sbi, cluster) && max_steps-- > 0) {
         uint32_t next = fat32_get_cluster(sbi, cluster);
         fat32_set_cluster(sbi, cluster, FAT32_CLUSTER_FREE);
+        freed++;
         if (!fat32_cluster_ok(sbi, next))
             break;
         cluster = next;
     }
 
     fat32_chain_lock_rel();
+    if (freed) fat32_fsinfo_adjust(sbi, (int32_t)freed, 0);
     return 0;
 }
 
@@ -760,6 +820,27 @@ static int fat32_str_to_short_name(const char *name, uint8_t *short_name) {
  * @out_name: output for the resolved name (LFN or 8.3, caller frees)
  * Returns 0 on success, -ENOENT if not found, negative on error.
  */
+/* ================================================================
+ * M6: FAT names are case-insensitive.
+ *
+ * fat32_find_entry() compared with strncmp(), so a file stored as the 8.3
+ * entry "SMALL.BIN" (which is what create() writes for "small.bin") could
+ * not be opened again by name: open() -> ENOENT, and every write test
+ * needed an exactly-uppercase path.  vfat/Linux match names case
+ * insensitively; do the same here.
+ * ================================================================ */
+static int fat32_name_eq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 'a' + 'A');
+        if (ca != cb) return 0;
+        if (ca == '\0') return 1;
+    }
+    return 1;
+}
+
 static int fat32_find_entry(struct fat32_sb_info *sbi,
                             uint32_t dir_cluster, uint32_t dir_size,
                             const char *name,
@@ -873,7 +954,7 @@ static int fat32_find_entry(struct fat32_sb_info *sbi,
                 int lfn_len = fat32_parse_lfn(lfn_buf, lfn_count,
                                               resolved_name, 256);
                 if (lfn_len > 0 && (int)name_len == lfn_len &&
-                    strncmp(resolved_name, name, name_len) == 0) {
+                    fat32_name_eq(resolved_name, name, name_len)) {
                     matched = 1;
                 }
             }
@@ -882,7 +963,7 @@ static int fat32_find_entry(struct fat32_sb_info *sbi,
             if (!matched) {
                 int short_len = fat32_short_name_to_str(de->name, resolved_name);
                 if ((int)name_len == short_len &&
-                    strncmp(resolved_name, name, name_len) == 0) {
+                    fat32_name_eq(resolved_name, name, name_len)) {
                     matched = 1;
                 }
             }
@@ -2082,6 +2163,17 @@ struct super_block *fat32_mount(struct block_device *bdev) {
     sbi->num_fats            = bs->bpb.num_fats;
     sbi->sectors_per_fat     = bs->ebr.sectors_per_fat;
     sbi->root_cluster        = bs->ebr.root_cluster;
+    /* M6: FSInfo sits inside the reserved area (usually sector 1).  Ignore
+     * a value outside it: a bogus hint must not make us write over the FAT
+     * or the boot sector. */
+    {
+        uint16_t fsi = bs->ebr.fsinfo_sector;
+        if (fsi >= 1 && fsi < bs->bpb.reserved_sectors) {
+            sbi->fsinfo_sector = fsi;
+        } else {
+            sbi->fsinfo_sector = 0;
+        }
+    }
 
     uint32_t bps = sbi->bytes_per_sector;
     uint32_t spc = sbi->sectors_per_cluster;

@@ -396,6 +396,25 @@ int fd_close(struct task_struct *t, int fd) {
     t->fd_table[fd] = FD_ENTRY_FREE;
     t->fd_flags[fd] = 0;
 
+    /*
+     * M3: untagged AF_UNIX sockets.
+     *
+     * fd_unix_install() stores the raw unix_sock pointer with NO type tag
+     * (net/unix.c resolves those fds by magic), so FD_ENTRY_GET_TYPE() on
+     * such an entry yields 0 and the switch below fell into `default`:
+     * close() cleared the slot but never called unix_close().  Every
+     * socketpair()+close() therefore leaked two sockets AND their 64 KiB
+     * stream buffers — 20000 iterations (~2.5 GiB) exhausted the heap and
+     * the process appeared to hang.  Detect the untagged case first.
+     */
+    if (FD_ENTRY_GET_TYPE(entry) == 0) {
+        struct unix_sock *sk = fd_entry_unix(entry);
+        if (sk) {
+            unix_close(sk);
+            return 0;
+        }
+    }
+
     switch (FD_ENTRY_GET_TYPE(entry)) {
     case FD_ENTRY_FILE: {
         struct file *filp = (struct file *)(uintptr_t)FD_ENTRY_GET_PAYLOAD(entry);

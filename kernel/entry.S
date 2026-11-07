@@ -53,6 +53,23 @@ mb2_header_start:
     .long 12                   # size
     .long start                # entry_addr (Multiboot2 entry)
 
+    # M8: framebuffer request tag.  In the Multiboot2 *header* the tag type
+    # is 5 (MULTIBOOT_HEADER_TAG_FRAMEBUFFER); type 8 is the framebuffer
+    # tag in the *information* list and is rejected here ("unsupported
+    # tag: 0x8" from GRUB).  Without this request GRUB keeps the VGA text
+    # mode, so the kernel never saw a linear framebuffer on the BIOS path
+    # and the 24/16bpp pixel code could only run in unit tests.
+    # All-zero geometry means "no preference": GRUB sets the mode requested
+    # with `set gfxpayload=1024x768x24` (or its default) and describes it in
+    # the information framebuffer tag.
+    .align 8
+    .word 5                    # type: framebuffer request
+    .word 0                    # flags (0 = required)
+    .long 20                   # size
+    .long 0                    # preferred width  (0 = any)
+    .long 0                    # preferred height (0 = any)
+    .long 0                    # preferred depth  (0 = any)
+
     # End tag
     .align 8
     .word 0                    # type: end
@@ -100,11 +117,12 @@ start:
     test $0x20000000, %edx       /* LM bit */
     jz no_long_mode
 
-    /* Set up 4-level paging: PML4[0] → PDPT[0] → PD[0] (2MB pages, 0-1GB) */
+    /* Set up 4-level paging: PML4[0] → PDPT[0] → PD[0] (2MB pages, 0-1GB)
+     * plus PML4[256] → the M9 0..4GiB high window (see below). */
     /* Clear page tables */
     xor %eax, %eax
     mov $pml4, %edi
-    mov $((4096*3)/4), %ecx
+    mov $((4096*8)/4), %ecx
     rep stosl
 
     /* PML4[0] = pdpt | PRESENT | RW */
@@ -122,6 +140,33 @@ start:
     add $4, %edi
     add $0x200000, %eax          /* next 2MB */
     loop 1b
+
+    /*
+     * M9/M8: high kernel window at 0xFFFF800000000000 → physical 0..4GiB.
+     *
+     * Built here rather than in C because the kernel needs it before the
+     * page allocator exists: the BIOS/VBE framebuffer lives at 0xFD000000,
+     * outside the 0..1GiB identity map, and the splash console writes to it
+     * in the first phase of kernel_main().  PML4[256] is part of the shared
+     * kernel half, so clone_kernel_pml4() (exec) copies it and every task
+     * address space can reach the firmware framebuffer and UEFI runtime
+     * code.  kernel_window_init() (pagetable.c) detects this mapping and
+     * skips its own copy.
+     */
+    movl $(wpdpt + 0x003), pml4 + 257*8
+    movl $(wpd0 + 0x003), wpdpt + 0
+    movl $(wpd1 + 0x003), wpdpt + 8
+    movl $(wpd2 + 0x003), wpdpt + 16
+    movl $(wpd3 + 0x003), wpdpt + 24
+
+    mov $wpd0, %edi
+    mov $0x00000083, %eax        /* 2MB page, PRESENT, RW, PS */
+    mov $2048, %ecx              /* 4 GiB / 2 MiB */
+2:  stosl
+    movl $0, (%edi)
+    add $4, %edi
+    add $0x200000, %eax
+    loop 2b
 
     /* Enable PAE */
     mov %cr4, %eax
@@ -246,6 +291,17 @@ pml4:
 pdpt:
     .space 4096
 pd:
+    .space 4096
+/* M9: 0..4GiB window tables (PDPT + four PDs, 2MiB pages). */
+wpdpt:
+    .space 4096
+wpd0:
+    .space 4096
+wpd1:
+    .space 4096
+wpd2:
+    .space 4096
+wpd3:
     .space 4096
 
 .align 16

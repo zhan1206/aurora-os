@@ -116,6 +116,13 @@ typedef struct {
  */
 #define KERNEL_IDENTITY_LIMIT  0x40000000ULL   /* 1 GiB */
 
+/* M9: the kernel maps physical 0..4 GiB a second time at this virtual base
+ * (kernel/pagetable.h KERNEL_WINDOW_BASE).  Runtime code/data above the
+ * 1 GiB identity map is reached through this window, so the handoff works
+ * with 4 GiB of RAM instead of degrading to "runtime services disabled". */
+#define KERNEL_RT_WINDOW_BASE  0xFFFF808000000000ULL
+#define KERNEL_RT_WINDOW_SIZE  0x100000000ULL          /* 4 GiB */
+
 /*
  * Bootstrap identity map built here: 0..4GiB with 2MiB pages.
  * PDPT[0] (0..1GiB) has exactly the shape the kernel expects
@@ -810,7 +817,8 @@ static int collect_runtime_regions(EFI_MEMORY_DESCRIPTOR *map, uint64_t map_size
 
         uint64_t start = (uint64_t)d->PhysicalStart;
         uint64_t end = start + (uint64_t)d->NumberOfPages * PAGE_SIZE_4K;
-        if (end > KERNEL_IDENTITY_LIMIT) all_mapped = 0;
+        /* M9: reachable through the high window now, so 1..4 GiB is fine. */
+        if (end > KERNEL_RT_WINDOW_SIZE) all_mapped = 0;
 
         if (n < UEFI_RT_MAX_REGIONS) {
             bi->rt_regions[n].start = start;
@@ -857,17 +865,38 @@ static void install_runtime_virtual_map(EFI_RUNTIME_SERVICES *rt,
         return;
     }
 
+    /*
+     * M9: give the firmware a virtual map that lives in the kernel's high
+     * window.  Physical 0..4 GiB is mirrored at KERNEL_RT_WINDOW_BASE with
+     * 2 MiB pages, so VirtualStart = window + physical is valid for every
+     * runtime range, including the ones above the 1 GiB identity map.
+     */
     uint64_t count = map_size / desc_size;
     for (uint64_t i = 0; i < count; i++) {
         EFI_MEMORY_DESCRIPTOR *d =
             (EFI_MEMORY_DESCRIPTOR *)(void *)((uint8_t *)map + i * desc_size);
-        d->VirtualStart = d->PhysicalStart;
+        d->VirtualStart = (EFI_PHYSICAL_ADDRESS)(KERNEL_RT_WINDOW_BASE +
+                                                 (uint64_t)d->PhysicalStart);
     }
+
+    uint64_t rt_phys = (uint64_t)(uintptr_t)rt;
 
     EFI_STATUS st = rt->SetVirtualAddressMap(map_size, desc_size,
                                              desc_version, map);
     bi->rt_set_virtual_status = (uint64_t)st;
-    bi->rt_mode = EFI_ERROR(st) ? 1u : 2u;
+    if (!EFI_ERROR(st)) {
+        bi->rt_mode = 2u;
+        /* The table itself must now be named through the window as well:
+         * after SetVirtualAddressMap the old physical pointer is no longer
+         * a legal way to reach it. */
+        bi->rt_table = KERNEL_RT_WINDOW_BASE + rt_phys;
+    } else if (rt_phys + sizeof(EFI_RUNTIME_SERVICES) <= KERNEL_IDENTITY_LIMIT) {
+        bi->rt_mode = 1u;   /* still identity-reachable: physical is fine */
+    } else {
+        /* Physical high memory is NOT identity-mapped by the kernel; calling
+         * it would fault, so report the handoff as unavailable instead. */
+        bi->rt_mode = 0u;
+    }
 }
 
 /*

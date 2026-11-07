@@ -362,33 +362,66 @@ void kernel_main(uint32_t magic, void *mb_info) {
 
     /* === Phase 1: Boot Splash Screen === */
     struct fb_format fb_fmt;
-    int have_fb = (is_uefi && uefi_bi->fb_valid);
+    /*
+     * M8: two framebuffer sources.
+     *   - UEFI: the loader publishes the GOP mode (32bpp on OVMF).
+     *   - BIOS/GRUB: the Multiboot2 framebuffer tag.  GRUB only emits it
+     *     when a video mode is requested (`set gfxpayload=...x24`), and
+     *     QEMU's VBE then hands over a REAL 24/16bpp linear framebuffer —
+     *     the only way to exercise those pixel paths on real scanout, since
+     *     OVMF's GOP is 32bpp only.
+     */
+    struct mb2_fb_info mb2fb;
+    int mb2_fb_ok = 0;
+    if (!is_uefi) {
+        mb2_fb_ok = mb2_framebuffer_capture(magic, mb_info, &mb2fb);
+    }
+
+    void    *fb_addr   = NULL;
+    uint32_t fb_w = 0, fb_h = 0, fb_pitch = 0;
+    uint32_t fb_bpp = 0, fb_pf = 0;
+    uint32_t fb_rs = 0, fb_rp = 0, fb_gs = 0, fb_gp = 0, fb_bs = 0, fb_bp = 0;
+
+    if (is_uefi && uefi_bi->fb_valid) {
+        fb_addr  = (void *)(uintptr_t)uefi_bi->fb_addr;
+        fb_w     = uefi_bi->fb_width;
+        fb_h     = uefi_bi->fb_height;
+        fb_pitch = uefi_bi->fb_pitch;
+        fb_bpp   = uefi_bi->fb_bpp;
+        fb_pf    = uefi_bi->fb_pixel_format;
+        fb_rs = uefi_bi->fb_red_mask_size;   fb_rp = uefi_bi->fb_red_mask_pos;
+        fb_gs = uefi_bi->fb_green_mask_size; fb_gp = uefi_bi->fb_green_mask_pos;
+        fb_bs = uefi_bi->fb_blue_mask_size;  fb_bp = uefi_bi->fb_blue_mask_pos;
+    } else if (mb2_fb_ok) {
+        /* The physical VBE framebuffer (QEMU: 0xFD000000) is not in the
+         * 1 GiB identity map; reach it through the M9 kernel window. */
+        fb_addr = kernel_window_ptr(mb2fb.addr);
+        if (!fb_addr) {
+            log_printf(LOG_LEVEL_WARN,
+                       "fb: Multiboot2 framebuffer 0x%llx is above the 4 GiB "
+                       "window; falling back to the text console\n",
+                       (unsigned long long)mb2fb.addr);
+            mb2_fb_ok = 0;
+        } else {
+            fb_w = mb2fb.width;   fb_h = mb2fb.height;
+            fb_pitch = mb2fb.pitch; fb_bpp = mb2fb.bpp;
+            fb_pf = 1;            /* MB2 type 1 == RGB */
+            fb_rs = mb2fb.red_size;   fb_rp = mb2fb.red_pos;
+            fb_gs = mb2fb.green_size; fb_gp = mb2fb.green_pos;
+            fb_bs = mb2fb.blue_size;  fb_bp = mb2fb.blue_pos;
+        }
+    }
+
+    int have_fb = (fb_addr != NULL);
     if (have_fb) {
-        /*
-         * FIXED (v4.7.9): hand the console and DRM the REAL GOP pixel layout
-         * (bpp, channel masks, pixel format, pitch).  The loader has always
-         * published these fields, but the kernel wrote every pixel as a
-         * 32-bit BGRA word; on a real machine that boots GOP in 24bpp the
-         * console rows drifted by 25% (v4.7.5 report §6.6).
-         *
-         * FIXED (v4.7.9): fb_addr is now a kernel virtual address that the
-         * loader mapped into the kernel half (PML4[256]) of the shared page
-         * tables — using the physical GOP address here page-faulted as soon
-         * as the first user task printed to the console.
-         */
-        fb_format_init(&fb_fmt, uefi_bi->fb_addr,
-                       uefi_bi->fb_width, uefi_bi->fb_height,
-                       uefi_bi->fb_pitch, uefi_bi->fb_bpp,
-                       uefi_bi->fb_pixel_format,
-                       uefi_bi->fb_red_mask_size, uefi_bi->fb_red_mask_pos,
-                       uefi_bi->fb_green_mask_size, uefi_bi->fb_green_mask_pos,
-                       uefi_bi->fb_blue_mask_size, uefi_bi->fb_blue_mask_pos);
-        console_init_fb(uefi_bi->fb_addr, uefi_bi->fb_width, uefi_bi->fb_height,
-                        uefi_bi->fb_pitch, uefi_bi->fb_bpp,
-                        uefi_bi->fb_pixel_format,
-                        uefi_bi->fb_red_mask_size, uefi_bi->fb_red_mask_pos,
-                        uefi_bi->fb_green_mask_size, uefi_bi->fb_green_mask_pos,
-                        uefi_bi->fb_blue_mask_size, uefi_bi->fb_blue_mask_pos);
+        log_printf(LOG_LEVEL_INFO,
+                   "fb: console on %ux%u %ubpp (pitch=%u, %s)\n",
+                   fb_w, fb_h, fb_bpp, fb_pitch,
+                   is_uefi ? "UEFI GOP" : "Multiboot2/VBE");
+        fb_format_init(&fb_fmt, (uint64_t)(uintptr_t)fb_addr, fb_w, fb_h, fb_pitch, fb_bpp, fb_pf,
+                       fb_rs, fb_rp, fb_gs, fb_gp, fb_bs, fb_bp);
+        console_init_fb((uint64_t)(uintptr_t)fb_addr, fb_w, fb_h, fb_pitch, fb_bpp, fb_pf,
+                        fb_rs, fb_rp, fb_gs, fb_gp, fb_bs, fb_bp);
     } else {
         console_init();
     }
@@ -847,9 +880,23 @@ void kernel_main(uint32_t magic, void *mb_info) {
 
     /* === Phase 3.7: FAT32 Filesystem === */
     {
+        /*
+         * M6: try the RAM disk first (legacy demo image), then the first
+         * virtio disk.  The old code only looked at ramdisk0, so on every
+         * real boot the FAT32 branch was dead ("skipped (not a FAT32
+         * image)" even when vda carried a FAT32 volume).  A non-FAT32 vda
+         * (the ext2 root, for instance) fails the BPB check harmlessly.
+         */
         struct block_device *fat32_bdev = block_dev_find("ramdisk0");
+        struct super_block *fat32_sb = fat32_bdev ? fat32_mount(fat32_bdev) : NULL;
+        if (!fat32_sb) {
+            struct block_device *vda = block_dev_find("vda");
+            if (vda) {
+                fat32_bdev = vda;
+                fat32_sb = fat32_mount(vda);
+            }
+        }
         if (fat32_bdev) {
-            struct super_block *fat32_sb = fat32_mount(fat32_bdev);
             if (fat32_sb) {
                 /*
                  * FIXED (v4.1.8): Check vfs_mount() return value.

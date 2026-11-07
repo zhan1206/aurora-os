@@ -149,6 +149,10 @@ struct fat32_sb_info {
      * fat_cache[cluster] index past the allocation. */
     uint32_t fat_entries;
     uint32_t *fat_cache;           /* Cached FAT table (NULL if not cached) */
+    /* M6: FSInfo sector (BPB offset 48).  0 = absent/ignored.  Kept here so
+     * the allocation/free paths can maintain the free-cluster count that
+     * fsck checks after a power loss. */
+    uint32_t fsinfo_sector;
 };
 
 /* Inode-private data attached to inode->priv */

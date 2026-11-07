@@ -50,4 +50,31 @@ uint32_t mb2_squashfs_size(void);
  */
 int mb2_squashfs_register(void);
 
+/* ================================================================
+ * M8: Multiboot2 framebuffer tag (type 8).
+ *
+ * The BIOS/GRUB path used to ignore the tag completely (the console was
+ * VGA text or serial), so a 24/16bpp linear framebuffer was never drawn to.
+ * GRUB with `set gfxpayload=1024x768x24` does hand over a real 24bpp VBE
+ * mode; capturing the tag is what makes the 24/16bpp pixel paths run on
+ * real scanout instead of only in the unit tests.
+ * ================================================================ */
+struct mb2_fb_info {
+    uint64_t addr;        /* physical linear framebuffer */
+    uint32_t pitch;       /* bytes per scan line */
+    uint32_t width;
+    uint32_t height;
+    uint8_t  bpp;
+    uint8_t  type;        /* 0 indexed, 1 RGB, 2 EGA text */
+    uint8_t  red_pos,   red_size;
+    uint8_t  green_pos, green_size;
+    uint8_t  blue_pos,  blue_size;
+    int      valid;
+};
+
+/* Fill `out` from the Multiboot2 framebuffer tag.  Returns 1 when a usable
+ * RGB framebuffer was described, 0 otherwise (text/absent/unsupported). */
+int mb2_framebuffer_capture(uint32_t magic, const void *mb_info,
+                            struct mb2_fb_info *out);
+
 #endif /* MB2_MODULES_H */

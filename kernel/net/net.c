@@ -14,7 +14,8 @@
 #include "../perf.h"       /* FIXED (v4.3.2): ARP-001 — get_uptime_ms() */
 #include "../sched.h"      /* FIXED (v4.3.3): TCP-001 — schedule() */
 #include "../aslr.h"      /* FIXED (v4.6.0): RPT-§11.4 — chacha20 CSPRNG for ISNs */
-#include "unix.h"        /* AF_UNIX (v4.2.6) */
+#include "unix.h"
+#include "../include/selftest.h"        /* AF_UNIX (v4.2.6) */
 #include <stdint.h>
 
 /* FIXED (v4.5.0): P0-22 — Forward declarations.  ipv4_send_raw() and
@@ -1790,6 +1791,43 @@ static void tcp_set_state(struct tcp_socket *s, int state) {
     s->state_since_ms = get_uptime_ms();
 }
 
+/* ================================================================
+ * M2: RFC 5961 §3.2 blind-reset defence.
+ *
+ * Before this, every state handler did
+ *
+ *     if (flags & TCP_RST) { tcp_socket_free(sock); ... }
+ *
+ * so a single spoofed RST that guessed only the 4-tuple (no sequence
+ * number) tore the connection down.  RFC 5961 requires the RST to be
+ * validated against the receive window:
+ *
+ *   SEG.SEQ == RCV.NXT                       -> accept, reset the connection
+ *   RCV.NXT < SEG.SEQ < RCV.NXT + RCV.WND     -> drop + send a challenge ACK
+ *   anything else                            -> drop silently (blind reset)
+ *
+ * Returns 1 = accept the reset, 0 = drop, -1 = drop + challenge ACK.
+ * ================================================================ */
+static int tcp_rst_verdict(struct tcp_socket *s, uint32_t seg_seq,
+                           int seg_len) {
+    uint32_t wnd = (uint32_t)(TCP_RX_BUF_SIZE - (s->rx_buf ? s->rx_len : 0));
+    if (wnd == 0) wnd = 1;
+
+    /* A RST consumes no sequence space; seg_len is accepted for symmetry
+     * with the data path and only documents the caller's segment. */
+    (void)seg_len;
+
+    if (seg_seq == s->rcv_nxt) return 1;
+
+    if (seq_gt(seg_seq, s->rcv_nxt) && seq_lt(seg_seq, s->rcv_nxt + wnd)) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Wake everyone waiting on a socket's readiness (M1).  Declared in net.h. */
+void net_poll_wakeup_all(void);
+
 /* Free the socket only if it can no longer be referenced by a live path.
  * A socket in CLOSED state may still be found by id until tcp_close()/
  * net_poll() drops it, so callers free explicitly instead. */
@@ -2358,6 +2396,213 @@ int tcp_socket_state(int id) {
     spin_unlock(&tcp_lock);
     return st;
 }
+
+/* ================================================================
+ * M2: RFC 5961 blind-reset acceptance test.
+ *
+ * Drives the real receive path with a synthetic segment, exactly what an
+ * off-path attacker can send.  Two checks: a forged RST outside the
+ * receive window must leave the connection alone; an in-window RST must
+ * still tear it down (the defence must not break legitimate resets).
+ * ================================================================ */
+int tcp_rst_selftest(void) {
+    const uint8_t lo[4] = { 127, 0, 0, 1 };
+
+    int id = tcp_test_open_established(41001, 41002, 1000, 5000);
+    if (id < 0) {
+        selftest_check("M2: create established test connection", 0);
+        return 0;
+    }
+
+    /* Blind reset: random sequence, far outside [RCV.NXT, RCV.NXT+WND). */
+    (void)tcp_test_inject(lo, 41002, lo, 41001, 0xDEADBEEFu, 0,
+                          TCP_RST, NULL, 0);
+    selftest_check("M2: out-of-window RST does not reset the connection",
+                   tcp_socket_state(id) == TCP_ESTABLISHED);
+
+    /* Legitimate reset: SEG.SEQ == RCV.NXT. */
+    (void)tcp_test_inject(lo, 41002, lo, 41001, 1000, 0, TCP_RST, NULL, 0);
+    selftest_check("M2: in-window RST still resets the connection",
+                   tcp_socket_state(id) == -1);
+    return 0;
+}
+
+/* ================================================================
+ * M1: readiness probes for poll()/epoll().
+ *
+ * The socket layers deliberately do not know about POLLIN/POLLOUT: they
+ * report a small neutral bitmask and syscall.c maps it.  The probes only
+ * read state, they never consume data, so a level-triggered epoll_wait can
+ * call them any number of times.
+ * ================================================================ */
+short tcp_poll_ready(int id) {
+    short rev = 0;
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_find_socket(id);
+    if (!s) {
+        spin_unlock(&tcp_lock);
+        return NET_POLL_HUP | NET_POLL_ERR;
+    }
+
+    switch (s->state) {
+    case TCP_ESTABLISHED:
+    case TCP_CLOSE_WAIT:
+    case TCP_FIN_WAIT1:
+    case TCP_FIN_WAIT2:
+        break;
+    case TCP_TIME_WAIT:
+    case TCP_LAST_ACK:
+    case TCP_CLOSED:
+        rev |= NET_POLL_HUP;
+        break;
+    default:
+        rev |= NET_POLL_HUP;
+        break;
+    }
+
+    if (s->rx_len > 0) rev |= NET_POLL_IN;
+    if (s->fin_received || s->state == TCP_CLOSE_WAIT) rev |= NET_POLL_IN;
+    if (s->state == TCP_ESTABLISHED) {
+        int used = s->snd_buf ? s->snd_buf_len : 0;
+        if (used < TCP_SND_BUF_SIZE) rev |= NET_POLL_OUT;
+    }
+    spin_unlock(&tcp_lock);
+    return rev;
+}
+
+short udp_poll_ready(uint16_t port) {
+    short rev = 0;
+    for (int i = 0; i < MAX_UDP_SOCKETS; i++) {
+        if (udp_sockets[i].in_use && udp_sockets[i].local_port == port) {
+            if (udp_sockets[i].rx_count > 0) rev |= NET_POLL_IN;
+            rev |= NET_POLL_OUT;
+            break;
+        }
+    }
+    return rev;
+}
+
+/* ================================================================
+ * M1: readiness wakeups.
+ *
+ * epoll_wait() parks the calling task on this list instead of re-scanning
+ * every 10 ms.  Anything that can make a socket readable/writable calls
+ * net_poll_wakeup_all(); the waiter re-probes its interest list and goes
+ * back to sleep only if nothing is ready (no busy polling).
+ * ================================================================ */
+#define NET_MAX_POLL_WAITERS 32
+static struct net_poll_waiter {
+    struct task_struct *task;
+    int used;
+} net_poll_waiters[NET_MAX_POLL_WAITERS];
+static spinlock_t net_poll_waiter_lock = { 0 };
+
+void net_poll_wakeup_all(void) {
+    spin_lock(&net_poll_waiter_lock);
+    for (int i = 0; i < NET_MAX_POLL_WAITERS; i++) {
+        if (net_poll_waiters[i].used && net_poll_waiters[i].task &&
+            net_poll_waiters[i].task->state == TASK_BLOCKED) {
+            task_wakeup(net_poll_waiters[i].task);
+        }
+    }
+    spin_unlock(&net_poll_waiter_lock);
+}
+
+/* Register the current task as a readiness waiter.  Returns 0 on success,
+ * -1 when the table is full (the caller then degrades to a timed wait). */
+int net_poll_waiter_add(struct task_struct *t) {
+    int ok = -1;
+    spin_lock(&net_poll_waiter_lock);
+    for (int i = 0; i < NET_MAX_POLL_WAITERS; i++) {
+        if (!net_poll_waiters[i].used) {
+            net_poll_waiters[i].task = t;
+            net_poll_waiters[i].used = 1;
+            ok = 0;
+            break;
+        }
+    }
+    spin_unlock(&net_poll_waiter_lock);
+    return ok;
+}
+
+void net_poll_waiter_remove(struct task_struct *t) {
+    spin_lock(&net_poll_waiter_lock);
+    for (int i = 0; i < NET_MAX_POLL_WAITERS; i++) {
+        if (net_poll_waiters[i].used && net_poll_waiters[i].task == t) {
+            net_poll_waiters[i].used = 0;
+            net_poll_waiters[i].task = NULL;
+        }
+    }
+    spin_unlock(&net_poll_waiter_lock);
+}
+
+/* ================================================================
+ * M2 selftest hooks.
+ *
+ * They drive the real receive path (tcp_handle_packet) with a synthetic
+ * segment, so the acceptance test exercises the same window check a remote
+ * attacker would hit — no test-only copy of the logic.
+ * ================================================================ */
+int tcp_test_open_established(uint16_t local_port, uint16_t remote_port,
+                              uint32_t rcv_nxt, uint32_t snd_nxt) {
+    spin_lock(&tcp_lock);
+    struct tcp_socket *s = tcp_socket_alloc();
+    if (!s) { spin_unlock(&tcp_lock); return -1; }
+    s->id = tcp_next_id++;
+    if (tcp_next_id <= 0) tcp_next_id = 1;
+    s->local_ip[0] = 127; s->local_ip[1] = 0;
+    s->local_ip[2] = 0;   s->local_ip[3] = 1;
+    s->remote_ip[0] = 127; s->remote_ip[1] = 0;
+    s->remote_ip[2] = 0;   s->remote_ip[3] = 1;
+    s->local_port  = local_port;
+    s->remote_port = remote_port;
+    s->isn = snd_nxt - 1;
+    s->seq_num = snd_nxt;
+    s->snd_una = snd_nxt;
+    s->snd_max = snd_nxt;
+    s->rcv_nxt = rcv_nxt;
+    s->ack_num = rcv_nxt;
+    s->peer_window = TCP_RX_BUF_SIZE;
+    s->peer_mss = TCP_MAX_SEGMENT;
+    if (tcp_socket_ensure_rx(s) < 0) {
+        int id = s->id;
+        tcp_socket_free(s);
+        spin_unlock(&tcp_lock);
+        (void)id;
+        return -1;
+    }
+    tcp_set_state(s, TCP_ESTABLISHED);
+    tcp_cong_socket_init(s->id);
+    tcp_cong_set_initial_snd_una(s->id, s->snd_una);
+    int id = s->id;
+    spin_unlock(&tcp_lock);
+    return id;
+}
+
+int tcp_test_inject(const uint8_t src_ip[4], uint16_t src_port,
+                    const uint8_t dst_ip[4], uint16_t dst_port,
+                    uint32_t seq, uint32_t ack, uint8_t flags,
+                    const void *payload, int payload_len) {
+    int total = (int)sizeof(struct tcp_hdr) + payload_len;
+    uint8_t *pkt = (uint8_t *)kmalloc((size_t)total);
+    if (!pkt) return -1;
+    struct tcp_hdr *tcp = (struct tcp_hdr *)pkt;
+    memset(tcp, 0, sizeof(*tcp));
+    tcp->src_port = htons(src_port);
+    tcp->dst_port = htons(dst_port);
+    tcp->seq_num  = htonl(seq);
+    tcp->ack_num  = htonl(ack);
+    tcp->data_offset_flags = htons((uint16_t)((5u << 12) | flags));
+    tcp->window   = htons(65535);
+    if (payload_len > 0 && payload) {
+        memcpy(pkt + sizeof(struct tcp_hdr), payload, (size_t)payload_len);
+    }
+    tcp->checksum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_TCP, pkt, total);
+    tcp_handle_packet(src_ip, dst_ip, pkt, total);
+    kfree(pkt);
+    return 0;
+}
+
 
 int tcp_listen(int sock, int backlog) {
     spin_lock(&tcp_lock);
@@ -3139,7 +3384,12 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
     switch (sock->state) {
     case TCP_SYN_SENT:
         if (flags & TCP_RST) {
-            tcp_socket_free(sock);
+            /* M2 (RFC 5961): before the connection is synchronised only a
+             * RST that acknowledges our SYN may abort it; a bare spoofed
+             * RST (no ACK, wrong ACK) is ignored. */
+            if ((flags & TCP_ACK) && ntohl(tcp->ack_num) == sock->isn + 1) {
+                tcp_socket_free(sock);
+            }
             spin_unlock(&tcp_lock);
             break;
         }
@@ -3196,7 +3446,13 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
 
     case TCP_SYN_RECEIVED:
         if (flags & TCP_RST) {
-            tcp_socket_free(sock);
+            /* M2: validate SEG.SEQ against the receive window. */
+            int verdict = tcp_rst_verdict(sock, seq, payload_len);
+            if (verdict == 1) {
+                tcp_socket_free(sock);
+            } else if (verdict < 0) {
+                tcp_send_packet(sock, TCP_ACK, NULL, 0);  /* challenge ACK */
+            }
             spin_unlock(&tcp_lock);
             break;
         }
@@ -3256,7 +3512,15 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
     case TCP_ESTABLISHED:
     case TCP_CLOSE_WAIT:   /* data can still arrive after the peer's FIN */
         if (flags & TCP_RST) {
-            tcp_socket_free(sock);
+            /* M2: RFC 5961 §3.2 — only an in-order RST resets; an
+             * in-window but out-of-order RST gets a challenge ACK and an
+             * out-of-window RST is a blind reset attempt and is dropped. */
+            int verdict = tcp_rst_verdict(sock, seq, payload_len);
+            if (verdict == 1) {
+                tcp_socket_free(sock);
+            } else if (verdict < 0) {
+                tcp_send_packet(sock, TCP_ACK, NULL, 0);  /* challenge ACK */
+            }
             spin_unlock(&tcp_lock);
             break;
         }
@@ -3297,7 +3561,12 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
 
     case TCP_FIN_WAIT1:
         if (flags & TCP_RST) {
-            tcp_socket_free(sock);
+            int verdict = tcp_rst_verdict(sock, seq, payload_len);  /* M2 */
+            if (verdict == 1) {
+                tcp_socket_free(sock);
+            } else if (verdict < 0) {
+                tcp_send_packet(sock, TCP_ACK, NULL, 0);
+            }
             spin_unlock(&tcp_lock);
             break;
         }
@@ -3329,7 +3598,12 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
 
     case TCP_FIN_WAIT2:
         if (flags & TCP_RST) {
-            tcp_socket_free(sock);
+            int verdict = tcp_rst_verdict(sock, seq, payload_len);  /* M2 */
+            if (verdict == 1) {
+                tcp_socket_free(sock);
+            } else if (verdict < 0) {
+                tcp_send_packet(sock, TCP_ACK, NULL, 0);
+            }
             spin_unlock(&tcp_lock);
             break;
         }
@@ -3355,7 +3629,12 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
 
     case TCP_LAST_ACK:
         if (flags & TCP_RST) {
-            tcp_socket_free(sock);
+            int verdict = tcp_rst_verdict(sock, seq, payload_len);  /* M2 */
+            if (verdict == 1) {
+                tcp_socket_free(sock);
+            } else if (verdict < 0) {
+                tcp_send_packet(sock, TCP_ACK, NULL, 0);
+            }
             spin_unlock(&tcp_lock);
             break;
         }
@@ -3773,9 +4052,10 @@ static void tcp_reap_states(void) {
     spin_unlock(&tcp_lock);
 }
 
-static void net_poll_body(void) {
+static int net_poll_body(void) {
     uint8_t buf[2048];
     int i;
+    int drained = 0;
 
     /* FIXED (v4.2.9): BUG-SYN-FLOOD — Reset SYN rate limit counter
      * each poll cycle so that the 5-SYN limit is per window. */
@@ -3792,6 +4072,7 @@ static void net_poll_body(void) {
             int len = eth_recv(net_ifs[i].netdev, buf, (int)sizeof(buf));
             if (len <= 0) break;
             process_eth_frame(net_ifs[i].netdev, buf, len);
+            drained++;
         }
     }
 
@@ -3832,6 +4113,12 @@ static void net_poll_body(void) {
      * without blocking the kernel.
      */
     dhcp_poll();
+
+    /* M1: tell a parked epoll_wait()/poll() that the receive path ran.
+     * Waking only when a frame was actually drained keeps an idle machine
+     * from spinning the waiter at the poll rate. */
+    if (drained > 0) net_poll_wakeup_all();
+    return drained;
 }
 
 void net_poll(void) {

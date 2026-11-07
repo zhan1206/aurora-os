@@ -66,6 +66,26 @@ static inline void clac(void) {
  * phys_to_virt validates that a physical address is within this range. */
 #define KERNEL_PHYS_MAX  (0x40000000ULL)  /* 1GB identity-mapped */
 
+/* ================================================================
+ * M9: high kernel window for firmware runtime services.
+ *
+ * RuntimeServicesCode/Data are placed by the firmware wherever it likes —
+ * with 4 GiB of RAM OVMF puts them near the top of RAM, far above the
+ * 1 GiB identity map.  The kernel therefore keeps a second, large-page
+ * window at KERNEL_WINDOW_BASE that mirrors physical 0..4 GiB.  It lives
+ * in PML4[256] (the shared kernel half), so every task address space can
+ * reach it, and it is executable because runtime *code* is called through
+ * it after SetVirtualAddressMap().
+ * ================================================================ */
+#define KERNEL_WINDOW_BASE  0xFFFF808000000000ULL  /* PML4[257]: 0xFFFF800000000000 is the UEFI framebuffer */
+#define KERNEL_WINDOW_SIZE  0x100000000ULL          /* 4 GiB */
+#define KERNEL_WINDOW_END   (KERNEL_WINDOW_BASE + KERNEL_WINDOW_SIZE)
+
+/* Map the window (idempotent; called from page_table_init). */
+void kernel_window_init(void);
+/* Window virtual address for a physical address below KERNEL_WINDOW_SIZE. */
+void *kernel_window_ptr(uint64_t phys);
+
 /* Convert physical address to kernel virtual address.
  * Physical addresses in the identity-mapped range (0..1GB) are
  * directly accessible as virtual addresses. */

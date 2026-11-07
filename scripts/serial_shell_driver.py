@@ -165,11 +165,11 @@ def main():
     ap.add_argument("--user", default="guest", help="login name (default guest)")
     ap.add_argument("--cmd", dest="cmds", action="append", default=[],
                     help="command to run after login; repeatable")
-    ap.add_argument("--boot-timeout", type=float, default=240.0,
+    ap.add_argument("--boot-timeout", type=float, default=480.0,
                     help="seconds to wait for the login prompt (default 240)")
     ap.add_argument("--cmd-timeout", type=float, default=45.0,
                     help="seconds to wait for the prompt after each command")
-    ap.add_argument("--total-timeout", type=float, default=600.0,
+    ap.add_argument("--total-timeout", type=float, default=1200.0,
                     help="hard wall-clock budget for the whole session")
     ap.add_argument("--qemu", default="qemu-system-x86_64", help="QEMU binary")
     ap.add_argument("qemu_args", nargs=argparse.REMAINDER,

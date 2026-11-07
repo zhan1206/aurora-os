@@ -59,6 +59,9 @@ CFLAGS_DEBUG   := -g -O0 -DDEBUG
 # and ignore CFLAGS changes, so `make` followed by `make debug` performed
 # zero recompiles and shipped a release kernel labelled "debug".  Each build
 # type now owns its own object directory.
+# M8: GRUB video mode request (empty = firmware default / text console).
+GFXPAYLOAD ?=
+
 BUILD_TYPE ?= release
 ifeq ($(BUILD_TYPE),debug)
 BUILDDIR := build/debug
@@ -127,6 +130,7 @@ USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-Ttext-segment=0x40000000
 USER_BINS    := userspace/hello userspace/shell userspace/syscall_test \
                 userspace/cat userspace/echo userspace/ls \
                 userspace/fault_test userspace/stub_test \
+                userspace/mstress \
                 userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
 EMBED_SRC    := $(SRCDIR)/embedded_files.c
 
@@ -169,7 +173,6 @@ $(BUILDDIR)/userspace.sha: FORCE
 	@if ! echo '$(USER_SRC_HASH)' | cmp -s - $@; then \
 	    echo '$(USER_SRC_HASH)' > $@; \
 	    echo "  USR   source hash changed: rebuilding user programs"; \
-	    rm -f $(USER_BINS); \
 	fi
 
 .PHONY: FORCE
@@ -177,10 +180,19 @@ FORCE:
 
 # FIXED (v4.7.3): the hash stamp must be an actual prerequisite, otherwise
 # make never runs its recipe and the mechanism is dead code — exactly what
-# the 2026-10-30 audit found (B-01).  Order-only (`|`) is deliberate: it runs
-# the recipe first (which may delete stale binaries when the source hash
-# changed) without adding the stamp to $^ and breaking the link step.
-$(USER_BINS): | $(BUILDDIR)/userspace.sha
+# the 2026-10-30 audit found (B-01).
+#
+# FIXED (M10): the recipe used to `rm -f $(USER_BINS)` when the hash changed.
+# Under `make -j` that deletion could happen after another target had already
+# decided the binaries were up to date, and embed_binary.py then died with
+# "FileNotFoundError: userspace/hello" (observed twice while building this
+# series).  The stamp is now a NORMAL prerequisite: a hash change rewrites
+# the stamp (newer mtime) and every binary rebuilds; an unchanged hash leaves
+# the mtime alone, so nothing is deleted and the race cannot exist.
+$(USER_BINS): $(BUILDDIR)/userspace.sha
+
+# The stamp is a build-order prerequisite, not a link input.
+USER_BIN_SRCS = $(filter-out $(BUILDDIR)/userspace.sha,$^)
 
 # FIXED (1.0 backlog S10): the hash-stamp recipe above may delete stale user
 # programs (`rm -f $(USER_BINS)`) when a user-space source changed.  With
@@ -194,37 +206,41 @@ $(USER_BINS): | $(BUILDDIR)/userspace.sha
 userspace: $(USER_BINS)
 
 userspace/hello: userspace/hello.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 userspace/shell: userspace/shell.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 userspace/syscall_test: userspace/syscall_test.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 # FIXED (v4.7.7): regression program for the syscalls that used to be stubs.
 userspace/stub_test: userspace/stub_test.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 # FIXED (v4.7.0): regression program for the user-fault / MAP_FIXED P0s.
 userspace/fault_test: userspace/fault_test.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
+
+# M1/M3/M4/M5: user-space stress/acceptance program (see mstress.c).
+userspace/mstress: userspace/mstress.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 # FIXED (v4.6.0): RPT-§14.3 — the user/{cat,echo,ls} sources were dead code
 # (no build entry, README claimed them).  Build them into /cat /echo /ls.
 userspace/cat: user/cat.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 userspace/echo: user/echo.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 userspace/ls: user/ls.c userspace/libc.c
-	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $^
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 # Dynamic-linking chain: libdyn.so is a shared library, dynhello is a PIE
 # whose PT_INTERP requests /ld.so and whose DT_NEEDED requests libdyn.so.
 userspace/libdyn.so: userspace/libdyn.c
-	$(USER_CC) $(USER_PIC_CFLAGS) -shared -Wl,-soname,libdyn.so -o $@ $^
+	$(USER_CC) $(USER_PIC_CFLAGS) -shared -Wl,-soname,libdyn.so -o $@ $(USER_BIN_SRCS)
 
 userspace/dynhello: userspace/dynhello.c userspace/libdyn.so
 	$(USER_CC) $(USER_PIC_CFLAGS) -pie \
@@ -507,7 +523,21 @@ iso: $(KERNEL) $(SQFS_IMG)
 	@# it at /squashfs.  An ISO built without the module still boots (the
 	@# mount is skipped honestly).
 	cp $(SQFS_IMG) $(ISODIR)/boot/aurora.sqfs
-	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf $(KCMDLINE)\n    module2 /boot/aurora.sqfs aurora.sqfs\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
+	printf 'set timeout=0\nset default=0\n' > $(ISODIR)/boot/grub/grub.cfg
+	@# M8: a non-empty GFXPAYLOAD asks GRUB for a real VBE mode, which is
+	@# what makes the Multiboot2 framebuffer tag appear (and therefore the
+	@# 24/16bpp pixel paths run on real scanout).  Example:
+	@#   make iso GFXPAYLOAD=1024x768x24
+	@if [ -n "$(GFXPAYLOAD)" ]; then \
+	    { printf 'serial --unit=0 --speed=115200\n'; \
+	      printf 'terminal_output console serial\n'; \
+	      printf 'insmod all_video\n'; \
+	      printf 'set gfxmode=$(GFXPAYLOAD)\n'; \
+	      printf 'terminal_output gfxterm serial\n'; \
+	      printf 'set gfxpayload=$(GFXPAYLOAD)\n'; } \
+	      >> $(ISODIR)/boot/grub/grub.cfg; \
+	fi
+	printf '\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf $(KCMDLINE)\n    module2 /boot/aurora.sqfs aurora.sqfs\n    boot\n}\n' >> $(ISODIR)/boot/grub/grub.cfg
 	# FIXED (v4.6.0): RPT-§4.22 — the release pipeline expected the UEFI app
 	# inside the ISO tree, but the iso target never copied it.  Copy it when
 	# the (experimental) EFI application has been built with `make uefi`.

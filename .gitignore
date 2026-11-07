@@ -82,3 +82,6 @@ tools/__pycache__/
 # build/run logs). Not part of the source tree.
 /.review/
 /.ci/
+
+# M-series user-space acceptance program
+userspace/mstress

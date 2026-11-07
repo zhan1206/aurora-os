@@ -7,6 +7,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* M1: the readiness wait queue takes a task pointer; net.h must stay
+ * includable without sched.h (it is pulled into pure protocol code). */
+struct task_struct;
+
 /* ================================================================
  * Ethernet
  * ================================================================ */
@@ -398,6 +402,35 @@ int  tcp_socket_state(int id);    /* enum tcp_state, or -1 if the id is dead */
 /* UDP recvfrom */
 int  udp_recvfrom(uint16_t port, void *buf, int max_len,
                   uint8_t src_ip[4], uint16_t *src_port);
+
+/* ================================================================
+ * M1 — socket readiness for poll()/epoll().
+ *
+ * Neutral bitmask (the syscall layer maps it to POLLIN/POLLOUT/POLLHUP):
+ * the net stack does not include the POSIX poll ABI.
+ * ================================================================ */
+#define NET_POLL_IN   0x01
+#define NET_POLL_OUT  0x02
+#define NET_POLL_HUP  0x04
+#define NET_POLL_ERR  0x08
+
+short tcp_poll_ready(int id);
+short udp_poll_ready(uint16_t port);
+
+/* Readiness wake queue: epoll_wait parks here instead of polling. */
+void net_poll_wakeup_all(void);
+int  net_poll_waiter_add(struct task_struct *t);
+void net_poll_waiter_remove(struct task_struct *t);
+
+/* ================================================================
+ * M2 — RFC 5961 blind-reset defence: selftest hooks.
+ * ================================================================ */
+int tcp_test_open_established(uint16_t local_port, uint16_t remote_port,
+                              uint32_t rcv_nxt, uint32_t snd_nxt);
+int tcp_test_inject(const uint8_t src_ip[4], uint16_t src_port,
+                    const uint8_t dst_ip[4], uint16_t dst_port,
+                    uint32_t seq, uint32_t ack, uint8_t flags,
+                    const void *payload, int payload_len);
 
 /* FIXED (v4.5.1): P1-SOCKOPT — UDP fd-slot encoding, shared with
  * file.c (fd_close_all must release the registry slot, not vfs_close a

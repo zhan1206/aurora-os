@@ -5,15 +5,15 @@
 <!-- FIXED (v4.8.0): RPT-§16.4 — line/test/version badges were stale.  The
      line count is the handwritten C/H/S total excluding the generated
      kernel/embedded_files.c and kernel/ext2_image.c (103,872 lines at
-     v4.8.0); the test badge is the v4.8.0 UEFI single-core baseline
-     assertion count (BIOS single-core is 278, BIOS smp4 is 280; UEFI smp4 has
-     been observed at 281 but that path is affected by the known TLB-flush
-     stall and is NOT used as a documentation gate),
+     v4.8.0); the test badge is the UEFI single-core baseline assertion
+     count at v4.9.0 (BIOS single-core is 291, BIOS smp4 is 293, UEFI smp4 is
+     294; the exact numbers are printed by the boot banner and re-derived from
+     the build artifacts by `make doc-check`),
      and the boot banner's executed/recorded numbers are authoritative.
      These claims are cross-checked from the build artifacts by
      `make doc-check` (S8), which fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~104,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-279%20baseline-brightgreen)](kernel/selftest.c)
+[![Self Tests](https://img.shields.io/badge/tests-292%20baseline-brightgreen)](kernel/selftest.c)
 [![Version](https://img.shields.io/badge/version-v4.8.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
@@ -29,7 +29,7 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（v4.8.0 实测：BIOS 单核 278 项、BIOS 4 核 280 项、UEFI 单核 279 项、UEFI 4 核 281 项，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 与 `make doc-check` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（v4.9.0 实测：BIOS 单核 291 项、BIOS 4 核 293 项、UEFI 单核 292 项、UEFI 4 核 294 项，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 与 `make doc-check` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
 - [ ] 待完善：GUI 上层应用生态（窗口/鼠标输入/合成器已真实接线，尚无应用）；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
 - [x] 自研 EFI loader 启动链（v4.7.1，v4.7.9 增强）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载内核（多 ESP/多路径回退，实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [x] UEFI 运行期服务（v4.7.9）：loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 `EFI_RUNTIME_SERVICES`，内核 `kernel/efi_runtime.c` 用 ms_abi 调用层接管——`GetTime` 作 RTC 时间源、`GetVariable` 读固件变量、`ResetSystem` 接关机/重启；OVMF 实测虚拟模式生效（`set-virtual status 0x0`）
@@ -622,10 +622,11 @@ README 中会被 `make doc-check` 反查的机器可读数字（**改代码/加�
 否则门禁失败；这是 S8 的目的）：
 
 <!-- DOC-NUMBERS: checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=278
-bios_smp4=280
-uefi_smp1=279
-kernel_shell_cmds=45
+bios_smp1=291
+bios_smp4=293
+uefi_smp1=292
+uefi_smp4=294
+kernel_shell_cmds=49
 ushell_cmds=32
 kernel_version=v4.8.0
 embedded_mod_hello=yes

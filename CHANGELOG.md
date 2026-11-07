@@ -9,6 +9,66 @@
 
 ---
 
+## 未发布（目标 v4.9.0，2026-11-07）— 1.0 差距清单 M1–M10
+
+本轮清 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 M 级差距。每项都有可复跑的验收脚本
+（`scripts/verify_m*.sh`）与证据文档 `docs/evidence/M-SERIES.md`；自检从 278 涨到
+**BIOS 单核 291 / BIOS 4 核 293 / UEFI 单核 292 / UEFI 4 核 294**（数字由
+`make doc-check` 从构建产物反查）。**未打 tag**：M4 的双进程 futex 压力与 M8 的
+16bpp 端到端仍未达成，见文末与 LIMITATIONS.md。
+
+**M1 epoll 的 socket 就绪**：`tcp_poll_ready()/udp_poll_ready()` 接入
+`fd_poll_probe()`，poll 与 epoll 共用同一探针；epoll 等待改为事件驱动
+（`net_poll_waiters[]` + `net_poll_wakeup_all()`，只在真正取到帧时唤醒），不再每 10 ms
+重扫。自检 +5；用户态 `mstress epoll` 单线程管理 3 条 TCP 连接（≤8 次 epoll_wait 完成）。
+
+**M2 RFC 5961 盲重置防护**：`tcp_rst_verdict()` 按 `RCV.NXT` 与接收窗口判定 RST，
+窗口内非精确回 challenge ACK，窗口外静默丢弃；SYN_SENT 只接受确认本端 SYN 的 RST。
+六处直接 `tcp_socket_free()` 全部改走判定。自检 +2（伪造 SEQ=0xDEADBEEF 不拆连接）。
+
+**M3 AF_UNIX 锁序**：`unix_lock_pair()` 的地址序成为唯一双锁顺序（`unix_connect()`
+由"先 listener 后 client"改为地址序；`socketpair` 改走 `unix_link_pair()`）。压力测试
+还暴露并修掉一个真实缺陷：`fd_unix_install()` 的无标签指针让 `fd_close()` 走 default
+分支，`close()` 只清槽位不释放 socket（每轮泄漏两个 socket + 128 KiB 缓冲）。
+内核态 10 万次 create/close 通过；用户态 500 dgram + 300 stream + 50 轮两进程并发关闭通过。
+
+**M4 futex 丢失唤醒**：`futex_wait_atomic()` 在同一把锁内完成"重读 uaddr → 入队 →
+`task_block_current()`"，唤醒方取同一把锁，从协议上消除丢唤醒窗口。自检 +3（EAGAIN /
+入队并超时 / 空唤醒返回 0）。**未完成**：无 CLONE_VM，且 SysV shm 段创建者专属，
+双进程 ping-pong 无法搭建。
+
+**M5 pipe 生命周期**：`pipe_ring.refs` 引用计数 + `pipe_global_lock`（每个 inode 一份 +
+每次在途 read/write/close 一份），删除静态 `retired_ring`；阻塞调用持引用跨 `schedule()`，
+唤醒后重新加锁的对象必然存活。内核态 10 万次创建/销毁 + 数据完整性断言通过。
+
+**M6 FAT32 写路径**：新增 `root=fat32[:dev]`；FAT 名称比较改为大小写不敏感（原先
+"small.bin" 打不开 "SMALL.BIN"）；分配/释放簇时维护 FSInfo 空闲计数（原先 200 MiB 写完
+FSInfo 仍报 16378 空闲，任何 fsck 都会失败）。`bigwrite/bigread` 走 VFS+FAT32 写 200 MiB，
+断电后自写 fsck `tools/fat32_check.py`（BPB/双 FAT/簇链/交叉链接/LFN 校验和/FSInfo +
+200 MiB 逐字节内容比对）通过，重启后 guest 再读回全量校验通过。
+
+**M7 块设备写**：新增 `blktest/blkverify`，virtio-blk 与 NVMe 各跑写+读回+重启复验，
+CRC 一致（NVMe 的 Identify/I-O 队列/PRP/读写全链路实测，不再只到枚举）。
+
+**M8 24bpp 真实渲染**：Multiboot2 头补 **framebuffer request tag（头内类型 5）**，
+解析信息标签的 framebuffer tag，BIOS/VBE 路径首次真正使用线性帧缓冲。
+`make iso GFXPAYLOAD=1024x768x24` 下 QEMU stdvga 真实扫描 24bpp，控制台与自检正常，
+截图存 `docs/evidence/M8-24bpp-console.png`。**未达成**：OVMF 只给 32bpp GOP；16bpp
+被 GRUB 2.12 回落成 24bpp，仅在像素层 32 项断言覆盖。
+
+**M9 运行时区 >1 GiB**：`kernel/entry.S` 在任何 C 代码前建立 0..4 GiB 高位窗口
+（`0xFFFF808000000000`，PML4[257]，2 MiB 页，避开 UEFI 帧缓冲占用的 PML4[256]）；
+loader 用 `窗口+物理地址` 调 `SetVirtualAddressMap()` 并换算 `rt_table`；内核
+`efi_rt_addr_ok()` 同时接受恒等地址与窗口地址。OVMF `-m 4G` 下运行时服务
+`virtual at 0xffff8080…`，GetTime/GetVariable 成功，自检 292 项全绿（原先此项直接禁用）。
+
+**M10 超时与抖动**：`run_qemu_test.py` 默认 180→360 s（仍"见 verdict 即退出"），
+交互 shell boot 180→360、total 420→840、单命令 30→60，串口驱动 240→480/600→1200；
+修掉 `make -j` 下用户态 hash-stamp 删除二进制引发的 `FileNotFoundError` 竞态。
+`scripts/verify_m10_ci.sh 10` 连跑 10 次全绿。
+
+---
+
 ## v4.8.0 (2026-11-07) — 1.0 差距清单 S1–S10 全清
 
 本轮把 `docs/RELEASE-1.0-BACKLOG.md` 里 10 项 S 级差距（"实现了但没接线"或

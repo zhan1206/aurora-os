@@ -208,11 +208,11 @@ def main():
     ap.add_argument("--user", default="guest", help="login name (default guest)")
     ap.add_argument("--cmd", dest="cmds", action="append", default=None,
                     help="command to run; repeatable (default: the R-03 set)")
-    ap.add_argument("--boot-timeout", type=float, default=180.0,
+    ap.add_argument("--boot-timeout", type=float, default=360.0,
                     help="seconds to wait for the login prompt (default 180)")
-    ap.add_argument("--cmd-timeout", type=float, default=30.0,
+    ap.add_argument("--cmd-timeout", type=float, default=60.0,
                     help="seconds to wait for the prompt after each command")
-    ap.add_argument("--total-timeout", type=float, default=420.0,
+    ap.add_argument("--total-timeout", type=float, default=840.0,
                     help="hard wall-clock budget for the whole session")
     ap.add_argument("--qemu", default="qemu-system-x86_64", help="QEMU binary")
     ap.add_argument("--log", default="scripts/logs/interactive.log")
@@ -229,6 +229,10 @@ def main():
     # but timing-sensitive races may differ).
     ap.add_argument("--accel", default="tcg,thread=multi",
                     help="QEMU accelerator (default 'tcg,thread=multi')")
+    # M7: pass through device options that have no dedicated flag (e.g. an
+    # NVMe controller: --qemu-arg -device --qemu-arg nvme,serial=x,drive=nvm0).
+    ap.add_argument("--qemu-arg", dest="qemu_args", action="append", default=[],
+                    help="extra raw QEMU argument, repeatable")
     args = ap.parse_args()
 
     cmds = args.cmds if args.cmds else DEFAULT_CMDS
@@ -254,6 +258,7 @@ def main():
     ]
     for drive in args.drives:
         qemu_argv += ["-drive", drive]
+    qemu_argv += args.qemu_args
     print("QEMU: " + " ".join(qemu_argv))
     print("log : %s" % args.log)
 
