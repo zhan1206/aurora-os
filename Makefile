@@ -93,7 +93,7 @@ OBJS += $(patsubst $(SRCDIR)/%.S,$(BUILDDIR)/%.o,$(filter $(SRCDIR)/%,$(K_S_SRCS
 .DEFAULT_GOAL := all
 
 .PHONY: all debug run iso clean distclean embed userspace uefi modules sign-kernel \
-        check-module-key
+        check-module-key disk
 
 # ---------- 用户态程序与嵌入 ----------
 # 关键（F-06 / R-09）：kernel/embedded_files.c 是生成文件，且被 .gitignore
@@ -432,11 +432,18 @@ normalize-eol:
 ISODIR := iso
 ISO    := os.iso
 
+# S5 (1.0 backlog): kernel command line written into the GRUB menu entry.
+# Empty by default (historical behaviour: the kernel's built-in default
+# command line, i.e. the in-memory ramfs root).  e.g.
+#     make iso KCMDLINE="root=ext2"
+# to get the ext2 root disk mounted from the virtio-blk disk.img.
+KCMDLINE ?=
+
 iso: $(KERNEL)
-	@echo "  ISO   $(ISO)"
+	@echo "  ISO   $(ISO)  (kernel cmdline='$(KCMDLINE)')"
 	@mkdir -p $(ISODIR)/boot/grub
 	cp $(KERNEL) $(ISODIR)/boot/kernel.elf
-	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
+	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf $(KCMDLINE)\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
 	# FIXED (v4.6.0): RPT-§4.22 — the release pipeline expected the UEFI app
 	# inside the ISO tree, but the iso target never copied it.  Copy it when
 	# the (experimental) EFI application has been built with `make uefi`.
@@ -456,6 +463,24 @@ run: iso
 	# on loopback only.
 	$(QEMU) -m 256M -cpu max -cdrom $(ISO) -nographic -no-reboot \
 		-netdev user,id=net0,hostfwd=tcp:127.0.0.1:8080-:7 -device virtio-net-pci,netdev=net0
+
+# ---------- ext2 root disk image (S5) ----------
+# Deterministic ext2 image carrying /etc/hostname, /hello.txt and
+# /docs/readme.txt.  Boot it as "/" with:
+#     make disk
+#     make iso KCMDLINE="root=ext2"
+#     qemu ... -cdrom os.iso -drive file=build/disk.img,format=raw,if=virtio
+# scripts/mk_ext2_disk.sh is self-written and byte-reproducible (fixed
+# UUID/hash seed/timestamps); kernel/fs.c mounts it only when the kernel
+# command line says root=ext2 (default boot keeps the ramfs root).
+DISK_IMG := $(BUILDDIR)/disk.img
+
+disk: $(DISK_IMG)
+
+$(DISK_IMG): scripts/mk_ext2_disk.sh
+	@mkdir -p $(BUILDDIR)
+	sh scripts/mk_ext2_disk.sh $@
+	@echo "  DISK  $@"
 
 # FIXED (v4.6.0): RPT-§16.2 — `clean` did not remove the ISO, the iso/
 # staging tree, the userspace binaries or the generated embedded_files.c,

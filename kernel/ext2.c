@@ -1349,9 +1349,16 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
 
     /* Update file size if we wrote past the end.  FIXED (v4.6.0):
      * RPT-§10.4 — widen the comparison to 64 bits; the 32-bit cast used to
-     * wrap for offsets >= 4 GiB (now impossible thanks to the cap above). */
+     * wrap for offsets >= 4 GiB (now impossible thanks to the cap above).
+     * FIXED (S5, 1.0 backlog): also refresh the VFS inode's size.  The
+     * cached inode returned by open/lookup kept size 0 after a write, so
+     * stat()/the self-test saw a stale size even though the on-disk i_size
+     * (and a fresh lookup) was correct -- visible on the ext2-root boot
+     * that the ext2 path had never been exercised under. */
     if ((uint64_t)(*offset) > (uint64_t)info->raw.i_size)
         info->raw.i_size = (uint32_t)(*offset);
+    if (filp->inode->size < (size_t)info->raw.i_size)
+        filp->inode->size = (size_t)info->raw.i_size;
 
     /* Write updated inode back to disk */
     int ret = ext2_write_inode_raw(sbi, info->inode_num, &info->raw);

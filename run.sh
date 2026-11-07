@@ -7,6 +7,8 @@
 #   ./run.sh --uefi          # UEFI (OVMF) 引导
 #   ./run.sh --net           # 加 virtio-net + user 网络 + 端口转发
 #   ./run.sh --nvme          # 加 NVMe 磁盘 (nvme.img)
+#   ./run.sh --disk          # 加 ext2 根磁盘 (build/disk.img, virtio-blk)
+#   ./run.sh --ext2-root     # 同上，并让内核以 root=ext2 挂载该磁盘为 /
 #   ./run.sh --smp 8         # 8 核 (内核 MAX_CPUS=8)
 #   ./run.sh --all           # 全开: net + nvme + smp 8
 #   ./run.sh --gui           # 图形窗口 (默认 -nographic)
@@ -26,6 +28,10 @@ BOOT=multiboot     # multiboot | uefi
 SMP=1
 NET=0
 NVME=0
+DISK=0             # S5: attach an ext2 disk (build/disk.img)
+EXT2_ROOT=0        # S5: boot the kernel with root=ext2
+DISK_IMG=build/disk.img
+KCMDLINE=""
 MEM=256M
 GUI=0
 ISO=os.iso
@@ -47,6 +53,8 @@ while [[ $# -gt 0 ]]; do
     --smp)         SMP="$2"; shift 2 ;;
     --net)         NET=1; shift ;;
     --nvme)        NVME=1; shift ;;
+    --disk)        DISK=1; shift ;;
+    --ext2-root)   DISK=1; EXT2_ROOT=1; KCMDLINE="root=ext2"; shift ;;
     --all)         NET=1; NVME=1; SMP=8; shift ;;
     --mem)         MEM="$2"; shift 2 ;;
     --gui)         GUI=1; shift ;;
@@ -56,8 +64,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ---- 构建 ISO ----
-echo "==> 构建 ISO ($BOOT 引导)..."
-make iso >/dev/null 2>&1 || { echo "make iso 失败"; exit 1; }
+echo "==> 构建 ISO ($BOOT 引导, KCMDLINE='$KCMDLINE')..."
+make iso KCMDLINE="$KCMDLINE" >/dev/null 2>&1 || { echo "make iso 失败"; exit 1; }
+
+# S5: ext2 根磁盘镜像（确定性生成）
+if [[ $DISK -eq 1 ]]; then
+  make disk >/dev/null 2>&1 || { echo "make disk 失败"; exit 1; }
+  echo "==> ext2 根磁盘: $DISK_IMG ${EXT2_ROOT:+（内核参数 root=ext2）}"
+fi
 
 # ---- 组装 QEMU 参数 ----
 QEMU_ARGS=( "$QEMU" -m "$MEM" -smp "$SMP" -cpu max )
@@ -82,6 +96,12 @@ if [[ $NVME -eq 1 ]]; then
     -device nvme,drive=d0,serial=T0
   )
   echo "==> NVMe: $NVME_IMG"
+fi
+
+# S5: ext2 root disk (virtio-blk; fs.c mounts it when cmdline says root=ext2)
+if [[ $DISK -eq 1 ]]; then
+  QEMU_ARGS+=( -drive file="$DISK_IMG",format=raw,if=virtio )
+  echo "==> ext2 disk: $DISK_IMG (if=virtio)"
 fi
 
 # 引导方式
