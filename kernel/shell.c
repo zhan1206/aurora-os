@@ -36,6 +36,7 @@
 #include "perf.h"
 #include "module.h"
 #include "rtc.h"
+#include "tz.h"              /* S7: local time / UTC formatting */
 #include "syscall.h"
 #include "elf.h"
 #include "user.h"
@@ -251,7 +252,7 @@ static const struct cmd_entry cmd_table[] = {
     { "cd",      do_cd_cmd,    "Change current directory" },
     { "clear",   do_clear_cmd, "Clear the screen" },
     { "cp",      do_cp_cmd,    "Copy a file" },
-    { "date",    do_date_cmd,  "Show current date/time" },
+    { "date",    do_date_cmd,  "Show current date/time (date -u for UTC)" },
     { "df",      do_df_cmd,    "Display disk space usage" },
     { "echo",    do_echo,      "Print text to console" },
     { "env",     do_env_cmd,   "Show environment variables" },
@@ -1027,7 +1028,7 @@ static void do_help(void) {
     console_write("    sysinfo - System dashboard\n");
     console_write("    uname   - Print system information\n");
     console_write("    uptime  - Show system uptime\n");
-    console_write("    date    - Show current date/time\n");
+    console_write("    date    - Show current date/time (date -u for UTC)\n");
     console_write("    free    - Display memory usage\n");
     console_write("    df      - Display disk space usage\n");
     console_write("    clear   - Clear screen\n");
@@ -2105,36 +2106,42 @@ static void do_login(void) {
  * Command table (sorted alphabetically for binary search)
  * ================================================================ */
 static void do_date_cmd(const char *args) {
-    (void)args;
-    struct rtc_time tm;
-    if (rtc_read_time(&tm) == 0) {
-        /* Use rtc_format_date for the date portion and rtc_format_time for time */
-        char date_str[48];
-        char time_str[16];
-        if (rtc_format_date(date_str, sizeof(date_str)) == 0 &&
-            rtc_format_time(time_str, sizeof(time_str)) == 0) {
-            console_write_ansi(SHELL_CMD_OK);
-            console_write(date_str);
-            console_write("  ");
-            console_write(time_str);
-            /* Append seconds */
-            char sec_buf[4];
-            if (tm.second < 10) { sec_buf[0] = ':'; sec_buf[1] = '0'; itoa(tm.second, sec_buf + 2, 2); }
-            else { sec_buf[0] = ':'; itoa(tm.second, sec_buf + 1, 3); }
-            console_write(sec_buf);
-            console_write_ansi(SGR_RESET);
-            console_putc('\n');
-        } else {
-            console_write_ansi(SHELL_CMD_WARN);
-            console_write("2026-06-19  Friday  (RTC not available)");
-            console_write_ansi(SGR_RESET);
-            console_putc('\n');
+    /*
+     * S7: `date` prints LOCAL time from /etc/localtime with an abbreviation
+     * and UTC-offset marker; `date -u` prints the same instant in UTC marked
+     * "UTC".  Both are rendered from the kernel's UTC wall clock
+     * (rtc_get_timeval(), fed by UEFI GetTime or the CMOS RTC) through the
+     * self-written TZ layer (kernel/tz.c).
+     */
+    int use_utc = 0;
+    if (args) {
+        while (*args == ' ') args++;
+        if (*args) {
+            if (strcmp(args, "-u") == 0 || strcmp(args, "--utc") == 0) {
+                use_utc = 1;
+            } else if (strcmp(args, "-h") == 0 || strcmp(args, "--help") == 0) {
+                console_write("Usage: date [-u]   (-u = UTC)\n");
+                return;
+            } else {
+                console_error_with_hint("date", "Usage: date [-u]   (-u = UTC)");
+                return;
+            }
         }
-    } else {
-        console_write_ansi(SHELL_CMD_WARN);
-        console_write("2026-06-19  Friday  (RTC not available)");
+    }
+
+    uint64_t sec = 0, usec = 0;
+    rtc_get_timeval(&sec, &usec);
+
+    char buf[96];
+    if (tz_format_epoch(sec, use_utc, buf, sizeof(buf)) == 0) {
+        console_write_ansi(SHELL_CMD_OK);
+        console_write(buf);
         console_write_ansi(SGR_RESET);
         console_putc('\n');
+    } else {
+        console_write_ansi(SHELL_CMD_WARN);
+        console_write("date: cannot format the clock\n");
+        console_write_ansi(SGR_RESET);
     }
 }
 

@@ -219,6 +219,25 @@ $(EMBED_SRC): $(USER_BINS) scripts/embed_binary.py
 
 embed: $(EMBED_SRC)
 
+# ---------- S7: self-written timezone data (/etc/localtime) ----------
+# scripts/gen_localtime.py writes a real TZif v2 image for Asia/Shanghai
+# ("CST-8"): one local time type (UTC+08:00, "CST"), no transitions and a
+# POSIX-TZ footer.  The same bytes are also emitted as a C header, because
+# the kernel has no ISO9660 reader: the blob is compiled into the kernel and
+# kernel/tz.c materialises it as /etc/localtime during fs_init(), after which
+# the ordinary VFS/TZif reader path is used at runtime.
+TZIF_BIN := $(BUILDDIR)/localtime.tzif
+TZIF_HDR := $(BUILDDIR)/localtime_tzif.h
+
+$(TZIF_BIN) $(TZIF_HDR): scripts/gen_localtime.py
+	@mkdir -p $(dir $@)
+	python3 scripts/gen_localtime.py --binary $(TZIF_BIN) --header $(TZIF_HDR)
+
+# tz.o includes the generated header; compile it with the build directory on
+# its include path (target-specific so no other translation unit changes).
+$(BUILDDIR)/tz.o: $(TZIF_HDR)
+$(BUILDDIR)/tz.o: CFLAGS += -I$(BUILDDIR)
+
 # ── Kernel modules ───────────────────────────────────────────────────
 # FIXED (v4.6.0): RPT-§4.22 — the release workflow called `make modules`,
 # a target that did not exist, so the release pipeline could never run.
