@@ -3092,36 +3092,51 @@ static void do_ping6_cmd(const char *args) {
 }
 
 /* FIXED (v4.5.1): P1-GUI — launch the real DRM compositor.
- * Renders the window tree into the compositor back buffer and presents
- * it on the GOP framebuffer; creates a default demo window on first
- * launch. */
+ * S1 (1.0 backlog): the compositor now hosts TWO windows with distinct
+ * titles and client colours.  That makes the click-to-raise/focus path
+ * (drm_input_handle_mouse_button) directly observable: the second window
+ * starts on top of the first, clicking either one focuses it and raises it. */
 static struct drm_window *g_gui_window = NULL;
+static struct drm_window *g_gui_window2 = NULL;
+
+static void gui_demo_paint(struct drm_window *win, uint32_t bg) {
+    void *fb = drm_window_get_fb(win);
+    if (!fb) return;
+    int pitch = win->width * 4;
+    drm_fill_rect(fb, pitch, 0, 0, win->width, win->height, bg);
+    /* One accent strip so the two windows are easy to tell apart on screen. */
+    drm_fill_rect(fb, pitch, 0, 0, win->width, 6, bg ^ 0x00FFFFFF);
+    drm_window_mark_dirty(win);
+}
 
 static void do_gui_cmd(const char *args) {
     (void)args;
     drm_compositor_init();
     if (!g_gui_window) {
-        g_gui_window = drm_window_create(50, 50, 400, 300, "AuroraOS GUI");
+        g_gui_window = drm_window_create(60, 60, 420, 300, "AuroraOS GUI");
         if (!g_gui_window) {
             console_write_ansi(SHELL_CMD_ERROR);
             console_write("gui: no GOP framebuffer available (headless boot)\n");
             console_write_ansi(SGR_RESET);
             return;
         }
-        void *fb = drm_window_get_fb(g_gui_window);
-        if (fb) {
-            drm_fill_rect(fb, g_gui_window->width * 4, 0, 0,
-                          g_gui_window->width, g_gui_window->height,
-                          0x002E2E3E);
-            drm_draw_text(16, 24, "AuroraOS window manager", 0x00E0E0E0);
-            drm_draw_text(16, 48, "Type 'exit' to close this demo.", 0x00A0A0A0);
-            drm_window_mark_dirty(g_gui_window);
+        gui_demo_paint(g_gui_window, 0x002A4A6A);   /* blue client area */
+        g_gui_window2 = drm_window_create(360, 200, 400, 260,
+                                          "Second Window");
+        if (g_gui_window2) {
+            gui_demo_paint(g_gui_window2, 0x007A4A2A);  /* brown client area */
         }
     }
     drm_compositor_render();
     drm_compositor_swap();
     console_write_ansi(CLR_INFO);
-    console_write("gui: compositor rendered to the framebuffer (window list active)\n");
+    if (g_gui_window2) {
+        console_write("gui: compositor active (2 windows) — move the PS/2 mouse, "
+                      "click a window to raise/focus it\n");
+    } else {
+        console_write("gui: compositor active (1 window; second window "
+                      "allocation failed)\n");
+    }
     console_write_ansi(SGR_RESET);
 }
 

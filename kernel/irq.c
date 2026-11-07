@@ -88,6 +88,8 @@ extern void exc_handler_31(void);
 extern void pf_handler(void);
 extern void irq0_handler(void);
 extern void irq1_handler(void);
+/* S1 (1.0 backlog): PS/2 auxiliary-port mouse, IRQ12 -> vector 0x2C. */
+extern void irq12_handler(void);
 
 /* ================================================================
  * IPI handlers (SMP Inter-Processor Interrupts)
@@ -212,12 +214,18 @@ void irq_init(void) {
      * delivers an unexpected interrupt. */
     {
         /* Vectors already registered: 0-31 (exceptions), 32 (IRQ0), 33 (IRQ1),
-         * 0xFD (IPI_TLB), 0xFE (IPI_RESCHED) */
+         * 0x2C (IRQ12 PS/2 mouse), 0xFD (IPI_TLB), 0xFE (IPI_RESCHED) */
         for (int i = 34; i < 0xFD; i++) {
+            if (i == 0x2C) continue;   /* IRQ12 stub, set below */
             idt_set_gate(i, (uint64_t)(uintptr_t)&irq_default_handler, 0x08, 0, 0x8E);
         }
         idt_set_gate(0xFF, (uint64_t)(uintptr_t)&irq_default_handler, 0x08, 0, 0x8E);
     }
+
+    /* S1 (1.0 backlog): IRQ12 (PS/2 auxiliary mouse) at vector 44 (0x2C).
+     * The gate is installed at boot; ps2_mouse_init() only enables the
+     * controller's IRQ12 line after its bounded probe succeeds. */
+    idt_set_gate(0x2C, (uint64_t)(uintptr_t)irq12_handler, 0x08, 0, 0x8E);
 
     load_idt();
     pic_remap();
