@@ -20,7 +20,10 @@ WS="$(dirname "$SCRIPT_DIR")"
 cd "$WS" || exit 1
 LOG="$WS/scripts/logs"
 mkdir -p "$LOG" 2>/dev/null || true
-T="${1:-90}"
+# FIXED (v4.7.11): the self-test grew from 208 to 240+ assertions after the
+# runtime-services / fb-format / signing work, and on TCG a 90 s budget became
+# marginal (a loaded host produced false FAILs).  180 s leaves ~2x headroom.
+T="${1:-180}"
 
 if [ ! -f build/BOOTX64.EFI ]; then echo "no build/BOOTX64.EFI (run make uefi)"; exit 2; fi
 

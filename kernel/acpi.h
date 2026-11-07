@@ -183,6 +183,7 @@ struct acpi_gas {
 } __attribute__((packed));
 
 /* PM1a_CNT bit definitions */
+#define ACPI_PM1_SCI_EN     (1 << 0)   /* SCI interrupt enabled = ACPI mode */
 #define ACPI_PM1_SLP_EN     (1 << 13)  /* Sleep Enable */
 #define ACPI_PM1_SLP_TYP_SHIFT 10
 #define ACPI_PM1_SLP_TYP_MASK  (7 << 10)  /* Sleep Type bits */

@@ -695,6 +695,34 @@ int acpi_parse_s5(uint8_t *aml, size_t len, int *slp_typa_out, int *slp_typb_out
  *
  * Returns: -1 if FADT not available; does not return on success.
  * ================================================================ */
+/*
+ * acpi_enable_mode — hand the chipset over to ACPI mode.
+ *
+ * On legacy BIOS boots the firmware does not always leave ACPI enabled
+ * (PM1_CNT.SCI_EN == 0).  The ACPI spec's enable sequence is: write
+ * FADT.ACPI_ENABLE to FADT.SMI_CMD, then poll SCI_EN until it reads 1.
+ * Without this step SLP_EN is ignored by the hardware (and by QEMU).
+ *
+ * Returns 1 when SCI_EN is observed, 0 otherwise.  Harmless when the
+ * platform is already in ACPI mode.
+ */
+static int acpi_enable_mode(void) {
+    if (!g_fadt) return 0;
+    uint16_t pm1a_cnt = (uint16_t)g_fadt->pm1a_cnt_blk;
+    if (pm1a_cnt == 0) return 0;
+    if (inw(pm1a_cnt) & ACPI_PM1_SCI_EN) return 1;
+    if (g_fadt->smi_cmd == 0 || g_fadt->acpi_enable == 0) return 0;
+
+    outb((uint16_t)g_fadt->smi_cmd, g_fadt->acpi_enable);
+    for (uint32_t i = 0; i < 1000000u; i++) {
+        if (inw(pm1a_cnt) & ACPI_PM1_SCI_EN) {
+            return 1;
+        }
+        asm volatile ("" ::: "memory");
+    }
+    return 0;
+}
+
 int acpi_shutdown(void) {
     /*
      * FIXED (v4.7.9): when the EFI loader handed UEFI Runtime Services over,
@@ -736,32 +764,52 @@ int acpi_shutdown(void) {
                pm1a_cnt);
 
     /*
-     * FIXED (v4.2.7): BUG-ACPI-SLP-TYP
-     * Try common SLP_TYP values: 5 and 7 are common across chipsets.
-     * Start with the configured default (ACPI_SLP_TYP_CONFIG), then
-     * fall back to the other common value if the first attempt fails
-     * to shut down the system within a short delay.
+     * FIXED (v4.7.11): enter ACPI mode once before touching PM1_CNT.
+     *
+     * A legacy BIOS boot can leave the chipset in "legacy" mode
+     * (PM1_CNT.SCI_EN == 0).  The ACPI spec's enable sequence is: write
+     * FADT.ACPI_ENABLE to FADT.SMI_CMD, then poll SCI_EN.  This is a
+     * no-op on a platform that is already in ACPI mode.
      */
-    int slp_typa_values[] = { ACPI_SLP_TYP_CONFIG,
-                              (ACPI_SLP_TYP_CONFIG == 5) ? 7 : 5 };
-    int num_values = (int)(sizeof(slp_typa_values) / sizeof(slp_typa_values[0]));
+    if ((inw(pm1a_cnt) & ACPI_PM1_SCI_EN) == 0) {
+        log_printf(LOG_LEVEL_INFO,
+                   "acpi: legacy mode (SCI_EN=0); requesting ACPI mode via SMI_CMD 0x%x\n",
+                   (unsigned)g_fadt->smi_cmd);
+        (void)acpi_enable_mode();
+    }
 
-    for (int i = 0; i < num_values; i++) {
+    /*
+     * FIXED (v4.7.11): probe SLP_TYP 5, 7 and 0.
+     *
+     * 5 is the usual S5 value on real chipsets and 7 appears on some
+     * Intel/VIA parts, but QEMU's PIIX4 uses **0** for \_S5 — the previous
+     * list (only 5 and 7) meant "poweroff" never worked on the BIOS/QEMU
+     * path, which stayed invisible until v4.7.11 gave the shutdown path a
+     * reachable shell command.  Measured: writing 0x3400 (SLP_TYP=5) leaves
+     * the machine running, 0x2000 (SLP_TYP=0) powers it off.
+     *
+     * Reading \_S5 out of the DSDT would be the spec-pure way, but that
+     * needs an AML interpreter; probing the three known values is what
+     * firmware-agnostic boot loaders do instead.
+     */
+    static const int slp_typa_values[] = { 5, 7, 0 };
+    for (unsigned i = 0; i < sizeof(slp_typa_values) / sizeof(slp_typa_values[0]); i++) {
         int slp_typa = slp_typa_values[i];
-        uint16_t slp_val = ACPI_PM1_SLP_EN | (uint16_t)(slp_typa << ACPI_PM1_SLP_TYP_SHIFT);
+        uint16_t slp_val = ACPI_PM1_SLP_EN |
+                           (uint16_t)(slp_typa << ACPI_PM1_SLP_TYP_SHIFT);
 
         log_printf(LOG_LEVEL_INFO,
                    "acpi: trying SLP_TYP=%d (SLP_EN=0x%04x, PM1a_CNT=0x%x)\n",
                    slp_typa, slp_val, pm1a_cnt);
 
         outw(pm1a_cnt, slp_val);
-
         if (pm1b_cnt != 0) {
             outw(pm1b_cnt, slp_val);
         }
 
-        /* Short delay for shutdown to take effect */
-        for (volatile int d = 0; d < 500000; d++) {
+        /* Give the platform time to drop power; a successful write never
+         * returns to this loop. */
+        for (volatile int d = 0; d < 2000000; d++) {
             asm volatile ("" ::: "memory");
         }
     }

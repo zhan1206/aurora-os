@@ -1177,6 +1177,85 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     /* ============================================================
+     * Step 3b: authenticate the kernel image BEFORE it is loaded.
+     *
+     * FIXED (v4.7.11): this used to run after Step 4 had already written the
+     * kernel's PT_LOAD segments into memory.  Refusing the handoff still
+     * prevented execution, but an untrusted image had already been copied
+     * over the kernel's link-time addresses — and the ordering made "verify
+     * then load" impossible to reason about.  The check now sits between the
+     * ELF header validation and the segment copy.
+     *
+     * Secure Boot / signed loading.  The policy is: if the firmware reports
+     * SecureBoot=1 (or this loader was built with -DLOADER_FORCE_SB=1 for
+     * testing), the kernel must carry a valid detached signature; otherwise
+     * refuse to hand off.  When Secure Boot is off the signature is still
+     * checked (and reported) when present, but absence is not fatal.
+     *
+     * Self-written crypto: SHA-256 over the whole ELF + RSA-2048 PKCS#1 v1.5
+     * verification (boot/sb_sha256.c, boot/sb_rsa.c, boot/sb_verify.c).
+     * The loader itself must still be signed by the platform key for real
+     * Secure Boot; this closes the kernel-image link of the chain.
+     * ============================================================ */
+    {
+        int secure = read_secure_boot_variable(RT);
+        int forced = 0;
+#ifdef LOADER_FORCE_SB
+        forced = 1;
+#endif
+        int have_sig = 0;
+        int verified = 0;
+
+        sb_secure_boot = (secure > 0) ? 1 : 0;
+        sb_policy = (sb_secure_boot || forced) ? 1 : 0;
+
+        if (KernelFile && Root) {
+            uint8_t digest[SB_SHA256_DIGEST_SIZE];
+            struct sb_signature_header sig;
+
+            if (!hash_kernel_file(KernelFile, digest)) {
+                sb_fail_reason = 5u;   /* kernel file could not be hashed */
+            } else {
+                int ls = load_kernel_signature(Root, chosen_path_str, &sig);
+                if (ls == 1) {
+                    have_sig = 1;
+                    if (!bytes_equal(sig.sha256, digest, SB_SHA256_DIGEST_SIZE)) {
+                        sb_fail_reason = 3u;   /* file digest mismatch */
+                    } else if (!sb_verify_digest(&sig, digest)) {
+                        sb_fail_reason = 4u;   /* RSA verification failed */
+                    } else {
+                        verified = 1;
+                        sb_fail_reason = 0;
+                    }
+                } else {
+                    sb_fail_reason = (ls == 0) ? 1u : 2u;
+                }
+            }
+        }
+        sb_verified = verified;
+
+        conout(SystemTable, (CHAR16 *)L"\r\nSECBOOT: firmware secure boot=");
+        conout(SystemTable, sb_secure_boot ? (CHAR16 *)L"1" : (CHAR16 *)L"0");
+        conout(SystemTable, (CHAR16 *)L", enforcement=");
+        conout(SystemTable, sb_policy ? (CHAR16 *)L"on" : (CHAR16 *)L"off");
+        conout(SystemTable, (CHAR16 *)L", signature=");
+        conout(SystemTable, have_sig ? (CHAR16 *)L"present" : (CHAR16 *)L"absent");
+        conout(SystemTable, (CHAR16 *)L", verified=");
+        conout(SystemTable, verified ? (CHAR16 *)L"yes" : (CHAR16 *)L"no");
+        conout(SystemTable, (CHAR16 *)L"\r\n");
+
+        if (sb_policy && !verified) {
+            conout(SystemTable, (CHAR16 *)L"SECURITY VIOLATION: kernel image is not signed by a trusted key\r\n");
+            conout(SystemTable, (CHAR16 *)L"       reason code=");
+            conout_hex(SystemTable, sb_fail_reason);
+            conout(SystemTable, (CHAR16 *)L" (1 missing .sig, 2 bad .sig, 3 file digest mismatch, 4 RSA verify failed)\r\n");
+            conout(SystemTable, (CHAR16 *)L"       refusing to hand off to the kernel\r\n");
+            status = EFI_STATUS_SECURITY_VIOLATION;
+            goto fail;
+        }
+    }
+
+    /* ============================================================
      * Step 4: Load every PT_LOAD segment at its link-time address.
      *
      * FIXED (v4.6.0): RPT-§13.2 — the old code fell back to
@@ -1394,78 +1473,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         conout(SystemTable, (CHAR16 *)L"\r\nERROR: uefi_kernel_entry symbol not found\r\n");
         status = EFI_LOAD_ERROR;
         goto fail;
-    }
-
-    /* ============================================================
-     * Step 5b: authenticate the kernel image (FIXED v4.7.9).
-     *
-     * Secure Boot / signed loading.  The policy is: if the firmware reports
-     * SecureBoot=1 (or this loader was built with -DLOADER_FORCE_SB=1 for
-     * testing), the kernel must carry a valid detached signature; otherwise
-     * refuse to hand off.  When Secure Boot is off the signature is still
-     * checked (and reported) when present, but absence is not fatal.
-     *
-     * Self-written crypto: SHA-256 over the whole ELF + RSA-2048 PKCS#1 v1.5
-     * verification (boot/sb_sha256.c, boot/sb_rsa.c, boot/sb_verify.c).
-     * The loader itself must still be signed by the platform key for real
-     * Secure Boot; this closes the kernel-image link of the chain.
-     * ============================================================ */
-    {
-        int secure = read_secure_boot_variable(RT);
-        int forced = 0;
-#ifdef LOADER_FORCE_SB
-        forced = 1;
-#endif
-        int have_sig = 0;
-        int verified = 0;
-
-        sb_secure_boot = (secure > 0) ? 1 : 0;
-        sb_policy = (sb_secure_boot || forced) ? 1 : 0;
-
-        if (KernelFile && Root) {
-            uint8_t digest[SB_SHA256_DIGEST_SIZE];
-            struct sb_signature_header sig;
-
-            if (!hash_kernel_file(KernelFile, digest)) {
-                sb_fail_reason = 5u;   /* kernel file could not be hashed */
-            } else {
-                int ls = load_kernel_signature(Root, chosen_path_str, &sig);
-                if (ls == 1) {
-                    have_sig = 1;
-                    if (!bytes_equal(sig.sha256, digest, SB_SHA256_DIGEST_SIZE)) {
-                        sb_fail_reason = 3u;   /* file digest mismatch */
-                    } else if (!sb_verify_digest(&sig, digest)) {
-                        sb_fail_reason = 4u;   /* RSA verification failed */
-                    } else {
-                        verified = 1;
-                        sb_fail_reason = 0;
-                    }
-                } else {
-                    sb_fail_reason = (ls == 0) ? 1u : 2u;
-                }
-            }
-        }
-        sb_verified = verified;
-
-        conout(SystemTable, (CHAR16 *)L"\r\nSECBOOT: firmware secure boot=");
-        conout(SystemTable, sb_secure_boot ? (CHAR16 *)L"1" : (CHAR16 *)L"0");
-        conout(SystemTable, (CHAR16 *)L", enforcement=");
-        conout(SystemTable, sb_policy ? (CHAR16 *)L"on" : (CHAR16 *)L"off");
-        conout(SystemTable, (CHAR16 *)L", signature=");
-        conout(SystemTable, have_sig ? (CHAR16 *)L"present" : (CHAR16 *)L"absent");
-        conout(SystemTable, (CHAR16 *)L", verified=");
-        conout(SystemTable, verified ? (CHAR16 *)L"yes" : (CHAR16 *)L"no");
-        conout(SystemTable, (CHAR16 *)L"\r\n");
-
-        if (sb_policy && !verified) {
-            conout(SystemTable, (CHAR16 *)L"SECURITY VIOLATION: kernel image is not signed by a trusted key\r\n");
-            conout(SystemTable, (CHAR16 *)L"       reason code=");
-            conout_hex(SystemTable, sb_fail_reason);
-            conout(SystemTable, (CHAR16 *)L" (1 missing .sig, 2 bad .sig, 3 file digest mismatch, 4 RSA verify failed)\r\n");
-            conout(SystemTable, (CHAR16 *)L"       refusing to hand off to the kernel\r\n");
-            status = EFI_STATUS_SECURITY_VIOLATION;
-            goto fail;
-        }
     }
 
     /* The kernel file is no longer needed.  Close it now (before EBS) and

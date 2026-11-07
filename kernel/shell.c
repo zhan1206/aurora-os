@@ -230,6 +230,11 @@ static void do_df_cmd(const char *args);
 static void do_wc_cmd(const char *args);
 static void do_head_cmd(const char *args);
 static void do_tail_cmd(const char *args);
+/* FIXED (v4.7.11): reachable firmware power-off / reset. */
+static void do_poweroff_cmd(const char *args);
+static void do_reboot_cmd(const char *args);
+extern int  acpi_shutdown(void);
+extern void acpi_reboot(void);
 
 struct cmd_entry {
     const char *name;
@@ -267,8 +272,10 @@ static const struct cmd_entry cmd_table[] = {
     { "mod",     do_mod,        "Module management (list|load|unload)" },
     { "perf",    do_perf_cmd,   "Performance statistics" },
     { "ping",    do_ping_cmd,   "Send ICMP Echo Request to a host" },   /* FIXED (v4.3.7): BUG-3E */
+    { "poweroff",do_poweroff_cmd,"Power off (UEFI ResetSystem, else ACPI S5)" },
     { "ps",      do_ps_cmd,     "List running processes" },
     { "pwd",     do_pwd_cmd,    "Print working directory" },
+    { "reboot",  do_reboot_cmd, "Reboot (UEFI ResetSystem, else FADT reset)" },
     { "rm",      do_rm_cmd,     "Remove a file" },
     { "rmdir",   do_rmdir_cmd,  "Remove an empty directory" },          /* FIXED (v4.3.7): BUG-2H/3H */
     { "sysinfo", do_sysinfo_cmd,"Show system information" },
@@ -2814,6 +2821,31 @@ static void do_perf_cmd(const char *args)    { do_perf(args); }
 static void do_uname_cmd(const char *args)   { do_uname(args); }
 static void do_free_cmd(const char *args)    { do_free(args); }
 static void do_uptime_cmd(const char *args)  { do_uptime(args); }
+
+/*
+ * FIXED (v4.7.11): make the power path user-reachable.
+ *
+ * acpi_shutdown() and acpi_reboot() already prefer the firmware's
+ * ResetSystem() when the EFI loader handed runtime services over and fall
+ * back to ACPI S5 / the FADT reset register otherwise — but nothing in the
+ * shipped image ever called them, so both were dead code (found while
+ * verifying v4.7.9).  These two commands close that gap: "poweroff" and
+ * "reboot" are what a user actually types.
+ */
+static void do_poweroff_cmd(const char *args) {
+    (void)args;
+    console_write("Powering off (firmware ResetSystem if available, else ACPI S5)...\n");
+    if (acpi_shutdown() < 0) {
+        console_write("poweroff: no usable shutdown method on this platform\n");
+    }
+}
+
+static void do_reboot_cmd(const char *args) {
+    (void)args;
+    console_write("Rebooting (firmware ResetSystem if available, else FADT reset)...\n");
+    acpi_reboot();
+    console_write("reboot: no usable reset method on this platform\n");
+}
 static void do_env_cmd(const char *args)     { do_env(args); }
 static void do_which_cmd(const char *args)   { do_which(args); }
 static void do_pwd_cmd(const char *args)     { do_pwd(args); }

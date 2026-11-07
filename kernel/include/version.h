@@ -12,7 +12,7 @@
 
 #define AURORAOS_MAJOR      4
 #define AURORAOS_MINOR      7
-#define AURORAOS_PATCH      10
+#define AURORAOS_PATCH      11
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -43,7 +43,7 @@
  * kernel-half framebuffer mapping so drawing keeps working after exec()),
  * self-written signed-kernel verification (SHA-256 + RSA-2048) and
  * multi-ESP/multi-path kernel discovery in the loader. */
-#define AURORAOS_VERSION    "AuroraOS v4.7.10"
+#define AURORAOS_VERSION    "AuroraOS v4.7.11"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

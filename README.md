@@ -9,7 +9,7 @@
      237), and the boot banner's executed/recorded numbers are authoritative. -->
 [![Lines of Code](https://img.shields.io/badge/code-~92,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-240%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.10-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.7.11-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 

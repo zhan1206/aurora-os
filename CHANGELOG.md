@@ -9,6 +9,29 @@
 
 ---
 
+## v4.7.11 (2026-11-07) — 电源路径可用化 + 三处验证遗留修复
+
+v4.7.9 验证时发现的问题（`ResetSystem` 无用户可达路径、签名校验晚于装载），本轮修完，
+并在测试中牵出两个更底层的问题。
+
+- **`poweroff` / `reboot` 进内核 shell（44 条命令）**：`acpi_shutdown()` / `acpi_reboot()`
+  早已优先调用固件 `ResetSystem`，但镜像里没有任何入口，是死代码。现在 `poweroff` 与
+  `reboot` 直接可用，**UEFI 下实测** `efi-rt: ResetSystem(shutdown|cold reset)` 后 QEMU
+  退出；BIOS 下走 ACPI / 键盘控制器回退
+- **ACPI S5 在 BIOS 上从来没成功过**（本轮实测暴露）：写 `0x3400`（SLP_TYP=5）回读得到
+  `0x1400`——SLP_EN 被硬件丢弃，机器不关机。两个根因：① 传统 BIOS 可能把芯片组留在
+  legacy 模式（`PM1_CNT.SCI_EN == 0`）；② QEMU 的 PIIX4 用 **SLP_TYP=0** 表示 S5
+  （不是 5/7）。现在先按 ACPI 规范把 `FADT.ACPI_ENABLE` 写入 `SMI_CMD` 并轮询 SCI_EN，
+  再依次探测 5 → 7 → 0；**实测 BIOS `poweroff` 成功断电**
+- **签名校验提前到装载之前**：原先在校验前就把内核 PT_LOAD 段写进了内存；虽然拒绝时
+  不会执行，但"先验签再装载"不成立。移到 ELF 头校验之后、段拷贝之前，三个对抗用例
+  （有效 / 改签名 / 改摘要）结果不变
+- **测试脚本超时**：自检从 208 项涨到 240+ 项，`scripts/uefi_loader_test.sh` 默认 90 s
+  在 TCG 上已临界（本轮复现一次假 FAIL），默认改为 180 s
+- 文档：LIMITATIONS 的内核 shell 命令数由 42 更正为 44
+
+---
+
 ## v4.7.10 (2026-11-06) — v4.7.9 四项 UEFI 特性的独立验证 + 3 处修正
 
 对 `ec93418`（v4.7.9）的运行时服务、GOP 像素格式、签名内核、多 ESP 四项做独立验证，
