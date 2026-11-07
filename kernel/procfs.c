@@ -14,6 +14,9 @@
  *   /proc/filesystems- Supported filesystem types
  *   /proc/cmdline    - Kernel command line
  *   /proc/kmsg       - Kernel log ring buffer (CoolPotOS-inspired)
+ *   /proc/efi        - UEFI Runtime Services handoff state (S9: mode,
+ *                      region count, SetVirtualAddressMap status, table
+ *                      address/revision)
  *
  * Each file is backed by a function that generates its content on read.
  * Uses the existing VFS infrastructure (struct file_ops, struct inode,
@@ -42,6 +45,7 @@
 #include "mem.h"
 #include "pagetable.h"
 #include "cmdline.h"
+#include "efi_runtime.h"      /* S9: /proc/efi runtime-services status */
 #include "include/log.h"
 #include "include/kstdio.h"
 #include "include/version.h"
@@ -689,6 +693,215 @@ static int read_kmsg(char *buf, size_t size) {
     return log_ring_read(buf, size);
 }
 
+/*
+ * read_efi: UEFI Runtime Services handoff state (S9).
+ *
+ * Before S9 this state was only visible in the boot log / self-test output;
+ * user space had no way to ask whether the kernel adopted the runtime table,
+ * in which addressing mode, how many runtime code/data ranges the loader
+ * published, or whether SetVirtualAddressMap() succeeded.  The file is a
+ * plain read-only procfs node rendered from ONE efi_runtime snapshot so all
+ * lines describe the same boot-time state.
+ *
+ * Stable line format (parsed by scripts/verify_s9_proc_efi.sh and by
+ * `make doc-check`):
+ *   mode=virtual | mode=physical | mode=off
+ *   regions=<n>
+ *   set_virtual=0x<EFI_STATUS>
+ *   table=0x<address> revision=<major>.<minor>
+ */
+static int read_efi(char *buf, size_t size) {
+    if (!buf || size < 96) return -1;
+
+    struct efi_runtime_status st;
+    efi_runtime_get_status(&st);
+
+    const char *mode = "off";
+    if (st.mode == EFI_RUNTIME_MODE_VIRTUAL)       mode = "virtual";
+    else if (st.mode == EFI_RUNTIME_MODE_PHYSICAL) mode = "physical";
+
+    int len = snprintf(buf, size,
+                       "mode=%s\n"
+                       "regions=%u\n"
+                       "set_virtual=0x%llx\n"
+                       "table=0x%llx revision=%u.%u\n",
+                       mode,
+                       (unsigned)st.region_count,
+                       (unsigned long long)st.set_virtual_status,
+                       (unsigned long long)st.table_address,
+                       (unsigned)(st.table_revision >> 16),
+                       (unsigned)(st.table_revision & 0xFFFFu));
+    if (len < 0) return -1;
+    if (len >= (int)size) len = (int)size - 1;
+    buf[len] = '\0';
+    return len;
+}
+
+/* ================================================================
+ * S9 self-test: read /proc/efi through the VFS and check that its lines
+ * agree with the efi_runtime state and with the boot path.
+ *
+ * The requirements the test encodes:
+ *   - the node is reachable/readable through the standard VFS path
+ *     (exactly what user space uses), not a kernel-only shortcut;
+ *   - exactly ONE mode= line exists (no duplicated/ambiguous status);
+ *   - regions= / set_virtual= / table= are present and their values match
+ *     the snapshot published by efi_runtime_get_status();
+ *   - the mode matches the boot path: BIOS/Multiboot => off; a UEFI loader
+ *     handoff => virtual with at least one runtime region (QEMU OVMF with
+ *     the v3 loader handoff always publishes virtual).
+ * ================================================================ */
+
+/* Count non-overlapping occurrences of `needle` in `hay`. */
+static int proc_efi_count(const char *hay, const char *needle) {
+    int n = 0;
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 0;
+    while (*hay) {
+        if (strncmp(hay, needle, nlen) == 0) {
+            n++;
+            hay += nlen;
+        } else {
+            hay++;
+        }
+    }
+    return n;
+}
+
+/*
+ * Find the value that follows `key` when `key` starts a line; returns a
+ * pointer to the character right after the key (the value), or NULL.
+ */
+static const char *proc_efi_line_value(const char *buf, const char *key) {
+    size_t klen = strlen(key);
+    const char *line = buf;
+    while (*line) {
+        if (strncmp(line, key, klen) == 0) return line + klen;
+        /* advance to the next line */
+        while (*line && *line != '\n') line++;
+        if (*line == '\n') line++;
+    }
+    return NULL;
+}
+
+/*
+ * Parse an unsigned integer at the start of `s`.  base 10 or 16 (the latter
+ * accepts the 0x prefix).  Returns 1 on success, 0 when no digit was found.
+ */
+static int proc_efi_parse_uint(const char *s, int base, uint64_t *out) {
+    if (!s || !out) return 0;
+    if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    uint64_t v = 0;
+    int digits = 0;
+    for (;; s++) {
+        int d;
+        char c = *s;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (base == 16 && c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (base == 16 && c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else break;
+        v = v * (uint64_t)base + (uint64_t)d;
+        digits++;
+        if (digits > 18) return 0;   /* absurd magnitude: corrupt content */
+    }
+    if (digits == 0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* Does the value at `val` equal `want` as a whole token (ends at EOL)? */
+static int proc_efi_value_is(const char *val, const char *want) {
+    if (!val || !want) return 0;
+    size_t wlen = strlen(want);
+    if (strncmp(val, want, wlen) != 0) return 0;
+    return val[wlen] == '\0' || val[wlen] == '\n' || val[wlen] == '\r';
+}
+
+int proc_efi_selftest(void) {
+    int failures = 0;
+
+    struct efi_runtime_status st;
+    efi_runtime_get_status(&st);
+
+    /* 1) The node must be readable through the same VFS path user space
+     *    uses (vfs_open/vfs_read). */
+    char buf[512];
+    int len = -1;
+    struct file *f = vfs_open("/proc/efi", O_RDONLY);
+    if (f) {
+        ssize_t n = vfs_read(f, buf, sizeof(buf) - 1);
+        vfs_close(f);
+        if (n > 0 && n < (ssize_t)sizeof(buf)) {
+            len = (int)n;
+            buf[len] = '\0';
+        }
+    }
+    failures += !selftest_check("proc-efi: /proc/efi readable through the VFS",
+                                len > 0);
+    if (len <= 0) return failures;
+
+    /* 2) Exactly one mode= line: /proc/efi must not report an ambiguous
+     *    state (the file is generated fresh on every read). */
+    int mode_lines = proc_efi_count(buf, "mode=");
+    failures += !selftest_check("proc-efi: exactly one mode= line",
+                                mode_lines == 1);
+
+    /* 3) mode= agrees with the runtime-services snapshot. */
+    const char *mode_val = proc_efi_line_value(buf, "mode=");
+    const char *want_mode = "off";
+    if (st.mode == EFI_RUNTIME_MODE_VIRTUAL)       want_mode = "virtual";
+    else if (st.mode == EFI_RUNTIME_MODE_PHYSICAL) want_mode = "physical";
+    failures += !selftest_check("proc-efi: mode= agrees with efi_runtime state",
+                                proc_efi_value_is(mode_val, want_mode));
+
+    /* 4) regions= / set_virtual= / table= lines carry the real values. */
+    {
+        const char *reg = proc_efi_line_value(buf, "regions=");
+        const char *sv  = proc_efi_line_value(buf, "set_virtual=");
+        const char *tab = proc_efi_line_value(buf, "table=");
+        uint64_t regions = 0, set_virtual = 0, table = 0;
+        int lines_ok = (reg && sv && tab);
+        int values_ok = lines_ok &&
+                        proc_efi_parse_uint(reg, 10, &regions) &&
+                        proc_efi_parse_uint(sv, 16, &set_virtual) &&
+                        proc_efi_parse_uint(tab, 16, &table) &&
+                        regions == st.region_count &&
+                        set_virtual == st.set_virtual_status &&
+                        table == st.table_address;
+        if (lines_ok && !values_ok) {
+            log_printf(LOG_LEVEL_ERR,
+                       "proc-efi: content mismatch (regions=%llu want %u, "
+                       "set_virtual=0x%llx want 0x%llx, table=0x%llx want 0x%llx)\n",
+                       (unsigned long long)regions, (unsigned)st.region_count,
+                       (unsigned long long)set_virtual,
+                       (unsigned long long)st.set_virtual_status,
+                       (unsigned long long)table,
+                       (unsigned long long)st.table_address);
+        }
+        failures += !selftest_check(
+            "proc-efi: regions/set_virtual/table match runtime state",
+            values_ok);
+    }
+
+    /* 5) Boot-path expectation: off on BIOS/Multiboot; virtual with a
+     *    non-empty region list when the UEFI loader handed the table over. */
+    {
+        int path_ok;
+        if (st.mode == EFI_RUNTIME_MODE_OFF) {
+            path_ok = proc_efi_value_is(mode_val, "off") &&
+                      st.region_count == 0;
+        } else {
+            path_ok = proc_efi_value_is(mode_val, "virtual") &&
+                      st.region_count > 0;
+        }
+        failures += !selftest_check(
+            "proc-efi: mode matches the boot path (off on BIOS, virtual on UEFI)",
+            path_ok);
+    }
+
+    return failures;
+}
+
 /* FIXED (v4.4.3): P2-2.2 — /proc/selftest node */
 /*
  * FIXED (v4.5.2): R-01 — /proc/selftest used to disagree with the boot log.
@@ -792,6 +1005,7 @@ static struct procfs_entry procfs_entries[] = {
     { "filesystems", read_filesystems, 0 },
     { "cmdline",     read_cmdline,     0 },
     { "kmsg",        read_kmsg,        0 },
+    { "efi",         read_efi,         0 },  /* S9: runtime services state */
     { "selftest",    read_selftest,    0 },  /* FIXED (v4.4.3): P2-2.2 */
     { "self",        NULL,             1 },  /* directory for /proc/self */
     { NULL,          NULL,             0 },  /* sentinel */

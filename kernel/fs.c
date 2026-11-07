@@ -30,6 +30,7 @@
 #include "journal.h"
 #include "fsck.h"
 #include "squashfs.h"
+#include "tz.h"            /* S7: install /etc/localtime on the mounted root */
 
 /* ================================================================
  * Journal configuration
@@ -141,6 +142,10 @@ void fs_init(void) {
 
             embed_init();
 
+            /* S7: materialise the embedded /etc/localtime TZif image on the
+             * mounted ext2 root so `date` can read the zone through the VFS. */
+            (void)timezone_fs_init();
+
             if (vfs_lookup("/hello")) {
                 log_printf(LOG_LEVEL_INFO, "fs: Found /hello in ext2, attempting exec\n");
                 int pid = exec_elf("/hello");
@@ -184,6 +189,10 @@ void fs_init(void) {
         tmpfs_init();
 
         embed_init();
+
+        /* S7: materialise the embedded /etc/localtime TZif image on the
+         * ramfs root so `date` can read the zone through the VFS. */
+        (void)timezone_fs_init();
 
         if (vfs_lookup("/hello")) {
             log_printf(LOG_LEVEL_INFO, "fs: Found /hello in ramfs, attempting exec\n");
