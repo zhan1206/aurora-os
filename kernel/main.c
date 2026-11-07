@@ -34,6 +34,7 @@
 #include "stack_protect.h"
 #include "aslr.h"
 #include "module.h"
+#include "mb2_modules.h"   /* S6: Multiboot2 module -> squashfs0 block device */
 #include "rtc.h"
 #include "cmdline.h"
 #include "include/panic.h"
@@ -330,6 +331,13 @@ void kernel_main(uint32_t magic, void *mb_info) {
     if (!is_uefi) {
         cmdline_parse_multiboot(magic, mb_info);
     }
+    /*
+     * S6: capture the Multiboot2 module list now, before phys_mem_init() can
+     * hand the loader's module memory to the page allocator.  The squashfs
+     * image is copied into a static kernel buffer here; it is published as
+     * the "squashfs0" block device later, right before fs_init().
+     */
+    mb2_modules_capture(magic, mb_info);
     log_printf(LOG_LEVEL_INFO, "kernel cmdline: %s\n", cmdline_get());
 
     /* FIXED (v4.5.1): P0-LOG-LEVEL — DEBUG is fine for early boot (no
@@ -765,6 +773,13 @@ void kernel_main(uint32_t magic, void *mb_info) {
     BOOT_STEP();
 
     /* === Phase 3.5: File System === */
+    /*
+     * S6: publish the delivered squashfs image as a read-only block device
+     * before the filesystem layer runs; fs.c mounts it at /squashfs when
+     * block_dev_find("squashfs0") succeeds.  A boot without the module (e.g.
+     * the UEFI loader path) simply does not register the device.
+     */
+    (void)mb2_squashfs_register();
     ramdisk_init(0);  /* FIXED (v4.7.0): 0 = default 1 MiB RAM disk (RAMDISK_MAX_BYTES); the comment said 16 MiB */
     fs_init();
     console_status_ok("VFS + RamFS mounted");
