@@ -456,6 +456,29 @@ void ipv6_neighbor_age(void);  /* FIXED (v4.2.9): BUG-IPV6-NEIGH — cache aging
 void ipv6_handle_packet(struct net_device *netdev, const uint8_t *data,
                         int len, const uint8_t src_mac[6]);
 
+/*
+ * 1.0 backlog S3 — IPv6 receive wiring, local delivery and ping6.
+ *
+ * ipv6_input() is the packet-level receive entry (no Ethernet header): the
+ * ::1 transmit path feeds its own packets through it (real loopback), and
+ * the self-test injects a synthetic Echo Request through it.  Locally
+ * addressed upper-layer payloads are queued for ipv6_recv(); ipv6_ping()
+ * drives ICMPv6 Echo Requests through ipv6_send() and collects the replies
+ * through ipv6_recv().  ipv6_selftest() is the branch's self-test hook.
+ */
+#define IPV6_PING_MAX 8
+
+struct ipv6_ping_stats {
+    int      transmitted;
+    int      received;
+    uint32_t rtt_ms[IPV6_PING_MAX];   /* per-sequence, valid where got[i] */
+    uint8_t  got[IPV6_PING_MAX];
+};
+
+int  ipv6_input(const uint8_t *data, int len);
+int  ipv6_ping(const char *target, int count, struct ipv6_ping_stats *stats);
+int  ipv6_selftest(void);
+
 /* ================================================================
  * TCP Congestion Control API
  * ================================================================ */
