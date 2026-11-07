@@ -224,6 +224,7 @@ static void do_cd_cmd(const char *args);
 static void do_mkdir_cmd(const char *args);
 static void do_rmdir_cmd(const char *args);  /* FIXED (v4.3.7): BUG-2H/3H */
 static void do_ping_cmd(const char *args);   /* FIXED (v4.3.7): BUG-3E */
+static void do_ping6_cmd(const char *args);  /* 1.0 backlog S3: IPv6 ping6 */
 static void do_gui_cmd(const char *args);    /* FIXED (v4.3.7): BUG-3F */
 static void do_autotest_cmd(const char *args); /* FIXED (v4.3.7): BUG-3G */
 static void do_df_cmd(const char *args);
@@ -272,6 +273,7 @@ static const struct cmd_entry cmd_table[] = {
     { "mod",     do_mod,        "Module management (list|load|unload)" },
     { "perf",    do_perf_cmd,   "Performance statistics" },
     { "ping",    do_ping_cmd,   "Send ICMP Echo Request to a host" },   /* FIXED (v4.3.7): BUG-3E */
+    { "ping6",   do_ping6_cmd,  "Send ICMPv6 Echo Request (IPv6, e.g. ping6 ::1)" }, /* 1.0 S3 */
     { "poweroff",do_poweroff_cmd,"Power off (UEFI ResetSystem, else ACPI S5)" },
     { "ps",      do_ps_cmd,     "List running processes" },
     { "pwd",     do_pwd_cmd,    "Print working directory" },
@@ -1072,6 +1074,7 @@ static void do_help(void) {
     console_write("    which   - Locate a command\n");
     console_write("    perf    - Performance statistics\n");
     console_write("    mod     - Module management\n");
+    console_write("    ping6   - Send ICMPv6 Echo Request (IPv6, e.g. ping6 ::1)\n");
 
     console_draw_box_bottom_double();
 }
@@ -2997,6 +3000,88 @@ static void do_ping_cmd(const char *args) {
         console_write("Request timed out.\n");
         console_write_ansi(SGR_RESET);
     }
+}
+
+/* ================================================================
+ * ping6 — ICMPv6 Echo over the IPv6 stack (1.0 backlog S3)
+ *
+ * The command is a thin front end over ipv6_ping(): the engine sends Echo
+ * Requests through ipv6_send() and receives the replies through the real
+ * local-delivery queue (ipv6_recv()).  For ::1 the reply is produced by the
+ * same ipv6_input() path a wire packet would take.
+ *
+ * Output is deliberately stable and machine-readable (S8 doc-check greps
+ * it): one "ping6: reply from <target> seq=<n> time=<n> ms" line per reply
+ * and a final "ping6: <n> packets transmitted, <m> received" summary.
+ * ================================================================ */
+static void do_ping6_cmd(const char *args) {
+    char target[64];
+    int count = 4;
+
+    target[0] = '\0';
+    const char *p = args ? args : "";
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (p[0] == '-' && p[1] == 'c') {
+            p += 2;
+            while (*p == ' ') p++;
+            count = 0;
+            while (*p >= '0' && *p <= '9') {
+                count = count * 10 + (*p - '0');
+                p++;
+            }
+            if (count < 1) count = 1;
+            if (count > IPV6_PING_MAX) count = IPV6_PING_MAX;
+            continue;
+        }
+        int i = 0;
+        while (*p && *p != ' ' && i < (int)sizeof(target) - 1) {
+            target[i++] = *p++;
+        }
+        target[i] = '\0';
+    }
+    if (target[0] == '\0') {
+        target[0] = ':'; target[1] = ':'; target[2] = '1'; target[3] = '\0';
+    }
+
+    console_write_ansi(CLR_INFO);
+    console_write("ping6: PING ");
+    console_write(target);
+    console_write(" count=");
+    print_int(count);
+    console_putc('\n');
+    console_write_ansi(SGR_RESET);
+
+    struct ipv6_ping_stats st;
+    int replies = ipv6_ping(target, count, &st);
+    if (replies < 0) {
+        console_write_ansi(SHELL_CMD_ERROR);
+        console_write("ping6: send failed (invalid IPv6 address or no IPv6 interface)\n");
+        console_write_ansi(SGR_RESET);
+        return;
+    }
+
+    for (int i = 0; i < st.transmitted && i < IPV6_PING_MAX; i++) {
+        if (!st.got[i]) continue;
+        console_write_ansi(SHELL_CMD_OK);
+        console_write("ping6: reply from ");
+        console_write(target);
+        console_write(" seq=");
+        console_write_itoa(i + 1);
+        console_write(" time=");
+        console_write_itoa((int)st.rtt_ms[i]);
+        console_write(" ms\n");
+        console_write_ansi(SGR_RESET);
+    }
+
+    console_write_ansi(replies > 0 ? CLR_INFO : SHELL_CMD_ERROR);
+    console_write("ping6: ");
+    console_write_itoa(st.transmitted);
+    console_write(" packets transmitted, ");
+    console_write_itoa(st.received);
+    console_write(" received\n");
+    console_write_ansi(SGR_RESET);
 }
 
 /* FIXED (v4.5.1): P1-GUI — launch the real DRM compositor.
