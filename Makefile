@@ -470,6 +470,20 @@ check-eol:
 normalize-eol:
 	@python3 scripts/normalize_eol.py
 
+# ---------- 文档口径反查（S8） ----------
+# Derives the numbers documented in README.md / LIMITATIONS.md from the real
+# build artifacts (QEMU boots of build/kernel.elf, the live shell command
+# tables, the generated kernel/embedded_files.c) and fails on drift.
+# Requires a built image:  make -j8 && make uefi && make iso.
+#   make doc-check       full run: four QEMU boots (BIOS/UEFI x smp1/smp4)
+#   make doc-check-fast  reuse the fingerprinted boot results in build/doc_check
+.PHONY: doc-check doc-check-fast
+doc-check:
+	@python3 scripts/doc_check.py
+
+doc-check-fast:
+	@DOC_CHECK_FAST=1 python3 scripts/doc_check.py
+
 # ---------- 运行：GRUB2 + ISO 引导 ----------
 # 说明：QEMU 内置 multiboot 加载器（-kernel）拒绝 64 位 ELF 内核
 # （"Cannot load x86-64 image"），因此必须走 GRUB2(multiboot2) + ISO 引导。
