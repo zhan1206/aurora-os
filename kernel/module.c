@@ -768,11 +768,36 @@ int module_load(const char *path) {
              * but the write target is target_base + r_offset, so a small
              * target section at a high base could still be written up to
              * ~total_size bytes past the section (heap overflow).  Bound
-             * r_offset by the TARGET SECTION size (writes are <= 8 bytes)
-             * in addition to the module buffer bound. */
-            if (r_offset + 8 > tgt_size || r_offset >= total_size) {
-                log_printf(LOG_LEVEL_ERR, "module_load: relocation r_offset %llu out of bounds (module size %zu)\n",
-                           (unsigned long long)r_offset, total_size);
+             * r_offset by the TARGET SECTION size in addition to the
+             * module buffer bound.
+             * FIXED (S4, 1.0 backlog): the bound used a hardcoded 8 bytes
+             * for every relocation type.  PC32/PLT32/32/32S only write
+             * 4 bytes, so a legal 4-byte relocation in the last 4 bytes of
+             * a section (the last `call` in .text of the sample module)
+             * was rejected as out of bounds and no real module could ever
+             * load.  The check is now relocation-width aware. */
+            size_t reloc_width;
+            switch (r_type) {
+                case R_X86_64_64:
+                case R_X86_64_RELATIVE:
+                    reloc_width = 8;
+                    break;
+                case R_X86_64_PC32:
+                case R_X86_64_PLT32:
+                case R_X86_64_32:
+                case R_X86_64_32S:
+                    reloc_width = 4;
+                    break;
+                default:
+                    reloc_width = 8;   /* conservative for unknown types */
+                    break;
+            }
+            if (r_offset > tgt_size || reloc_width > tgt_size - r_offset ||
+                r_offset > total_size || reloc_width > total_size - r_offset) {
+                log_printf(LOG_LEVEL_ERR, "module_load: relocation r_offset %llu out of bounds "
+                           "(target section %llu bytes, module size %zu)\n",
+                           (unsigned long long)r_offset,
+                           (unsigned long long)tgt_size, total_size);
                 relocate_errors++;
                 continue;
             }
@@ -783,30 +808,53 @@ int module_load(const char *path) {
                 continue;
             }
 
-            uint64_t *patch_addr = (uint64_t *)(uintptr_t)(target_base + r_offset);
+            uint8_t *patch_addr = (uint8_t *)(uintptr_t)(target_base + r_offset);
             uint64_t S = 0;  /* symbol value */
             const char *sym_name = NULL;
 
-            if (r_sym > 0 && r_sym < symtab_count && symtab_data && strtab_data) {
-                /* FIXED (v4.6.0): RPT-§9.4 — symbol names are validated
-                 * as NUL-terminated strings inside the (copied) string
-                 * table; a name that runs to the end of the table used to
-                 * make module_lookup_symbol()'s strcmp() read past it. */
-                sym_name = module_symbol_name(strtab_data, strtab_size,
-                                              symtab_data[r_sym].st_name);
-                if (!sym_name) {
-                    log_printf(LOG_LEVEL_WARN, "module_load: bad symbol st_name\n");
-                    relocate_errors++;
-                    continue;
-                }
+            /* FIXED (S4, 1.0 backlog): ELF relocation semantics — a symbol
+             * DEFINED in one of the loaded sections (st_shndx != SHN_UNDEF)
+             * resolves to that section's loaded address + st_value.  The
+             * old code only looked at STB_GLOBAL/STB_WEAK symbols by name,
+             * so every STB_LOCAL symbol — in particular the SECTION
+             * symbols GCC uses for .rodata/.bss references
+             * (R_X86_64_32 .rodata.str1.1+addend) — resolved to 0 and the
+             * module dereferenced near-NULL addresses.  Undefined globals
+             * still resolve through the kernel/module export tables. */
+            if (r_sym > 0 && r_sym < symtab_count && symtab_data) {
+                uint16_t sym_shndx = symtab_data[r_sym].st_shndx;
+                int sym_bind = ELF64_ST_BIND(symtab_data[r_sym].st_info);
 
-                if (ELF64_ST_BIND(symtab_data[r_sym].st_info) == STB_GLOBAL ||
-                    ELF64_ST_BIND(symtab_data[r_sym].st_info) == STB_WEAK) {
-                    /* Look up symbol in kernel + module symbol tables */
+                if (sym_shndx != 0 /* SHN_UNDEF */ && sym_shndx < shnum) {
+                    for (int j = 0; j < nsecs; j++) {
+                        if (secs[j].shndx == (uint32_t)sym_shndx) {
+                            S = secs[j].addr +
+                                (uint64_t)symtab_data[r_sym].st_value;
+                            break;
+                        }
+                    }
+                } else if (sym_bind == STB_GLOBAL || sym_bind == STB_WEAK) {
+                    if (!strtab_data) {
+                        log_printf(LOG_LEVEL_WARN,
+                                   "module_load: relocation needs strtab\n");
+                        relocate_errors++;
+                        continue;
+                    }
+                    /* FIXED (v4.6.0): RPT-§9.4 — symbol names are validated
+                     * as NUL-terminated strings inside the (copied) string
+                     * table; a name that runs to the end of the table used to
+                     * make module_lookup_symbol()'s strcmp() read past it. */
+                    sym_name = module_symbol_name(strtab_data, strtab_size,
+                                                  symtab_data[r_sym].st_name);
+                    if (!sym_name) {
+                        log_printf(LOG_LEVEL_WARN, "module_load: bad symbol st_name\n");
+                        relocate_errors++;
+                        continue;
+                    }
                     void *sym_addr = module_lookup_symbol(sym_name);
                     if (sym_addr) {
                         S = (uint64_t)(uintptr_t)sym_addr;
-                    } else if (ELF64_ST_BIND(symtab_data[r_sym].st_info) == STB_WEAK) {
+                    } else if (sym_bind == STB_WEAK) {
                         S = 0;  /* weak undefined → 0 */
                     } else {
                         log_printf(LOG_LEVEL_WARN, "module_load: undefined symbol '%s'\n", sym_name);
@@ -818,7 +866,7 @@ int module_load(const char *path) {
             switch (r_type) {
                 case R_X86_64_64:
                     /* S + A */
-                    *patch_addr = S + (uint64_t)r_addend;
+                    *(uint64_t *)(uintptr_t)patch_addr = S + (uint64_t)r_addend;
                     break;
 
                 case R_X86_64_PC32: {
@@ -859,7 +907,8 @@ int module_load(const char *path) {
 
                 case R_X86_64_RELATIVE:
                     /* B + A (base address of the module + addend) */
-                    *patch_addr = (uint64_t)(uintptr_t)mod_base + (uint64_t)r_addend;
+                    *(uint64_t *)(uintptr_t)patch_addr =
+                        (uint64_t)(uintptr_t)mod_base + (uint64_t)r_addend;
                     break;
 
                 default:
