@@ -1,4 +1,13 @@
-# AuroraOS 已知限制 (v4.6.0)
+# AuroraOS 已知限制 (v4.8.0)
+
+## v4.8.0 修订说明（1.0 S 级差距全清）
+
+v4.8.0 完成了 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 S 级差距，本文件相应更正了
+原先"未接线/未实测"的限制项：GUI 鼠标输入（S1）、KGDB 远程调试（S2）、IPv6 收包
+（S3）、模块签名与镜像内模块投递（S4）、ext2 磁盘根（S5）、squashfs 实测（S6）、
+时区（S7）、`/proc/efi`（S9）、两套 shell 命令对齐（S10）；文档口径新增
+`make doc-check` 门禁（S8），本文与 README 的数字由构建产物反查校验。
+逐项证据见 `docs/evidence/S1..S10.md`。历史条目（v4.6.0 及更早）保留原貌。
 
 ## v4.6.0 审计修订说明
 
@@ -22,7 +31,7 @@ The following items were reported as limitations but have been verified as fixed
 | brk O(n) VMA re-register | 每次 brk 都重新注册 VMA | v4.5.1 | PERF-BRK：vma_register_brk 原地扩展/幂等，O(1) |
 | Kernel build warnings | 21 条 warning | v4.5.1 | WARN-CLEAN：acpi pkg_len 真实跳过、kaslr 死代码删除、compositor 位图 [20][2]、widget 参数标注 |
 | ld-so not integrated | "未集成到 exec" | v4.5.1 | elfloader.c: PT_INTERP + exec_elf_interp；QEMU `exec /dynhello` 实测动态链接 OK |
-| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 用户态 Shell 约 25 条分派（help 列 22 项）；内核 Shell `cmd_table` 42 个条目（含 la/ll 别名，唯一命令 40 个，v4.6.0 核对） |
+| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 内核 Shell `cmd_table` 45 个条目（含 la/ll 别名，唯一命令 43 个；v4.8.0 计数）；用户态 Shell 32 条表驱动分派（v4.8.0，help 同表） |
 | USB nested comments | "编译失败" | v4.4.0 | 6 files fixed |
 | seccomp "always passes" | "始终通过" | v4.3.2 | seccomp_check() in syscall entry |
 | Capability "not enforced" | "未接入" | v4.3.2 + v4.5.1 | cap_check() in setuid/setgid/chown；fd 能力全链路（v4.5.1） |
@@ -76,12 +85,16 @@ The following items were reported as limitations but have been verified as fixed
 ## 可以正常工作的功能
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
-- 内核自检（v4.7.9 参考：BIOS 单核 237 项、UEFI 240 项全 PASS；实际数字以启动横幅为准）
+- 内核自检（v4.8.0 参考：BIOS 单核 278 项、BIOS 4 核 280 项、UEFI 单核 279 项、
+  UEFI 4 核 281 项全 PASS；实际数字以启动横幅为准，`make doc-check` 从构建产物反查）
 - 内存管理 (Buddy + SLAB)
-- 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）
-- 内核Shell (必须在恢复路径运行；42 个命令条目)
+- 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）；ext2 磁盘根
+  （`root=ext2` + `build/disk.img`）与 squashfs 只读镜像（MB2 module → `/squashfs`）
+  自 v4.8.0 起实测可用
+- 内核Shell (必须在恢复路径运行；45 个命令条目；v4.8.0 起 `ping6` 可用)
 - PIT + APIC 基础中断
 - ACPI 关机 (SLP_TYP 回退)
+- GUI 合成器与鼠标输入（v4.8.0）：UEFI/GOP 路径下光标跟随、点击提升/聚焦窗口
 
 ## 根因级限制
 
@@ -106,10 +119,14 @@ The following items were reported as limitations but have been verified as fixed
 
 ### GUI / 窗口系统
 - 窗口管理 API 存在但无应用调用
-- 鼠标光标无法联动（HID驱动存在，GUI未接入）
-- 无任何 GUI 应用
-- compositor 于 v4.5.1 起为真实合成器（back buffer + 窗口树 + render/swap + 演示窗口），仍无上层应用生态
-- 内核 Shell 支持 44 个命令条目（含 la/ll 别名；v4.7.11 新增 poweroff/reboot）
+- 鼠标输入自 v4.8.0 起真实接线：PS/2 辅助口（IRQ12）+ USB HID 事件队列 →
+  `drm_input_handle_mouse_move/button()`，光标跟随、点击提升/聚焦窗口、
+  Alt+Tab 切换焦点；仅 UEFI/GOP 帧缓冲路径可用（BIOS/GRUB 无 framebuffer）
+- 无任何 GUI 应用（L3 项，仍在 1.0 backlog 的 L 级清单里）
+- compositor 于 v4.5.1 起为真实合成器（back buffer + 窗口树 + render/swap + 演示窗口），
+  v4.8.0 起鼠标/点击可交互，仍无上层应用生态
+- 内核 Shell 支持 45 个命令条目（含 la/ll 别名；v4.7.11 新增 poweroff/reboot，
+  v4.8.0 新增 ping6）；用户态 Shell 32 条表驱动命令（v4.8.0 S10）
 
 ### 多架构
 - aarch64 / RISC-V64 / LoongArch64：**占位骨架**（仅有少量启动/上下文/页表头文件），
@@ -123,9 +140,14 @@ The following items were reported as limitations but have been verified as fixed
 - Capability: 满能力仅 init 进程；其余进程从 0 能力起步，fork/exec 不继承；
   kill/setuid/setgid/chown 按 uid 与能力位强制；fd 表六类标签分离（FILE/CAP/
   CONSOLE/UNIX/UDP/TCP），不再把标签当 cap_entry* 解引用（v4.6.0）
-- 模块签名: ECDSA P-256 验证路径真实（RFC 6979 向量通过），但**默认构建嵌入的是
-  未开通的开发公钥**（0xDEADBEEF...），因此 `mod load` 默认 fail-closed；生产必须用
-  `tools/module_sign.py --emit-header` + `-DMODULE_PUBKEY_QX0..QY3` 注入真实公钥重建内核
+- 模块签名: ECDSA P-256 验证路径真实（RFC 6979 向量通过）。v4.8.0 起内核嵌入的
+  是自研工具生成的**发布测试密钥**（`tools/keys/module_pubkey.h`；私钥在仓库里、
+  没有安全性，仅用于演示完整链路），默认构建把签名后的 `/mod_hello.ko` 嵌进镜像，
+  `mod load /mod_hello.ko` 实测成功；未签名/篡改模块仍 fail-closed。生产部署需
+  `tools/module_sign.py --gen-key` + `--emit-header` 换成不在仓库里的密钥对
+- 时区（v4.8.0）: 自研 TZif v1/v2 解析真实（`kernel/tz.c`），发行镜像自带
+  Asia/Shanghai 固定 +08（`/etc/localtime`，TZif v2）。POSIX TZ 的规则日期（DST 规则）
+  解析但不求值，DST 切换以 TZif 转换表为准；目前只发布一个固定偏移时区
 - KASLR: **未实现**。内核是非 PIE、固定物理地址镜像，没有重定位处理，`kaslr_offset`
   恒为 0，启动日志打印 `KASLR: not applied`；只有用户态 ASLR（栈/mmap/PIE 基址）生效
 - SMAP/SMEP: 按 CPUID 能力启用（CR4.SMEP/SMAP + STAC/CLAC）；QEMU 需 `-cpu max` 才能
@@ -149,7 +171,8 @@ The following items were reported as limitations but have been verified as fixed
 - 调度器就绪队列为 vruntime 红黑树（min-vruntime 优先），不存在"O(n) 扫描并计划迁移
   红黑树"的现状（v4.6.0 更正）
 - 实测（QEMU）：`-smp 1/2/4/8` 均 `All Tests Passed`（上述为 v4.7.5 实测的单核 206 项、
-  多核 208 项；v4.7.9 参考值为 BIOS 单核 237 项、UEFI 240 项）；
+  多核 208 项；v4.8.0 参考值为 BIOS 单核 278 / BIOS 4 核 280 / UEFI 单核 279 /
+  UEFI 4 核 281 项，`make doc-check` 从真实启动横幅反查校验）；
   `smp stress` 4 个 worker 分别在 2/3/4 个 CPU 上被观测到执行，窃取在 -smp 4 实测发生
 
 - TLB shootdown 采用“逐核 ACK + 超时降级整刷”的协议；目标核若正处于长时间关中断的
@@ -165,7 +188,10 @@ The following items were reported as limitations but have been verified as fixed
 - IPv4: 无分片重组、无 IP 选项
 - TCP: 自研实现（含 SACK (v4.3.4 TCP-002) + NewReno 拥塞控制 (v4.3.4 TCP-003)），为动态连接池、固定缓冲的简化实现，端到端数据通路未经真实网卡实测，非生产级 /* FIXED (v4.5.1): TCP 连接池已动态化（原 16 连接上限已移除） */
 - TCP 重传: 已接入 PIT 定时器，未经压力测试
-- IPv6: 最小实现（邻居表 + 老化）
+- IPv6: v4.8.0 起收包路径真实接线：`ipv6_input()` 本地投递 → ICMPv6 Echo Reply
+  （伪首部校验和自研）→ `ipv6_recv()` 队列；内核 shell `ping6 ::1` 环回 4/4 回包实测。
+  仍无 IPv6 无状态地址自动配置（SLAAC）/DHCPv6/分片重组，邻居表只做最小老化；
+  IPv6 端到端只在环回验证（真实链路未验证）
 - DHCP: 有 REBIND，不完整
 - DNS: 有 LRU cache/TTL，解析流程不完整
 - AF_UNIX: ~800行，STREAM/DGRAM/close 有，引用计数有已知问题
@@ -173,13 +199,19 @@ The following items were reported as limitations but have been verified as fixed
   客户端端到端实测（KVM/TCG），真实物理网卡未验证；收包自 v4.6.0 起为 O(1) 自由链表（v4.7.6 更正旧表述）
 
 ### 文件系统
-- EXT2: 单/双/三重间接块均已实现（v4.7.0 核对 ext2.c 的读/写/分配路径）；目录 create/mkdir/unlink/rmdir 已接入 VFS ops（v4.5.1），rename 降级返回 ENOSYS /* FIXED (v4.5.1): DOC-EXT2-WRITE */
+- EXT2: 单/双/三重间接块均已实现（v4.7.0 核对 ext2.c 的读/写/分配路径）；目录 create/mkdir/unlink/rmdir 已接入 VFS ops（v4.5.1）；EXT2 自身的 rename 仍降级返回 ENOSYS（v4.8.0 为 ramfs/tmpfs 真实实现了 rename，用户态 `mv` 依赖；ext2 根下跨目录 mv 仍受限） /* FIXED (v4.5.1): DOC-EXT2-WRITE */
 - FAT32: 簇链验证代码存在(fat32_valid_cluster)，未经压力测试
 - sysfs: 只读，SMAP bug 已修复 (v4.2.7 stac/clac + v4.3.3 copy_from_user) /* FIXED (v4.4.1) */
 - devtmpfs: /dev/usb/ 节点已创建 (v4.3.2)，v4.5.0 起 read 从 HID 事件队列取数 /* FIXED (v4.5.0) */
 - Journal (WAL): v4.5.0 起 ext2 全部块写入经 journal 路由（bdev+块大小匹配时）；v4.5.1 起崩溃恢复测试已接入内核自检 /* FIXED (v4.5.1) */
 - fsck: 通过自检；故障注入（超级块/inode 损坏）自 v4.5.1 起接入内核自检 /* FIXED (v4.5.1) */
-- squashfs: 代码存在，未经实测
+- squashfs: v4.8.0 起实测可用：`make sqfs` 生成 `build/aurora.sqfs`，ISO 用
+  Multiboot2 `module2` 投递，内核注册只读块设备 `"squashfs0"` 并挂到 `/squashfs`，
+  两个演示文件经内核/用户态 cat 字节一致读取（UEFI loader 路径无 MB2 module 列表，
+  如实 skip）。只读、只支持演示镜像；读取器三个真实格式 bug（目录起始偏移/填充长度、
+  header count、entry size）在 v4.8.0 修复
+- ext2 磁盘根（v4.8.0）: `root=ext2[:设备]` 从 virtio-blk 盘挂 `/`；磁盘根跳过
+  journal/fsck（日志说明原因），默认启动仍是 ramfs；磁盘镜像由 `make disk` 确定性生成
 - tmpfs: /tmp 挂载的是真正的 tmpfs（fs.c 调用 tmpfs_init()，v4.7.0 核对）；此前文档误称回退 RamFS
 
 ### USB 子系统
@@ -193,7 +225,17 @@ The following items were reported as limitations but have been verified as fixed
   `%fs:0x28`，FS 基址必须固定；两个 GS MSR 也被 per-CPU 状态占用。`ARCH_SET_FS/GS`
   返回 ENOTSUP，`ARCH_GET_*` 返回真实基址 0。要做真正的线程局部存储，需要先把内核
   金丝雀改到 GS 段或关闭 `-fstack-protector`。
-- 内核 Shell: 44 个命令条目（含 la/ll 别名，唯一命令 42 个）；用户态 Shell（v4.5.1 重写）约 25 条分派（help 列 22 项）（ls/cat/pwd/cd/mkdir/rmdir/rm/touch/uname/date/mem/sysinfo/kill/head/wc/exec/fork/ps 等，全部基于真实系统调用）
+- 内核 Shell: 45 个命令条目（含 la/ll 别名，唯一命令 43 个；v4.8.0 新增 ping6）；
+  用户态 Shell（v4.8.0 重写为表驱动）32 条命令、help 与分派同一张表（ls/cat/cp/mv/
+  rm/mkdir/rmdir/touch/ps/kill/df/free/uname/bg/exec/... 全部基于真实系统调用，
+  验收见 scripts/verify_s10_ushell.sh）
+- KGDB 远程调试（v4.8.0）: RSP 走**第二个串口 COM2(0x2F8)**（QEMU 第二个 `-serial`），
+  COM1 控制台保持轮询；需要内核命令行 `kgdb`/`kgdb=1` 触发，gdb 15.x 实测可下断点/
+  单步/continue/detach。不支持硬件 watchpoint/vCont/non-stop/target XML，也没有 SMP
+  stop-the-world（Ctrl-C 在 idle loop 服务）；GDB 需接 COM2 而非 COM1
+- 运行时服务可见性（v4.8.0 S9）: `/proc/efi` 暴露 `mode=virtual|physical|off`、
+  `regions=<n>`、`set_virtual=0x<status>`、`table/revision`，用户态可读；
+  BIOS 下如实 `mode=off`
 - 动态链接器 ld-so: 自研 ~1350 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定）；v4.6.0 曾把 PLT 蹦床栈偏移写错（差 8 字节），v4.7.0 修复后 `exec /dynhello` 实测输出 `dynamic link OK (libdyn.so)`
 - 自研 libc: printf（%d/%s/%x/%p/%0Nd/%ll 等）/malloc(brk)/文件流（fopen 全模式）/errno/全套系统调用包装（mmap/munmap/msync/lseek/fstat/pipe/dup/getdents/uid/access/times/getcwd 等）；无 scanf、无 setjmp /* FIXED (v4.5.1) */
 - 用户态程序：hello、shell、syscall_test（38 项断言）、fault_test（NULL 读/取指/MAP_FIXED 回归）、cat、echo、ls、dynhello + libdyn.so + ld.so /* FIXED (v4.7.0) */
@@ -201,12 +243,13 @@ The following items were reported as limitations but have been verified as fixed
 ### 内核模块系统
 - mod load: 需要签名，签名为 ECDSA P-256 公钥验证 (v4.2.0) /* FIXED (v4.3.6) */
 - mod unload: 基于引用计数的安全卸载 (v4.3.3 MOD-003) /* FIXED (v4.3.6) */
-- 示例模块: `modules/mod_hello.c`，`make modules` 生成 `build/modules/mod_hello.ko`
-  （未签名；默认开发公钥下 `mod load` fail-closed，需签名并注入对应公钥）
+- 示例模块: `modules/mod_hello.c`，`make modules` 构建 + 签名，默认 `make`/`make iso`
+  把签名后的 `/mod_hello.ko` 嵌进镜像（v4.8.0），可在串口 shell `mod load /mod_hello.ko`；
+  签名密钥是仓库内的发布测试密钥（私钥公开、无安全性），生产需替换密钥对
 
 ### 引导与硬件初始化
 - Multiboot2: entry.S 含 MB2 头，grub.cfg 使用 multiboot2 指令 /* FIXED (v4.5.0): DOC-MB2 — 旧描述 "ISO 走 Multiboot1" 已过时 */
-- UEFI 启动: 自研 EFI loader 已在 OVMF（OVMF_CODE_4M）+ FAT ESP 下实测启动到内核登录界面（v4.7.1；v4.7.9 实测 240/240 项自检）；修复了 SFS GUID 笔误、内核链接基址与固件保留内存冲突（改为 32 MiB）、GetMemoryMap 状态码比较、内核入口 ms_abi 调用约定。未在实体主板固件上验证 /* FIXED (v4.7.1) */
+- UEFI 启动: 自研 EFI loader 已在 OVMF（OVMF_CODE_4M）+ FAT ESP 下实测启动到内核登录界面（v4.7.1；v4.8.0 实测 279/279 项自检）；修复了 SFS GUID 笔误、内核链接基址与固件保留内存冲突（改为 32 MiB）、GetMemoryMap 状态码比较、内核入口 ms_abi 调用约定。未在实体主板固件上验证 /* FIXED (v4.7.1) */
 - UEFI 运行期服务（v4.7.9）: loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 runtime 表（boot_info v3）；内核 `kernel/efi_runtime.c` 以 ms_abi 调用层实现 `GetTime`（RTC 时间源）、`GetVariable`、`ResetSystem`（关机/重启）。OVMF 实测虚拟模式生效（`set-virtual status 0x0`）；runtime 区段必须落在 0–1 GiB 内核恒等子树内，越界时 loader 如实在日志里降级为不可用。实体固件未验证
 - UEFI 签名内核（v4.7.9）: loader 用自写 SHA-256 + RSA-2048 PKCS#1 v1.5 校验 312 字节 `AURSIG1` 分离签名（`make sign-kernel`）；固件 `SecureBoot=1` 或 `make uefi SB_FORCE=1` 时强制，失败打印 `SECURITY VIOLATION` 并拒绝交接。**签名密钥是仓库里的开发测试密钥（私钥公开，没有安全性），loader 自身未由固件平台密钥签名**，不构成真实 Secure Boot 链
 - UEFI GOP 像素格式（v4.7.9）: 内核 `kernel/fb_format.c` 支持 32bpp BGRX/RGBX、24bpp BitMask（两种字节序）、16bpp RGB565、15bpp XRGB1555、10:10:10:2 与 padded pitch；console 与 DRM 屏幕路径全部改走它。24bpp 等非 32bpp 模式的证明来自内核逐字节自检（QEMU/OVMF 不提供真实 24bpp 模式），未在真实 24bpp 硬件上验证。loader 另把 framebuffer 映射进内核半区 PML4[256] 并交接虚拟地址（修掉 exec() 地址空间只共享 0–1 GiB 恒等子树导致的用户任务缺页）
@@ -226,15 +269,30 @@ The following items were reported as limitations but have been verified as fixed
 | LIM-005 | 无自动化压力/网络测试框架 | 未实现 |
 | LIM-006 | /dev/usb 节点未创建 | 已修复 (v4.4.0) |
 | LIM-007 | 三 RISC 架构仅 bootstrap-only 端口 | 未实现（诚实降级） |
-| LIM-008 | GUI 无上层应用 | 未实现 |
+| LIM-008 | GUI 无上层应用（v4.8.0 起窗口/鼠标/点击已真实接线，仍无应用） | 未实现 |
 | LIM-009 | 无软中断/下半部（softirq 仅占位设计，可推迟工作已被 sleep guard 覆盖） | 未实现（有意延后：无运行时验证条件不冒险） |
 | LIM-010 | futex 超时/唤醒区分 | 已修复 (v4.5.1)：FUTEX-002 超时强制 + was_woken 区分；仍存差异：CLOCK_REALTIME 语义按单调 tick 解释、requeue 计数经 utime 槽（非标准） |
 | LIM-011 | swap 换页（内存热插拔仍不支持） | 已实现 (v4.5.1)：匿名页换出/换入，内核保留内存后备（非磁盘交换分区） |
+| LIM-012 | doc-check 依赖真实 QEMU/OVMF 启动（约 4 次），无 QEMU 的环境只能跑 `--allow-missing-block` 的降级模式 | 设计如此（S8 要求从构建产物反查） |
+| LIM-013 | KGDB 需要第二个串口 COM2 与 `kgdb` 内核命令行；gdb 不支持 vCont/非 stop 模式 | v4.8.0 设计边界（见 S2 证据） |
+
+## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
+
+<!-- DOC-NUMBERS: subset checked by `make doc-check`; each value must equal the build artifact -->
+bios_smp1=278
+uefi_smp1=279
+kernel_shell_cmds=45
+ushell_cmds=32
+kernel_version=v4.8.0
+<!-- /DOC-NUMBERS -->
+
+完整机器可读块在 README.md；本文件只声明与限制说明直接相关的子集。
 
 ## 统计
 
 | 状态 | 数量 | 说明 |
 |------|------|------|
-| CRITICAL (不可用) | 2 | GUI 应用生态、三 RISC 完整移植 |
-| PARTIAL (简化/未压测) | 10 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 外设、大文件 EXT2、AF_UNIX 引用计数、DHCP、DNS 完整流程、UEFI 运行期服务(仅 OVMF 实测)、签名内核(开发测试密钥，loader 未固件签名) |
-| 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/FIX_REPORT-v4.6.0.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准 |
+| CRITICAL (不可用) | 2 | GUI 应用生态（输入/窗口已可用，无应用）、三 RISC 完整移植 |
+| PARTIAL (简化/未压测) | 7 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 存储、大文件 EXT2 写入压测、AF_UNIX 引用计数、DHCP/DNS 完整流程；UEFI 运行期服务(仅 OVMF 实测)与签名内核(开发测试密钥)随 v4.8.0 文档口径调整移入下文——它们仍是"简化/未生产化"而非"不可用" |
+| 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/FIX_REPORT-v4.6.0.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准，并经 `make doc-check` 反查 |
+| 1.0 S 级差距（v4.8.0 完成） | S1–S10 全清 | 每项有 `scripts/verify_s*.sh` 验收脚本与 `docs/evidence/S*.md` 证据；清单见 docs/RELEASE-1.0-BACKLOG.md |

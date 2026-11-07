@@ -9,6 +9,106 @@
 
 ---
 
+## v4.8.0 (2026-11-07) — 1.0 差距清单 S1–S10 全清
+
+本轮把 `docs/RELEASE-1.0-BACKLOG.md` 里 10 项 S 级差距（"实现了但没接线"或
+"文档口径漂移"）逐项落地：每一项都有可复跑的验收脚本、真实 QEMU 启动日志与
+证据文档（`docs/evidence/S*.md`），没有一项靠改文档宣称。
+主线回归：BIOS/GRUB 单核 **278/278**、BIOS 4 核 **280/280**、UEFI loader
+单核 **279/279**、UEFI 4 核 **281/281**，全部 `All Tests Passed`；
+`make doc-check`、`make WERROR=1`、`make check-eol`、自研审计全绿。
+
+**S1 — GUI 鼠标接线**：新增 PS/2 辅助口驱动（i8042 探测、IRQ12 三字节包、
+9 位有符号增量、按键锁存）与输入汇聚层 `gui_input.c`（PS/2 锁存 + USB HID
+`hid_event` 队列 → `drm_input_handle_mouse_move/button`），`gui` 命令现在打开
+两个窗口。验收用 QMP `input-send-event` 注入相对移动/点击 + QMP screendump
+做光标位图定位：光标 (640,400)→(650,410)→(850,550) 精确跟随，点击使焦点与
+z-order 真实切换（串口 `drm: focus changed to "Second Window"` + 标题栏/重叠
+像素翻转）。自检 +2 项（`drm-input:`）。
+
+**S2 — KGDB RSP 接线**：把原本零调用者的 GDB RSP 状态机接成真实 KGDB 目标端。
+调试通道走**第二个串口 COM2(0x2F8)**（IRQ3 → 向量 0x23，独立 ring buffer +
+idle 轮询），COM1 轮询控制台保持不变（零回归）；`kgdb` 内核命令行触发有界
+boot rendezvous，INT3/#DB 帧交给 RSP 停止循环，`c/s` 支持软断点 step-over，
+`D/k` detach。修复三处真 bug：legacy amd64 `g` 包应为 164 字节（旧 192 会被
+gdb 报 "Truncated register 26"）、#BP IST 帧处理、#DB 帧不得改写被中断的
+RSP/SS 槽。验收用真实 gdb 15.1 批量脚本：attach → 在 `pit_irq_c_handler` 下
+断点 → `info registers`/`bt` → `stepi`（rip +4）→ `continue` 再次命中 →
+`delete`/`detach`，迟到 attach 也可用；不带 flag 的启动无 RSP 流量、自检不变。
+
+**S3 — IPv6 收包接线**：`ipv6_input()` 现在做真实本地投递（目的地址/回环/组播），
+ICMPv6 Echo Request 走真实发送路径生成 Echo Reply（伪首部校验和自研实现），
+`ipv6_recv()`（原本零调用者）从本地投递队列取数据；新增内核 shell `ping6`
+（44 → 45 条命令）。`ping6 ::1` 实测 4/4 回包；自检 +8 项（独立校验和向量、
+注入 Echo Request → 真实 TX 计数、reply 投递回 `ipv6_recv()`、ping6 4/4）。
+
+**S4 — 模块投递（生产密钥）**：内置开发公钥 `0xDEADBEEF...` 从生产路径移除。
+自研 `tools/module_sign.py` 生成真实 ECDSA P-256 发布测试密钥（`tools/keys/`，
+明确标注 TEST DEPLOYMENT KEY），`make`/`make iso` 构建 → 签名 → 把签过名的
+`/mod_hello.ko` 嵌进内核镜像；`mod load /mod_hello.ko` 实测成功
+（`[mod_hello] init: Hello from the .km kernel module!`，`mod list` 显示 LIVE），
+未签名/篡改模块仍然 fail-closed。自检 +8 项（嵌入、签名头、验签、拒绝篡改）。
+顺带修出模块加载器两个真 bug：8 字节硬编码重定位上界拒绝合法 4 字节 PLT32、
+STB_LOCAL 段符号（.rodata/.bss）解析成 0；以及签名工具 `--emit-header` 的
+u256 字序反转（此前内核永远验不过）。
+
+**S5 — ext2 根**：`make disk` 生成确定性 8 MiB ext2 `build/disk.img`
+（`scripts/mk_ext2_disk.sh`，两次构建 sha256 一致、`e2fsck -fn` 干净）；
+`make iso KCMDLINE="root=ext2"` 把内核命令行写进 GRUB 菜单；
+`root=ext2[:设备]` 时 `fs_init()` 从 virtio-blk 磁盘挂 `/` 为 ext2
+（日志 `fs: ext2 mounted from vda`，/etc/hostname 可读），默认启动仍是 ramfs；
+`run.sh --disk/--ext2-root`。自检 +1 项（root=ext2 时 4 项真实断言，否则 1 条
+如实 SKIP）。顺带修 ext2 写路径的缓存 inode size 不刷新 bug。
+
+**S6 — squashfs 投递**：`make sqfs` 生成 `build/aurora.sqfs`，`make iso` 把它
+作为 `module2 /boot/aurora.sqfs` 交给内核；新增 MB2 module 捕获与只读块设备
+`"squashfs0"` 注册（此前 `fs.c` 的挂载分支永远不执行），挂载到 `/squashfs` 并
+真实读到 `readme.txt` / `data/hello.txt`（内核与用户态 cat 双路径）。UEFI
+无 MB2 module 列表时如实 skip。修出 squashfs 读取器 3 个真实格式 bug（目录
+起始偏移/填充长度上界、header count=entries−1、entry size=name_len−1）并补
+`getdents` 目录读取。
+
+**S7 — 时间时区**：新增自研 TZif v1/v2 解析 + POSIX-TZ 解析（`kernel/tz.c`），
+`scripts/gen_localtime.py` 生成真实 115 字节 TZif v2（Asia/Shanghai，POSIX 尾部
+`CST-8`），`fs_init()` 落到 `/etc/localtime`；`date` 输出
+`2026-11-07  Sat  12:18:50 CST (UTC+08:00)`，`date -u` 输出
+`2026-11-07  Sat  04:18:49 UTC`，CMOS RTC 与 EFI GetTime 两条时间源走同一
+UTC→本地转换；`/etc/localtime` 缺失时如实回退 UTC。自检 +5 项。
+
+**S8 — 文档口径门禁**：新增 `scripts/doc_check.py` + `make doc-check`
+（另附 `doc-check-fast`）。它**从构建产物反查**：真实启动 BIOS/GRUB ×
+smp1/smp4 与 UEFI loader × smp1/smp4 四次，解析真实
+`All Tests Passed (N executed, M recorded, 0 failed)` 横幅；在运行中的镜像里
+按 TAB 枚举内核 shell 命令表、进用户态 shell 数 `help`；解析生成的
+`kernel/embedded_files.c`；实时探测 `/proc/efi`、`ping6 ::1`、`root=ext2` 挂载与
+squashfs 挂载标记；再与 README 里机器可读的 `<!-- DOC-NUMBERS -->` 块及
+LIMITATIONS 子集比对，任何"文档说 X、产物说 Y"都精确失败。同时带
+GREEN/RED fixture 自检（证明该门禁既能通过也能失败）、构建产物静默变更
+（quiescence）保护、缺失产物清晰报错、已知 SMP TLB 抖动一次重试。
+
+**S9 — /proc/efi**：内核运行期服务状态不再只存在于自检日志：新增只读
+`/proc/efi`（`mode=virtual|physical|off`、`regions=<n>`、`set_virtual=0x<status>`、
+`table=0x<addr> revision=<maj>.<min>`），用户态 `exec cat /proc/efi` 实测可读；
+BIOS 实测 `mode=off`，UEFI 实测 `mode=virtual regions=4 set_virtual=0x0`。
+自检 +5 项。
+
+**S10 — 两套 shell 命令对齐**：用户态 shell 重写为表驱动（32 条命令，help
+逐行同表驱动，计数不会漂），`ls -l`（真实 fstat 大小）、`cp`、`mv`（rename(2)，
+跨设备 EXDEV 回退复制）、`rm`、`mkdir`、`ps`（新增 `/proc/ps` 进程表）、
+`kill`（真实子进程 SIGTERM→143→回收）、`df`、`free`、`uname` 等全部可用；
+内核 shell 45 条。自检不新增（用户态验收脚本 20 条命令往返）。顺带修 kernel
+fork 子进程首个系统调用被 "is_fork_child" 陈旧标志吞掉的真实 bug、`rename`
+errno 透传，以及 `make -j` 下用户态嵌入的构建竞态。
+
+**验收与门禁**：10 个 `scripts/verify_s*.sh` 在干净树上全部
+`RESULT: PASS`（`AURORA_ACCEL=kvm` 与默认 TCG 运行）；
+`docs/evidence/S1..S10.md` 保存真实日志/截图/gdb transcript；
+`make doc-check` 绿；`scripts/audit_self_developed.sh` 由红转绿（修复了
+"derived from ... OS" 被 "possible" 命中的假阳性，并排除 build/.wt/.git 等
+非源码目录）；`make check-eol`、`make -j16 WERROR=1` 全绿。
+
+---
+
 ## v4.7.11 (2026-11-07) — 电源路径可用化 + 三处验证遗留修复
 
 v4.7.9 验证时发现的问题（`ResetSystem` 无用户可达路径、签名校验晚于装载），本轮修完，

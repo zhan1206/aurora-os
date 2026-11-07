@@ -515,6 +515,35 @@ class ArtifactProbe:
                 "  (or `make uefi` before `make iso`; os.iso must contain the "
                 "current kernel)\n"
                 "  missing: %s" % (", ".join(missing), " ".join(missing)))
+        # FIXED (v4.8.0): the ISO is the BIOS boot artifact and must be the
+        # current staged image.  Per-item verification scripts in this repo
+        # build private test ISOs and may leave iso/boot/grub/grub.cfg (and
+        # os.iso) without the squashfs module2 line; that silently changed
+        # the derived BIOS counts (276 vs the real 278).  Refuse to certify
+        # stale artifacts instead of reporting a "drift" that is really a
+        # stale tree.
+        try:
+            iso_mtime = os.stat(self.p("os.iso")).st_mtime
+            kernel_mtime = os.stat(self.p("build/kernel.elf")).st_mtime
+        except OSError:
+            iso_mtime = kernel_mtime = 0
+        grub_cfg = self.p(os.path.join("iso", "boot", "grub", "grub.cfg"))
+        try:
+            with open(grub_cfg, "r", encoding="utf-8") as fh:
+                grub_text = fh.read()
+        except OSError:
+            grub_text = ""
+        if iso_mtime < kernel_mtime:
+            raise DocCheckError(
+                "os.iso is older than build/kernel.elf: the ISO does not "
+                "carry the current kernel.\n  run `make iso` (or "
+                "`make uefi && make iso`) before `make doc-check`.")
+        if "module2" not in grub_text or "kernel.elf" not in grub_text:
+            raise DocCheckError(
+                "the staged ISO boot menu (%s) is missing the current boot "
+                "configuration (no module2/kernel.elf line); a verification "
+                "script may have clobbered iso/.\n  run `make iso` before "
+                "`make doc-check`." % grub_cfg)
         if not shutil.which(self.qemu):
             raise DocCheckError(
                 "QEMU not found (%r); install qemu-system-x86_64 or set "
@@ -1539,13 +1568,19 @@ def main(argv=None):
               % ("embedded_log_files", describe_artifact(
                   "embedded_log_files", artifacts["embedded_log_files"])))
     try:
-        kernel_mtime = os.stat(os.path.join(root, "build", "kernel.elf")).st_mtime
         loader_mtime = os.stat(os.path.join(root, "build",
                                             "BOOTX64.EFI")).st_mtime
-        if loader_mtime < kernel_mtime:
-            print("  WARN: build/BOOTX64.EFI is older than build/kernel.elf; "
-                  "the UEFI boot paths use the current kernel.elf but run "
-                  "`make uefi` to refresh the loader too")
+        boot_dir = os.path.join(root, "boot")
+        newest_boot_src = 0.0
+        for name in os.listdir(boot_dir):
+            path = os.path.join(boot_dir, name)
+            if os.path.isfile(path):
+                newest_boot_src = max(newest_boot_src,
+                                      os.stat(path).st_mtime)
+        if newest_boot_src > loader_mtime:
+            print("  NOTE: build/BOOTX64.EFI is older than boot/ sources; "
+                  "run `make uefi` to refresh the loader "
+                  "(independent of build/kernel.elf)")
     except OSError:
         pass
 

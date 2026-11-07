@@ -43,9 +43,14 @@ cd "$WS" || { echo "RESULT: FAIL (workspace not found)"; exit 1; }
 QEMU_BIN="${QEMU:-qemu-system-x86_64}"
 GDB_BIN="${GDB:-/usr/bin/gdb}"
 KERNEL="$WS/build/kernel.elf"
-ISO="$WS/os.iso"
-ISO_DIR="$WS/iso"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/aurora_s2_kgdb.XXXXXX")"
+# FIXED (v4.8.0): build the test ISO in the private work dir, never in the
+# repository's iso/ + os.iso.  The old version rewrote the shared GRUB menu
+# without the squashfs module2 line, so a later boot of os.iso silently
+# missed 2 self-test checks (276 instead of 278) and `make doc-check`
+# reported stale-artifact drift.
+ISO="$WORK/os.iso"
+ISO_DIR="$WORK/iso"
 LOG="$WORK/console.log"
 GLOG1="$WORK/gdb-phase1.log"
 GLOG2="$WORK/gdb-phase2.log"
@@ -111,6 +116,12 @@ build_iso() {
         printf 'set timeout=0\nset default=0\n\n'
         printf 'menuentry "AuroraOS" {\n'
         printf '    multiboot2 /boot/kernel.elf %s\n' "$cmdline"
+        # Keep the shipped squashfs demo module so this ISO matches the
+        # default `make iso` image (the kernel captures the MB2 module).
+        if [ -f "$WS/build/aurora.sqfs" ]; then
+            cp "$WS/build/aurora.sqfs" "$ISO_DIR/boot/aurora.sqfs"
+            printf '    module2 /boot/aurora.sqfs aurora.sqfs\n'
+        fi
         printf '    boot\n}\n'
     } >"$ISO_DIR/boot/grub/grub.cfg"
     grub-mkrescue -o "$ISO" "$ISO_DIR" >"$WORK/grub.log" 2>&1 ||

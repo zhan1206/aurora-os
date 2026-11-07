@@ -20,6 +20,15 @@ if [[ "${1:-}" == "--strict" ]]; then
     STRICT_MODE=1
 fi
 
+# FIXED (v4.8.0): the scan used to walk the whole tree, so generated build
+# output, the internal .ci/.review scratch directories and any concurrently
+# checked-out git worktree under .wt/ produced duplicate findings (and a
+# false "derived from ... OS" hit through the substring "possible").  The
+# audit is about hand-written source, so exclude non-source trees.
+GREP_EXCLUDES=(--exclude-dir=.git --exclude-dir=.wt --exclude-dir=build
+              --exclude-dir=iso --exclude-dir=.ci --exclude-dir=.review
+              --exclude-dir=logs)
+
 echo "============================================"
 echo " AuroraOS 自研审计扫描"
 echo " 日期: $(date '+%Y-%m-%d %H:%M:%S')"
@@ -42,7 +51,7 @@ FORBIDDEN_PATTERNS=(
 )
 
 for pattern in "${FORBIDDEN_PATTERNS[@]}"; do
-    RESULTS=$(grep -rin --include='*.c' --include='*.h' --include='*.S' "$pattern" "$PROJECT_ROOT" 2>/dev/null || true)
+    RESULTS=$(grep -rin "${GREP_EXCLUDES[@]}" --include='*.c' --include='*.h' --include='*.S' "$pattern" "$PROJECT_ROOT" 2>/dev/null || true)
     if [ -n "$RESULTS" ]; then
         echo -e "  ${RED}[FAIL]${NC} 发现禁止短语: '$pattern'"
         echo "$RESULTS" | while read -r line; do
@@ -54,9 +63,12 @@ done
 
 # "derived from" needs special handling: only flag when it refers to code
 # derivation, not when it's used in general commentary (e.g. "capabilities
-# are derived from open flags").
-DERIVED_RESULTS=$(grep -rin --include='*.c' --include='*.h' --include='*.S' \
-    -iE 'derived from.*(project|code|source|implementation|library|kernel|OS|operating system)' \
+# are derived from open flags" or "channel sizes are derived from
+# pixel_format").  FIXED (v4.8.0): "OS" must be a whole word — the old
+# unanchored pattern matched the "os" inside "possible"/"positions" and
+# reported a false positive on kernel/fb_format.h.
+DERIVED_RESULTS=$(grep -rin "${GREP_EXCLUDES[@]}" --include='*.c' --include='*.h' --include='*.S' \
+    -iE 'derived from.*(project|code|source|implementation|library|kernel|\bOS\b|operating system)' \
     "$PROJECT_ROOT" 2>/dev/null || true)
 if [ -n "$DERIVED_RESULTS" ]; then
     echo -e "  ${RED}[FAIL]${NC} 发现禁止短语: 'derived from' (代码来源上下文)"
@@ -76,7 +88,7 @@ fi
 echo ""
 echo "[2/6] 扫描外部版权声明..."
 # 查找 Copyright 但排除自身声明
-EXT_COPYRIGHT=$(grep -rin --include='*.c' --include='*.h' --include='*.S' \
+EXT_COPYRIGHT=$(grep -rin "${GREP_EXCLUDES[@]}" --include='*.c' --include='*.h' --include='*.S' \
     -E 'Copyright.*[0-9]{4}.*[^A]' "$PROJECT_ROOT" 2>/dev/null | \
     grep -v 'AuroraOS' | grep -v 'aurora-os' || true)
 
@@ -104,7 +116,7 @@ fi
 echo ""
 echo "[3/6] 扫描外部许可证引用..."
 # 查找 GPL、BSD、Apache 等，但排除自身 MIT 声明和 MIT 工具链引用
-EXT_LICENSES=$(grep -rin --include='*.c' --include='*.h' --include='*.S' \
+EXT_LICENSES=$(grep -rin "${GREP_EXCLUDES[@]}" --include='*.c' --include='*.h' --include='*.S' \
     -E '\bGPL\b|\bLGPL\b|\bBSD[ -]|\bApache\b|\bMPL\b' "$PROJECT_ROOT" 2>/dev/null || true)
 
 if [ -n "$EXT_LICENSES" ]; then
@@ -123,7 +135,7 @@ fi
 echo ""
 echo "[4/6] 扫描外部仓库引用..."
 # 查找 github.com 等，但排除自身仓库
-EXT_REPOS=$(grep -rin --include='*.c' --include='*.h' --include='*.S' --include='*.md' \
+EXT_REPOS=$(grep -rin "${GREP_EXCLUDES[@]}" --include='*.c' --include='*.h' --include='*.S' --include='*.md' \
     -E 'github\.com|gitlab\.com|bitbucket\.org|sourceforge\.net' "$PROJECT_ROOT" 2>/dev/null | \
     grep -v 'zhan1206/aurora-os' | grep -v 'cpos.plos-clan.org' | \
     grep -v 'wiki.osdev.org' | grep -v 'asciinema' | \
@@ -161,7 +173,7 @@ fi
 # ================================================================
 echo ""
 echo "[5/6] 扫描模糊的归属声明..."
-VAGUE_REFERENCES=$(grep -rin --include='*.c' --include='*.h' --include='*.S' \
+VAGUE_REFERENCES=$(grep -rin "${GREP_EXCLUDES[@]}" --include='*.c' --include='*.h' --include='*.S' \
     -E 'refactored based on|rewritten from|modified from|updated from' "$PROJECT_ROOT" 2>/dev/null || true)
 
 if [ -n "$VAGUE_REFERENCES" ]; then
@@ -181,7 +193,7 @@ fi
 # ================================================================
 echo ""
 echo "[6/6] 验证灵感归属标注格式..."
-INSPIRED_REFS=$(grep -rin --include='*.c' --include='*.h' --include='*.S' \
+INSPIRED_REFS=$(grep -rin "${GREP_EXCLUDES[@]}" --include='*.c' --include='*.h' --include='*.S' \
     -i 'inspired by' "$PROJECT_ROOT" 2>/dev/null || true)
 
 if [ -n "$INSPIRED_REFS" ]; then

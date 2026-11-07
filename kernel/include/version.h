@@ -11,8 +11,8 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      7
-#define AURORAOS_PATCH      11
+#define AURORAOS_MINOR      8
+#define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -42,8 +42,16 @@
  * GOP pixel formats other than 32bpp BGRA (24bpp/16bpp/BitMask, plus a
  * kernel-half framebuffer mapping so drawing keeps working after exec()),
  * self-written signed-kernel verification (SHA-256 + RSA-2048) and
- * multi-ESP/multi-path kernel discovery in the loader. */
-#define AURORAOS_VERSION    "AuroraOS v4.7.11"
+ * multi-ESP/multi-path kernel discovery in the loader.
+ * v4.8.0 clears the entire S-level 1.0 backlog from
+ * docs/RELEASE-1.0-BACKLOG.md (S1-S10): GUI mouse/PS2+HID input wiring, a
+ * working KGDB GDB-RSP target over the second serial port, the IPv6 receive
+ * path with ping6/ICMPv6 echo, production-key module delivery (signed
+ * /mod_hello.ko in the image), ext2 disk root (root=ext2 + disk.img),
+ * squashfs delivery as a Multiboot2 module, timezone-aware date (+ /etc/
+ * localtime), /proc/efi runtime-service status, userspace-shell command
+ * parity (32 commands), and the artifact-driven `make doc-check` gate. */
+#define AURORAOS_VERSION    "AuroraOS v4.8.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

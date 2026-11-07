@@ -1,4 +1,4 @@
-# AuroraOS 1.0 发布前差距清单（2026-11-07）
+# AuroraOS 1.0 发布前差距清单（2026-11-07；v4.8.0 更新）
 
 **口径**：本清单只收录"用户能碰到、但当前不完整或不可用"的项。判断标准三条：
 ① 有调用入口但行为不完整；② 实现了但没有任何调用者（死代码）；③ 文档宣称 vs 实际不符。
@@ -9,7 +9,30 @@ XL = 需要硬件/长期投入。**每项都给了"完成标准"**，便于直�
 
 ---
 
-## 0. 本轮已修（v4.7.11，不在此清单内）
+## 0. 已完成：S1–S10 全部清零（v4.8.0，2026-11-07）
+
+下面 10 项 S 级差距在 v4.8.0 全部落地并**逐项实测**；每项都有可复跑的
+`scripts/verify_s*.sh` 验收脚本与 `docs/evidence/S*.md` 证据（真实 QEMU 启动日志、
+QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自检全 PASS。
+
+| # | 项 | 完成情况（一句话） | 验收 |
+|---|----|-------------------|------|
+| S1 | GUI 鼠标接线 | PS/2 辅助口驱动（IRQ12）+ USB HID 事件队列 → 光标跟随/点击提升聚焦；`gui` 打开两窗口 | `scripts/verify_s1_gui_mouse.sh` |
+| S2 | KGDB RSP 接线 | COM2 上的真实 GDB RSP 目标端：attach/断点/stepi/continue/detach + 迟到 attach；`kgdb` cmdline | `scripts/verify_s2_kgdb.sh` |
+| S3 | IPv6 收包接线 | `ipv6_input()` 本地投递 + ICMPv6 Echo Reply + `ipv6_recv()` 队列 + 内核 shell `ping6 ::1` | `scripts/verify_s3_ipv6.sh` |
+| S4 | 模块投递 | 发布测试密钥签名、默认构建把签名后的 `/mod_hello.ko` 嵌进镜像，`mod load` 成功；未签名/篡改仍拒绝 | `scripts/verify_s4_modules.sh` |
+| S5 | ext2 根 | `make disk` 生成确定性 `build/disk.img`；`make iso KCMDLINE="root=ext2"` + virtio-blk 启动，`/` 挂 ext2 | `scripts/verify_s5_ext2_root.sh` |
+| S6 | squashfs | `make sqfs` 生成镜像，ISO 以 MB2 `module2` 投递，注册 `squashfs0` 并挂 `/squashfs` 真实读文件 | `scripts/verify_s6_squashfs.sh` |
+| S7 | 时间时区 | 自研 TZif/POSIX-TZ + `/etc/localtime`（Asia/Shanghai）；`date` 带 TZ 标识、`date -u` UTC；CMOS/EFI 两路径 | `scripts/verify_s7_timezone.sh` |
+| S8 | 文档口径 | `make doc-check` 从构建产物反查断言数/命令数/特性/版本，与 README/LIMITATIONS 比对，漂移即失败 | `make doc-check` |
+| S9 | `/proc/efi` | 暴露 `mode=virtual\|physical\|off`、regions、set-virtual 状态，用户态可读（BIOS `off` / UEFI `virtual`） | `scripts/verify_s9_proc_efi.sh` |
+| S10 | 两套 shell | 用户态 shell 重写为表驱动 32 命令（ls/cat/cp/mv/rm/mkdir/ps/kill/df/free/uname 全部可用） | `scripts/verify_s10_ushell.sh` |
+
+后续档位（M / L / XL）保持不变，见下文；它们不在本轮范围内。
+
+---
+
+## 0b. 上一轮已修（v4.7.11，不在此清单内）
 
 | 项 | 结果 |
 |---|---|
@@ -21,6 +44,9 @@ XL = 需要硬件/长期投入。**每项都给了"完成标准"**，便于直�
 ---
 
 ## 1. S 级：小时级，改完即可验（建议 1.0 必做）
+
+> **v4.8.0 状态：以下 10 项已全部完成并逐项实测（见 §0 与 docs/evidence/S*.md）；
+> 下表保留原始"现状/完成标准"作为验收口径存档。**
 
 | # | 项 | 现状（已核实） | 完成标准 |
 |---|---|---|---|

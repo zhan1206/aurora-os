@@ -2,14 +2,17 @@
 
 [![CI Build](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml/badge.svg)](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-<!-- FIXED (v4.6.0): RPT-§16.4 — line/test/version badges were stale.  The
+<!-- FIXED (v4.8.0): RPT-§16.4 — line/test/version badges were stale.  The
      line count is the handwritten C/H/S total excluding the generated
-     kernel/embedded_files.c and kernel/ext2_image.c; the test badge is the
-     v4.7.9 UEFI single-core baseline assertion count (BIOS single-core is
-     237), and the boot banner's executed/recorded numbers are authoritative. -->
-[![Lines of Code](https://img.shields.io/badge/code-~92,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-240%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.7.11-blue)](CHANGELOG.md)
+     kernel/embedded_files.c and kernel/ext2_image.c (103,872 lines at
+     v4.8.0); the test badge is the v4.8.0 UEFI single-core baseline
+     assertion count (BIOS single-core is 278, BIOS/UEFI smp4 are 280/281),
+     and the boot banner's executed/recorded numbers are authoritative.
+     These claims are cross-checked from the build artifacts by
+     `make doc-check` (S8), which fails on drift. -->
+[![Lines of Code](https://img.shields.io/badge/code-~104,000%20lines-blue)](kernel/)
+[![Self Tests](https://img.shields.io/badge/tests-279%20baseline-brightgreen)](kernel/selftest.c)
+[![Version](https://img.shields.io/badge/version-v4.8.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -24,8 +27,8 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2/FAT32/squashfs 读 + ext2 写路径；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（默认未开通开发公钥，见安全机制）；内核自检（v4.7.9 实测：BIOS 单核 237 项、UEFI 240 项，多核下自检同样执行，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）
-- [ ] 待完善：GUI 图形界面；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR；KASLR 未实现）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（v4.8.0 实测：BIOS 单核 278 项、BIOS 4 核 280 项、UEFI 单核 279 项、UEFI 4 核 281 项，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 与 `make doc-check` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
+- [ ] 待完善：GUI 上层应用生态（窗口/鼠标输入/合成器已真实接线，尚无应用）；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
 - [x] 自研 EFI loader 启动链（v4.7.1，v4.7.9 增强）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载内核（多 ESP/多路径回退，实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [x] UEFI 运行期服务（v4.7.9）：loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 `EFI_RUNTIME_SERVICES`，内核 `kernel/efi_runtime.c` 用 ms_abi 调用层接管——`GetTime` 作 RTC 时间源、`GetVariable` 读固件变量、`ResetSystem` 接关机/重启；OVMF 实测虚拟模式生效（`set-virtual status 0x0`）
 - [x] 签名内核 + GOP 像素格式（v4.7.9）：自写 SHA-256 + RSA-2048 PKCS#1 v1.5 验签（`make sign-kernel`、`make uefi SB_FORCE=1`）；`kernel/fb_format.c` 支持 24bpp/16bpp/15bpp/BitMask 等布局，framebuffer 经内核半区映射（PML4[256]）在用户任务上下文也可用
@@ -33,10 +36,10 @@
 
 **已知限制**：
 - 仅 x86_64 可用，QEMU 实测；aarch64/riscv64/loongarch64 为**占位骨架**（有少量启动/上下文/页表头文件，但没有可构建、可运行的移植，`ARCH=` 也不是受支持的构建入口）<!-- TODO(Lead): boot-arch 模块将给出多架构最终口径，若与本行不同请以 boot-arch 结论覆盖 -->
-- 根文件系统为 RamFS（内存文件系统），重启后数据不持久（代码优先尝试 ramdisk0 上的 ext2，默认镜像为空所以必然回退 RamFS）
+- 根文件系统默认为 RamFS（内存文件系统，重启后数据不持久）；v4.8.0 起支持 ext2 磁盘根：`make disk` 生成 `build/disk.img`，`make iso KCMDLINE="root=ext2"` 后带 `-drive if=virtio` 启动即以 ext2 挂 `/`（日志 `fs: ext2 mounted from vda`）；squashfs 只读镜像作为 Multiboot2 module 挂到 `/squashfs`
 - TCP 栈为动态连接池、固定缓冲的简化实现；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM 与 TCG 均通过），真实物理网卡未验证
 - SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行；v4.7.5 起为真实 per-CPU 调度——每个在线 CPU 独立运行队列与调度循环，任务跨核放置、IPI 唤醒、空闲时 pull 式窃取，`sched_setaffinity` 对就绪任务真实迁移（运行中任务推迟到下次唤醒）
-- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.7.9：UEFI 240/240 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 等非 32bpp GOP 模式只有内核逐字节自检，未在真实 24bpp 硬件上验证；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
+- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.8.0：UEFI 279/279 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 等非 32bpp GOP 模式只有内核逐字节自检，未在真实 24bpp 硬件上验证；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
@@ -182,7 +185,13 @@ make iso           # 构建 + 生成 bootable ISO（os.iso）
 make run           # 构建 ISO + 在 QEMU 中运行（-cpu max、hostfwd 仅绑定 127.0.0.1）
 make uefi          # 构建自研 UEFI loader（实验）：build/BOOTX64.EFI（PE32+ EFI 应用）
 make sign-kernel   # 为 build/kernel.elf 生成 312 字节分离签名 build/kernel.elf.sig
-make modules       # 构建示例内核模块：build/modules/mod_hello.ko
+make modules       # 构建 + 签名示例内核模块（make 会自动把它嵌进镜像，见下）
+make check-module-key # 校验 tools/keys/ 里的模块签名密钥与内核公钥头一致
+make disk          # 生成确定性 ext2 磁盘镜像 build/disk.img（root=ext2 启动用）
+make iso KCMDLINE="root=ext2"   # 生成以 ext2 磁盘为根的内核命令行 ISO（默认空命令行 = ramfs 根）
+make sqfs          # 生成 squashfs 演示镜像 build/aurora.sqfs（make iso 会自动打包为 MB2 module）
+make doc-check     # 从构建产物反查并比对 README/LIMITATIONS 的文档口径（v4.8.0 S8）
+make doc-check-fast # 复用缓存的 doc-check（调试用）
 make userspace     # 只构建用户态程序（hello/shell/syscall_test/dynhello/libdyn.so/ld.so）
 make embed         # 生成 kernel/embedded_files.c（把用户态程序嵌入 ramfs）
 make clean         # 清理 build/、build/debug/、os.iso、iso/ 暂存树、用户态二进制、embedded_files.c
@@ -240,6 +249,30 @@ qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso
 | `-no-reboot` | 关机后不重启 |
 | `-d int,cpu_reset` | 调试中断和 CPU 复位 |
 | `-s -S` | 启动 GDB 调试服务器（端口 1234） |
+
+### ext2 磁盘根与 squashfs 演示（v4.8.0）
+
+```bash
+# 1) 生成确定性 ext2 磁盘镜像（8 MiB，含 /etc/hostname 等）
+make disk                      # -> build/disk.img（e2fsck -fn 干净）
+
+# 2) 生成以 ext2 磁盘为根的内核命令行 ISO（默认 make iso 仍是 ramfs 根）
+make iso KCMDLINE="root=ext2"
+
+# 3) 启动：把镜像以 virtio-blk 挂给 QEMU（WSL 内运行）
+qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso \
+  -drive file=build/disk.img,format=raw,if=virtio
+# 启动日志会打印: fs: root=ext2 requested; mounting ext2 from disk 'vda' ...
+#                 fs: ext2 mounted from vda
+# 串口 shell 里 `ls /`、`cat /etc/hostname` 即可验证根文件系统来自磁盘。
+
+# squashfs（默认 make iso 已带）：make sqfs 生成 build/aurora.sqfs，
+# ISO 以 module2 加载，内核注册 "squashfs0" 并挂到 /squashfs；
+# 串口 shell: ls /squashfs、cat /squashfs/readme.txt
+```
+
+`run.sh` 也支持：`./run.sh --disk`（挂 ext2 磁盘）、`./run.sh --ext2-root`
+（在 `--disk` 基础上以 ext2 为根启动）。
 
 ### UEFI 应用（实验）
 
@@ -352,7 +385,7 @@ x86_64-elf-gdb build/debug/kernel.elf \
 
 ```
 AuroraOS
-├── kernel/           # 内核源码（81 个 C 文件，77 个头文件，2 个汇编）
+├── kernel/           # 内核源码（83 个 C 文件，82 个头文件，2 个汇编；不含生成的 embedded_files.c / ext2_image.c）
 │   ├── entry.S       # Multiboot1 入口 + 32→64 位模式自切换
 │   ├── mem.c/h       # 伙伴系统物理页分配器 + Slab 内核堆
 │   ├── pagetable.c/h # x86_64 四级页表 + COW 写时复制
@@ -364,13 +397,17 @@ AuroraOS
 │   ├── vfs.c/h       # VFS 层 + dentry 缓存 + LRU 驱逐
 │   ├── console.c/h   # VGA 文本模式 + ANSI + 行编辑
 │   ├── keyboard.c    # PS/2 键盘驱动 + E0 键处理
-│   ├── selftest.c    # 内核自测试（v4.7.9 参考：BIOS 单核 237 / UEFI 240 项断言，以启动横幅为准）
+│   ├── selftest.c    # 内核自测试（v4.8.0 参考：BIOS 单核 278 / BIOS 4 核 280 / UEFI 单核 279 / UEFI 4 核 281 项断言，以启动横幅与 `make doc-check` 为准）
 │   ├── acpi.c/h      # ACPI 表解析 + DSDT _S5 关机支持（v4.2.7）
-│   ├── kgdb.c/h      # KGDB 内核调试器 + GDB RSP 协议（v4.2.7）
+│   ├── kgdb.c/h      # KGDB 内核调试器 + GDB RSP 目标端（v4.8.0：COM2 接真实 gdb，断点/单步/continue）
+│   ├── ps2_mouse.c   # PS/2 辅助口鼠标驱动（IRQ12，v4.8.0）
+│   ├── gui_input.c   # GUI 输入汇聚：PS/2 锁存 + USB HID 事件队列 -> compositor（v4.8.0）
+│   ├── tz.c/h        # 时区：自研 TZif v1/v2 + POSIX-TZ 解析，/etc/localtime（v4.8.0）
+│   ├── mb2_modules.c/h # Multiboot2 module 捕获 + "squashfs0" 块设备注册（v4.8.0）
 │   ├── usb/          # USB 子系统（xHCI 驱动 + USB 核心 + HID）（v4.2.7）
 │   └── include/      # 公共头文件（user_access.h 等）
 ├── arch/              # 架构相关代码（仅 x86_64 参与构建）
-│   ├── x86_64/        # x86_64 架构汇编（10 个文件）
+│   ├── x86_64/        # x86_64 架构汇编（11 个文件）
 │   ├── riscv64/       # RISC-V 64 占位骨架（不可构建/不可运行）
 │   ├── aarch64/       # ARM64 占位骨架（不可构建/不可运行）
 │   └── loongarch64/   # LoongArch 占位骨架（不可构建/不可运行）
@@ -429,7 +466,7 @@ AuroraOS
 ### 文件系统
 - **VFS 层**: 统一文件系统接口，dentry 缓存 + LRU 回收
 - **RamFS**: 内存文件系统（读/写/创建/目录操作）
-- **EXT2**: 持久化文件系统（读/写/遍历 + create/mkdir/unlink/rmdir + 日志 + fsck）
+- **EXT2**: 持久化文件系统（读/写/遍历 + create/mkdir/unlink/rmdir + 日志 + fsck）；v4.8.0 起支持 `root=ext2` **磁盘根**：`make disk` 生成 `build/disk.img`（确定性、`e2fsck -fn` 干净），`make iso KCMDLINE="root=ext2"` + `-drive if=virtio` 启动时 `/` 直接挂 ext2（磁盘根跳过 journal/fsck 并在日志中说明）
 - **devtmpfs**: 设备文件系统（受 CoolPotOS 启发）
   - `/dev/null` - 数据黑洞
   - `/dev/zero` - 零字节源
@@ -453,12 +490,18 @@ AuroraOS
   - `/proc/self/stat` - 当前进程状态
   - `/proc/self/maps` - 当前进程内存映射
   - `/proc/self/cmdline` - 当前进程命令行
+  - `/proc/ps` - 进程表快照（v4.8.0，用户态 `ps` 命令的数据源）
+  - `/proc/efi` - UEFI 运行期服务状态（v4.8.0 S9：`mode=virtual|physical|off`、
+    `regions=<n>`、`set_virtual=0x<status>`、`table=0x<addr> revision=<maj>.<min>`；
+    BIOS 下 `mode=off`）
+  - `/proc/selftest` - 自检结果记录
 - **管道**: 匿名管道，环形缓冲区（4096 字节）
 
 ### 网络栈
 - **TCP/IP 协议栈（自研实现）**: ARP/IPv4/ICMP(含 ping)/UDP/TCP + NewReno 拥塞控制；TCP 为动态连接池、固定缓冲的简化实现（SACK 仅接收侧解析并通告，发送侧选择性重传未实现）；DHCP（DISCOVER→OFFER→REQUEST→ACK）与 TCP/UDP echo（guest 端口 7）已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM/TCG），真实物理网卡未验证
   - ARP（地址解析协议）
   - IPv4（互联网协议）
+  - IPv6（v4.8.0 S3：真实收包/本地投递 + ICMPv6 Echo（伪首部校验和自研）+ 内核 shell `ping6 ::1` 环回往返）
   - ICMP（互联网控制消息协议，含 ping 支持）
   - UDP（用户数据报协议）
   - TCP（传输控制协议，含 listen/accept 服务器端支持）
@@ -476,7 +519,7 @@ AuroraOS
 - **SMAP/SMEP**: 按 CPUID 能力启用（CR4.SMEP/SMAP，STAC/CLAC 经 user_access.h 集中管理）；QEMU 需 `-cpu max` 才能暴露这些特性，否则按能力降级（不会假装启用）
 - **seccomp**: 经典 BPF 解释器 + `prctl(PR_SET_SECCOMP)` 安装路径；位图 384 位 + BPF 两级强制，边界比较已改为 64 位（v4.6.0，修复 32 位回绕）；仅对已安装过滤器的任务生效，无 TSYNC/多线程继承模型
 - **Capability**: 满能力仅 init 进程持有；其余进程从 0 能力起步，fork/exec 不继承。`kill/setuid/setgid/chown` 按 uid 与能力位强制；fd 表用六类标签（FILE/CAP/CONSOLE/UNIX/UDP/TCP）区分，禁止把标签当指针解引用（v4.6.0）
-- **内核模块签名**: ECDSA P-256 (secp256r1) 验证路径真实（自研大数/椭圆曲线 + RFC 6979 向量），`-DMODULE_SIGN_CHECK` 默认编译进内核。**默认构建使用未开通的开发公钥**（0xDEADBEEF...），因此 `mod load` 默认 fail-closed：未签名或用其他密钥签名的模块都会被拒绝；生产需通过 `-DMODULE_PUBKEY_QX0..QY3`（`build/pubkey.h`，可用 `tools/module_sign.py --emit-header` 生成）注入真实公钥并重新构建
+- **内核模块签名**: ECDSA P-256 (secp256r1) 验证路径真实（自研大数/椭圆曲线 + RFC 6979 向量），`-DMODULE_SIGN_CHECK` 默认编译进内核。v4.8.0 起不再使用开发公钥 `0xDEADBEEF...`：`tools/keys/module_signing_key.hex` 是用自研 `tools/module_sign.py` 生成的**发布测试密钥**（私钥在仓库里、没有安全性，仅用于演示完整链路），内核嵌入其公钥头 `tools/keys/module_pubkey.h`；默认构建会把签名后的 `/mod_hello.ko` 嵌进镜像，`mod load /mod_hello.ko` 实测成功，未签名/篡改模块仍然 fail-closed。生产部署应替换该密钥对（`tools/module_sign.py --gen-key` + `--emit-header`）。
 - **整数溢出保护**: 关键内存分配路径溢出检查
 - **NULL 指针保护**: 系统调用关键路径 NULL 检查
 
@@ -489,11 +532,28 @@ AuroraOS
 ### 内核模块系统
 - **ELF 可重定位模块加载**: 支持 `.ko` 文件动态加载
 - **符号解析**: 内核符号表 + 模块间符号引用
-- **x86_64 重定位**: R_X86_64_64/PC32/32/32S/RELATIVE
-- **模块签名**: ECDSA P-256 验证路径（`module_sign.c`），编译时 `-DMODULE_SIGN_CHECK` 启用；默认开发公钥未开通 → `mod load` fail-closed，注入真实公钥后才接受签名模块
+- **x86_64 重定位**: R_X86_64_64/PC32/32/32S/RELATIVE（v4.8.0 修正了 8 字节硬编码上界拒绝合法 4 字节 PLT32、STB_LOCAL 段符号解析成 0 两个真实 bug）
+- **模块签名**: ECDSA P-256 验证路径（`module_sign.c`），编译时 `-DMODULE_SIGN_CHECK` 启用；v4.8.0 起内核嵌入发布测试公钥（`tools/keys/module_pubkey.h`），镜像自带签名后的 `/mod_hello.ko`，`mod load /mod_hello.ko` 实测成功；未签名/篡改模块 fail-closed
 - **模块卸载**: 基于引用计数的安全卸载（`mod unload`）
 - **模块导出**: 内核符号导出与查找（`module_register_symbol` / `module_lookup_symbol`）
-- **示例模块**: `modules/mod_hello.c`，由 `make modules` 构建为 `build/modules/mod_hello.ko`（未签名；要加载需先用 `tools/module_sign.py --sign` 签名，并用同一密钥对应的公钥重建内核）
+- **示例模块**: `modules/mod_hello.c`，`make modules` 构建 + 签名（`build/modules/mod_hello.ko`），默认 `make`/`make iso` 会把它嵌入镜像；`make check-module-key` 校验密钥一致性
+
+### GUI / 窗口系统（v4.2.6 起；v4.8.0 输入接线）
+- **GOP 帧缓冲 + DRM 合成器**: 真实 back buffer + 窗口树（z-order）+ cursor 位图 +
+  render/swap；内核 shell `gui` 命令在 UEFI/GOP 路径打开两个演示窗口
+- **鼠标/按键输入**: PS/2 辅助口鼠标（IRQ12 三字节包、9 位有符号增量、按键锁存）与
+  USB HID 鼠标事件队列统一汇聚到 `drm_input_handle_mouse_move/button()`：光标跟随、
+  点击提升并聚焦窗口、Alt+Tab 切换焦点；验收见 `scripts/verify_s1_gui_mouse.sh`
+  （QMP 注入 + screendump 光标位图定位 + 焦点日志）
+- **限制**: 仅 GOP 帧缓冲直写（无 GPU 加速）、无 GUI 应用生态；BIOS/GRUB 路径无
+  framebuffer，`gui` 会如实报错
+
+### 时间与时区（v4.8.0 S7）
+- **时间源**: UEFI 运行期服务 `GetTime`（UEFI loader 路径）或 CMOS RTC，统一成 UTC epoch
+- **时区**: 自研 TZif v1/v2 与 POSIX-TZ 解析（`kernel/tz.c`），`/etc/localtime` 由
+  `scripts/gen_localtime.py` 生成真实 TZif v2（Asia/Shanghai，POSIX 尾部 `CST-8`）并
+  在 fs_init 时落到根文件系统；`date` 输出 `... CST (UTC+08:00)`，`date -u` 输出
+  `... UTC`；`/etc/localtime` 缺失时如实回退 UTC
 
 ### USB 子系统（v4.2.7 新增）
 - **xHCI 驱动**: USB 3.x 主机控制器初始化、设备槽位管理、端点配置
@@ -507,11 +567,16 @@ AuroraOS
 - **DSDT \_S5 解析**: 提取 SLP_TYP 值，支持 ACPI 关机和重启
 - **电源管理 syscall**: SYS_ACPI_SHUTDOWN(319) 和 SYS_ACPI_REBOOT(320)
 
-### 内核调试（v4.2.7 新增）
-- **KGDB 断点引擎**: INT3 断点设置/清除，RFLAGS.TF 单步执行
-- **GDB RSP 协议**: 远程串行协议支持，与 GDB 客户端交互
-- **寄存器转储**: 完整 x86_64 寄存器状态查看
-- **符号表**: 地址到函数名解析，栈回溯
+### 内核调试（v4.2.7 起，v4.8.0 接真实 gdb）
+- **KGDB 远程调试**: 内核命令行带 `kgdb`/`kgdb=1` 时，GDB RSP 目标端在**第二个串口
+  COM2(0x2F8)** 就绪（QEMU 用第二个 `-serial` 接线；COM1 仍是普通控制台，零回归），
+  宿主机 `gdb`（15.x 实测）可 `target remote` 后下软件断点、`stepi` 单步、`continue`、
+  detach；迟到 attach/Ctrl-C 也可用。RSP 实现细节见 `kernel/kgdb.c`（legacy amd64
+  `g` 包 164 字节、#BP IST 帧、#DB 帧恢复等 v4.8.0 修复）
+- **断点引擎**: INT3 软件断点设置/清除，RFLAGS.TF 单步
+- **寄存器转储**: 完整 x86_64 寄存器状态查看；符号表地址→函数名与栈回溯
+- **内核内文本调试器**: 异常处理路径进入的 `kgdb>` 命令行（历史功能，保留）
+- 验收脚本：`scripts/verify_s2_kgdb.sh`（真实 gdb 15.1 批量 transcript + 25 项断言）
 
 ### 终端与 Shell
 - **VGA 文本模式**: 80×25 彩色字符
@@ -524,14 +589,65 @@ AuroraOS
 
 ---
 
+## 1.0 差距清单（S1–S10）完成情况
+
+`docs/RELEASE-1.0-BACKLOG.md` 的 10 项 S 级差距（"实现了但没接线/文档口径漂移"）
+已在 v4.8.0 全部落地。每项都有**可复跑的验收脚本** + **真实 QEMU 启动日志/截图/
+gdb transcript** 证据（`docs/evidence/S*.md`），不是只改文档声称：
+
+| 项 | 内容 | 可复跑验收 | 结果 |
+|----|------|-----------|------|
+| S1 | GUI 鼠标接线：PS/2（IRQ12）+ USB HID 事件队列 → 光标/点击聚焦 | `scripts/verify_s1_gui_mouse.sh` | PASS（QMP 注入 + screendump 光标位图定位；点击焦点/z-order 日志与像素双证；自检 +2） |
+| S2 | KGDB RSP 接线：COM2 上的 GDB 远程调试 | `scripts/verify_s2_kgdb.sh` | PASS（真实 gdb 15.1：断点/stepi/continue/detach + 迟到 attach；25 项断言；自检 +9） |
+| S3 | IPv6 收包接线：`ipv6_recv()` + ICMPv6 Echo + `ping6` | `scripts/verify_s3_ipv6.sh` | PASS（`ping6 ::1` 4/4 回包；独立校验和向量 + 注入包真实 TX 计数；自检 +8） |
+| S4 | 模块投递：发布测试密钥签名、镜像自带 `/mod_hello.ko` | `scripts/verify_s4_modules.sh` | PASS（`mod load /mod_hello.ko` 成功、`mod list` LIVE；未签名/篡改 fail-closed；自检 +8） |
+| S5 | ext2 根：`disk.img` + `root=ext2` | `scripts/verify_s5_ext2_root.sh` | PASS（`fs: ext2 mounted from vda` + /etc/hostname 可读；默认 ramfs 不回归；自检 +1 SKIP/4 断言） |
+| S6 | squashfs：`.sqfs` 镜像 + `squashfs0` 块设备注册 + 挂载读取 | `scripts/verify_s6_squashfs.sh` | PASS（MB2 module 投递、`/squashfs` 双文件字节一致；UEFI 如实 skip；自检 +3/+1） |
+| S7 | 时区：`date`/`date -u` 区分、`/etc/localtime`、TZ 标识 | `scripts/verify_s7_timezone.sh` | PASS（CMOS 与 EFI GetTime 两条路径；本地/UTC 差 08:00；自检 +5） |
+| S8 | 文档口径：`make doc-check` 从构建产物反查比对 | `make doc-check` | PASS（4 种启动配置真实横幅 + TAB 枚举命令表 + `embedded_files.c` + `/proc/efi`/`ping6`/root=ext2/squashfs 实时探测） |
+| S9 | `/proc/efi`：运行期服务状态用户态可查 | `scripts/verify_s9_proc_efi.sh` | PASS（BIOS `mode=off`；UEFI `mode=virtual regions=4 set_virtual=0x0`；用户态 cat 可读；自检 +5） |
+| S10 | 两套 shell 命令对齐 | `scripts/verify_s10_ushell.sh` | PASS（用户态 shell 32 命令、11/11 必需命令真实往返；内核 shell 45 命令） |
+
+批量复跑（在 WSL 构建环境内，`AURORA_ACCEL=kvm` 可加速；默认 TCG）：
+
+```bash
+make -j8 WERROR=1 && make uefi && make sqfs && make disk && make iso
+for s in scripts/verify_s*.sh; do bash "$s" || echo "FAILED: $s"; done
+make doc-check
+```
+
+README 中会被 `make doc-check` 反查的机器可读数字（**改代码/加断言后必须同步**，
+否则门禁失败；这是 S8 的目的）：
+
+<!-- DOC-NUMBERS: checked by `make doc-check`; each value must equal the build artifact -->
+bios_smp1=278
+bios_smp4=280
+uefi_smp1=279
+uefi_smp4=281
+kernel_shell_cmds=45
+ushell_cmds=32
+kernel_version=v4.8.0
+embedded_mod_hello=yes
+proc_efi=yes
+ipv6_loopback=yes
+squashfs=yes
+ext2_root=yes
+<!-- /DOC-NUMBERS -->
+
+---
+
 ## Shell 命令参考
 
-> **注意**: 内核 Shell（`kernel/shell.c`）的 `cmd_table` 内置 **42 个命令条目**
-> （含 `la`/`ll` 两个 `ls` 别名，实际唯一命令 40 个）。用户空间 Shell
-> （`userspace/shell.c`，v4.5.1 重写）是独立的用户态程序（经 `exec` 启动），
-> 全部基于 libc 包装的系统调用实现：`help`, `echo`, `exec`, `hello`, `fork`,
-> `ps`, `getpid`, `exit`, `clear`, `ls`, `cat`, `pwd`, `cd`, `mkdir`, `rmdir`,
-> `rm`, `touch`, `uname`, `date`, `mem`, `sysinfo`, `kill`, `head`, `wc` 等。
+> **注意**: 内核 Shell（`kernel/shell.c`）的 `cmd_table` 内置 **45 个命令条目**
+> （含 `la`/`ll` 两个 `ls` 别名，实际唯一命令 43 个；v4.7.11 新增 `poweroff`/`reboot`，
+> v4.8.0 S3 新增 `ping6`）。用户空间 Shell（`userspace/shell.c`，v4.8.0 重写为
+> 表驱动）是独立的用户态程序（内核 shell 里 `exec /shell` 启动，`exit` 返回），
+> `help` 与命令分派同表驱动、共 **32 条命令**，全部基于 libc 包装的系统调用实现：
+> `help`, `echo`, `exec`, `hello`, `fork`, `bg`, `ps`, `getpid`, `exit`, `clear`,
+> `ls`, `cat`, `pwd`, `cd`, `mkdir`, `rmdir`, `rm`, `touch`, `cp`, `mv`, `uname`,
+> `date`, `mem`, `sysinfo`, `kill`, `head`, `wc`, `df`, `free` 等
+> （`ls/cat/cp/mv/rm/mkdir/ps/kill/df/free/uname` 全部可用，v4.8.0 S10 验收见
+> `scripts/verify_s10_ushell.sh`）。
 
 | 类别 | 命令 | 功能 |
 |------|------|------|
@@ -540,11 +656,13 @@ AuroraOS
 | | `sysinfo` | 系统仪表盘 |
 | | `uname` | 系统信息 |
 | | `uptime` | 系统运行时间 |
-| | `date` | 显示日期时间 |
+| | `date [-u]` | 显示日期时间（v4.8.0：本地时区带 TZ 标识，`-u` 显示 UTC） |
 | | `free` | 内存使用情况 |
 | | `df` | 磁盘空间使用 |
 | | `clear` | 清屏 |
 | | `welcome` | 显示欢迎界面 |
+| | `poweroff` | 关机（UEFI `ResetSystem`，否则 ACPI S5 回退；v4.7.11） |
+| | `reboot` | 重启（UEFI `ResetSystem`，否则 FADT reset；v4.7.11） |
 | 进程管理 | `ps` | 进程列表 |
 | | `exec <prog>` | 执行程序 |
 | | `wait` | 等待子进程 |
@@ -564,11 +682,12 @@ AuroraOS
 | | `tail [-N] <file>` | 查看文件尾部（v4.7.3 起支持 `-N`/`-n N`） |
 | 内存 | `mem` | 内存使用情况 |
 | 调试 | `perf` | 性能统计 |
-| | `mod list/load` | 模块管理 |
+| | `mod list/load/unload` | 模块管理（v4.8.0：镜像自带签名 `/mod_hello.ko` 可加载） |
 | | `env` | 环境变量 |
 | | `which` | 命令定位 |
 | 网络 | `ping <host>` | ICMP Echo（v4.7.0 起） |
-| 实验性 | `gui` | 启动图形界面（无 GOP 时如实报错） |
+| | `ping6 ::1` | ICMPv6 Echo（v4.8.0 S3，环回实测 4/4 回包） |
+| 实验性 | `gui` | 启动图形界面合成器（v4.8.0：鼠标跟随/点击聚焦窗口；无 GOP 时如实报错） |
 | | `autotest` | 回放命令历史作为自动化测试 |
 | 个性化 | `theme [dark\|light\|hc]` | 切换主题 |
 | | `a11y [hc\|motion]` | 无障碍设置 |
@@ -621,10 +740,10 @@ AuroraOS/
 ├── kernel/              # 内核源码
 │   ├── include/         # 公共头文件（theme, errno, portio, log, user_access 等）
 │   ├── usb/             # USB 子系统（xhci.c, usb.c, hid.c, xhci_dma.h）
-│   ├── *.c, *.h         # 核心模块（81 个 C 文件 + 76 个头文件）
+│   ├── *.c, *.h         # 核心模块（83 个 C 文件 + 82 个头文件）
 │   └── *.S              # 汇编文件（entry.S, irq_handler.S）
 ├── arch/                 # 架构相关（仅 x86_64 参与构建；其余为占位骨架）
-│   ├── x86_64/           # x86_64 架构汇编（10 个文件）
+│   ├── x86_64/           # x86_64 架构汇编（11 个文件）
 │   ├── riscv64/           # RISC-V 64 架构（boot.S, context.S, pagetable.h, sbi.h）
 │   ├── aarch64/           # ARM64 占位骨架（不可构建/不可运行）
 │   └── loongarch64/       # LoongArch 占位骨架（不可构建/不可运行）
@@ -683,8 +802,11 @@ AuroraOS/
 ### 内核自测试
 
 内核内置自测试框架（`kernel/selftest.c`），在启动时自动运行。**断言数量以内核自己
-打印的收尾行为准**，v4.7.9 参考运行：BIOS 单核 237 项、UEFI 单核 240 项（多核启动
-再加 2 项 SMP stress 断言；缓存容量 384，记录不完整时内核不会打印 "All Tests Passed"）：
+打印的收尾行为准**，v4.8.0 参考运行：BIOS/GRUB 单核 **278** 项、BIOS `-smp 4`
+**280** 项、UEFI loader 单核 **279** 项、UEFI loader `-smp 4` **281** 项（多核启动
+再加 2 项 SMP stress 断言；缓存容量 384，记录不完整时内核不会打印 "All Tests Passed"）。
+`make doc-check`（S8）会真实启动这四种配置并从横幅反查数字，与 README/LIMITATIONS
+比对，文档漂移即失败：
 
 ```
 ======== Kernel Self-Test ========
@@ -710,12 +832,27 @@ AuroraOS/
 --- Pipe Tests ---
   [PASS] sys_pipe create
   [PASS] pipe write + read roundtrip
-======== All Tests Passed (237 executed, 237 recorded, 0 failed) ========
+======== All Tests Passed (278 executed, 278 recorded, 0 failed) ========
 ```
 
-多核运行（`-smp 2/4/8`）时自检同样全量执行（v4.7.5 实测 208 项全 PASS），`executed`
-数字以该次启动日志为准；`smp stress` 会把 4 个 worker 放到不同 CPU 上执行并断言
-至少两个 CPU 真实参与（单核启动时该测试跳过）。
+多核运行（`-smp 2/4/8`）时自检同样全量执行，`executed` 数字以该次启动日志为准
+（v4.8.0：BIOS `-smp 4` = 280 项、UEFI `-smp 4` = 281 项）；`smp stress` 会把 4 个
+worker 放到不同 CPU 上执行并断言至少两个 CPU 真实参与（单核启动时该测试跳过）。
+
+### 逐项验收脚本与证据（v4.8.0）
+
+除内核自检外，1.0 差距清单的每一项都有独立验收脚本与证据文档（真实 QEMU 启动、
+串口 transcript、QMP 截图、gdb transcript 等）：
+
+```bash
+# 每项一个脚本，打印 "RESULT: PASS (...)" 并只在真实通过时退出 0
+ls scripts/verify_s*.sh
+docs/evidence/S1.md ... S10.md   # 实现说明 + 命令 + 证据摘录
+```
+
+这些脚本会自己构建所需产物并在私有临时目录里生成 ISO/ESP，不会污染仓库里的
+`os.iso`/`iso/`（v4.8.0 修复过旧脚本重写共享 GRUB 菜单导致后续 boot 少 2 项自检的
+问题）。
 
 ### CI 自动化
 
@@ -727,6 +864,9 @@ GitHub Actions 在每次 push 和 PR 时执行**真实门禁**（不是表演式
 - 字节级可复现构建校验；QEMU 启动并等待内核自己的
   `All Tests Passed (N executed, M recorded, 0 failed)` 收尾行；由串口日志生成
   JUnit 报告并校验 0 failure
+- 本地另有两道 v4.8.0 门禁可随时复跑：`make doc-check`（从构建产物反查
+  README/LIMITATIONS 的断言数/命令数/特性声明/版本号，漂移即失败）与
+  `scripts/audit_self_developed.sh`（自研来源审计，排除 build/.wt/.git 等非源码目录）
 - 安全公告：CI 已修复为真实门禁，但**不宣称当前全绿**；最近一次本地验证的构建与
   自检结果见 [docs/test_report.md](docs/test_report.md)，以该文档与启动横幅为准
 
