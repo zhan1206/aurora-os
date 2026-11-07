@@ -79,6 +79,7 @@ static int procfs_self_lookup(struct inode *dir, struct dentry *dentry);
 static int read_self_maps(char *buf, size_t size);
 static int read_self_stat(char *buf, size_t size);
 static int read_self_cmdline(char *buf, size_t size);
+static int read_ps(char *buf, size_t size);   /* 1.0 backlog S10 */
 static int output_region(char *buf, size_t size, uint64_t start, uint64_t end, int flags);
 static int u64toa_hex_append(char *buf, size_t size, uint64_t val);
 
@@ -782,6 +783,18 @@ static int read_selftest(char *buf, size_t size) {
 /* ================================================================
  * Procfs entry table
  * ================================================================ */
+/*
+ * 1.0 backlog S10: /proc/ps — the real system-wide process list.
+ *
+ * The userspace shell's `ps` command reads this node; before it existed
+ * userspace had no way to enumerate processes at all (only /proc/self).
+ * The renderer lives in sched.c because the PID table is private to the
+ * scheduler.
+ */
+static int read_ps(char *buf, size_t size) {
+    return sched_render_task_list(buf, size);
+}
+
 static struct procfs_entry procfs_entries[] = {
     { "cpuinfo",     read_cpuinfo,     0 },
     { "meminfo",     read_meminfo,     0 },
@@ -793,6 +806,7 @@ static struct procfs_entry procfs_entries[] = {
     { "cmdline",     read_cmdline,     0 },
     { "kmsg",        read_kmsg,        0 },
     { "selftest",    read_selftest,    0 },  /* FIXED (v4.4.3): P2-2.2 */
+    { "ps",          read_ps,          0 },  /* 1.0 backlog S10 */
     { "self",        NULL,             1 },  /* directory for /proc/self */
     { NULL,          NULL,             0 },  /* sentinel */
 };

@@ -463,6 +463,129 @@ static int tmpfs_rmdir(struct inode *dir, const char *name) {
 }
 
 /* ================================================================
+ * tmpfs_rename: rename/move an entry within one tmpfs instance
+ *
+ * 1.0 backlog S10: /tmp is tmpfs, so `mv /tmp/... /tmp/...` needs a real
+ * rename operation here too (ramfs gets the same treatment in ramfs.c).
+ * Same contract as ramfs_rename: detach the source, replace an existing
+ * non-directory target (or an empty directory), keep ".." link counts for
+ * moved directories, and drop the replaced node's tree reference only
+ * after the lock is released (open files keep working).
+ * ================================================================ */
+static int tmpfs_rename(struct inode *olddir, const char *oldname,
+                        struct inode *newdir, const char *newname) {
+    if (!olddir || !newdir || !oldname || !newname) return -1;
+    if (olddir->ops != &tmpfs_dir_ops || newdir->ops != &tmpfs_dir_ops) {
+        return -1;
+    }
+
+    struct tmpfs_inode *oldh = (struct tmpfs_inode *)olddir->priv;
+    struct tmpfs_inode *newh = (struct tmpfs_inode *)newdir->priv;
+    if (!oldh || !newh || !oldh->inode.is_dir || !newh->inode.is_dir) {
+        return -1;
+    }
+
+    char *name_copy = (char *)kmalloc(strlen(newname) + 1);
+    if (!name_copy) return -1;
+    strcpy(name_copy, newname);
+
+    int same_dir = (oldh == newh);
+    struct tmpfs_inode *moved = NULL;
+    struct tmpfs_inode *replaced = NULL;
+
+    spin_lock(&tmpfs_lock);
+
+    struct tmpfs_inode *prev = NULL;
+    struct tmpfs_inode *cur = oldh->children;
+    while (cur) {
+        if (cur->inode.name && strcmp(cur->inode.name, oldname) == 0) {
+            moved = cur;
+            break;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+    if (!moved) {
+        spin_unlock(&tmpfs_lock);
+        kfree(name_copy);
+        return -1;
+    }
+
+    /* Moving a directory into its own subtree would detach it from the
+     * namespace: newdir is inside moved iff its dentry ancestor chain
+     * reaches moved's inode. */
+    if (moved->inode.is_dir) {
+        struct dentry *d = newdir->dentry;
+        while (d) {
+            if (d->inode == &moved->inode) {
+                spin_unlock(&tmpfs_lock);
+                kfree(name_copy);
+                return -1;
+            }
+            d = d->parent;
+        }
+    }
+
+    if (prev) prev->next = moved->next;
+    else oldh->children = moved->next;
+    moved->next = NULL;
+
+    struct tmpfs_inode *tprev = NULL;
+    struct tmpfs_inode *tcur = newh->children;
+    while (tcur) {
+        if (tcur->inode.name && strcmp(tcur->inode.name, newname) == 0) {
+            replaced = tcur;
+            break;
+        }
+        tprev = tcur;
+        tcur = tcur->next;
+    }
+
+    if (replaced) {
+        int ok = 1;
+        if (replaced->inode.is_dir) {
+            if (!moved->inode.is_dir || replaced->children != NULL) ok = 0;
+        } else if (moved->inode.is_dir) {
+            ok = 0;
+        }
+        if (!ok) {
+            moved->next = oldh->children;
+            oldh->children = moved;
+            spin_unlock(&tmpfs_lock);
+            kfree(name_copy);
+            return -1;
+        }
+        if (tprev) tprev->next = replaced->next;
+        else newh->children = replaced->next;
+        replaced->next = NULL;
+        replaced->nlink = 0;
+        replaced->inode.nlink = 0;
+        if (replaced->inode.is_dir) {
+            newh->nlink--;
+            newh->inode.nlink--;
+        }
+    }
+
+    if (moved->inode.is_dir && !same_dir) {
+        oldh->nlink--;
+        oldh->inode.nlink--;
+        newh->nlink++;
+        newh->inode.nlink++;
+    }
+
+    kfree((void *)moved->inode.name);
+    moved->inode.name = name_copy;
+
+    moved->next = newh->children;
+    newh->children = moved;
+
+    spin_unlock(&tmpfs_lock);
+
+    if (replaced) vfs_iput(&replaced->inode);   /* deferred destroy */
+    return 0;
+}
+
+/* ================================================================
  * FIXED (v4.5.1): P2-TMPFS-GETDENTS — tmpfs directories were
  * unreadable (tmpfs_dir_ops.read = NULL), so userspace getdents64/ls
  * failed (errno 1).  Same fix as ramfs: render the directory as
@@ -567,6 +690,7 @@ static struct file_ops tmpfs_dir_ops = {
     .mkdir  = tmpfs_mkdir,
     .unlink = tmpfs_unlink,
     .rmdir  = tmpfs_rmdir,
+    .rename = tmpfs_rename,    /* 1.0 backlog S10: `mv` on /tmp */
     .release_inode = tmpfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };
 

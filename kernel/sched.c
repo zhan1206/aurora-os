@@ -2220,4 +2220,78 @@ void smp_schedule(int my_cpu_id) {
     }
 }
 
+/* ================================================================
+ * Process-list rendering for /proc/ps (1.0 backlog S10)
+ *
+ * The userspace shell's `ps` command needs a REAL system-wide process
+ * list.  Before this item the only enumeration walked the ready-queue
+ * link from the kernel shell, and userspace could see nothing but its own
+ * getpid()/getppid() numbers.  This helper snapshots the bidirectional PID
+ * table (the scheduler's single source of truth) under the pid lock into a
+ * bounded array, then formats it after the lock is released: formatting
+ * under the lock would hold off every fork/exit for the duration of the
+ * procfs read, and copying the raw task pointers out would risk a UAF.
+ * ================================================================ */
+#define SCHED_TASK_LIST_MAX 64
+
+struct sched_task_entry {
+    int  pid;
+    int  state;
+    int  is_current;
+    char name[32];
+};
+
+static const char *sched_state_name(int state) {
+    switch (state) {
+    case TASK_RUNNING: return "RUNNING";
+    case TASK_READY:   return "READY";
+    case TASK_BLOCKED: return "BLOCKED";
+    case TASK_ZOMBIE:  return "ZOMBIE";
+    case TASK_DEAD:    return "DEAD";
+    default:           return "?";
+    }
+}
+
+int sched_render_task_list(char *buf, size_t size) {
+    if (!buf || size < 64) return -1;
+
+    struct sched_task_entry snap[SCHED_TASK_LIST_MAX];
+    int n = 0;
+
+    pid_lock_acq();
+    for (int pid = 0; pid < MAX_PID && n < SCHED_TASK_LIST_MAX; pid++) {
+        struct task_struct *t = pid_table[pid];
+        if (!t || t->state == TASK_DEAD) continue;
+        snap[n].pid = t->pid;
+        snap[n].state = (int)t->state;
+        snap[n].is_current = (t == current);
+        size_t k = 0;
+        for (; t->name[k] && k < sizeof(snap[n].name) - 1; k++)
+            snap[n].name[k] = t->name[k];
+        snap[n].name[k] = '\0';
+        n++;
+    }
+    pid_lock_rel();
+
+    int len = 0;
+    {
+        const char *hdr = "  PID  STATE    NAME\n";
+        for (const char *p = hdr; *p && (size_t)len + 1 < size; p++)
+            buf[len++] = *p;
+    }
+    for (int i = 0; i < n; i++) {
+        char line[96];
+        int m = snprintf(line, sizeof(line), "%5d  %-8s %s%s\n",
+                         snap[i].pid, sched_state_name(snap[i].state),
+                         snap[i].name, snap[i].is_current ? " *" : "");
+        if (m < 0) m = 0;
+        if ((size_t)m >= sizeof(line)) m = (int)sizeof(line) - 1;
+        for (int j = 0; j < m && (size_t)len + 1 < size; j++)
+            buf[len++] = line[j];
+    }
+    if (len >= (int)size) len = (int)size - 1;
+    buf[len] = '\0';
+    return len;
+}
+
 

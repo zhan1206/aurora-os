@@ -157,6 +157,13 @@ int unlink(const char *path) {
     return (int)sys_call(SYS_unlink, (long)path, 0, 0);
 }
 
+/* 1.0 backlog S10: rename(2) wrapper — the kernel already implements
+ * SYS_RENAME (sys_rename -> vfs_rename); userspace had no wrapper, so the
+ * userspace shell's `mv` could not exist. */
+int rename(const char *oldpath, const char *newpath) {
+    return (int)sys_call(SYS_rename, (long)oldpath, (long)newpath, 0);
+}
+
 int kill(int pid, int sig) {
     return (int)sys_call(SYS_kill, (long)pid, (long)sig, 0);
 }

@@ -42,6 +42,7 @@ int chdir(const char *path);
 int mkdir(const char *path, int mode);
 int rmdir(const char *path);
 int unlink(const char *path);
+int rename(const char *oldpath, const char *newpath);  /* 1.0 S10: mv */
 int access(const char *path, int mode);
 int fstat(int fd, void *st);
 long lseek(int fd, long offset, int whence);
@@ -155,6 +156,23 @@ struct dirent64 {
 #define DT_DIR     4
 #define DT_BLK     6
 #define DT_REG     8
+
+/*
+ * 1.0 backlog S10: struct stat as returned by fstat(2).  Layout must match
+ * the kernel's struct kstat (kernel/syscall.h) byte for byte; the userspace
+ * shell's `ls -l` uses st_size to show real file sizes.
+ */
+struct stat_u {
+    unsigned long long st_dev;
+    unsigned long long st_ino;
+    unsigned int       st_mode;
+    unsigned int       st_nlink;
+    unsigned int       st_uid;
+    unsigned int       st_gid;
+    unsigned long long st_size;
+    unsigned long long st_blksize;
+    unsigned long long st_blocks;
+};
 
 /* open(2) flags (same values as kernel/fs.h) */
 #define O_RDONLY  0

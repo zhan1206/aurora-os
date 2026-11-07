@@ -1472,7 +1472,17 @@ int vfs_rename(const char *oldpath, const char *newpath) {
     if (!newdir) { vfs_iput(olddir); vfs_set_errno(ENOENT); return -1; }
 
     int ret = -1;
-    if (!olddir->is_dir || !newdir->is_dir) {
+    if (olddir->dev != newdir->dev) {
+        /*
+         * 1.0 backlog S10: POSIX rename is a same-filesystem operation;
+         * crossing a mount point must fail with EXDEV (the shell's `mv`
+         * then falls back to copy + unlink).  Passing the inodes to the
+         * source filesystem's rename callback regardless would hand a
+         * foreign directory inode to e.g. ramfs_rename, which casts
+         * inode->priv to its own node type.
+         */
+        vfs_set_errno(EXDEV);
+    } else if (!olddir->is_dir || !newdir->is_dir) {
         vfs_set_errno(ENOTDIR);
     } else if (!olddir->ops || !olddir->ops->rename) {
         vfs_set_errno(EROFS);

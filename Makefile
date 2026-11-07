@@ -166,6 +166,15 @@ FORCE:
 # changed) without adding the stamp to $^ and breaking the link step.
 $(USER_BINS): | $(BUILDDIR)/userspace.sha
 
+# FIXED (1.0 backlog S10): the hash-stamp recipe above may delete stale user
+# programs (`rm -f $(USER_BINS)`) when a user-space source changed.  With
+# `make -j` the dependent $(EMBED_SRC) rule could then start before the
+# deleted programs had been rebuilt, and embed_binary.py failed with
+# "FileNotFoundError: userspace/hello" on an incremental build.  This
+# subtree is built once per source change, so serialising it costs nothing
+# measurable and makes the -j build deterministic.
+.NOTPARALLEL: $(USER_BINS) $(EMBED_SRC)
+
 userspace: $(USER_BINS)
 
 userspace/hello: userspace/hello.c userspace/libc.c
