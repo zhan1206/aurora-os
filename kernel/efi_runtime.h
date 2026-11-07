@@ -157,6 +157,34 @@ void efi_runtime_reset_system(uint32_t reset_type);
 void efi_runtime_status_banner(void);
 
 /*
+ * ---- Status reporting (S9: /proc/efi) --------------------------------
+ *
+ * The v3 handoff records a small immutable state set at boot.  These
+ * accessors publish WHAT was adopted (mode, region count, SetVirtualAddressMap
+ * status, table address/revision) so user space can inspect the runtime
+ * services through /proc/efi.  The ms_abi function pointers themselves stay
+ * kernel-private: only this file ever calls into the firmware table.
+ */
+#define EFI_RUNTIME_MODE_OFF      0u  /* no runtime handoff on this boot path */
+#define EFI_RUNTIME_MODE_PHYSICAL 1u  /* table adopted, identity-addressed    */
+#define EFI_RUNTIME_MODE_VIRTUAL  2u  /* SetVirtualAddressMap() succeeded     */
+
+struct efi_runtime_status {
+    uint32_t mode;               /* EFI_RUNTIME_MODE_*                    */
+    uint32_t region_count;       /* published EfiRuntimeServicesCode/Data  */
+    uint64_t set_virtual_status; /* SetVirtualAddressMap() EFI_STATUS      */
+    uint64_t table_address;      /* EFI_RUNTIME_SERVICES table address     */
+    uint32_t table_revision;     /* EFI_TABLE_HEADER.Revision (maj<<16|min) */
+};
+
+/*
+ * Snapshot the recorded handoff state into *out.  Always safe to call on
+ * every boot path: with no runtime handoff the snapshot reports mode=off,
+ * region_count=0 and zero table/set-virtual values.
+ */
+void efi_runtime_get_status(struct efi_runtime_status *out);
+
+/*
  * Kernel self-test: table/capability checks plus a real GetTime() and a
  * real GetVariable("SecureBoot") call.  Records PASS/FAIL lines and returns
  * the number of failed checks (0 = all good, also when the runtime is

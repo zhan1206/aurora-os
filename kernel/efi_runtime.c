@@ -327,6 +327,29 @@ int efi_runtime_virtual(void) {
     return g_rt != NULL && g_rt_mode == 2;
 }
 
+/*
+ * S9: publish the recorded handoff state for /proc/efi.  Deliberately a
+ * single snapshot function so every line of the procfs file describes the
+ * same boot-time state (separate getters could in principle be read across
+ * a state change; here the state is write-once, but one snapshot keeps the
+ * reporting code honest and simple).
+ */
+void efi_runtime_get_status(struct efi_runtime_status *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->set_virtual_status = g_rt_set_virtual_status;
+    if (!g_rt) {
+        /* No handoff (Multiboot path / loader published mode 0): off. */
+        out->mode = EFI_RUNTIME_MODE_OFF;
+        return;
+    }
+    out->mode = (g_rt_mode == 2) ? EFI_RUNTIME_MODE_VIRTUAL
+                                 : EFI_RUNTIME_MODE_PHYSICAL;
+    out->region_count = g_rt_region_count;
+    out->table_address = (uint64_t)(uintptr_t)g_rt;
+    out->table_revision = g_rt->hdr.revision;
+}
+
 int efi_runtime_get_time(efi_time_t *out) {
     if (!out || !g_rt || !g_rt->get_time) return -1;
 
