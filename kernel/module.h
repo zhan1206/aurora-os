@@ -189,6 +189,11 @@ int module_sign_vector_test(void);
 /* Check if module signature verification is enabled at compile time. */
 int module_sign_is_enabled(void);
 
+/* S4: non-zero when the compile-time public key is still the legacy
+ * 0xDEADBEEF development fill pattern.  The release build embeds the
+ * generated tools/keys/module_pubkey.h, so it returns 0 there. */
+int module_sign_pubkey_is_dev(void);
+
 /* Initialize the module signing key pair using the CSPRNG.
  * Generates a fresh ECDSA P-256 key pair at boot time. */
 void module_sign_init(void);

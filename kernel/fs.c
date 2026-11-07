@@ -5,17 +5,28 @@
  *   - sched.c: process/task management only
  *   - fs.c:    file system initialization and mounting
  *
- * Mount sequence:
- *   1. Initialize VFS
- *   2. Try ext2 from ramdisk:
+ * Mount sequence (S5, 1.0 backlog):
+ *   0. If the kernel command line asks for `root=ext2` (optionally
+ *      `root=ext2:<device>`, default device vda), mount the ext2
+ *      filesystem from the attached virtio-blk disk as "/".  The on-disk
+ *      image is the one built by `make disk` (scripts/mk_ext2_disk.sh).
+ *      No disk / no ext2 there is reported honestly and falls back to
+ *      ramfs; the default boot (no parameter) never takes this path.
+ *   1. Otherwise try ext2 from the historical 1 MiB ramdisk0 (always
+ *      blank in the default boot, so this normally falls through):
  *      a. Quick-check superblock integrity
  *      b. Mount ext2
  *      c. Initialize journal (WAL) for crash recovery
  *      d. If journal is dirty, replay transactions
  *      e. Run fsck to verify consistency
- *      f. Mount procfs + devtmpfs
- *      g. Launch embedded init
- *   3. Fall back to ramfs if ext2 fails
+ *   2. Otherwise fall back to ramfs (in-memory).
+ *   3. Mount procfs + devtmpfs (+ sysfs/tmpfs) and embed the image files.
+ *
+ * The S5 ext2-disk path deliberately SKIPS the journal/fsck stages: they
+ * are tuned for the kernel's ramdisk layout (a journal *after*
+ * s_blocks_count and fsck repair that writes to the device), while the
+ * disk image is a validated, self-contained ext2 filesystem that must
+ * not be modified behind the host's back.  This is logged explicitly.
  */
 #include "include/log.h"
 #include "vfs.h"
@@ -31,6 +42,9 @@
 #include "fsck.h"
 #include "squashfs.h"
 #include "tz.h"            /* S7: install /etc/localtime on the mounted root */
+#include "cmdline.h"
+#include "include/selftest.h"
+#include <string.h>
 
 /* ================================================================
  * Journal configuration
@@ -38,179 +52,340 @@
 #define JOURNAL_BLOCKS  256   /* 256 ext2 blocks = 256 KB journal area */
 
 /* ================================================================
+ * S5: ext2 root disk state (cmdline root=ext2)
+ *
+ * The disk image is produced by `make disk` (scripts/mk_ext2_disk.sh);
+ * /etc/hostname has a fixed content that ext2_root_selftest() checks.
+ * ================================================================ */
+#define EXT2_DISK_DEFAULT_DEV   "vda"          /* first virtio-blk device */
+#define EXT2_ROOT_HOSTNAME      "auroraos-ext2\n"
+
+static int g_ext2_root_requested = 0;   /* cmdline asked for root=ext2 */
+static int g_ext2_root_mounted   = 0;   /* disk ext2 is the mounted root */
+static struct block_device *g_ext2_root_bdev = NULL;
+
+/* Return the block device name requested by root=ext2 / root=ext2:<dev>,
+ * or NULL when the command line did not ask for an ext2 disk root.
+ * The historical default `root=/dev/ram0` must NOT match here. */
+static const char *fs_ext2_root_request(void) {
+    const char *root = cmdline_get_option("root");
+    if (!root) return NULL;
+    if (strcmp(root, "ext2") == 0) return EXT2_DISK_DEFAULT_DEV;
+    if (strncmp(root, "ext2:", 5) == 0 && root[5] != '\0') return root + 5;
+    return NULL;
+}
+
+/* Read a whole (small) file through the VFS.  0 on success. */
+static int fs_read_small_file(const char *path, void *buf, size_t cap,
+                              size_t *out_len) {
+    struct file *f = vfs_open(path, 0);
+    if (!f) return -1;
+    size_t size = (f->inode ? f->inode->size : 0);
+    if (size > cap) {
+        vfs_close(f);
+        return -1;
+    }
+    f->offset = 0;
+    ssize_t n = vfs_read(f, buf, size);
+    vfs_close(f);
+    if (n < 0 || (size_t)n != size) return -1;
+    if (out_len) *out_len = size;
+    return 0;
+}
+
+/* ================================================================
+ * fs_mount_pseudo_fs: common tail after a root filesystem is mounted.
+ *
+ * Mounts procfs at /proc, devtmpfs at /dev, sysfs at /sys and tmpfs at
+ * /tmp, publishes the embedded image files, executes /hello when the
+ * root filesystem provides it, and mounts squashfs when registered.
+ * Extracted so the ramdisk-ext2, disk-ext2 and ramfs paths stay
+ * byte-for-byte identical.
+ * ================================================================ */
+static void fs_mount_pseudo_fs(const char *root_label) {
+    /* Mount procfs at /proc */
+    procfs_init();
+
+    /* Mount devtmpfs at /dev */
+    devtmpfs_init();
+
+    /* Mount sysfs at /sys */
+    sysfs_init();
+
+    /* FIXED (v4.3.3): TMPFS-001 — Mount tmpfs at /tmp.
+     * Previously used ramfs_create() for /tmp; now uses the
+     * proper tmpfs filesystem implementation. */
+    tmpfs_init();
+
+    embed_init();
+
+    /* S7: materialise the embedded /etc/localtime TZif image on the mounted
+     * root so `date` can read the zone through the ordinary VFS path. */
+    (void)timezone_fs_init();
+
+    if (vfs_lookup("/hello")) {
+        log_printf(LOG_LEVEL_INFO, "fs: Found /hello in %s, attempting exec\n",
+                   root_label);
+        int pid = exec_elf("/hello");
+        log_printf(LOG_LEVEL_INFO, "fs: exec_elf returned pid=%d\n", pid);
+    }
+
+    /* Try to mount squashfs if available */
+    {
+        struct block_device *sq_bdev = block_dev_find("squashfs0");
+        if (sq_bdev) {
+            struct super_block *sq_sb = squashfs_mount(sq_bdev);
+            if (sq_sb) {
+                if (vfs_mount("/squashfs", sq_sb) == 0) {
+                    log_printf(LOG_LEVEL_INFO, "fs: squashfs mounted at /squashfs\n");
+                }
+            }
+        }
+    }
+}
+
+/* ================================================================
+ * S5: mount the ext2 root disk (root=ext2).
+ *
+ * Returns a super_block on success, NULL on failure (caller falls back
+ * to ramfs with an honest log).  The journal/fsck stages of the ramdisk
+ * path are skipped on purpose (see the file header): the disk image is
+ * a validated ext2 filesystem and fsck's FIX mode writes to the device.
+ * ================================================================ */
+static struct super_block *fs_mount_ext2_disk(const char *devname) {
+    struct block_device *bdev = block_dev_find(devname);
+    if (!bdev) {
+        log_printf(LOG_LEVEL_WARN,
+                   "fs: root=ext2 requested but no block device '%s' is attached\n",
+                   devname);
+        return NULL;
+    }
+
+    log_printf(LOG_LEVEL_INFO,
+               "fs: root=ext2 requested; mounting ext2 from disk '%s' "
+               "(%llu sectors)\n", devname,
+               (unsigned long long)bdev->total_sectors);
+    log_printf(LOG_LEVEL_INFO,
+               "fs: journal/fsck skipped for disk root '%s' (on-disk ext2 "
+               "image is not the ramdisk layout; it is validated at build "
+               "time and must not be modified)\n", devname);
+
+    struct super_block *sb = ext2_mount(bdev);
+    if (!sb) {
+        log_printf(LOG_LEVEL_ERR, "fs: ext2 mount from '%s' failed\n", devname);
+        return NULL;
+    }
+    g_ext2_root_bdev = bdev;
+    return sb;
+}
+
+/* ================================================================
  * fs_init — Initialize VFS, RamFS, embedded files, and launch init
  * ================================================================ */
 void fs_init(void) {
     vfs_init();
 
-    /* Phase 1: Try to mount ext2 from ramdisk if available */
-    struct block_device *ramdisk = block_dev_find("ramdisk0");
-    if (ramdisk) {
-        /* Quick superblock check before attempting mount */
-        if (fsck_quick_check(ramdisk) < 0) {
-            log_printf(LOG_LEVEL_WARN, "fs: ext2 superblock check failed, attempting recovery\n");
-            fsck_restore_superblock(ramdisk);
+    /* Phase 0 (S5): explicit root=ext2 -> ext2 root from the disk.
+     * The default boot does not carry this option, so this phase is a
+     * no-op for every historical boot path. */
+    {
+        const char *disk_dev = fs_ext2_root_request();
+        if (disk_dev) {
+            g_ext2_root_requested = 1;
+            struct super_block *disk_sb = fs_mount_ext2_disk(disk_dev);
+            if (disk_sb) {
+                vfs_mount_root(disk_sb);
+                g_ext2_root_mounted = 1;
+                log_printf(LOG_LEVEL_INFO, "fs: ext2 mounted from %s\n",
+                           disk_dev);
+                fs_mount_pseudo_fs("ext2");
+                return;
+            }
+            log_printf(LOG_LEVEL_WARN,
+                       "fs: root=ext2 requested but no usable ext2 disk is "
+                       "mounted, falling back to ramfs\n");
+            /* Fall through to the ramfs fallback: do NOT silently probe the
+             * blank ramdisk after an explicit disk-root request. */
+            goto ramfs_fallback;
         }
+    }
 
-        struct super_block *ext2_sb = ext2_mount(ramdisk);
-        if (ext2_sb) {
-            vfs_mount_root(ext2_sb);
-            log_printf(LOG_LEVEL_INFO, "fs: ext2 mounted from ramdisk0\n");
-
-            /*
-             * Initialize journal for crash recovery.
-             * The journal is placed after the ext2 filesystem area.
-             * total_device_blocks = total_sectors / sectors_per_ext2_block
-             * journal_start = ext2_s_blocks_count
-             * journal_size = remaining blocks (or JOURNAL_BLOCKS, whichever is smaller)
-             */
-            uint32_t block_size = 1024; /* default ext2 block size */
-            if (ext2_sb->sb_data) {
-                /* ext2_sb_info->block_size is not directly accessible;
-                 * we use the default 1024 for ramdisk ext2 images */
-            }
-            uint32_t spb = block_size / ramdisk->block_size;
-            uint64_t total_device_blocks = ramdisk->total_sectors / spb;
-
-            /* Read s_blocks_count from the superblock.
-             * FIXED (v4.6.0): RPT-§10.4/block_dev API — block_dev_read()
-             * now takes a byte-count argument and validates it against the
-             * device block size.  The superblock sits at byte offset 1024
-             * (2 x 512-byte blocks) and is 1024 bytes long. */
-            uint8_t raw_sb[1024];
-            uint64_t ext2_blocks = 0;
-            if (block_dev_read(ramdisk, raw_sb, 2, 2, sizeof(raw_sb)) == 0) {
-                struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
-                if (sb->s_magic == EXT2_SUPER_MAGIC) {
-                    ext2_blocks = sb->s_blocks_count;
-                }
+    /* Phase 1: Try to mount ext2 from ramdisk if available */
+    {
+        struct block_device *ramdisk = block_dev_find("ramdisk0");
+        if (ramdisk) {
+            /* Quick superblock check before attempting mount */
+            if (fsck_quick_check(ramdisk) < 0) {
+                log_printf(LOG_LEVEL_WARN, "fs: ext2 superblock check failed, attempting recovery\n");
+                fsck_restore_superblock(ramdisk);
             }
 
-            if (ext2_blocks > 0 && total_device_blocks > ext2_blocks + 8) {
-                uint64_t journal_blocks = total_device_blocks - ext2_blocks;
-                if (journal_blocks > JOURNAL_BLOCKS) journal_blocks = JOURNAL_BLOCKS;
+            struct super_block *ext2_sb = ext2_mount(ramdisk);
+            if (ext2_sb) {
+                vfs_mount_root(ext2_sb);
+                log_printf(LOG_LEVEL_INFO, "fs: ext2 mounted from ramdisk0\n");
 
-                log_printf(LOG_LEVEL_INFO, "fs: initializing journal at block %llu (%llu blocks)\n",
-                           (unsigned long long)ext2_blocks,
-                           (unsigned long long)journal_blocks);
+                /*
+                 * Initialize journal for crash recovery.
+                 * The journal is placed after the ext2 filesystem area.
+                 * total_device_blocks = total_sectors / sectors_per_ext2_block
+                 * journal_start = ext2_s_blocks_count
+                 * journal_size = remaining blocks (or JOURNAL_BLOCKS, whichever is smaller)
+                 */
+                uint32_t block_size = 1024; /* default ext2 block size */
+                uint32_t spb = block_size / ramdisk->block_size;
+                uint64_t total_device_blocks = ramdisk->total_sectors / spb;
 
-                if (journal_init(ramdisk, ext2_blocks, journal_blocks, block_size, ext2_blocks) == 0) {
-                    if (!journal_is_clean()) {
-                        log_printf(LOG_LEVEL_WARN, "fs: journal was dirty — recovery performed\n");
-                    } else {
-                        log_printf(LOG_LEVEL_INFO, "fs: journal initialized (clean)\n");
+                /* Read s_blocks_count from the superblock.
+                 * FIXED (v4.6.0): RPT-§10.4/block_dev API — block_dev_read()
+                 * now takes a byte-count argument and validates it against
+                 * the device block size.  The superblock sits at byte offset
+                 * 1024 (2 x 512-byte blocks) and is 1024 bytes long. */
+                uint8_t raw_sb[1024];
+                uint64_t ext2_blocks = 0;
+                if (block_dev_read(ramdisk, raw_sb, 2, 2, sizeof(raw_sb)) == 0) {
+                    struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
+                    if (sb->s_magic == EXT2_SUPER_MAGIC) {
+                        ext2_blocks = sb->s_blocks_count;
                     }
+                }
 
-                    /* Run fsck to verify filesystem consistency */
-                    struct fsck_stats fsck_st;
-                    int fsck_result = fsck_run(ramdisk, FSCK_FLAG_FIX, &fsck_st);
-                    if (fsck_result == FSCK_OK) {
-                        log_printf(LOG_LEVEL_INFO, "fs: fsck passed — filesystem is clean\n");
-                    } else if (fsck_result == FSCK_WARN) {
-                        log_printf(LOG_LEVEL_WARN, "fs: fsck fixed %u errors\n",
-                                   fsck_st.superblock_fixed + fsck_st.groups_fixed +
-                                   fsck_st.blocks_fixed + fsck_st.inodes_fixed +
-                                   fsck_st.dirs_fixed);
+                if (ext2_blocks > 0 && total_device_blocks > ext2_blocks + 8) {
+                    uint64_t journal_blocks = total_device_blocks - ext2_blocks;
+                    if (journal_blocks > JOURNAL_BLOCKS) journal_blocks = JOURNAL_BLOCKS;
+
+                    log_printf(LOG_LEVEL_INFO, "fs: initializing journal at block %llu (%llu blocks)\n",
+                               (unsigned long long)ext2_blocks,
+                               (unsigned long long)journal_blocks);
+
+                    if (journal_init(ramdisk, ext2_blocks, journal_blocks, block_size, ext2_blocks) == 0) {
+                        if (!journal_is_clean()) {
+                            log_printf(LOG_LEVEL_WARN, "fs: journal was dirty — recovery performed\n");
+                        } else {
+                            log_printf(LOG_LEVEL_INFO, "fs: journal initialized (clean)\n");
+                        }
+
+                        /* Run fsck to verify filesystem consistency */
+                        struct fsck_stats fsck_st;
+                        int fsck_result = fsck_run(ramdisk, FSCK_FLAG_FIX, &fsck_st);
+                        if (fsck_result == FSCK_OK) {
+                            log_printf(LOG_LEVEL_INFO, "fs: fsck passed — filesystem is clean\n");
+                        } else if (fsck_result == FSCK_WARN) {
+                            log_printf(LOG_LEVEL_WARN, "fs: fsck fixed %u errors\n",
+                                       fsck_st.superblock_fixed + fsck_st.groups_fixed +
+                                       fsck_st.blocks_fixed + fsck_st.inodes_fixed +
+                                       fsck_st.dirs_fixed);
+                        } else {
+                            log_printf(LOG_LEVEL_ERR, "fs: fsck found %u unfixed errors\n",
+                                       fsck_st.superblock_errors + fsck_st.groups_errors +
+                                       fsck_st.blocks_errors + fsck_st.inodes_errors +
+                                       fsck_st.dirs_errors);
+                        }
                     } else {
-                        log_printf(LOG_LEVEL_ERR, "fs: fsck found %u unfixed errors\n",
-                                   fsck_st.superblock_errors + fsck_st.groups_errors +
-                                   fsck_st.blocks_errors + fsck_st.inodes_errors +
-                                   fsck_st.dirs_errors);
+                        log_printf(LOG_LEVEL_WARN, "fs: journal initialization failed — continuing without journal\n");
                     }
                 } else {
-                    log_printf(LOG_LEVEL_WARN, "fs: journal initialization failed — continuing without journal\n");
+                    log_printf(LOG_LEVEL_WARN, "fs: not enough space for journal (ext2=%llu, total=%llu)\n",
+                               (unsigned long long)ext2_blocks,
+                               (unsigned long long)total_device_blocks);
                 }
-            } else {
-                log_printf(LOG_LEVEL_WARN, "fs: not enough space for journal (ext2=%llu, total=%llu)\n",
-                           (unsigned long long)ext2_blocks,
-                           (unsigned long long)total_device_blocks);
+
+                fs_mount_pseudo_fs("ext2");
+                return;
             }
-
-            /* Mount procfs at /proc */
-            procfs_init();
-
-            /* Mount devtmpfs at /dev */
-            devtmpfs_init();
-
-            /* Mount sysfs at /sys */
-            sysfs_init();
-
-            /* FIXED (v4.3.3): TMPFS-001 — Mount tmpfs at /tmp.
-             * Previously used ramfs_create() for /tmp; now uses the
-             * proper tmpfs filesystem implementation. */
-            tmpfs_init();
-
-            embed_init();
-
-            /* S7: materialise the embedded /etc/localtime TZif image on the
-             * mounted ext2 root so `date` can read the zone through the VFS. */
-            (void)timezone_fs_init();
-
-            if (vfs_lookup("/hello")) {
-                log_printf(LOG_LEVEL_INFO, "fs: Found /hello in ext2, attempting exec\n");
-                int pid = exec_elf("/hello");
-                log_printf(LOG_LEVEL_INFO, "fs: exec_elf returned pid=%d\n", pid);
-            }
-
-            /* Try to mount squashfs if available */
-            {
-                struct block_device *sq_bdev = block_dev_find("squashfs0");
-                if (sq_bdev) {
-                    struct super_block *sq_sb = squashfs_mount(sq_bdev);
-                    if (sq_sb) {
-                        if (vfs_mount("/squashfs", sq_sb) == 0) {
-                            log_printf(LOG_LEVEL_INFO, "fs: squashfs mounted at /squashfs\n");
-                        }
-                    }
-                }
-            }
-            return;
+            log_printf(LOG_LEVEL_WARN, "fs: ext2 mount from ramdisk0 failed, falling back to ramfs\n");
         }
-        log_printf(LOG_LEVEL_WARN, "fs: ext2 mount from ramdisk0 failed, falling back to ramfs\n");
     }
 
+ramfs_fallback:
     /* Phase 2: Fall back to ramfs (in-memory) */
-    struct super_block *ram = ramfs_create();
-    if (ram) {
-        ramfs_add_file("hello.txt", "This is a ramfs file.\n");
-        vfs_mount_root(ram);
-        log_printf(LOG_LEVEL_INFO, "fs: RamFS mounted\n");
+    {
+        struct super_block *ram = ramfs_create();
+        if (ram) {
+            ramfs_add_file("hello.txt", "This is a ramfs file.\n");
+            vfs_mount_root(ram);
+            log_printf(LOG_LEVEL_INFO, "fs: RamFS mounted\n");
 
-        /* Mount procfs at /proc */
-        procfs_init();
-
-        /* Mount devtmpfs at /dev */
-        devtmpfs_init();
-
-        /* Mount sysfs at /sys */
-        sysfs_init();
-
-        /* FIXED (v4.3.3): TMPFS-001 — Mount tmpfs at /tmp */
-        tmpfs_init();
-
-        embed_init();
-
-        /* S7: materialise the embedded /etc/localtime TZif image on the
-         * ramfs root so `date` can read the zone through the VFS. */
-        (void)timezone_fs_init();
-
-        if (vfs_lookup("/hello")) {
-            log_printf(LOG_LEVEL_INFO, "fs: Found /hello in ramfs, attempting exec\n");
-            int pid = exec_elf("/hello");
-            log_printf(LOG_LEVEL_INFO, "fs: exec_elf returned pid=%d\n", pid);
-        }
-
-        /* Try to mount squashfs if available */
-        {
-            struct block_device *sq_bdev = block_dev_find("squashfs0");
-            if (sq_bdev) {
-                struct super_block *sq_sb = squashfs_mount(sq_bdev);
-                if (sq_sb) {
-                    if (vfs_mount("/squashfs", sq_sb) == 0) {
-                        log_printf(LOG_LEVEL_INFO, "fs: squashfs mounted at /squashfs\n");
-                    }
-                }
-            }
+            fs_mount_pseudo_fs("ramfs");
         }
     }
+}
+
+/* ================================================================
+ * S5 (1.0 backlog) — ext2 root self-test.
+ *
+ * Acceptance criterion for S5: "provide disk.img (ext2) and support the
+ * root=ext2 boot parameter; with it, / is mounted as ext2".
+ *
+ * When root=ext2 was requested, this checks the real runtime state:
+ *   1. ext2 is the mounted root filesystem;
+ *   2. the root block device's raw superblock carries the ext2 magic;
+ *   3. /etc/hostname is readable from it;
+ *   4. its content is exactly what scripts/mk_ext2_disk.sh wrote
+ *      ("auroraos-ext2\n") -- i.e. the file really came from the image.
+ *
+ * On a boot without root=ext2 the feature is genuinely not applicable
+ * (the historical ramfs root is active), so the hook records one
+ * explicit SKIP line instead of pretending to pass or failing.
+ * ================================================================ */
+int ext2_root_selftest(void) {
+    if (!g_ext2_root_requested) {
+        selftest_check(
+            "ext2_root: SKIP (root=ext2 not requested; boot root is the "
+            "in-memory ramfs)", 1);
+        return 0;
+    }
+
+    int failed = 0;
+
+    /* 1. ext2 is the mounted root. */
+    struct super_block *root_sb = vfs_get_root_sb();
+    int root_is_ext2 = (g_ext2_root_mounted && root_sb && root_sb->fs_name &&
+                        strcmp(root_sb->fs_name, "ext2") == 0);
+    failed += !selftest_check(
+        "ext2_root: root=ext2 requested and ext2 is the mounted root "
+        "filesystem", root_is_ext2);
+
+    /* 2. Raw superblock magic on the root block device (the device really
+     *    is an ext2 filesystem, independent of the VFS bookkeeping). */
+    int magic_ok = 0;
+    if (g_ext2_root_bdev &&
+        g_ext2_root_bdev->block_size >= 512 &&
+        g_ext2_root_bdev->block_size <= 1024) {
+        uint8_t raw_sb[1024];
+        uint64_t sector = 1024u / g_ext2_root_bdev->block_size;
+        int count = (int)(1024u / g_ext2_root_bdev->block_size);
+        if (block_dev_read(g_ext2_root_bdev, raw_sb, sector, count,
+                           sizeof(raw_sb)) == 0) {
+            const struct ext2_superblock *esb =
+                (const struct ext2_superblock *)raw_sb;
+            magic_ok = (esb->s_magic == EXT2_SUPER_MAGIC);
+        }
+    }
+    failed += !selftest_check(
+        "ext2_root: root block device superblock magic is ext2 (0xEF53)",
+        magic_ok);
+
+    /* 3. /etc/hostname readable from the ext2 root. */
+    char hostname[64];
+    size_t hostname_len = 0;
+    int readable = (fs_read_small_file("/etc/hostname", hostname,
+                                       sizeof(hostname) - 1,
+                                       &hostname_len) == 0 &&
+                    hostname_len > 0);
+    failed += !selftest_check(
+        "ext2_root: /etc/hostname is readable from the ext2 root", readable);
+
+    /* 4. ... and its content is the one baked into the disk image. */
+    int content_ok = 0;
+    if (readable) {
+        hostname[hostname_len] = '\0';
+        content_ok = (hostname_len == strlen(EXT2_ROOT_HOSTNAME) &&
+                      memcmp(hostname, EXT2_ROOT_HOSTNAME, hostname_len) == 0);
+    }
+    failed += !selftest_check(
+        "ext2_root: /etc/hostname content matches the disk image "
+        "(\"" "auroraos-ext2" "\")", content_ok);
+
+    return failed;
 }

@@ -15,7 +15,10 @@
 #   make BUILD_TYPE=debug iso  # 用 debug 内核生成 ISO
 #   make run                   # 构建 ISO 并 QEMU 运行（串口输出）
 #   make uefi                  # 实验性 UEFI loader（build/BOOTX64.EFI）
-#   make modules               # 样例内核模块（build/modules/mod_hello.ko）
+#   make modules               # 样例内核模块（构建 + 签名；镜像内嵌 /mod_hello.ko）
+#   make check-module-key      # 校验内嵌模块公钥与 tools/keys/ 的密钥对一致
+#   make disk                  # ext2 根磁盘镜像（build/disk.img，S5）
+#   make iso KCMDLINE="root=ext2"  # 带内核命令行生成 ISO（S5）
 #   make clean / distclean     # 清理构建产物
 # ================================================================
 
@@ -89,7 +92,8 @@ OBJS += $(patsubst $(SRCDIR)/%.S,$(BUILDDIR)/%.o,$(filter $(SRCDIR)/%,$(K_S_SRCS
 
 .DEFAULT_GOAL := all
 
-.PHONY: all debug run iso clean distclean embed userspace uefi modules sign-kernel
+.PHONY: all debug run iso clean distclean embed userspace uefi modules sign-kernel \
+        check-module-key disk
 
 # ---------- 用户态程序与嵌入 ----------
 # 关键（F-06 / R-09）：kernel/embedded_files.c 是生成文件，且被 .gitignore
@@ -125,6 +129,18 @@ USER_BINS    := userspace/hello userspace/shell userspace/syscall_test \
                 userspace/fault_test userspace/stub_test \
                 userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
 EMBED_SRC    := $(SRCDIR)/embedded_files.c
+
+# S4 (1.0 backlog): the signed sample kernel module is an embedded file too,
+# so a plain `make`/`make iso` image carries /mod_hello.ko.  These variables
+# are defined here (before the $(EMBED_SRC) rule); the build/sign rules live
+# in the "Kernel modules" section below.
+MODULES_OUT       := $(BUILDDIR)/modules
+MODULE_NAME       := mod_hello
+MODULE_KO         := $(MODULES_OUT)/$(MODULE_NAME).ko
+MODULE_KO_SIGNED  := $(MODULES_OUT)/signed/$(MODULE_NAME).ko
+MODULE_SIGN_KEY   ?= tools/keys/module_signing_key.hex
+MODULE_SIGN_PUB   ?= tools/keys/module_signing_pub.hex
+MODULE_PUBKEY_H   := tools/keys/module_pubkey.h
 
 # PIC/shared/PIE rules must not inherit the explicit non-PIC flags.
 USER_PIC_CFLAGS := $(filter-out -fno-pie -fno-pic,$(USER_CFLAGS)) -fPIC
@@ -213,9 +229,10 @@ userspace/ld-so/ld.so: userspace/ld-so/ld-so.c userspace/ld-so/ld-so.h
 		-Iuserspace/ld-so -shared -Bsymbolic -Wl,-soname,ld.so \
 		-o $@ userspace/ld-so/ld-so.c
 
-# 嵌入源码由用户态二进制派生；缺失或不新于输入时重新生成。
-$(EMBED_SRC): $(USER_BINS) scripts/embed_binary.py
-	python3 scripts/embed_binary.py $(USER_BINS) $@
+# 嵌入源码由用户态二进制与已签名的内核模块派生；缺失或不新于输入时重新生成。
+# 顺序由 make 保证：$(EMBED_SRC) 依赖已签名的 mod_hello.ko。
+$(EMBED_SRC): $(USER_BINS) $(MODULE_KO_SIGNED) scripts/embed_binary.py
+	python3 scripts/embed_binary.py $(USER_BINS) $(MODULE_KO_SIGNED) $@
 
 embed: $(EMBED_SRC)
 
@@ -238,17 +255,65 @@ $(TZIF_BIN) $(TZIF_HDR): scripts/gen_localtime.py
 $(BUILDDIR)/tz.o: $(TZIF_HDR)
 $(BUILDDIR)/tz.o: CFLAGS += -I$(BUILDDIR)
 
-# ── Kernel modules ───────────────────────────────────────────────────
+# ── Kernel modules: build + sign + embed (S4) ────────────────────────
 # FIXED (v4.6.0): RPT-§4.22 — the release workflow called `make modules`,
 # a target that did not exist, so the release pipeline could never run.
-# The sample module is linked as a relocatable .ko whose external kernel
-# symbols are resolved by the in-kernel module loader at load time.
-MODULES_OUT := $(BUILDDIR)/modules
-modules:
+# S4 (1.0 backlog): `make modules` used to stop at an UNSIGNED
+# build/modules/mod_hello.ko that never entered the image, and the kernel
+# embedded the legacy 0xDEADBEEF development public key, so `mod load`
+# always failed closed.  The default build (all/iso) now:
+#   1. builds the relocatable module (modules/Makefile.template),
+#   2. signs it with the committed release test-deployment key
+#      (tools/keys/, ECDSA P-256, self-written tools/module_sign.py),
+#   3. feeds the SIGNED image to scripts/embed_binary.py, which makes it
+#      "/mod_hello.ko" in the kernel image's embedded-file registry.
+# The kernel verifies the signature at `mod load` against the matching
+# generated public key (tools/keys/module_pubkey.h); unsigned/tampered
+# modules stay rejected.  See tools/keys/README.md and docs/evidence/S4.md.
+# (MODULES_OUT / MODULE_* variables are defined next to USER_BINS above,
+# because the $(EMBED_SRC) rule needs $(MODULE_KO_SIGNED).)
+
+# Unsigned relocatable object.  The sub-make owns the C compile; these
+# prerequisites make a source/header change visible to the top-level build.
+$(MODULE_KO): modules/$(MODULE_NAME).c modules/Makefile.template \
+              $(SRCDIR)/module.h $(SRCDIR)/include/version.h
 	@mkdir -p $(MODULES_OUT)
-	$(MAKE) -C modules -f Makefile.template MODULE=mod_hello \
+	$(MAKE) -C modules -f Makefile.template MODULE=$(MODULE_NAME) \
 		BUILDDIR=$(abspath $(MODULES_OUT))
-	@echo "  MOD   $(MODULES_OUT)/mod_hello.ko"
+
+# Signed module: tools/module_sign.py appends the ECDSASIG v2 header, then
+# immediately verifies it with the public key to fail the build (not the
+# boot) if the committed key pair is inconsistent.
+$(MODULE_KO_SIGNED): $(MODULE_KO) tools/module_sign.py $(MODULE_SIGN_KEY) $(MODULE_SIGN_PUB)
+	@mkdir -p $(dir $@)
+	python3 tools/module_sign.py sign $(MODULE_KO) \
+		--key $(MODULE_SIGN_KEY) --output $@
+	python3 tools/module_sign.py verify $@ --key $(MODULE_SIGN_PUB)
+	@echo "  MOD   $(MODULE_KO_SIGNED)  (signed; embedded as /$(MODULE_NAME).ko)"
+
+# The generated public key header is committed (so a plain build needs no
+# key-generation step); this rule only regenerates it when the key is
+# rotated.  `make check-module-key` proves it matches the committed pair.
+$(MODULE_PUBKEY_H): $(MODULE_SIGN_PUB) tools/module_sign.py
+	python3 tools/module_sign.py emit-header $(MODULE_SIGN_PUB) --output $@
+	@echo "  KEY   regenerated $(MODULE_PUBKEY_H) from $(MODULE_SIGN_PUB)"
+
+modules: $(MODULE_KO) $(MODULE_KO_SIGNED)
+
+# Verify (not regenerate) that the embedded public key matches the committed
+# public key file: a drifted header would silently break every mod load.
+.PHONY: check-module-key
+check-module-key: $(MODULE_PUBKEY_H)
+	@mkdir -p $(BUILDDIR)
+	python3 tools/module_sign.py emit-header $(MODULE_SIGN_PUB) \
+		--output $(BUILDDIR)/module_pubkey.check.h
+	@if cmp -s $(MODULE_PUBKEY_H) $(BUILDDIR)/module_pubkey.check.h; then \
+	    echo "  KEY   module public key header matches $(MODULE_SIGN_PUB)"; \
+	else \
+	    echo "  KEY   ERROR: $(MODULE_PUBKEY_H) does not match $(MODULE_SIGN_PUB)" >&2; \
+	    echo "        regenerate: python3 tools/module_sign.py emit-header $(MODULE_SIGN_PUB) --output $(MODULE_PUBKEY_H)" >&2; \
+	    exit 1; \
+	fi
 
 # ---------- 构建规则 ----------
 all: $(KERNEL)
@@ -386,11 +451,18 @@ normalize-eol:
 ISODIR := iso
 ISO    := os.iso
 
+# S5 (1.0 backlog): kernel command line written into the GRUB menu entry.
+# Empty by default (historical behaviour: the kernel's built-in default
+# command line, i.e. the in-memory ramfs root).  e.g.
+#     make iso KCMDLINE="root=ext2"
+# to get the ext2 root disk mounted from the virtio-blk disk.img.
+KCMDLINE ?=
+
 iso: $(KERNEL)
-	@echo "  ISO   $(ISO)"
+	@echo "  ISO   $(ISO)  (kernel cmdline='$(KCMDLINE)')"
 	@mkdir -p $(ISODIR)/boot/grub
 	cp $(KERNEL) $(ISODIR)/boot/kernel.elf
-	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
+	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf $(KCMDLINE)\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
 	# FIXED (v4.6.0): RPT-§4.22 — the release pipeline expected the UEFI app
 	# inside the ISO tree, but the iso target never copied it.  Copy it when
 	# the (experimental) EFI application has been built with `make uefi`.
@@ -410,6 +482,24 @@ run: iso
 	# on loopback only.
 	$(QEMU) -m 256M -cpu max -cdrom $(ISO) -nographic -no-reboot \
 		-netdev user,id=net0,hostfwd=tcp:127.0.0.1:8080-:7 -device virtio-net-pci,netdev=net0
+
+# ---------- ext2 root disk image (S5) ----------
+# Deterministic ext2 image carrying /etc/hostname, /hello.txt and
+# /docs/readme.txt.  Boot it as "/" with:
+#     make disk
+#     make iso KCMDLINE="root=ext2"
+#     qemu ... -cdrom os.iso -drive file=build/disk.img,format=raw,if=virtio
+# scripts/mk_ext2_disk.sh is self-written and byte-reproducible (fixed
+# UUID/hash seed/timestamps); kernel/fs.c mounts it only when the kernel
+# command line says root=ext2 (default boot keeps the ramfs root).
+DISK_IMG := $(BUILDDIR)/disk.img
+
+disk: $(DISK_IMG)
+
+$(DISK_IMG): scripts/mk_ext2_disk.sh
+	@mkdir -p $(BUILDDIR)
+	sh scripts/mk_ext2_disk.sh $@
+	@echo "  DISK  $@"
 
 # FIXED (v4.6.0): RPT-§16.2 — `clean` did not remove the ISO, the iso/
 # staging tree, the userspace binaries or the generated embedded_files.c,

@@ -132,7 +132,16 @@ class SerialSession:
             self.snap_fh.flush()
 
     def wait_for(self, patterns, timeout, label):
-        """Wait until one of `patterns` (regex) appears in NEW output."""
+        """Wait until one of `patterns` (regex) appears in NEW output.
+
+        FIXED (S4/S5, 1.0 backlog): the match position is consumed.  The
+        old version never advanced self.pos, so the next wait could match
+        the PREVIOUS command's prompt (still inside the unchecked window)
+        and send the next command while the guest was still executing the
+        previous one -- the first character was then eaten and the shell
+        saw e.g. "od list" instead of "mod list".  Advancing past every
+        match makes sequential echo -> prompt waits reliable.
+        """
         if isinstance(patterns, str):
             patterns = [patterns]
         compiled = [re.compile(p) for p in patterns]
@@ -141,7 +150,9 @@ class SerialSession:
             self._pump(min(0.5, max(0.01, deadline - time.time())))
             new = self.text[self.pos:]
             for rx in compiled:
-                if rx.search(new):
+                m = rx.search(new)
+                if m:
+                    self.pos += m.end()
                     return True
             if self.proc.poll() is not None:
                 self.warnings.append("qemu exited while waiting for %s" % label)
@@ -206,6 +217,11 @@ def main():
     ap.add_argument("--qemu", default="qemu-system-x86_64", help="QEMU binary")
     ap.add_argument("--log", default="scripts/logs/interactive.log")
     ap.add_argument("--raw-log", default="scripts/logs/interactive_raw.log")
+    # Extra block device, e.g. the S5 ext2 root disk:
+    #   --drive file=build/disk.img,format=raw,if=virtio
+    ap.add_argument("--drive", dest="drives", action="append", default=[],
+                    help="extra QEMU -drive spec, repeatable "
+                         "(e.g. file=build/disk.img,format=raw,if=virtio)")
     # CPU model.  "max" exposes SMEP/SMAP/NX etc., which the default QEMU
     # CPU model hides; SMAP bugs only reproduce with SMAP actually enabled.
     ap.add_argument("--cpu", default="max", help="QEMU -cpu value (default max)")
@@ -236,6 +252,8 @@ def main():
         "-serial", "stdio",
         "-monitor", "none",
     ]
+    for drive in args.drives:
+        qemu_argv += ["-drive", drive]
     print("QEMU: " + " ".join(qemu_argv))
     print("log : %s" % args.log)
 
@@ -251,10 +269,17 @@ def main():
         sess.banner("\n\n===== [SCRIPT] logging in as %s =====\n" % args.user)
         sess.send(args.user)
 
+        # "Welcome, ..." is printed before the login box has finished and
+        # before the shell prompt exists.  Wait for the REAL first prompt
+        # (and let the shell finish printing its banner) before sending any
+        # command, otherwise the first characters land while the guest is
+        # not yet reading the console FIFO.
         if not sess.wait_for(r"guest@aurora|Welcome,", 60.0, "shell prompt"):
             print("WARN: no shell prompt after login (continuing anyway)")
-
         prompt = r"guest@aurora:[^\r\n]*\$"
+        if sess.wait_for(prompt, 60.0, "initial shell prompt"):
+            time.sleep(0.3)
+
         for cmd in cmds:
             if time.time() - started > args.total_timeout:
                 sess.banner("\n===== [SCRIPT] total timeout reached =====\n")
@@ -263,6 +288,13 @@ def main():
             sess.mark()
             sess.banner("\n===== [SCRIPT] SENT: %s =====\n" % cmd)
             sess.send(cmd)
+            # The guest echoes the typed line before it executes it.  Wait
+            # for the echo first, then for the prompt that comes AFTER it:
+            # that ordering is what makes the next command safe to send.
+            if not sess.wait_for(re.escape(cmd), args.cmd_timeout,
+                                 "echo of '%s'" % cmd):
+                sess.banner("\n===== [SCRIPT] (no echo of '%s') =====\n" % cmd)
+                rc = 5
             if not sess.wait_for(prompt, args.cmd_timeout, "prompt after '%s'" % cmd):
                 sess.banner("\n===== [SCRIPT] (no prompt after '%s') =====\n" % cmd)
                 rc = 5
