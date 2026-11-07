@@ -15,9 +15,12 @@
  */
 #include "squashfs.h"
 #include "fs.h"
+#include "vfs.h"
 #include "block_dev.h"
+#include "mb2_modules.h"       /* S6: image delivery as a Multiboot2 module */
 #include "include/log.h"
 #include "include/errno.h"
+#include "include/selftest.h"  /* S6: squashfs_mount_selftest results */
 #include "include/string.h"
 #include "mem.h"
 
@@ -1002,32 +1005,55 @@ static int squashfs_read_directory(struct squashfs_sb_info *sbi,
                                    struct squashfs_inode_info *info,
                                    squashfs_dir_callback callback,
                                    void *arg) {
+    /* On-disk notes (verified against real mksquashfs 4.0 images):
+     *   - the directory inode's start_block is relative to directory_table_start;
+     *   - `offset` is where this listing STARTS inside the (uncompressed)
+     *     metadata block; `file_size` is an UPPER BOUND on the listing length
+     *     (mksquashfs can over-count it by a few padding bytes), so complete
+     *     header/entry records are parsed and the bound is never trusted as an
+     *     exact length;
+     *   - dir_header.count is (entries - 1), dir_entry.size is (name_len - 1);
+     *   - a listing can continue into the following metadata block. */
     uint32_t dir_size = info->file_size;
-    /* FIXED (v4.6.0): RPT-§10.6 — a directory inode's start_block is relative
-     * to the directory table, not an absolute archive offset. */
     uint64_t meta_offset = sbi->sblk.directory_table_start + info->start_block;
     if (sbi->sblk.directory_table_start == UINT64_MAX ||
         meta_offset >= sbi->sblk.bytes_used) return -EIO;
-    uint32_t offset = info->fragment_offset;
+
+    uint32_t start_off = info->fragment_offset;
     if (dir_size == 0) return 0;
-    if (offset >= dir_size) return -EINVAL;
     if (dir_size > (1u << 20)) {
         log_printf(LOG_LEVEL_ERR, "squashfs: implausible directory size %u\n",
                    dir_size);
         return -EINVAL;
     }
-    uint32_t remaining = dir_size - offset;
 
-    /* Read the directory data from metadata */
-    uint8_t *dir_data = (uint8_t *)kmalloc(remaining);
+    /* Directory table end: the first table that starts after this one. */
+    uint64_t table_end = sbi->sblk.bytes_used;
+    {
+        const uint64_t starts[4] = {
+            sbi->sblk.fragment_table_start,
+            sbi->sblk.export_table_start,
+            sbi->sblk.id_table_start,
+            sbi->sblk.xattr_id_table_start
+        };
+        for (int i = 0; i < 4; i++) {
+            if (starts[i] != UINT64_MAX && starts[i] > meta_offset &&
+                starts[i] < table_end) {
+                table_end = starts[i];
+            }
+        }
+    }
+
+    /* Read the listing bytes from (possibly compressed) metadata blocks. */
+    uint8_t *dir_data = (uint8_t *)kmalloc(dir_size);
     if (!dir_data) return -ENOMEM;
-    memset(dir_data, 0, remaining);
+    memset(dir_data, 0, dir_size);
 
-    /* Read sequentially from metadata blocks */
     uint32_t read_pos = 0;
     uint64_t cur_offset = meta_offset;
+    int first = 1;
 
-    while (read_pos < remaining) {
+    while (read_pos < dir_size) {
         uint32_t meta_size = 0;
         uint32_t disk_size = 0;
         uint8_t *block = squashfs_read_metadata(sbi, cur_offset, &meta_size,
@@ -1036,82 +1062,80 @@ static int squashfs_read_directory(struct squashfs_sb_info *sbi,
             kfree(dir_data);
             return -EIO;
         }
+        if (disk_size == 0) {   /* corrupt: no forward progress possible */
+            kfree(block);
+            kfree(dir_data);
+            return -EIO;
+        }
 
-        uint32_t to_copy = meta_size;
-        if (read_pos + to_copy > remaining)
-            to_copy = remaining - read_pos;
-
-        /* Skip the initial offset within the first metadata block */
-        uint32_t skip = (read_pos == 0) ? offset : 0;
-        if (skip < to_copy) {
-            memcpy(dir_data + read_pos, block + skip, to_copy - skip);
-            read_pos += (to_copy - skip);
+        uint32_t src_off = first ? start_off : 0;
+        first = 0;
+        if (src_off < meta_size) {
+            uint32_t avail = meta_size - src_off;
+            uint32_t to_copy = dir_size - read_pos;
+            if (to_copy > avail) to_copy = avail;
+            memcpy(dir_data + read_pos, block + src_off, to_copy);
+            read_pos += to_copy;
         }
 
         /* FIXED (v4.6.0): RPT-§10.6 — the next metadata block is located
          * after the *on-disk* (possibly compressed) block, not after the
-         * decompressed size; the old code walked into the middle of data. */
+         * decompressed size. */
         cur_offset += disk_size;
         kfree(block);
-        if (meta_size < 8192 && read_pos < remaining) {
-            /* This was the last metadata block — no more data to read */
-            break;
-        }
+        if (meta_size < 8192) break;      /* last metadata block of the table */
+        if (cur_offset >= table_end) break;
+    }
+    if (read_pos < sizeof(struct squashfs_dir_header)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "squashfs: directory listing unreadable (%u byte(s))\n",
+                   (unsigned)read_pos);
+        kfree(dir_data);
+        return -EIO;
     }
 
-    /* Parse directory entries */
+    /* Parse the complete header/entry records (read_pos, not dir_size). */
     uint32_t pos = 0;
-    while (pos + sizeof(struct squashfs_dir_header) <= remaining) {
-        struct squashfs_dir_header *dh =
-            (struct squashfs_dir_header *)(dir_data + pos);
-        if (dh->count == 0) {
-            pos += sizeof(struct squashfs_dir_header);
-            continue;
-        }
-        uint32_t count = dh->count - 1;
-        /* FIXED (v4.6.0): RPT-§10.6 — a directory header can describe at most
-         * one metadata block worth of entries; bound it before the loop. */
-        if (count > 256) {
+    while (pos + sizeof(struct squashfs_dir_header) <= read_pos) {
+        const struct squashfs_dir_header *dh =
+            (const struct squashfs_dir_header *)(dir_data + pos);
+        uint32_t entries = dh->count + 1;   /* on-disk count = entries - 1 */
+        if (entries > 256) {
             kfree(dir_data);
             return -EIO;
         }
         uint32_t dir_start = dh->start_block;
-
         pos += sizeof(struct squashfs_dir_header);
 
-        for (uint32_t i = 0; i < count; i++) {
-            if (pos + sizeof(struct squashfs_dir_entry) > remaining) {
+        for (uint32_t i = 0; i < entries; i++) {
+            if (pos + sizeof(struct squashfs_dir_entry) > read_pos) {
                 kfree(dir_data);
                 return -EIO;
             }
-
-            struct squashfs_dir_entry *de =
-                (struct squashfs_dir_entry *)(dir_data + pos);
-            if (de->name_size == 0) {
-                kfree(dir_data);
-                return -EIO;
-            }
-            uint16_t name_size = de->name_size - 1;
-
+            const struct squashfs_dir_entry *de =
+                (const struct squashfs_dir_entry *)(dir_data + pos);
+            /* on-disk `name_size` = name length - 1 (names are not NUL
+             * terminated and are not padded). */
+            uint32_t name_len = (uint32_t)de->name_size + 1;
+            uint16_t inode_offset = de->offset;
+            uint16_t entry_type = de->type;
             pos += sizeof(struct squashfs_dir_entry);
 
-            if (pos + name_size > remaining) {
+            if (name_len > 255 || pos + name_len > read_pos) {
                 kfree(dir_data);
                 return -EIO;
             }
 
-            /* Extract name */
             char name_buf[256];
-            uint32_t copy_len = name_size < 255 ? name_size : 255;
-            memcpy(name_buf, dir_data + pos, copy_len);
-            name_buf[copy_len] = '\0';
-            pos += name_size;
+            memcpy(name_buf, dir_data + pos, name_len);
+            name_buf[name_len] = '\0';
+            pos += name_len;
 
             /* FIXED (v4.6.0): RPT-§10.6 — build the 64-bit inode reference
              * (inode-table metadata block offset << 16 | in-block offset). */
-            uint64_t inode_ref = ((uint64_t)dir_start << 16) | de->offset;
+            uint64_t inode_ref = ((uint64_t)dir_start << 16) | inode_offset;
 
-            int ret = callback(name_buf, inode_ref, de->type, arg);
+            int ret = callback(name_buf, inode_ref, entry_type, arg);
             if (ret != 0) {
                 kfree(dir_data);
                 return ret;
@@ -1166,6 +1190,113 @@ static int squashfs_lookup(struct squashfs_sb_info *sbi,
     /* Read the actual inode info */
     out_info->sbi = sbi;
     return squashfs_read_inode_raw(sbi, out_info->inode_ref, out_info);
+}
+
+/* ================================================================
+ * Directory stream reads (getdents64 / kernel shell `ls`)
+ *
+ * squashfs_dir_ops.read used to be NULL, so reading a squashfs directory
+ * returned nothing: `ls /squashfs` printed "0 entries" and user-space
+ * getdents64() failed even though lookup() worked.  This renders the same
+ * ext2_dir_entry records that ramfs/ext2 produce (the syscall layer converts
+ * them to linux_dirent64); "." and ".." are synthesised because squashfs
+ * does not store them.  The byte offset is a position in this virtual
+ * record stream, so large directories resume correctly across reads.
+ * ================================================================ */
+
+struct squashfs_dirent_state {
+    uint8_t *out;
+    size_t   used;
+    size_t   count;
+    off_t    stream_pos;   /* position in the virtual record stream */
+    off_t    offset;       /* how much of the stream the caller already read */
+    int      stop;
+};
+
+/* squashfs inode type -> ext2 directory entry file type. */
+static uint8_t squashfs_dirent_file_type(uint16_t inode_type) {
+    switch (inode_type) {
+    case SQUASHFS_DIR_TYPE:
+    case SQUASHFS_LDIR_TYPE:
+        return 2;   /* EXT2_FT_DIR */
+    case SQUASHFS_SYMLINK_TYPE:
+    case SQUASHFS_LSYMLINK_TYPE:
+        return 7;   /* EXT2_FT_SYMLINK */
+    case SQUASHFS_BLKDEV_TYPE:
+    case SQUASHFS_LBLKDEV_TYPE:
+        return 4;   /* EXT2_FT_BLKDEV */
+    case SQUASHFS_CHRDEV_TYPE:
+    case SQUASHFS_LCHRDEV_TYPE:
+        return 3;   /* EXT2_FT_CHRDEV */
+    default:
+        return 1;   /* EXT2_FT_REG_FILE */
+    }
+}
+
+/* Append one ext2_dir_entry record; returns 1 when the caller buffer is full. */
+static int squashfs_emit_dirent(struct squashfs_dirent_state *st,
+                                const char *name, size_t name_len,
+                                uint8_t file_type) {
+    size_t rec_len = (8 + name_len + 3) & ~3UL;
+    off_t start = st->stream_pos;
+    if (start < st->offset) {                 /* consumed by an earlier read */
+        st->stream_pos = start + (off_t)rec_len;
+        return 0;
+    }
+    if (st->used + rec_len > st->count) return 1;   /* no room: do not consume */
+
+    uint8_t *p = st->out + st->used;
+    p[0] = p[1] = p[2] = p[3] = 0;            /* synthetic d_ino */
+    p[4] = (uint8_t)(rec_len & 0xFF);
+    p[5] = (uint8_t)((rec_len >> 8) & 0xFF);
+    p[6] = (uint8_t)name_len;
+    p[7] = file_type;
+    memcpy(p + 8, name, name_len);
+    st->used += rec_len;
+    st->stream_pos = start + (off_t)rec_len;
+    return 0;
+}
+
+static int squashfs_readdir_cb(const char *name, uint64_t inode_ref,
+                               uint16_t type, void *arg) {
+    (void)inode_ref;
+    struct squashfs_dirent_state *st = (struct squashfs_dirent_state *)arg;
+    size_t name_len = strlen(name);
+    if (name_len == 0 || name_len > 255) return 0;
+    if (squashfs_emit_dirent(st, name, name_len,
+                             squashfs_dirent_file_type(type))) {
+        st->stop = 1;
+        return 1;                             /* stop iteration */
+    }
+    return 0;
+}
+
+static ssize_t squashfs_dir_read(struct file *filp, void *buf, size_t count,
+                                 off_t *offset) {
+    if (!filp || !filp->inode || !filp->inode->priv) return -EINVAL;
+    if (!buf || !offset) return -EINVAL;
+    struct squashfs_inode_info *info =
+        (struct squashfs_inode_info *)filp->inode->priv;
+    if (!info->is_dir) return -ENOTDIR;
+    if (count < 16) return 0;
+
+    struct squashfs_dirent_state st;
+    memset(&st, 0, sizeof(st));
+    st.out        = (uint8_t *)buf;
+    st.count      = count;
+    st.stream_pos = 0;          /* always walk the stream from its start and
+                                 * skip what the caller already consumed */
+    st.offset     = *offset;
+
+    if (squashfs_emit_dirent(&st, ".", 1, 2)) st.stop = 1;
+    if (!st.stop && squashfs_emit_dirent(&st, "..", 2, 2)) st.stop = 1;
+    if (!st.stop) {
+        int ret = squashfs_read_directory(info->sbi, info,
+                                          squashfs_readdir_cb, &st);
+        if (ret < 0 && st.used == 0) return ret;
+    }
+    *offset = st.stream_pos;
+    return (ssize_t)st.used;
 }
 
 /* ================================================================
@@ -1518,7 +1649,7 @@ static struct file_ops squashfs_file_ops = {
 
 static struct file_ops squashfs_dir_ops = {
     .open   = squashfs_file_open,
-    .read   = NULL,
+    .read   = squashfs_dir_read,   /* S6: getdents64()/ls directory stream */
     .write  = NULL,
     .close  = squashfs_file_close,
     .lookup = squashfs_dir_lookup,
@@ -1591,4 +1722,83 @@ struct super_block *squashfs_mount(struct block_device *bdev) {
 
     log_printf(LOG_LEVEL_INFO, "squashfs: mounted successfully\n");
     return sb;
+}
+
+/* ================================================================
+ * S6 self-test: image delivery + mount + read-back
+ *
+ * The acceptance criterion for S6 is not "the driver compiles" -- it is that
+ * a .sqfs image is provided, a block device is registered for it so the
+ * existing fs.c mount branch actually runs, and files can be read back
+ * through the VFS.  This test encodes exactly that:
+ *
+ *   - no image delivered on this boot path (e.g. the UEFI loader path, which
+ *     has no Multiboot2 module list) => ONE explicit "not applicable" PASS
+ *     line, so the assertion count stays honest instead of inventing checks;
+ *   - image delivered => /squashfs must be mounted and the two known files
+ *     must read back byte-for-byte through the normal file_ops read path.
+ *
+ * The expected contents are the staging tree written by
+ * scripts/build_squashfs_image.sh; scripts/verify_s6_squashfs.sh also reads
+ * the same two files over the serial shell.
+ * ================================================================ */
+
+#define SQFS_TEST_README \
+    "AuroraOS squashfs test image.\n" \
+    "Mounted read-only from the Multiboot2 module at /squashfs.\n"
+#define SQFS_TEST_HELLO \
+    "Hello from squashfs data/hello.txt\n"
+
+/* Read a whole file through the VFS and compare it with `want`.
+ * Returns 1 on an exact match, 0 otherwise. */
+static int squashfs_selftest_read_expect(const char *path, const char *want) {
+    struct file *f = vfs_open(path, O_RDONLY);
+    if (!f) return 0;
+
+    char buf[256];
+    size_t len = 0;
+    int ok = 1;
+    for (;;) {
+        if (len >= sizeof(buf) - 1) { ok = 0; break; }   /* larger than any test file */
+        ssize_t n = vfs_read(f, buf + len, sizeof(buf) - 1 - len);
+        if (n < 0) { ok = 0; break; }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    vfs_close(f);
+    if (!ok) return 0;
+
+    buf[len] = '\0';
+    size_t want_len = strlen(want);
+    return len == want_len && memcmp(buf, want, want_len) == 0;
+}
+
+int squashfs_mount_selftest(void) {
+    int failures = 0;
+
+    if (!mb2_squashfs_present()) {
+        /* Honest skip: there is no .sqfs image to mount on this boot path. */
+        failures += !selftest_check(
+            "squashfs: not applicable (no sqfs image delivered on this boot path)",
+            1);
+        return failures;
+    }
+
+    /* The delivered image must have been mounted by fs.c at /squashfs. */
+    struct inode *root = vfs_lookup_ref("/squashfs");
+    int mounted = (root && root->is_dir);
+    if (root) vfs_iput(root);
+    failures += !selftest_check(
+        "squashfs: delivered image mounted at /squashfs", mounted);
+    if (!mounted) return failures;
+
+    failures += !selftest_check(
+        "squashfs: /squashfs/readme.txt content matches the image",
+        squashfs_selftest_read_expect("/squashfs/readme.txt", SQFS_TEST_README));
+
+    failures += !selftest_check(
+        "squashfs: nested /squashfs/data/hello.txt content matches the image",
+        squashfs_selftest_read_expect("/squashfs/data/hello.txt", SQFS_TEST_HELLO));
+
+    return failures;
 }

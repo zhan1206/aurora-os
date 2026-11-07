@@ -250,6 +250,23 @@ modules:
 		BUILDDIR=$(abspath $(MODULES_OUT))
 	@echo "  MOD   $(MODULES_OUT)/mod_hello.ko"
 
+# ── S6: demo squashfs image ──────────────────────────────────────────
+# The self-written squashfs driver was dead code: fs.c only mounts when a
+# block device named "squashfs0" exists, and nothing registered one.  The
+# archive is now built from a tiny staging tree (scripts/build_squashfs_image.sh
+# uses mksquashfs as build infrastructure), shipped on the ISO at
+# /boot/aurora.sqfs, loaded by GRUB2 as a Multiboot2 module (module2 line
+# below), captured by kernel/mb2_modules.c into a static kernel buffer and
+# registered as the read-only "squashfs0" block device before fs_init().
+SQFS_IMG := $(BUILDDIR)/aurora.sqfs
+
+.PHONY: sqfs
+sqfs: $(SQFS_IMG)
+
+$(SQFS_IMG): scripts/build_squashfs_image.sh
+	@mkdir -p $(BUILDDIR)
+	@sh scripts/build_squashfs_image.sh $(SQFS_IMG)
+
 # ---------- 构建规则 ----------
 all: $(KERNEL)
 
@@ -386,11 +403,16 @@ normalize-eol:
 ISODIR := iso
 ISO    := os.iso
 
-iso: $(KERNEL)
+iso: $(KERNEL) $(SQFS_IMG)
 	@echo "  ISO   $(ISO)"
 	@mkdir -p $(ISODIR)/boot/grub
 	cp $(KERNEL) $(ISODIR)/boot/kernel.elf
-	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
+	@# S6: ship the demo squashfs image and load it as a Multiboot2 module;
+	@# the kernel captures it early and registers "squashfs0" so fs.c mounts
+	@# it at /squashfs.  An ISO built without the module still boots (the
+	@# mount is skipped honestly).
+	cp $(SQFS_IMG) $(ISODIR)/boot/aurora.sqfs
+	printf 'set timeout=0\nset default=0\n\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf\n    module2 /boot/aurora.sqfs aurora.sqfs\n    boot\n}\n' > $(ISODIR)/boot/grub/grub.cfg
 	# FIXED (v4.6.0): RPT-§4.22 — the release pipeline expected the UEFI app
 	# inside the ISO tree, but the iso target never copied it.  Copy it when
 	# the (experimental) EFI application has been built with `make uefi`.
