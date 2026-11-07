@@ -329,6 +329,11 @@ void drm_window_mark_dirty(struct drm_window *window);
 /* Initialize the input subsystem. */
 void drm_input_init(void);
 
+/* S1 (1.0 backlog): poll the input producers (PS/2 IRQ button latches and the
+ * USB HID event queue) into the compositor and repaint when the visible GUI
+ * state changed.  Called from the kernel idle loop (task context). */
+void drm_input_poll(void);
+
 /* Handle keyboard events. */
 void drm_input_handle_key(int key_code, int pressed);
 

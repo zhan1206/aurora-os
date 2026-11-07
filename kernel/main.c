@@ -923,6 +923,9 @@ void kernel_main(uint32_t magic, void *mb_info) {
          * cheap) xHCI event ring whenever the CPU is otherwise idle —
          * which is exactly when a user is typing. */
         hid_poll();
+        /* S1 (1.0 backlog): drain mouse input (PS/2 IRQ12 latches + USB HID
+         * events) into the compositor and repaint on visible GUI changes. */
+        drm_input_poll();
         /* FIXED (v4.5.2): P2-DHCP-POLL — net_poll() had no periodic
          * caller in the boot path, so the async DHCP state machine never
          * advanced past DISCOVER_SENT and the NIC never got an IP.  Drive
