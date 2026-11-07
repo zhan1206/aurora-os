@@ -59,6 +59,8 @@ extern void exc_handler_3(void);
 /* KGDB (v4.2.6) - KGDB-specific exception handlers */
 extern void kgdb_exc_handler_1(void);
 extern void kgdb_exc_handler_3(void);
+/* KGDB_RSP (S2, v4.8.0): COM2 RX interrupt entry (kernel/kgdb.c) */
+extern void kgdb_serial_irq(void *frame);
 extern void exc_handler_4(void);
 extern void exc_handler_5(void);
 extern void exc_handler_6(void);
@@ -218,6 +220,17 @@ void irq_init(void) {
         }
         idt_set_gate(0xFF, (uint64_t)(uintptr_t)&irq_default_handler, 0x08, 0, 0x8E);
     }
+
+    /*
+     * KGDB_RSP (S2, v4.8.0): COM2 receive interrupt at IRQ3 -> vector 0x23.
+     * Registered AFTER the default-handler sweep above (that loop covers
+     * every vector 34..0xFC and would otherwise overwrite this gate with
+     * irq_default_handler).  The 16550 only asserts the line once the stub
+     * arms it (kgdb_init() enables IER bit0 when the `kgdb` cmdline option
+     * is present), so normal boots never take this interrupt.  The handler
+     * drains the RX FIFO into the debugger's ring buffer.
+     */
+    idt_set_gate(35, (uint64_t)(uintptr_t)kgdb_serial_irq, 0x08, 0, 0x8E);
 
     load_idt();
     pic_remap();

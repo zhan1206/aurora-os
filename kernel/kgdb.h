@@ -85,4 +85,22 @@ const char *kgdb_lookup_symbol(uint64_t addr, uint64_t *offset);
  */
 int kgdb_handle_remote(char c);
 
+/*
+ * S2 (v4.8.0) - GDB RSP target wiring.
+ *
+ * The stub is armed by kgdb_init() when the kernel command line contains
+ * `kgdb` or `kgdb=1`; it then speaks the RSP protocol on COM2 (0x2F8) and
+ * forwards INT3/#DB stop frames to the host debugger.
+ *
+ * kgdb_poll: called from the idle loop.  Consumes COM2 RX bytes (ring
+ * buffer filled by the IRQ3 handler, or direct polling) and enters a
+ * stop context when the debugger has traffic to deliver (attach/break-in).
+ * A no-op when the stub is not armed.
+ *
+ * kgdb_serial_irq: COM2 receive interrupt (IRQ3 -> vector 0x23) entry,
+ * registered in irq.c; drains the 16550 FIFO into the stub's RX ring.
+ */
+void kgdb_poll(void);
+void kgdb_serial_irq(void *frame);
+
 #endif /* KGDB_H */

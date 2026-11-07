@@ -932,6 +932,11 @@ void kernel_main(uint32_t magic, void *mb_info) {
         /* FIXED (v4.5.1): P0-USHELL — feed serial terminal input into
          * the console line editor (QEMU -nographic / a COM1 terminal). */
         console_poll_serial();
+        /* S2 (v4.8.0): service the GDB RSP debug UART (COM2) when the
+         * `kgdb` boot option armed the stub; a no-op otherwise.  This is
+         * what makes a late `target remote` / Ctrl-C break-in work while
+         * the kernel idles. */
+        kgdb_poll();
         asm volatile ("sti; hlt" ::: "memory");
     }
 }

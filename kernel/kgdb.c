@@ -14,6 +14,10 @@
 #include "include/log.h"
 #include "include/portio.h"
 #include "mem.h"           /* FIXED (v4.5.0): P0-22 — kmalloc/kfree() */
+#include "cmdline.h"       /* S2 (v4.8.0): `kgdb` boot option */
+#include "pagetable.h"     /* S2: KERNEL_PHYS_MAX for safe RSP memory access */
+#include "apic.h"          /* S2: I/O APIC route for the COM2 RX interrupt */
+#include "include/selftest.h"  /* S2: kgdb_selftest() records checks */
 #include <stdint.h>
 #include <string.h>
 
@@ -30,6 +34,26 @@ static struct kgdb_state g_kgdb;
  * while the debugger owns the CPU.  NULL when no exception context is
  * active (e.g. a software breakpoint request from the shell). */
 static struct kgdb_exc_frame *g_active_frame = NULL;
+
+/*
+ * FIXED (v4.8.0): the #DB gate has IST=0, so a ring-0 #DB frame does not
+ * contain the CPU-pushed RSP/SS slots (struct kgdb_exc_frame offsets 160/
+ * 168).  Those words are live stack of the interrupted context — writing
+ * them (as the old "normalise the frame" code did) corrupts the saved
+ * return address and crashes the kernel when the interrupted function
+ * returns.  The true interrupted RSP (and the ring-0 SS) are therefore
+ * kept here and substituted by the register accessors instead.
+ */
+static uint64_t g_rsp_rsp_override = 0;
+static uint64_t g_rsp_ss_override = 0;
+static int      g_rsp_override_valid = 0;
+
+/*
+ * S2 (v4.8.0): the GDB RSP target lives at the end of this file.  It is
+ * armed from kgdb_init() when the bootloader command line contains
+ * `kgdb` / `kgdb=1`.
+ */
+static void kgdb_rsp_init_from_cmdline(void);
 
 /* KGDB (v4.2.6) - Symbol table (simple static array) */
 #define KGDB_MAX_SYMBOLS 256
@@ -65,6 +89,19 @@ void kgdb_init(void) {
     g_stack_top = g_stack_bottom + 0x8000;        /* 32 KiB stack */
 
     console_write("\n[KGDB] Kernel debugger initialized\n");
+
+    /*
+     * S2 (v4.8.0): arm the GDB RSP stub when the bootloader command line
+     * asks for it (`kgdb` / `kgdb=1`).  main.c calls kgdb_init() after
+     * irq_init(), i.e. the IDT/PIC (and later the LAPIC/IOAPIC) are ready
+     * and interrupts are enabled: the boot rendezvous polls the debug
+     * UART, and after gdb continues, the rest of the boot runs with the
+     * debugger armed (COM2 RX interrupt enabled).
+     *
+     * Without the cmdline option this is a no-op and the serial console
+     * path is untouched.
+     */
+    kgdb_rsp_init_from_cmdline();
 }
 
 int kgdb_is_initialized(void) {
@@ -631,48 +668,994 @@ static void kgdb_command_loop(struct kgdb_exc_frame *frame) {
 }
 
 /* ================================================================
- * KGDB (v4.2.6) - INT3 exception handler (breakpoint hit)
+ * S2 (v4.8.0) — KGDB_RSP: real GDB Remote Serial Protocol target
  *
- * Called from assembly when INT3 (vector 3) fires.
- * frame->rip points to the instruction AFTER the INT3 byte (0xCC),
- * so the actual breakpoint address is frame->rip - 1.
+ * v4.2.7 shipped a complete-looking RSP state machine in this file
+ * (kgdb_rsp_process_command / kgdb_handle_remote) that had ZERO callers:
+ * no serial byte ever reached it, so a host gdb could not attach.  This
+ * section wires it up for real.
+ *
+ * Transport
+ *   The console mirror owns COM1 (0x3F8) and is polled by
+ *   console_poll_serial().  RSP on the same wire would interleave console
+ *   text into the protocol stream ('-' is the RSP NAK character, '$' starts
+ *   a packet, so boot-log separators and prompts would corrupt the
+ *   handshake), and it would force the console input path to be gated.
+ *   The debugger therefore uses a dedicated 16550 at COM2 (0x2F8,
+ *   115200 8N1) served by QEMU's second -serial chardev.  gdb talks to
+ *   `-serial tcp:127.0.0.1:PORT,server=on,wait=off`; the console stays on
+ *   the first -serial untouched.
+ *
+ * Attach flow (`kgdb` kernel cmdline option)
+ *   kgdb_init() -> kgdb_rsp_init_from_cmdline(): probe COM2, print a
+ *   "stub ready" line on the console, then poll COM2 for up to 10 s for
+ *   gdb.  gdb's first bytes ($qSupported...) are answered from this
+ *   polled rendezvous; the boot resumes when gdb sends 'c'/'s' (continue)
+ *   or 'D' (detach).  If no gdb shows up in time the kernel prints a
+ *   warning and continues booting with the stub armed, so gdb can attach
+ *   later (Ctrl-C / any RSP packet breaks in at the next idle point).
+ *
+ * Running with the debugger armed
+ *   COM2 RX interrupt (IRQ3 -> vector 0x23) drains the 16550 FIFO into a
+ *   small ring buffer, so debugger bytes survive while the CPU is busy.
+ *   kgdb_poll() (called from the idle loop) consumes that ring / polls the
+ *   UART and enters a stop context on the current register state; this is
+ *   what makes a late `target remote` and Ctrl-C break-in work.
+ *
+ * Stops
+ *   INT3 (#BP, IST gate) and single-step (#DB) hand their frozen exception
+ *   frame (struct kgdb_exc_frame) to the RSP stop loop.  gdb reads the
+ *   frame with 'g'/'p', may write it with 'G'/'P', sets breakpoints with
+ *   Z0/z0, single-steps with 's' and resumes with 'c'.  The stub
+ *   implements the software-breakpoint step-over: on a Z0 hit the original
+ *   byte is restored and the stop PC is the breakpoint address; 'c' then
+ *   sets TF, re-executes the original instruction and silently re-inserts
+ *   0xCC before continuing.  's' from a breakpoint stop does the same but
+ *   reports the resulting #DB / S05 stop.  'D'/'k' restore every breakpoint
+ *   byte and resume the interrupted frame (the kernel cannot be "killed").
+ *
+ * Register layout for the x86_64 `g` packet
+ *   GDB's legacy (no target-description XML) amd64 register file is
+ *   24 registers in this order:
+ *     rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8..r15  (8 bytes each)
+ *     rip (8), eflags (4), cs,ss,ds,es,fs,gs    (4 bytes each)
+ *   totalling 164 bytes / 328 hex digits.  The old code packed 24 x 8
+ *   bytes (192 bytes, wrong sizes), which GDB rejects; that is fixed here.
+ * ================================================================ */
+
+#define KGDB_UART_BASE          0x2F8   /* COM2 data port */
+#define KGDB_UART_IRQ_VEC       0x23    /* master-PIC IRQ3 after remap */
+#define KGDB_RSP_BUF_SIZE       1024
+#define KGDB_RSP_NREGS          24      /* legacy amd64 register file */
+#define KGDB_RSP_MAX_MEM        512     /* cap for one m/M packet body */
+#define KGDB_RSP_PACKET_SIZE    400     /* advertised qSupported PacketSize */
+#define KGDB_RX_RING_SIZE       512
+
+/*
+ * No-byte watchdog for a stop context.  rdtsc is used because a stop loop
+ * runs with interrupts disabled (the timer cannot advance perf.uptime_ticks
+ * there).  3e11 ticks is ~120 s at 2.5 GHz and ~300 s at 1 GHz: long enough
+ * for a human at a gdb prompt, short enough that a debugger killed mid
+ * session cannot wedge a bare-metal boot forever.
+ */
+#define KGDB_STOP_TIMEOUT_TSC   300000000000ULL
+
+/* Runtime GDB-stub state. */
+static int g_kgdb_armed = 0;          /* `kgdb` cmdline: stub enabled */
+static int g_kgdb_uart_ready = 0;     /* COM2 initialised */
+static int g_kgdb_attached = 0;       /* gdb has sent us RSP traffic */
+static volatile int g_kgdb_in_stop = 0;
+
+enum kgdb_resume_mode {
+    KGDB_RESUME_NONE = 0,
+    KGDB_RESUME_CONTINUE,
+    KGDB_RESUME_STEP
+};
+static int g_rsp_resume_mode = KGDB_RESUME_NONE;
+
+/* ================================================================
+ * COM2 (16550) transport: polled TX/RX; the console stays on COM1.
+ * ================================================================ */
+static void kgdb_uart_putc(char c) {
+    int timeout = 100000;
+    while (!(inb(KGDB_UART_BASE + 5) & 0x20) && --timeout > 0) {
+        asm volatile ("pause" ::: "memory");
+    }
+    if (timeout > 0) outb(KGDB_UART_BASE, (uint8_t)c);
+}
+
+static int kgdb_uart_getc(void) {
+    if (inb(KGDB_UART_BASE + 5) & 0x01) {    /* LSR: data ready */
+        return (int)inb(KGDB_UART_BASE);
+    }
+    return -1;
+}
+
+/* Initialise COM2 and probe it with the 16550 scratch register. */
+static int kgdb_uart_init(void) {
+    outb(KGDB_UART_BASE + 1, 0x00);   /* no interrupts yet */
+    outb(KGDB_UART_BASE + 3, 0x80);   /* DLAB on */
+    outb(KGDB_UART_BASE + 0, 0x01);   /* divisor 1 -> 115200 baud */
+    outb(KGDB_UART_BASE + 1, 0x00);
+    outb(KGDB_UART_BASE + 3, 0x03);   /* 8N1 */
+    outb(KGDB_UART_BASE + 2, 0xC7);   /* FIFO enable + clear, 14-byte trigger */
+    outb(KGDB_UART_BASE + 4, 0x0B);   /* DTR, RTS, OUT2 */
+
+    outb(KGDB_UART_BASE + 7, 0xAA);   /* scratch register probe */
+    if (inb(KGDB_UART_BASE + 7) != 0xAA) {
+        outb(KGDB_UART_BASE + 7, 0x55);
+        if (inb(KGDB_UART_BASE + 7) != 0x55) return 0;
+    }
+    return 1;
+}
+
+/* ================================================================
+ * RX ring: producer = COM2 RX IRQ handler, consumer = kgdb_poll() /
+ * stop loop.  Single producer/consumer, 32-bit index updates only.
+ * ================================================================ */
+static volatile unsigned int g_rx_head = 0;
+static volatile unsigned int g_rx_tail = 0;
+static volatile unsigned char g_rx_ring[KGDB_RX_RING_SIZE];
+static volatile uint64_t g_rx_irq_bytes = 0;
+
+static int kgdb_rx_ring_pop(unsigned char *out) {
+    unsigned int tail = g_rx_tail;
+    if (tail == g_rx_head) return 0;
+    *out = g_rx_ring[tail % KGDB_RX_RING_SIZE];
+    g_rx_tail = tail + 1;
+    return 1;
+}
+
+static void kgdb_rx_ring_push(unsigned char c) {
+    unsigned int head = g_rx_head;
+    unsigned int next = (head + 1) % KGDB_RX_RING_SIZE;
+    if (next == g_rx_tail) return;          /* full: drop (gdb retransmits) */
+    g_rx_ring[head] = c;
+    g_rx_head = next;
+    g_rx_irq_bytes++;
+}
+
+/*
+ * COM2 RX interrupt (IRQ3 -> vector 0x23).  Drains the FIFO into the ring
+ * so debugger bytes are not lost while the CPU is executing a task; the
+ * idle-loop kgdb_poll() consumes them.  Registered from irq.c; when the
+ * stub is not armed the UART interrupt is disabled and this is never
+ * entered, but the guard keeps it safe anyway.
+ */
+__attribute__((interrupt))
+void kgdb_serial_irq(void *frame) {
+    (void)frame;
+    if (g_kgdb_armed && g_kgdb_uart_ready) {
+        for (int i = 0; i < 64; i++) {
+            int c = kgdb_uart_getc();
+            if (c < 0) break;
+            kgdb_rx_ring_push((unsigned char)c);
+        }
+    }
+    lapic_eoi();
+    outb(0x20, 0x20);       /* master-PIC EOI (harmless while masked) */
+}
+
+/* ================================================================
+ * RSP output.  Normally bytes go to COM2.  kgdb_selftest() switches the
+ * sink to a capture buffer so the RSP state machine can be exercised
+ * offline (no wire traffic, no gdb connection needed).
+ * ================================================================ */
+#define KGDB_RSP_CAPTURE_SIZE   2048
+static char g_rsp_capture[KGDB_RSP_CAPTURE_SIZE];
+static int g_rsp_capture_len = 0;
+static int g_rsp_capture_on = 0;
+
+static void kgdb_rsp_out(char c) {
+    if (g_rsp_capture_on) {
+        if (g_rsp_capture_len < KGDB_RSP_CAPTURE_SIZE - 1) {
+            g_rsp_capture[g_rsp_capture_len++] = c;
+            g_rsp_capture[g_rsp_capture_len] = '\0';
+        }
+        return;
+    }
+    if (g_kgdb_uart_ready) kgdb_uart_putc(c);
+}
+
+/* ================================================================
+ * Framing: nibble helpers, checksum, packet emit.
+ * ================================================================ */
+static char kgdb_rsp_nib_to_hex(uint8_t nib) {
+    return (char)(nib < 10 ? '0' + nib : 'a' + (nib - 10));
+}
+
+static int kgdb_rsp_hex_to_nib(char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static uint8_t kgdb_rsp_checksum(const char *data, int len) {
+    uint8_t sum = 0;
+    for (int i = 0; i < len; i++) sum += (uint8_t)data[i];
+    return sum;
+}
+
+static void kgdb_rsp_send(const char *data) {
+    uint8_t csum = 0;
+    kgdb_rsp_out('$');
+    for (int i = 0; data[i] != '\0'; i++) {
+        kgdb_rsp_out(data[i]);
+        csum += (uint8_t)data[i];
+    }
+    kgdb_rsp_out('#');
+    kgdb_rsp_out(kgdb_rsp_nib_to_hex((uint8_t)((csum >> 4) & 0xF)));
+    kgdb_rsp_out(kgdb_rsp_nib_to_hex((uint8_t)(csum & 0xF)));
+}
+
+static void kgdb_rsp_send_ok(void) {
+    kgdb_rsp_send("OK");
+}
+
+static void kgdb_rsp_send_error(uint8_t err) {
+    char buf[4];
+    buf[0] = 'E';
+    buf[1] = kgdb_rsp_nib_to_hex((uint8_t)((err >> 4) & 0xF));
+    buf[2] = kgdb_rsp_nib_to_hex((uint8_t)(err & 0xF));
+    buf[3] = '\0';
+    kgdb_rsp_send(buf);
+}
+
+/* ================================================================
+ * Register file access (legacy amd64 numbering, see the layout note).
+ * ================================================================ */
+static void kgdb_capture_live_frame(struct kgdb_exc_frame *f) {
+    memset(f, 0, sizeof(*f));
+    asm volatile (
+        "mov %%rax, %0\n"
+        "mov %%rbx, %1\n"
+        "mov %%rcx, %2\n"
+        "mov %%rdx, %3\n"
+        "mov %%rsi, %4\n"
+        "mov %%rdi, %5\n"
+        "mov %%rbp, %6\n"
+        "mov %%rsp, %7\n"
+        "mov %%r8,  %8\n"
+        "mov %%r9,  %9\n"
+        "mov %%r10, %10\n"
+        "mov %%r11, %11\n"
+        "mov %%r12, %12\n"
+        "mov %%r13, %13\n"
+        "mov %%r14, %14\n"
+        "mov %%r15, %15\n"
+        : "=m"(f->rax), "=m"(f->rbx), "=m"(f->rcx), "=m"(f->rdx),
+          "=m"(f->rsi), "=m"(f->rdi), "=m"(f->rbp), "=m"(f->rsp),
+          "=m"(f->r8),  "=m"(f->r9),  "=m"(f->r10), "=m"(f->r11),
+          "=m"(f->r12), "=m"(f->r13), "=m"(f->r14), "=m"(f->r15)
+        :
+        : "memory"
+    );
+    asm volatile ("lea (%%rip), %0" : "=r"(f->rip));
+    asm volatile ("pushfq\n\tpop %0" : "=r"(f->rflags) :: "memory");
+    f->cs = 0x08;
+    f->ss = 0x10;
+}
+
+static int kgdb_rsp_reg_bytes(int idx) {
+    if (idx < 0 || idx >= KGDB_RSP_NREGS) return 0;
+    if (idx <= 16) return 8;    /* 16 GPRs + RIP */
+    return 4;                   /* EFLAGS + CS/SS/DS/ES/FS/GS selectors */
+}
+
+static uint64_t kgdb_rsp_reg_value(int idx) {
+    struct kgdb_exc_frame live;
+    const struct kgdb_exc_frame *f = g_active_frame;
+
+    if (!f) {
+        kgdb_capture_live_frame(&live);
+        f = &live;
+    }
+
+    switch (idx) {    case 0:  return f->rax;
+    case 1:  return f->rbx;
+    case 2:  return f->rcx;
+    case 3:  return f->rdx;
+    case 4:  return f->rsi;
+    case 5:  return f->rdi;
+    case 6:  return f->rbp;
+    case 7:
+        return g_rsp_override_valid ? g_rsp_rsp_override : f->rsp;
+    case 8:  return f->r8;
+    case 9:  return f->r9;
+    case 10: return f->r10;
+    case 11: return f->r11;
+    case 12: return f->r12;
+    case 13: return f->r13;
+    case 14: return f->r14;
+    case 15: return f->r15;
+    case 16: return f->rip;
+    case 17: return f->rflags;
+    case 18: return f->cs ? f->cs : 0x08;
+    case 19:
+        return g_rsp_override_valid ? g_rsp_ss_override
+                                    : (f->ss ? f->ss : 0x10);
+    case 20: case 21: case 22: case 23: return 0x10;  /* ds/es/fs/gs */
+    default: return 0;
+    }
+}
+
+static void kgdb_rsp_set_reg_value(int idx, uint64_t val) {
+    struct kgdb_exc_frame *f = g_active_frame;
+    if (!f) return;
+
+    switch (idx) {
+    case 0:  f->rax = val; break;
+    case 1:  f->rbx = val; break;
+    case 2:  f->rcx = val; break;
+    case 3:  f->rdx = val; break;
+    case 4:  f->rsi = val; break;
+    case 5:  f->rdi = val; break;
+    case 6:  f->rbp = val; break;
+    case 7:
+        if (g_rsp_override_valid) g_rsp_rsp_override = val;
+        else f->rsp = val;
+        break;
+    case 8:  f->r8  = val; break;
+    case 9:  f->r9  = val; break;
+    case 10: f->r10 = val; break;
+    case 11: f->r11 = val; break;
+    case 12: f->r12 = val; break;
+    case 13: f->r13 = val; break;
+    case 14: f->r14 = val; break;
+    case 15: f->r15 = val; break;
+    case 16: f->rip = val; break;
+    case 17: f->rflags = val; break;
+    case 18: f->cs = val; break;
+    case 19: f->ss = val; break;
+    default: break;   /* ds/es/fs/gs are synthetic in this stub */
+    }
+}
+
+static void kgdb_rsp_read_regs(char *out, int out_sz) {
+    int pos = 0;
+    for (int i = 0; i < KGDB_RSP_NREGS && pos < out_sz - 20; i++) {
+        uint64_t val = kgdb_rsp_reg_value(i);
+        int nb = kgdb_rsp_reg_bytes(i);
+        for (int b = 0; b < nb; b++) {
+            uint8_t byte = (uint8_t)(val & 0xFF);
+            out[pos++] = kgdb_rsp_nib_to_hex((uint8_t)((byte >> 4) & 0xF));
+            out[pos++] = kgdb_rsp_nib_to_hex((uint8_t)(byte & 0xF));
+            val >>= 8;
+        }
+    }
+    out[pos] = '\0';
+}
+
+static int kgdb_rsp_write_regs(const char *hex) {
+    if (!g_active_frame || !hex) return -1;
+
+    for (int i = 0; i < KGDB_RSP_NREGS; i++) {
+        int nb = kgdb_rsp_reg_bytes(i);
+        uint64_t val = 0;
+        for (int b = 0; b < nb; b++) {
+            int hi = kgdb_rsp_hex_to_nib(hex[0]);
+            int lo = kgdb_rsp_hex_to_nib(hex[1]);
+            if (hi < 0 || lo < 0) return -1;
+            val |= (uint64_t)((hi << 4) | lo) << (8 * b);
+            hex += 2;
+        }
+        kgdb_rsp_set_reg_value(i, val);
+    }
+    return 0;
+}
+
+/* ================================================================
+ * Memory access (m/M).  Only the identity-mapped kernel window
+ * 0..KERNEL_PHYS_MAX is safe to touch from a stop context: a bad address
+ * must be reported as E01 instead of faulting the kernel.
+ * ================================================================ */
+static int kgdb_rsp_addr_ok(uint64_t addr, uint64_t len) {
+    if (len == 0 || len > KGDB_RSP_MAX_MEM) return 0;
+    if (addr >= KERNEL_PHYS_MAX) return 0;
+    if (len > KERNEL_PHYS_MAX - addr) return 0;
+    return 1;
+}
+
+static void kgdb_rsp_read_mem(uint64_t addr, uint32_t len, char *out, int out_sz) {
+    int pos = 0;
+    for (uint32_t i = 0; i < len && pos < out_sz - 3; i++) {
+        uint8_t byte = *((volatile uint8_t *)(uintptr_t)(addr + i));
+        out[pos++] = kgdb_rsp_nib_to_hex((uint8_t)((byte >> 4) & 0xF));
+        out[pos++] = kgdb_rsp_nib_to_hex((uint8_t)(byte & 0xF));
+    }
+    out[pos] = '\0';
+}
+
+static int kgdb_rsp_write_mem(uint64_t addr, uint32_t len, const char *hex) {
+    for (uint32_t i = 0; i < len; i++) {
+        int hi = kgdb_rsp_hex_to_nib(hex[i * 2]);
+        int lo = kgdb_rsp_hex_to_nib(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        *((volatile uint8_t *)(uintptr_t)(addr + i)) = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static int kgdb_rsp_parse_hex(const char **p, uint64_t *val) {
+    *val = 0;
+    int count = 0;
+    while (**p) {
+        int nib = kgdb_rsp_hex_to_nib(**p);
+        if (nib < 0) break;
+        *val = (*val << 4) | (uint64_t)nib;
+        (*p)++;
+        count++;
+    }
+    return count;
+}
+
+/* ================================================================
+ * Breakpoint housekeeping shared with the text debugger.
+ * ================================================================ */
+static void kgdb_breakpoint_clear_all(void) {
+    for (int i = 0; i < KGDB_MAX_BREAKPOINTS; i++) {
+        if (g_kgdb.bps[i].active) {
+            *((volatile uint8_t *)(uintptr_t)g_kgdb.bps[i].addr) =
+                g_kgdb.bps[i].saved_byte;
+            g_kgdb.bps[i].active = 0;
+            g_kgdb.bps[i].addr = 0;
+            g_kgdb.bps[i].saved_byte = 0;
+        }
+    }
+    g_kgdb.bp_count = 0;
+}
+
+/* ================================================================
+ * Command processing.  Returns 1 when the stub must resume execution
+ * (gdb sent c/C/s/S with a stopped frame, or D/k), 0 to keep stopped.
+ * ================================================================ */
+static int kgdb_rsp_process_command(const char *cmd) {
+    char tx[1200];
+
+    switch (cmd[0]) {
+    case '?':
+        /* Stop reason: SIGTRAP for breakpoint/single-step stops, SIGINT is
+         * also reported as S05 by many stubs; S05 is what gdb expects to
+         * map onto the breakpoint location it just reported. */
+        kgdb_rsp_send("S05");
+        return 0;
+
+    case 'g': {
+        kgdb_rsp_read_regs(tx, (int)sizeof(tx));
+        kgdb_rsp_send(tx);
+        return 0;
+    }
+
+    case 'G':
+        if (kgdb_rsp_write_regs(cmd + 1) == 0) kgdb_rsp_send_ok();
+        else kgdb_rsp_send_error(0x16);           /* EINVAL */
+        return 0;
+
+    case 'p': {
+        const char *p = cmd + 1;
+        uint64_t regno = 0;
+        if (kgdb_rsp_parse_hex(&p, &regno) == 0 || regno >= KGDB_RSP_NREGS) {
+            kgdb_rsp_send_error(0x01);
+            return 0;
+        }
+        int nb = kgdb_rsp_reg_bytes((int)regno);
+        uint64_t val = kgdb_rsp_reg_value((int)regno);
+        int pos = 0;
+        for (int b = 0; b < nb; b++) {
+            uint8_t byte = (uint8_t)(val & 0xFF);
+            tx[pos++] = kgdb_rsp_nib_to_hex((uint8_t)((byte >> 4) & 0xF));
+            tx[pos++] = kgdb_rsp_nib_to_hex((uint8_t)(byte & 0xF));
+            val >>= 8;
+        }
+        tx[pos] = '\0';
+        kgdb_rsp_send(tx);
+        return 0;
+    }
+
+    case 'P': {
+        const char *p = cmd + 1;
+        uint64_t regno = 0;
+        if (kgdb_rsp_parse_hex(&p, &regno) == 0 || regno >= KGDB_RSP_NREGS ||
+            !g_active_frame) {
+            kgdb_rsp_send_error(0x01);
+            return 0;
+        }
+        if (*p == '=') p++;
+        int nb = kgdb_rsp_reg_bytes((int)regno);
+        uint64_t val = 0;
+        for (int b = 0; b < nb; b++) {
+            int hi = kgdb_rsp_hex_to_nib(p[0]);
+            int lo = kgdb_rsp_hex_to_nib(p[1]);
+            if (hi < 0 || lo < 0) {
+                kgdb_rsp_send_error(0x16);
+                return 0;
+            }
+            val |= (uint64_t)((hi << 4) | lo) << (8 * b);
+            p += 2;
+        }
+        kgdb_rsp_set_reg_value((int)regno, val);
+        kgdb_rsp_send_ok();
+        return 0;
+    }
+
+    case 'm': {
+        const char *p = cmd + 1;
+        uint64_t addr = 0, len = 0;
+        if (kgdb_rsp_parse_hex(&p, &addr) == 0) { kgdb_rsp_send_error(0x22); return 0; }
+        if (*p == ',') p++;
+        if (kgdb_rsp_parse_hex(&p, &len) == 0) { kgdb_rsp_send_error(0x22); return 0; }
+        if (!kgdb_rsp_addr_ok(addr, len)) { kgdb_rsp_send_error(0x01); return 0; }
+        kgdb_rsp_read_mem(addr, (uint32_t)len, tx, (int)sizeof(tx));
+        kgdb_rsp_send(tx);
+        return 0;
+    }
+
+    case 'M': {
+        const char *p = cmd + 1;
+        uint64_t addr = 0, len = 0;
+        if (kgdb_rsp_parse_hex(&p, &addr) == 0) { kgdb_rsp_send_error(0x22); return 0; }
+        if (*p == ',') p++;
+        if (kgdb_rsp_parse_hex(&p, &len) == 0) { kgdb_rsp_send_error(0x22); return 0; }
+        if (*p == ':') p++;
+        if (!kgdb_rsp_addr_ok(addr, len)) { kgdb_rsp_send_error(0x01); return 0; }
+        if (kgdb_rsp_write_mem(addr, (uint32_t)len, p) == 0) kgdb_rsp_send_ok();
+        else kgdb_rsp_send_error(0x0E);
+        return 0;
+    }
+
+    case 's':
+    case 'S':
+        if (!g_active_frame) {
+            /* Attach/rendezvous context: there is no stopped instruction
+             * stream to step.  Report a stop so gdb is not left waiting
+             * for a reply, and stay in the polling/stop context. */
+            kgdb_rsp_send("S05");
+            return 0;
+        }
+        g_active_frame->rflags |= (1ULL << 8);     /* TF */
+        g_kgdb.single_step = 1;
+        g_rsp_resume_mode = KGDB_RESUME_STEP;
+        return 1;
+
+    case 'c':
+    case 'C':
+        /* Resume.  If we stopped on one of our INT3 breakpoints the
+         * original byte is already restored and step_bp_addr remembers it:
+         * re-execute that instruction under TF, re-insert 0xCC in the #DB
+         * handler, then continue without reporting a stop. */
+        g_rsp_resume_mode = KGDB_RESUME_CONTINUE;
+        if (g_active_frame && g_kgdb.step_bp_addr != 0) {
+            g_active_frame->rflags |= (1ULL << 8); /* TF */
+            g_kgdb.single_step = 1;
+        }
+        return 1;
+
+    case 'D':       /* detach: restore breakpoints and continue */
+    case 'k':       /* kill: a kernel cannot die; detach semantics */
+        kgdb_rsp_send_ok();
+        kgdb_breakpoint_clear_all();
+        g_kgdb.step_bp_addr = 0;
+        g_kgdb.single_step = 0;
+        g_rsp_resume_mode = KGDB_RESUME_CONTINUE;
+        return 1;
+
+    case 'Z': {
+        if (cmd[1] == '0' && cmd[2] == ',') {
+            const char *p = cmd + 3;
+            uint64_t addr = 0;
+            if (kgdb_rsp_parse_hex(&p, &addr) > 0) {
+                if (kgdb_breakpoint_set(addr) == 0) kgdb_rsp_send_ok();
+                else kgdb_rsp_send_error(0x0C);
+            } else {
+                kgdb_rsp_send_error(0x22);
+            }
+        } else {
+            kgdb_rsp_send("");      /* watchpoints / hw breakpoints: unsupported */
+        }
+        return 0;
+    }
+
+    case 'z': {
+        if (cmd[1] == '0' && cmd[2] == ',') {
+            const char *p = cmd + 3;
+            uint64_t addr = 0;
+            if (kgdb_rsp_parse_hex(&p, &addr) > 0) {
+                if (kgdb_breakpoint_clear(addr) == 0) kgdb_rsp_send_ok();
+                else kgdb_rsp_send_error(0x22);
+            } else {
+                kgdb_rsp_send_error(0x22);
+            }
+        } else {
+            kgdb_rsp_send("");
+        }
+        return 0;
+    }
+
+    case 'q':
+        if (strncmp(cmd, "qSupported", 10) == 0) {
+            /* Honest minimal feature set: no XML target description (the
+             * legacy amd64 register file above is used instead), no
+             * multiprocess, no non-stop mode, no vCont.  PacketSize bounds
+             * the largest packet this stub accepts. */
+            kgdb_rsp_send("PacketSize=400");
+        } else if (strncmp(cmd, "qAttached", 9) == 0) {
+            kgdb_rsp_send("1");             /* attached to a running program */
+        } else if (strcmp(cmd, "qC") == 0) {
+            kgdb_rsp_send("QC1");
+        } else if (strcmp(cmd, "qfThreadInfo") == 0) {
+            kgdb_rsp_send("m1");
+        } else if (strcmp(cmd, "qsThreadInfo") == 0) {
+            kgdb_rsp_send("l");
+        } else if (strncmp(cmd, "qOffsets", 8) == 0) {
+            kgdb_rsp_send("Text=0;Data=0;Bss=0");   /* ELF runs at link VA */
+        } else {
+            kgdb_rsp_send("");              /* qTStatus/qSymbol/...: unsupported */
+        }
+        return 0;
+
+    case 'v':       /* vCont?/vMustReplyEmpty/...: unsupported -> legacy c/s */
+        kgdb_rsp_send("");
+        return 0;
+
+    case 'Q':       /* QStartNoAckMode etc: stay in ack mode */
+        kgdb_rsp_send("");
+        return 0;
+
+    case 'H':       /* thread select */
+    case 'T':       /* thread alive */
+        kgdb_rsp_send_ok();
+        return 0;
+
+    default:
+        kgdb_rsp_send("");
+        return 0;
+    }
+}
+
+/* ================================================================
+ * Byte-level RSP state machine (called for every byte received from the
+ * debug UART).  Returns 1 to keep polling, 0 when execution must resume.
+ * ================================================================ */
+static char    kgdb_rsp_buf[KGDB_RSP_BUF_SIZE];
+static int     kgdb_rsp_len = 0;
+static int     kgdb_rsp_in_packet = 0;
+static int     kgdb_rsp_escape = 0;
+static int     kgdb_rsp_in_checksum = 0;
+static int     kgdb_rsp_checksum_count = 0;
+static uint8_t kgdb_rsp_checksum_rx = 0;
+
+static void kgdb_rsp_parser_reset(void) {
+    kgdb_rsp_len = 0;
+    kgdb_rsp_in_packet = 0;
+    kgdb_rsp_escape = 0;
+    kgdb_rsp_in_checksum = 0;
+    kgdb_rsp_checksum_count = 0;
+    kgdb_rsp_checksum_rx = 0;
+}
+
+int kgdb_handle_remote(char c) {
+    /* GDB in-band interrupt: report SIGINT and stay in control. */
+    if (c == 0x03) {
+        kgdb_rsp_send("S02");
+        return 1;
+    }
+
+    if (!kgdb_rsp_in_packet) {
+        if (c == '$') {
+            kgdb_rsp_parser_reset();
+            kgdb_rsp_in_packet = 1;
+        }
+        /* '+' (gdb ACK) and '-' (gdb NAK) of our responses are ignored:
+         * every packet in this stub is answered exactly once. */
+        return 1;
+    }
+
+    if (kgdb_rsp_in_checksum) {
+        int nib = kgdb_rsp_hex_to_nib(c);
+        if (nib < 0) {
+            kgdb_rsp_parser_reset();
+            kgdb_rsp_out('-');
+            return 1;
+        }
+        kgdb_rsp_checksum_rx = (uint8_t)((kgdb_rsp_checksum_rx << 4) | nib);
+        if (++kgdb_rsp_checksum_count == 2) {
+            uint8_t want = kgdb_rsp_checksum(kgdb_rsp_buf, kgdb_rsp_len);
+            kgdb_rsp_in_packet = 0;
+            kgdb_rsp_in_checksum = 0;
+            if (kgdb_rsp_checksum_rx != want) {
+                kgdb_rsp_out('-');          /* NAK: gdb retransmits */
+                kgdb_rsp_parser_reset();
+                return 1;
+            }
+            kgdb_rsp_buf[kgdb_rsp_len] = '\0';
+            kgdb_rsp_out('+');              /* ACK the received packet */
+            if (g_kgdb_in_stop) {
+                char dbg[24];
+                int dn = 0;
+                const char *pfx = "[KGDB] rx: ";
+                while (pfx[dn] != '\0') { dbg[dn] = pfx[dn]; dn++; }
+                dbg[dn++] = kgdb_rsp_buf[0] ? kgdb_rsp_buf[0] : '?';
+                dbg[dn++] = '\n';
+                dbg[dn] = '\0';
+                serial_trace(dbg);
+            }
+            return kgdb_rsp_process_command(kgdb_rsp_buf) ? 0 : 1;
+        }
+        return 1;
+    }
+
+    if (kgdb_rsp_escape) {
+        kgdb_rsp_escape = 0;
+        c = (char)((uint8_t)c ^ 0x20);
+    } else if (c == '}') {
+        kgdb_rsp_escape = 1;
+        return 1;
+    } else if (c == '#') {
+        kgdb_rsp_in_checksum = 1;
+        kgdb_rsp_checksum_count = 0;
+        kgdb_rsp_checksum_rx = 0;
+        return 1;
+    }
+
+    if (kgdb_rsp_len < KGDB_RSP_BUF_SIZE - 1) {
+        kgdb_rsp_buf[kgdb_rsp_len++] = c;
+    }
+    return 1;
+}
+
+/* ================================================================
+ * Stop / rendezvous loops.
+ * ================================================================ */
+static inline uint64_t kgdb_rdtsc(void) {
+    uint32_t lo, hi;
+    asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static int kgdb_rsp_next_byte(void) {
+    unsigned char c;
+    if (kgdb_rx_ring_pop(&c)) return (int)c;
+    return kgdb_uart_getc();
+}
+
+/*
+ * Serve the debugger until it asks to resume.  Runs with interrupts
+ * disabled (always, from a stop context) and polls COM2 directly.
+ * @send_stop: send the S05 stop reply first (we are stopping because of a
+ *             breakpoint/single-step); 0 when gdb initiated the stop itself
+ *             (Ctrl-C handler already sent S02, or a fresh attach is
+ *             discovering the stop reason with '?').
+ */
+static void kgdb_rsp_wait_commands(int send_stop) {
+    uint64_t last = kgdb_rdtsc();
+
+    if (send_stop) kgdb_rsp_send("S05");
+    serial_trace("[KGDB] stop reply sent; waiting for gdb\n");
+
+    for (;;) {
+        int c = kgdb_rsp_next_byte();
+        if (c >= 0) {
+            last = kgdb_rdtsc();
+            if (kgdb_handle_remote((char)c) == 0) break;
+        } else if ((kgdb_rdtsc() - last) > KGDB_STOP_TIMEOUT_TSC) {
+            /* Safety net: a debugger that vanished mid-session must not
+             * wedge the kernel.  Drop its breakpoints (otherwise the very
+             * next tick would re-enter this stop) and resume boot. */
+            serial_trace("[KGDB] stop timeout: no gdb traffic; breakpoints cleared, resuming\n");
+            kgdb_breakpoint_clear_all();
+            g_kgdb.step_bp_addr = 0;
+            g_kgdb.single_step = 0;
+            g_rsp_resume_mode = KGDB_RESUME_CONTINUE;
+            break;
+        }
+    }
+}
+
+/*
+ * Boot rendezvous.  Runs with interrupts disabled on purpose: with the IDT
+ * live, the 100 Hz timer would deliver interrupts while we are waiting,
+ * and a breakpoint gdb has already installed would fire *inside* the
+ * rendezvous, producing nested stop replies and protocol desynchronisation.
+ * The deadline therefore comes from rdtsc (the tick counter cannot advance
+ * while IF=0).
+ *
+ * Timeout: the rendezvous window is ~12-30 s depending on the TSC rate
+ * (KGDB_RENDEZVOUS_TIMEOUT_TSC); once a debugger is connected the window is
+ * refreshed on every received byte with the generous stop timeout, so a
+ * human can read the gdb prompt before typing `continue`.
+ */
+#define KGDB_RENDEZVOUS_TIMEOUT_TSC 30000000000ULL   /* ~12-30 s */
+
+static void kgdb_rsp_rendezvous(void) {
+    uint64_t last = kgdb_rdtsc();
+    uint64_t limit = KGDB_RENDEZVOUS_TIMEOUT_TSC;
+    int connected = 0;
+
+    uint64_t flags;
+    asm volatile ("pushfq\n\tpop %0\n\tcli" : "=r"(flags) :: "memory");
+
+    for (;;) {
+        int c = kgdb_uart_getc();
+        uint64_t now = kgdb_rdtsc();
+        if (c >= 0) {
+            connected = 1;
+            g_kgdb_attached = 1;
+            last = now;
+            limit = KGDB_STOP_TIMEOUT_TSC;   /* once attached: generous */
+            if (kgdb_handle_remote((char)c) == 0) break;   /* c/s/D/k */
+        } else if ((now - last) > limit) {
+            break;
+        } else {
+            asm volatile ("pause" ::: "memory");
+        }
+    }
+
+    /*
+     * Report before re-enabling interrupts: a timer interrupt taken right
+     * after STI can immediately hit a breakpoint gdb installed and run a
+     * complete stop/continue cycle, so printing afterwards would make the
+     * console log show this line after the debugger session it introduces.
+     */
+    if (!connected) {
+        console_write("[KGDB] no gdb within the rendezvous window; continuing "
+                      "boot with stub armed (attach later and send Ctrl-C)\n");
+    } else {
+        console_write("[KGDB] gdb session left the boot rendezvous\n");
+    }
+
+    if (flags & 0x200ULL) asm volatile ("sti" ::: "memory");
+}
+/*
+ * Send the COM2 RX interrupt down whichever delivery path exists on this
+ * machine.  After smp_init() the 8259 is normally masked and ISA IRQs are
+ * routed through the I/O APIC; if no LAPIC/IOAPIC exists the PIC path is
+ * unmasked instead.  Polling in kgdb_poll() remains as a fallback either
+ * way, so a debugger is never lost because of a routing detail.
+ */
+static void kgdb_uart_enable_rx_irq(void) {
+    if (lapic_get_cached_id() >= 0) {
+        ioapic_route(3, KGDB_UART_IRQ_VEC, (int)lapic_get_cached_id());
+        console_write("[KGDB] COM2 RX interrupt IRQ3 routed via I/O APIC\n");
+    } else {
+        outb(0xA1, (uint8_t)(inb(0xA1) & ~0x08));
+        outb(0x21, (uint8_t)(inb(0x21) & ~0x08));
+        console_write("[KGDB] COM2 RX interrupt IRQ3 enabled on the 8259 PIC\n");
+    }
+    outb(KGDB_UART_BASE + 1, 0x01);       /* IER bit0: RX data available */
+}
+
+/* kgdb_init() tail: arm the stub when the `kgdb` cmdline option is set. */
+static void kgdb_rsp_init_from_cmdline(void) {
+    const char *opt = cmdline_get_option("kgdb");
+    int want = cmdline_has_flag("kgdb") ||
+               (opt && opt[0] != '\0' && !(opt[0] == '0' && opt[1] == '\0'));
+
+    if (!want) return;
+
+    if (!kgdb_uart_init()) {
+        console_write("[KGDB] debug UART (COM2 0x2F8) not present; "
+                      "GDB RSP stub disabled\n");
+        return;
+    }
+
+    g_kgdb_armed = 1;
+    g_kgdb_uart_ready = 1;
+    console_write("[KGDB] GDB RSP stub armed: COM2 0x2F8, 115200 8N1\n");
+    console_write("[KGDB] stub ready: waiting for host gdb on the debug UART "
+                  "(QEMU -serial tcp:...,server=on,wait=off); boot continues "
+                  "if none attaches\n");
+
+    kgdb_rsp_rendezvous();
+
+    if (g_kgdb_attached) {
+        console_write("[KGDB] boot resuming with debugger support armed "
+                      "(gdb attached at the rendezvous)\n");
+    } else {
+        console_write("[KGDB] boot resuming with debugger support armed "
+                      "(gdb may attach later)\n");
+    }
+    kgdb_uart_enable_rx_irq();
+}
+
+/*
+ * Called from the idle loop.  When the stub is armed and the debugger has
+ * sent anything (attach handshake, Ctrl-C break-in, ...), freeze the
+ * current register state and enter a stop context.  This is what makes a
+ * late `target remote` work after the boot rendezvous timed out.
+ */
+void kgdb_poll(void) {
+    if (!g_kgdb_armed || !g_kgdb_uart_ready || g_kgdb_in_stop) return;
+
+    unsigned char c0;
+    int first = -1;
+    /*
+     * Only a packet start ('$') or an in-band interrupt (0x03) begins a
+     * debugger interaction.  Anything else is line noise to ignore here:
+     * in particular the '+' acknowledgement gdb sends for our final OK
+     * reply and then closes the connection — treating that as "debugger
+     * wants to talk" used to enter a stop context with no debugger on the
+     * other end.  A TCP disconnect can also surface as a 0-byte break.
+     */
+    for (int drain = 0; drain < 64; drain++) {
+        if (kgdb_rx_ring_pop(&c0)) first = (int)c0;
+        else {
+            first = kgdb_uart_getc();
+            if (first < 0) return;
+        }
+        if (first == '$' || first == 0x03) break;
+        first = -1;
+    }
+    if (first < 0) return;
+
+    /* Freeze the current context so gdb has a coherent register view.  A
+     * running-context stop cannot restore arbitrary register edits later
+     * (documented limitation), but breakpoints, memory and unwinding are
+     * all real. */
+    struct kgdb_exc_frame f;
+    kgdb_capture_live_frame(&f);
+
+    unsigned long flags;
+    asm volatile ("pushfq\n\tpop %0\n\tcli" : "=r"(flags) :: "memory");
+    g_active_frame = &f;
+    g_kgdb_in_stop = 1;
+
+    serial_trace("[KGDB] debugger traffic while running: stopping\n");
+    if (kgdb_handle_remote((char)first) != 0) {
+        kgdb_rsp_wait_commands(0);
+    }
+
+    g_kgdb_in_stop = 0;
+    g_active_frame = NULL;
+    if (flags & 0x200UL) asm volatile ("sti" ::: "memory");
+}
+
+/* ================================================================
+ * Exception glue.  INT3 (#BP, IST=3 gate) and #DB report their frozen
+ * frames to the RSP stub when the debugger is armed; otherwise the
+ * historical in-kernel text debugger runs unchanged.
  * ================================================================ */
 void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
     if (!g_kgdb.initialized || !frame) return;
+    if (g_kgdb.in_handler) return;           /* recursive INT3: ignore */
 
-    /* FIXED (v4.6.0): RPT-§8.2 — a same-privilege interrupt does not push
-     * RSP/SS, so those frame slots hold stale stack data.  Normalise them
-     * the same way exception.c's generic path does (display/debugger only;
-     * the return path ignores these slots for ring-0 frames). */
-    if ((frame->cs & 3) != 3) {
-        frame->rsp = (uint64_t)(uintptr_t)&frame->rsp;
-        frame->ss  = 0x10;
-    }
-
-    /* Re-entrancy guard */
-    if (g_kgdb.in_handler) {
-        /* Oops — recursive debugger entry. Just continue. */
-        return;
-    }
-    g_kgdb.in_handler = 1;
-    g_active_frame = frame;
-
-    /* FIXED (v4.6.0): RPT-§15.5 — the CPU pushes RIP pointing AFTER the
-     * INT3 byte (0xCC).  The old code ALWAYS rolled RIP back by one, so
-     * resuming from a manual INT3 re-executed the 0xCC and trapped in an
-     * endless debugger loop.  Only a breakpoint we own is rolled back
-     * (we restore the original byte and re-execute it under TF); a manual
-     * INT3 keeps the CPU's RIP so "continue" makes progress. */
+    /* FIXED (v4.8.0): #BP is delivered through an IST=3 gate (irq.c), so
+     * the CPU always pushed a full frame including RSP/SS, even from ring 0.
+     * The old "same privilege => no RSP/SS" normalisation overwrote the
+     * real interrupted RSP with the debugger's own stack address, which
+     * broke GDB stack unwinding.  Trust the frame as pushed. */
     uint64_t int3_addr = frame->rip - 1;
     int bp_idx = kgdb_find_bp(int3_addr);
 
-    if (bp_idx >= 0) {
-        /* KGDB (v4.2.6) - Our breakpoint: restore original byte,
-         * single-step over it, then re-insert 0xCC. */
-        uint8_t *ptr = (uint8_t *)int3_addr;
-        *ptr = g_kgdb.bps[bp_idx].saved_byte;
+    if (g_kgdb_armed && g_kgdb_uart_ready) {
+        g_kgdb.in_handler = 1;
+        if (bp_idx >= 0) {
+            /* Restore the original instruction: gdb must see the
+             * breakpoint address as the stop PC and the real instruction
+             * when it reads text memory. */
+            *((volatile uint8_t *)(uintptr_t)int3_addr) =
+                g_kgdb.bps[bp_idx].saved_byte;
+            g_kgdb.step_bp_addr = int3_addr;  /* re-insert on resume */
+            frame->rip = int3_addr;
+        }
+        g_kgdb.single_step = 0;
+        g_rsp_resume_mode = KGDB_RESUME_NONE;
+        g_active_frame = frame;
+        serial_trace("[KGDB] breakpoint stop: frame handed to gdb\n");
+        kgdb_rsp_wait_commands(1);
+        serial_trace("[KGDB] breakpoint resume: returning to frame\n");
+        g_active_frame = NULL;
+        g_kgdb.in_handler = 0;
+        return;
+    }
 
-        /* Re-execute the original instruction, then #DB fires. */
+    /* ---- in-kernel text debugger (pre-S2 behaviour) ---- */
+    g_kgdb.in_handler = 1;
+    g_active_frame = frame;
+
+    if (bp_idx >= 0) {
+        *((volatile uint8_t *)(uintptr_t)int3_addr) =
+            g_kgdb.bps[bp_idx].saved_byte;
         frame->rip = int3_addr;
         kgdb_set_tf(frame);
         g_kgdb.single_step = 1;
@@ -680,12 +1663,9 @@ void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
 
         g_active_frame = NULL;
         g_kgdb.in_handler = 0;
-        return;  /* iretq will execute the original instruction, then #DB fires */
+        return;
     }
 
-    /* KGDB (v4.2.6) - Not our breakpoint (manual INT3 or INT3 instruction).
-     * Enter command loop directly; frame->rip already points past the
-     * 0xCC, which is where execution must resume. */
     console_write("\n");
     console_write("--- KGDB Breakpoint Hit ---\n");
     {
@@ -715,47 +1695,58 @@ void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
     g_kgdb.in_handler = 0;
 }
 
-/* ================================================================
- * KGDB (v4.2.6) - Debug exception handler (#DB, vector 1)
- *
- * Called from assembly when #DB fires.
- * In our case, #DB is used for single-step (TF=1).
- * After single-stepping over a breakpoint, re-insert 0xCC.
- * ================================================================ */
 void kgdb_handle_debug(struct kgdb_exc_frame *frame) {
     if (!g_kgdb.initialized || !frame) return;
 
-    /* FIXED (v4.6.0): RPT-§8.2 — ring-0 #DB frames have no CPU-pushed
-     * RSP/SS slots; normalise for the debugger's register view. */
+    /*
+     * FIXED (v4.8.0): the #DB gate has IST=0 (irq.c), so a ring-0 #DB does
+     * not push RSP/SS: offsets 160/168 of struct kgdb_exc_frame are live
+     * stack of the interrupted context.  Publishing the interrupted RSP
+     * through them corrupts the return address the interrupted function
+     * will pop.  Report the saved RSP/SS through the override slot the
+     * register accessors consult instead (and leave the frame memory
+     * untouched).
+     */
     if ((frame->cs & 3) != 3) {
-        frame->rsp = (uint64_t)(uintptr_t)&frame->rsp;
-        frame->ss  = 0x10;
+        g_rsp_rsp_override = (uint64_t)(uintptr_t)&frame->rip;
+        g_rsp_ss_override = 0x10;
+        g_rsp_override_valid = 1;
     }
 
-    /* KGDB (v4.2.6) - If not in single-step mode, ignore */
-    if (!g_kgdb.single_step) {
-        return;
+    if (!g_kgdb.single_step || g_kgdb.in_handler) {
+        g_rsp_override_valid = 0;
+        return;                              /* not a debugger stop */
     }
 
-    /* FIXED (v4.6.0): RPT-§15.5 — publish the stopped frame so the GDB
-     * RSP register commands operate on it. */
+    g_kgdb.in_handler = 1;
     g_active_frame = frame;
 
-    /* KGDB (v4.2.6) - Re-insert 0xCC at the breakpoint we stepped over */
+    /* Re-insert the 0xCC byte we stepped over, if any. */
     if (g_kgdb.step_bp_addr != 0) {
         int bp_idx = kgdb_find_bp(g_kgdb.step_bp_addr);
         if (bp_idx >= 0) {
-            uint8_t *ptr = (uint8_t *)g_kgdb.step_bp_addr;
-            *ptr = 0xCC;
+            *((volatile uint8_t *)(uintptr_t)g_kgdb.step_bp_addr) = 0xCC;
         }
         g_kgdb.step_bp_addr = 0;
     }
-
-    /* Clear TF and single-step mode */
     kgdb_clear_tf(frame);
     kgdb_single_step_disable();
 
-    /* Enter command loop */
+    if (g_kgdb_armed && g_kgdb_uart_ready) {
+        if (g_rsp_resume_mode == KGDB_RESUME_STEP) {
+            g_rsp_resume_mode = KGDB_RESUME_NONE;
+            serial_trace("[KGDB] single-step stop: frame handed to gdb\n");
+            kgdb_rsp_wait_commands(1);
+        }
+        /* KGDB_RESUME_CONTINUE: the #DB was just the silent step over a
+         * software breakpoint before a continue; resume immediately. */
+        g_active_frame = NULL;
+        g_kgdb.in_handler = 0;
+        g_rsp_override_valid = 0;
+        return;
+    }
+
+    /* ---- in-kernel text debugger single-step (pre-S2 behaviour) ---- */
     console_write("\n--- KGDB Single-Step Complete ---\n");
     {
         char buf[32];
@@ -769,470 +1760,200 @@ void kgdb_handle_debug(struct kgdb_exc_frame *frame) {
 
     kgdb_command_loop(frame);
     g_active_frame = NULL;
+    g_kgdb.in_handler = 0;
+    g_rsp_override_valid = 0;
 }
 
 /* ================================================================
- * KGDB_RSP (v4.2.7) - GDB Remote Serial Protocol support
- *
- * Implements a minimal GDB remote-serial-protocol target (the "stub"
- * in GDB terminology) over a serial line.  The protocol
- * uses ASCII hex encoding with `$` packet start, `#` checksum, and
- * `+` / `-` acknowledgements.
- *
- * For integration: connect a serial port (e.g. COM1) to GDB via
- * `target remote /dev/ttyS0` or `target remote localhost:1234` if
- * the serial port is forwarded through QEMU's `-serial tcp::1234`.
+ * S2 self-test hook (called from kernel_selftest(); never blocks, never
+ * touches the wire).  It exercises the real RSP framing, checksum, hex,
+ * register pack/unpack and breakpoint-table code paths through the same
+ * functions gdb drives at run time.
  * ================================================================ */
+static volatile unsigned char g_kgdb_test_scratch[16];
 
-/* KGDB_RSP (v4.2.7) - Convert a nibble (0-15) to hex character */
-static char kgdb_nibble_to_hex(uint8_t nib) {
-    return (char)(nib < 10 ? '0' + nib : 'a' + (nib - 10));
+static void kgdb_test_capture_begin(void) {
+    g_rsp_capture_on = 1;
+    g_rsp_capture_len = 0;
+    g_rsp_capture[0] = '\0';
+    kgdb_rsp_parser_reset();
 }
 
-/* KGDB_RSP (v4.2.7) - Convert a hex character to nibble value */
-static int kgdb_hex_to_nibble(char c) {
-    if (c >= '0' && c <= '9') return (int)(c - '0');
-    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-    return -1;
+static const char *kgdb_test_capture_end(void) {
+    g_rsp_capture_on = 0;
+    g_rsp_capture[g_rsp_capture_len] = '\0';
+    return g_rsp_capture;
 }
 
-/* KGDB_RSP (v4.2.7) - Compute GDB RSP checksum (sum of all bytes mod 256) */
-static uint8_t kgdb_rsp_checksum(const char *data, int len) {
-    uint8_t sum = 0;
-    for (int i = 0; i < len; i++) {
-        sum += (uint8_t)data[i];
-    }
-    return sum;
-}
-
-/* KGDB_RSP (v4.2.7) - GDB RSP state machine */
-#define KGDB_RSP_BUF_SIZE 1024
-static char    kgdb_rsp_buf[KGDB_RSP_BUF_SIZE];
-static int     kgdb_rsp_len = 0;
-static int     kgdb_rsp_in_packet = 0;
-static int     kgdb_rsp_escape = 0;
-static int     kgdb_rsp_in_checksum = 0;
-static uint8_t kgdb_rsp_checksum_rx = 0;
-static int     kgdb_rsp_checksum_count = 0;
-
-/*
- * KGDB_RSP (v4.2.7) - Send a response packet to GDB.
- * Format: $<data>#<checksum>
- * Automatically sends ACK (+) before the packet.
- */
-static void kgdb_rsp_send(const char *data) {
-    /* Send acknowledgement */
-    console_putc('+');
-
-    /* Send packet start */
-    console_putc('$');
-
-    /* Send data */
-    int len = 0;
-    uint8_t csum = 0;
-    while (data[len] != '\0') {
-        console_putc(data[len]);
-        csum += (uint8_t)data[len];
-        len++;
-    }
-
-    /* Send checksum */
-    console_putc('#');
-    console_putc(kgdb_nibble_to_hex((csum >> 4) & 0xF));
-    console_putc(kgdb_nibble_to_hex(csum & 0xF));
-}
-
-/* KGDB_RSP (v4.2.7) - Send a simple OK response */
-static void kgdb_rsp_send_ok(void) {
-    kgdb_rsp_send("OK");
-}
-
-/* KGDB_RSP (v4.2.7) - Send an error response */
-static void kgdb_rsp_send_error(uint8_t err) {
-    char buf[4];
-    buf[0] = 'E';
-    buf[1] = kgdb_nibble_to_hex((err >> 4) & 0xF);
-    buf[2] = kgdb_nibble_to_hex(err & 0xF);
-    buf[3] = '\0';
-    kgdb_rsp_send(buf);
-}
-
-/* KGDB_RSP (v4.2.7) - Read registers and format as hex string.
- *
- * FIXED (v4.6.0): RPT-§15.5 — when a breakpoint/single-step handler is
- * active the packet must describe the STOPPED TASK's frame, not the
- * stub's own registers.  The old implementation always sampled the
- * latter, so `info registers` in GDB showed debugger internals. */
-static void kgdb_rsp_read_regs(char *out, int out_sz) {
-    struct kgdb_exc_frame live;
-    const struct kgdb_exc_frame *f = g_active_frame;
-
-    if (!f) {
-        /* No frozen frame (software request): sample the stub's own
-         * registers so the reply is still a well-formed register packet.
-         * Memory outputs need no allocatable GPRs. */
-        memset(&live, 0, sizeof(live));
-        asm volatile (
-            "mov %%rax, %0\n"
-            "mov %%rbx, %1\n"
-            "mov %%rcx, %2\n"
-            "mov %%rdx, %3\n"
-            "mov %%rsi, %4\n"
-            "mov %%rdi, %5\n"
-            "mov %%rbp, %6\n"
-            "mov %%rsp, %7\n"
-            "mov %%r8,  %8\n"
-            "mov %%r9,  %9\n"
-            "mov %%r10, %10\n"
-            "mov %%r11, %11\n"
-            "mov %%r12, %12\n"
-            "mov %%r13, %13\n"
-            "mov %%r14, %14\n"
-            "mov %%r15, %15\n"
-            : "=m"(live.rax), "=m"(live.rbx), "=m"(live.rcx), "=m"(live.rdx),
-              "=m"(live.rsi), "=m"(live.rdi), "=m"(live.rbp), "=m"(live.rsp),
-              "=m"(live.r8),  "=m"(live.r9),  "=m"(live.r10), "=m"(live.r11),
-              "=m"(live.r12), "=m"(live.r13), "=m"(live.r14), "=m"(live.r15)
-            :
-            : "memory"
-        );
-        asm volatile ("lea (%%rip), %0" : "=r"(live.rip));
-        asm volatile ("pushfq\n\tpop %0" : "=r"(live.rflags) :: "memory");
-        live.cs = 0x08;
-        live.ss = 0x10;
-        f = &live;
-    }
-
-    /* GDB expects registers in order: RAX, RBX, RCX, RDX, RSI, RDI,
-     * RBP, RSP, R8-R15, RIP, EFLAGS, CS, SS, DS, ES, FS, GS */
-    uint64_t reg_order[] = {
-        f->rax, f->rbx, f->rcx, f->rdx,
-        f->rsi, f->rdi, f->rbp, f->rsp,
-        f->r8,  f->r9,  f->r10, f->r11,
-        f->r12, f->r13, f->r14, f->r15,
-        f->rip, f->rflags,
-        f->cs ? f->cs : 0x08,   /* CS */
-        f->ss ? f->ss : 0x10,   /* SS */
-        0x10,  /* DS */
-        0x10,  /* ES */
-        0x10,  /* FS */
-        0x10   /* GS */
-    };
-
-    int pos = 0;
-    int num_regs = (int)(sizeof(reg_order) / sizeof(reg_order[0]));
-    for (int i = 0; i < num_regs && pos < out_sz - 20; i++) {
-        uint64_t val = reg_order[i];
-        /* GDB stores registers in target byte order (little-endian for x86_64) */
-        for (int b = 0; b < 8; b++) {
-            uint8_t byte = (uint8_t)(val & 0xFF);
-            out[pos++] = kgdb_nibble_to_hex((byte >> 4) & 0xF);
-            out[pos++] = kgdb_nibble_to_hex(byte & 0xF);
-            val >>= 8;
-        }
-    }
-    out[pos] = '\0';
-}
-
-/* KGDB_RSP - write registers from a GDB hex packet into the stopped frame.
- *
- * FIXED (v4.6.0): RPT-§15.5 — this used to be a no-op that still
- * answered "OK", so `set $rip=...` / `set $rax=...` from GDB silently did
- * nothing while claiming success.  The 25-register g packet is now
- * decoded and applied to the frozen frame (packets shorter than the GPR
- * set + RIP are rejected).
- */
-static int kgdb_rsp_write_regs(const char *hex) {
-    if (!g_active_frame || !hex) return -1;
-
-    uint64_t vals[25];
+static void kgdb_test_feed_packet(const char *payload) {
+    char pkt[KGDB_RSP_BUF_SIZE + 16];
     int n = 0;
-    while (n < 25 && *hex != '\0') {
-        uint64_t v = 0;
+    uint8_t csum = 0;
+
+    pkt[n++] = '$';
+    for (int i = 0; payload[i] != '\0' && n < (int)sizeof(pkt) - 5; i++) {
+        pkt[n++] = payload[i];
+        csum += (uint8_t)payload[i];
+    }
+    pkt[n++] = '#';
+    pkt[n++] = kgdb_rsp_nib_to_hex((uint8_t)((csum >> 4) & 0xF));
+    pkt[n++] = kgdb_rsp_nib_to_hex((uint8_t)(csum & 0xF));
+    pkt[n] = '\0';
+
+    for (int i = 0; i < n; i++) (void)kgdb_handle_remote(pkt[i]);
+}
+
+int kgdb_selftest(void) {
+    struct kgdb_exc_frame *saved_frame = g_active_frame;
+    struct kgdb_exc_frame f1, f2;
+    const char *cap;
+
+    /* ---- 1. RSP checksum of known packets ---- */
+    selftest_check("kgdb: RSP checksum (OK=0x9a, S05=0xb8)",
+                   kgdb_rsp_checksum("OK", 2) == 0x9A &&
+                   kgdb_rsp_checksum("S05", 3) == 0xB8);
+
+    /* ---- 2. hex nibble round-trip ---- */
+    {
+        int ok = 1;
         for (int i = 0; i < 16; i++) {
-            int nib = kgdb_hex_to_nibble(hex[i]);
-            if (nib < 0) return -1;
-            v = (v << 4) | (uint64_t)nib;
+            char h = kgdb_rsp_nib_to_hex((uint8_t)i);
+            if (kgdb_rsp_hex_to_nib(h) != i) ok = 0;
         }
-        vals[n++] = v;
-        hex += 16;
+        if (kgdb_rsp_hex_to_nib('A') != 10) ok = 0;
+        if (kgdb_rsp_hex_to_nib('F') != 15) ok = 0;
+        if (kgdb_rsp_hex_to_nib('z') != -1) ok = 0;
+        selftest_check("kgdb: RSP hex nibble encode/decode", ok);
     }
-    if (n < 17) return -1;   /* GPR set + RIP required */
 
-    struct kgdb_exc_frame *f = g_active_frame;
-    f->rax = vals[0];  f->rbx = vals[1];  f->rcx = vals[2];  f->rdx = vals[3];
-    f->rsi = vals[4];  f->rdi = vals[5];  f->rbp = vals[6];  f->rsp = vals[7];
-    f->r8  = vals[8];  f->r9  = vals[9];  f->r10 = vals[10]; f->r11 = vals[11];
-    f->r12 = vals[12]; f->r13 = vals[13]; f->r14 = vals[14]; f->r15 = vals[15];
-    f->rip = vals[16];
-    if (n > 17) f->rflags = vals[17];
-    if (n > 18) f->cs     = vals[18];
-    if (n > 19) f->ss     = vals[19];
+    /* ---- 3. '?' packet framing: ACK + S05 with correct checksum ---- */
+    g_active_frame = NULL;
+    kgdb_test_capture_begin();
+    kgdb_test_feed_packet("?");
+    cap = kgdb_test_capture_end();
+    selftest_check("kgdb: RSP '?' reply is +$S05#b8",
+                   strcmp(cap, "+$S05#b8") == 0);
+
+    /* ---- 4. corrupt checksum is NAKed, packet not executed ---- */
+    {
+        const char bad[] = "$?#00";
+        kgdb_test_capture_begin();
+        for (int i = 0; bad[i] != '\0'; i++) (void)kgdb_handle_remote(bad[i]);
+        cap = kgdb_test_capture_end();
+        selftest_check("kgdb: RSP bad checksum NAKed", strcmp(cap, "-") == 0);
+    }
+
+    /* ---- 5. 'g' packet: legacy amd64 layout, 24 regs / 164 bytes ---- */
+    memset(&f1, 0, sizeof(f1));
+    f1.rax = 0x1122334455667788ULL;
+    f1.rbx = 0x0102030405060708ULL;
+    f1.rcx = 0x0F0E0D0C0B0A0908ULL;
+    f1.rdx = 0xA1B2C3D4E5F60718ULL;
+    f1.rbp = 0x7FFF0000DEADBEEFULL;
+    f1.rsp = 0xFFFFFF8000001000ULL;
+    f1.r12 = 0x1200000012000000ULL;
+    f1.rip = 0x0200000000012345ULL;
+    f1.rflags = 0x246ULL;
+    f1.cs = 0x08;
+    f1.ss = 0x10;
+    g_active_frame = &f1;
+    kgdb_test_capture_begin();
+    kgdb_test_feed_packet("g");
+    cap = kgdb_test_capture_end();
+    {
+        int ok = 1;
+        /* '+' '$' <328 hex> '#' <2 hex> */
+        if (strlen(cap) != 1 + 1 + 328 + 1 + 2) ok = 0;
+        if (cap[0] != '+' || cap[1] != '$') ok = 0;
+        if (strncmp(cap + 2, "8877665544332211", 16) != 0) ok = 0;  /* rax LE */
+        if (strncmp(cap + 2 + 16, "0807060504030201", 16) != 0) ok = 0; /* rbx */
+        /* rip is register 16 -> hex offset 16*16 */
+        if (strncmp(cap + 2 + 16 * 16, "4523010000000002", 16) != 0) ok = 0;
+        /* eflags is register 17, 4 bytes: 0x00000246 -> "46020000" */
+        if (strncmp(cap + 2 + 16 * 16 + 16, "46020000", 8) != 0) ok = 0;
+        /* cs is register 18 (4 bytes): 08 00 00 00 */
+        if (strncmp(cap + 2 + 16 * 16 + 16 + 8, "08000000", 8) != 0) ok = 0;
+        selftest_check("kgdb: RSP 'g' = 24-reg legacy amd64 packet (164 bytes)", ok);
+    }
+
+    /* ---- 6. 'G' register write round-trip through the same wire format ---- */
+    {
+        char payload[KGDB_RSP_BUF_SIZE];
+        int n = 0;
+        payload[n++] = 'G';
+        for (int i = 0; i < 328; i++) payload[n++] = cap[2 + i];
+        payload[n] = '\0';
+        memset(&f2, 0, sizeof(f2));
+        g_active_frame = &f2;
+        kgdb_test_capture_begin();
+        kgdb_test_feed_packet(payload);
+        cap = kgdb_test_capture_end();
+        int ok = (strcmp(cap, "+$OK#9a") == 0) &&
+                 f2.rax == f1.rax && f2.rbx == f1.rbx &&
+                 f2.rcx == f1.rcx && f2.rdx == f1.rdx &&
+                 f2.rbp == f1.rbp && f2.rsp == f1.rsp &&
+                 f2.r12 == f1.r12 && f2.rip == f1.rip &&
+                 f2.rflags == f1.rflags &&
+                 f2.cs == 0x08 && f2.ss == 0x10;
+        selftest_check("kgdb: RSP 'G' round-trips the register file", ok);
+    }
+
+    /* ---- 7. 'p' single-register read ---- */
+    {
+        g_active_frame = &f1;
+        kgdb_test_capture_begin();
+        kgdb_test_feed_packet("p0");
+        cap = kgdb_test_capture_end();
+        int ok = (strncmp(cap, "+$8877665544332211#", 19) == 0);
+        kgdb_test_capture_begin();
+        kgdb_test_feed_packet("p10");        /* 0x10 = RIP */
+        cap = kgdb_test_capture_end();
+        if (strncmp(cap, "+$4523010000000002#", 19) != 0) ok = 0;
+        selftest_check("kgdb: RSP 'p' single-register read", ok);
+    }
+
+    /* ---- 8. Z0/z0 set and clear a breakpoint on a scratch buffer ---- */
+    {
+        uint64_t addr = (uint64_t)(uintptr_t)&g_kgdb_test_scratch[0];
+        char hexaddr[24];
+        char payload[64];
+        int ok = 1;
+
+        g_kgdb_test_scratch[0] = 0x11;
+        g_kgdb_test_scratch[1] = 0x22;
+        uitoa_hex(addr, hexaddr, sizeof(hexaddr));
+
+        g_active_frame = NULL;
+        snprintf(payload, sizeof(payload), "Z0,%s,1", hexaddr);
+        kgdb_test_capture_begin();
+        kgdb_test_feed_packet(payload);
+        cap = kgdb_test_capture_end();
+        if (strcmp(cap, "+$OK#9a") != 0) ok = 0;
+        if (g_kgdb_test_scratch[0] != 0xCC) ok = 0;
+
+        snprintf(payload, sizeof(payload), "z0,%s,1", hexaddr);
+        kgdb_test_capture_begin();
+        kgdb_test_feed_packet(payload);
+        cap = kgdb_test_capture_end();
+        if (strcmp(cap, "+$OK#9a") != 0) ok = 0;
+        if (g_kgdb_test_scratch[0] != 0x11) ok = 0;
+        if (g_kgdb.bp_count != 0) ok = 0;
+        selftest_check("kgdb: RSP 'Z0'/'z0' write+restore INT3", ok);
+    }
+
+    /* ---- 9. qSupported advertises the packet limit we implement ---- */
+    kgdb_test_capture_begin();
+    kgdb_test_feed_packet("qSupported:multiprocess+");
+    cap = kgdb_test_capture_end();
+    selftest_check("kgdb: RSP qSupported reports PacketSize",
+                   strncmp(cap, "+$PacketSize=400#", 17) == 0);
+
+    /* Leave no debugger state behind for the rest of the boot. */
+    kgdb_breakpoint_clear_all();
+    g_rsp_resume_mode = KGDB_RESUME_NONE;
+    g_rsp_capture_on = 0;
+    g_active_frame = saved_frame;
+    kgdb_rsp_parser_reset();
+
     return 0;
-}
-
-/* KGDB_RSP (v4.2.7) - Read memory and format as hex */
-static void kgdb_rsp_read_mem(uint64_t addr, uint32_t len, char *out, int out_sz) {
-    int pos = 0;
-    for (uint32_t i = 0; i < len && pos < out_sz - 3; i++) {
-        uint8_t byte = *((volatile uint8_t *)(uintptr_t)(addr + i));
-        out[pos++] = kgdb_nibble_to_hex((byte >> 4) & 0xF);
-        out[pos++] = kgdb_nibble_to_hex(byte & 0xF);
-    }
-    out[pos] = '\0';
-}
-
-/* KGDB_RSP (v4.2.7) - Write memory from hex string */
-static int kgdb_rsp_write_mem(uint64_t addr, uint32_t len, const char *hex) {
-    for (uint32_t i = 0; i < len; i++) {
-        int hi = kgdb_hex_to_nibble(hex[i * 2]);
-        int lo = kgdb_hex_to_nibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return -1;
-        uint8_t byte = (uint8_t)((hi << 4) | lo);
-        *((volatile uint8_t *)(uintptr_t)(addr + i)) = byte;
-    }
-    return 0;
-}
-
-/* KGDB_RSP (v4.2.7) - Parse a hex number from the command buffer */
-static int kgdb_rsp_parse_hex(const char **p, uint64_t *val) {
-    *val = 0;
-    int count = 0;
-    while (**p) {
-        int nib = kgdb_hex_to_nibble(**p);
-        if (nib < 0) break;
-        *val = (*val << 4) | (uint64_t)nib;
-        (*p)++;
-        count++;
-    }
-    return count;
-}
-
-/* KGDB_RSP (v4.2.7) - Process a complete GDB RSP command packet */
-static void kgdb_rsp_process_command(const char *cmd) {
-    if (*cmd == '\0') {
-        kgdb_rsp_send_ok();
-        return;
-    }
-
-    switch (cmd[0]) {
-    case '?': {
-        /* Report signal — we report SIGTRAP (5) since we stopped at a breakpoint */
-        kgdb_rsp_send("S05");
-        break;
-    }
-
-    case 'g': {
-        /* Read all registers */
-        char regs[1024];
-        kgdb_rsp_read_regs(regs, sizeof(regs));
-        kgdb_rsp_send(regs);
-        break;
-    }
-
-    case 'G': {
-        /* Write all registers.
-         * FIXED (v4.6.0): RPT-§15.5 — errors are reported instead of
-         * blindly answering OK (the old code was a no-op). */
-        if (kgdb_rsp_write_regs(cmd + 1) == 0) {
-            kgdb_rsp_send_ok();
-        } else {
-            kgdb_rsp_send_error(0x16);   /* EINVAL */
-        }
-        break;
-    }
-
-    case 'm': {
-        /* Read memory: m addr,len */
-        const char *p = cmd + 1;
-        uint64_t addr = 0;
-        uint64_t len = 0;
-        if (kgdb_rsp_parse_hex(&p, &addr) == 0) { kgdb_rsp_send_error(0x22); break; }
-        if (*p == ',') p++;
-        if (kgdb_rsp_parse_hex(&p, &len) == 0) { kgdb_rsp_send_error(0x22); break; }
-        if (len > 512) len = 512;  /* Limit response size */
-        {
-            char *mem_buf = (char *)kmalloc((size_t)(len * 2 + 1));
-            if (mem_buf) {
-                kgdb_rsp_read_mem(addr, (uint32_t)len, mem_buf, (int)(len * 2 + 1));
-                kgdb_rsp_send(mem_buf);
-                kfree(mem_buf);
-            } else {
-                kgdb_rsp_send_error(0x0C);  /* ENOMEM */
-            }
-        }
-        break;
-    }
-
-    case 'M': {
-        /* Write memory: M addr,len:data */
-        const char *p = cmd + 1;
-        uint64_t addr = 0;
-        uint64_t len = 0;
-        if (kgdb_rsp_parse_hex(&p, &addr) == 0) { kgdb_rsp_send_error(0x22); break; }
-        if (*p == ',') p++;
-        if (kgdb_rsp_parse_hex(&p, &len) == 0) { kgdb_rsp_send_error(0x22); break; }
-        if (*p == ':') p++;
-        if (kgdb_rsp_write_mem(addr, (uint32_t)len, p) == 0) {
-            kgdb_rsp_send_ok();
-        } else {
-            kgdb_rsp_send_error(0x0E);  /* EFAULT */
-        }
-        break;
-    }
-
-    case 's': {
-        /* Single step — enable TF on the STOPPED frame and resume.
-         * The caller resumes execution for 's'.  Without an exception
-         * frame there is nothing to single-step; report unsupported
-         * instead of silently doing nothing (old behaviour). */
-        if (!g_active_frame) {
-            kgdb_rsp_send_error(0x22);
-            break;
-        }
-        g_active_frame->rflags |= (1ULL << 8);   /* TF */
-        g_kgdb.single_step = 1;
-        g_kgdb.step_bp_addr = 0;
-        break;
-    }
-
-    case 'c': {
-        /* Continue — resume execution.  Drop any pending single-step
-         * state first so a stale TF cannot re-enter the debugger. */
-        g_kgdb.single_step = 0;
-        g_kgdb.step_bp_addr = 0;
-        break;
-    }
-
-    case 'Z': {
-        /* Set breakpoint: Z0,addr,kind */
-        if (cmd[1] == '0' && cmd[2] == ',') {
-            const char *p = cmd + 3;
-            uint64_t addr = 0;
-            if (kgdb_rsp_parse_hex(&p, &addr) > 0) {
-                if (kgdb_breakpoint_set(addr) == 0) {
-                    kgdb_rsp_send_ok();
-                } else {
-                    kgdb_rsp_send_error(0x0C);  /* ENOMEM / no slots */
-                }
-            } else {
-                kgdb_rsp_send_error(0x22);  /* EINVAL */
-            }
-        } else {
-            /* Other Z types (Z1=hw watchpoint, Z2=read watchpoint, etc.) */
-            kgdb_rsp_send("");  /* Not supported */
-        }
-        break;
-    }
-
-    case 'z': {
-        /* Remove breakpoint: z0,addr,kind */
-        if (cmd[1] == '0' && cmd[2] == ',') {
-            const char *p = cmd + 3;
-            uint64_t addr = 0;
-            if (kgdb_rsp_parse_hex(&p, &addr) > 0) {
-                if (kgdb_breakpoint_clear(addr) == 0) {
-                    kgdb_rsp_send_ok();
-                } else {
-                    kgdb_rsp_send_error(0x22);  /* EINVAL */
-                }
-            } else {
-                kgdb_rsp_send_error(0x22);
-            }
-        } else {
-            kgdb_rsp_send("");  /* Not supported */
-        }
-        break;
-    }
-
-    default:
-        /* Unknown command — send empty response (GDB interprets as unsupported) */
-        kgdb_rsp_send("");
-        break;
-    }
-}
-
-/*
- * kgdb_handle_remote: Process a single byte from the GDB RSP serial stream.
- *
- * Returns 1 if the caller should continue polling, 0 if execution should
- * resume (after a 'c' or 's' command).
- */
-int kgdb_handle_remote(char c) {
-    /* Handle GDB interrupt (Ctrl-C = 0x03) */
-    if (c == 0x03) {
-        /* GDB sent Ctrl-C — we should stop and enter the debugger */
-        kgdb_rsp_send("S02");  /* SIGINT */
-        return 1;
-    }
-
-    if (!kgdb_rsp_in_packet) {
-        if (c == '$') {
-            /* Start of packet */
-            kgdb_rsp_in_packet = 1;
-            kgdb_rsp_len = 0;
-            kgdb_rsp_escape = 0;
-            kgdb_rsp_in_checksum = 0;
-            kgdb_rsp_checksum_rx = 0;
-            kgdb_rsp_checksum_count = 0;
-        } else if (c == '+') {
-            /* ACK from GDB — ignore */
-        } else if (c == '-') {
-            /* NAK from GDB — should resend, but we'll ignore for simplicity */
-        }
-        return 1;
-    }
-
-    /* Inside a packet */
-    if (kgdb_rsp_escape) {
-        /* Escape sequence: }^X means XOR with 0x20 */
-        kgdb_rsp_escape = 0;
-        c ^= 0x20;
-    } else if (c == '}') {
-        kgdb_rsp_escape = 1;
-        return 1;
-    } else if (c == '#') {
-        /* End of packet body, now expect 2 checksum bytes */
-        kgdb_rsp_checksum_rx = kgdb_rsp_checksum(kgdb_rsp_buf, kgdb_rsp_len);
-        kgdb_rsp_checksum_count = 0;
-        kgdb_rsp_in_checksum = 1;
-        return 1;
-    }
-
-    /* Check if we're in checksum mode */
-    if (kgdb_rsp_in_checksum) {
-        int nib = kgdb_hex_to_nibble(c);
-        if (nib >= 0) {
-            kgdb_rsp_checksum_count++;
-            if (kgdb_rsp_checksum_count == 2) {
-                /* Packet complete */
-                kgdb_rsp_buf[kgdb_rsp_len] = '\0';
-                kgdb_rsp_in_packet = 0;
-                kgdb_rsp_in_checksum = 0;
-
-                /* Process the command */
-                int should_resume = 0;
-                if (kgdb_rsp_len > 0) {
-                    char first = kgdb_rsp_buf[0];
-                    if (first == 'c' || first == 's') {
-                        should_resume = 1;
-                    }
-                }
-                kgdb_rsp_process_command(kgdb_rsp_buf);
-
-                if (should_resume) {
-                    return 0;  /* Resume execution */
-                }
-            }
-        }
-        return 1;
-    }
-
-    /* Normal packet data */
-    if (kgdb_rsp_len < KGDB_RSP_BUF_SIZE - 1) {
-        kgdb_rsp_buf[kgdb_rsp_len++] = c;
-    }
-
-    return 1;
 }
