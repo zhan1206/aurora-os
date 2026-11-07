@@ -370,6 +370,140 @@ static int ramfs_rmdir(struct inode *dir, const char *name) {
     return 0;
 }
 
+/* ================================================================
+ * ramfs_rename: rename/move an entry within one ramfs instance
+ *
+ * 1.0 backlog S10: ramfs had no rename operation at all, so
+ * SYS_RENAME -> vfs_rename -> dir->ops->rename could never work on the
+ * default ramfs root (the shell's `mv` was impossible).  This implements
+ * POSIX rename inside ramfs:
+ *   - the source entry is detached from its directory first,
+ *   - an existing target is replaced (file -> file, dir -> empty dir only),
+ *   - a moved directory keeps the parent link counts right,
+ *   - the node's inode (and therefore any open file) is preserved.
+ * Everything happens under ramfs_lock; the replaced node is released after
+ * the lock is dropped so that open descriptors on it stay valid (the same
+ * deferred-destroy contract unlink/rmdir use).
+ * ================================================================ */
+static int ramfs_rename(struct inode *olddir, const char *oldname,
+                        struct inode *newdir, const char *newname) {
+    if (!olddir || !newdir || !oldname || !newname) return -1;
+    /* Both directories must belong to this ramfs instance: vfs_rename()
+     * already rejects cross-filesystem moves, but the ops pointer is the
+     * definitive check before casting priv to struct ramfs_node. */
+    if (olddir->ops != &ramfs_dir_ops || newdir->ops != &ramfs_dir_ops) {
+        return -1;
+    }
+
+    struct ramfs_node *oldh = (struct ramfs_node *)olddir->priv;
+    struct ramfs_node *newh = (struct ramfs_node *)newdir->priv;
+    if (!oldh || !newh || !oldh->inode.is_dir || !newh->inode.is_dir) {
+        return -1;
+    }
+
+    char *name_copy = (char *)kmalloc(strlen(newname) + 1);
+    if (!name_copy) return -1;
+    strcpy(name_copy, newname);
+
+    int same_dir = (oldh == newh);
+    struct ramfs_node *moved = NULL;
+    struct ramfs_node *replaced = NULL;
+
+    spin_lock(&ramfs_lock);
+
+    /* Locate the source node. */
+    struct ramfs_node *prev = NULL;
+    struct ramfs_node *cur = oldh->children;
+    while (cur) {
+        if (cur->inode.name && strcmp(cur->inode.name, oldname) == 0) {
+            moved = cur;
+            break;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+    if (!moved) {
+        spin_unlock(&ramfs_lock);
+        kfree(name_copy);
+        return -1;
+    }
+
+    /* Refuse moving a directory into its own subtree (would detach the
+     * subtree from the namespace and make the walk loop).  The parent
+     * chain lives on the dentries: newdir is inside moved iff walking
+     * newdir's dentry ancestors reaches moved's inode. */
+    if (moved->inode.is_dir) {
+        struct dentry *d = newdir->dentry;
+        while (d) {
+            if (d->inode == &moved->inode) {
+                spin_unlock(&ramfs_lock);
+                kfree(name_copy);
+                return -1;
+            }
+            d = d->parent;
+        }
+    }
+
+    /* Detach the source from its old directory. */
+    if (prev) prev->next = moved->next;
+    else oldh->children = moved->next;
+    moved->next = NULL;
+
+    /* Look the target up again (the list may have changed above). */
+    struct ramfs_node *tprev = NULL;
+    struct ramfs_node *tcur = newh->children;
+    while (tcur) {
+        if (tcur->inode.name && strcmp(tcur->inode.name, newname) == 0) {
+            replaced = tcur;
+            break;
+        }
+        tprev = tcur;
+        tcur = tcur->next;
+    }
+
+    if (replaced) {
+        int ok = 1;
+        if (replaced->inode.is_dir) {
+            /* POSIX: a directory can only replace an empty directory. */
+            if (!moved->inode.is_dir || replaced->children != NULL) ok = 0;
+        } else if (moved->inode.is_dir) {
+            ok = 0;   /* directory cannot replace a file */
+        }
+        if (!ok) {
+            /* Put the source back where it was (list order is irrelevant,
+             * only the namespace contents matter). */
+            moved->next = oldh->children;
+            oldh->children = moved;
+            spin_unlock(&ramfs_lock);
+            kfree(name_copy);
+            return -1;
+        }
+        if (tprev) tprev->next = replaced->next;
+        else newh->children = replaced->next;
+        replaced->next = NULL;
+        replaced->inode.nlink = 0;
+        if (replaced->inode.is_dir) newh->inode.nlink--;
+    }
+
+    /* Directory moved between parents: the ".." links change. */
+    if (moved->inode.is_dir && !same_dir) {
+        oldh->inode.nlink--;
+        newh->inode.nlink++;
+    }
+
+    kfree((void *)moved->inode.name);
+    moved->inode.name = name_copy;
+
+    /* Insert at the head of the target directory. */
+    moved->next = newh->children;
+    newh->children = moved;
+
+    spin_unlock(&ramfs_lock);
+
+    if (replaced) vfs_iput(&replaced->inode);   /* deferred destroy */
+    return 0;
+}
+
 /*
  * FIXED (v4.5.1): P2-RAMFS-GETDENTS — ramfs directories were
  * unreadable as files (ramfs_dir_ops.read = NULL), so userspace
@@ -479,6 +613,7 @@ static struct file_ops ramfs_dir_ops = {
     .mkdir  = ramfs_mkdir,
     .unlink = ramfs_unlink,
     .rmdir  = ramfs_rmdir,
+    .rename = ramfs_rename,    /* 1.0 backlog S10: `mv` on the ramfs root */
     .release_inode = ramfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };
 

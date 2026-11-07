@@ -449,6 +449,14 @@ void reparent_children_to_init(struct task_struct *task);
 void reap_init_zombies(void); /* FIXED (v4.5.0): P2-INIT-REAP */
 
 /*
+ * 1.0 backlog S10 — render the real system-wide process list ("PID STATE
+ * NAME", current task marked with '*') into @buf for /proc/ps.  Returns the
+ * produced length, or -1 for a too-small buffer.  Snapshots the PID table
+ * under the scheduler's pid lock.
+ */
+int sched_render_task_list(char *buf, size_t size);
+
+/*
  * DEPRECATED (v4.2.6): Use task_get_by_pid() instead.
  * Kept for backward compatibility; returns a task with ref_count
  * incremented.  Caller must release with task_put().

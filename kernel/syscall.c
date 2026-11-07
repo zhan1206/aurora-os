@@ -1473,14 +1473,13 @@ static long wrap_sys_pipe(int *fds) {
  * sys_fork: Clone current process using COW page tables.
  * Returns child PID to parent, 0 to child.
  *
- * The child task's is_fork_child flag is set.  When the child is first
- * scheduled, it returns through syscall_return_point which pops the
- * saved registers and executes swapgs+sysretq back to user space with
- * RAX=0 (forced by syscall_trap).
- *
  * The child's kernel stack is pre-populated with a copy of the parent's
- * trapframe, so the child resumes at the same user-space instruction
- * (right after the fork syscall) with the same register state.
+ * trapframe plus RAX=0 (see the frame fill below), and the child resumes at
+ * syscall.S's syscall_return_point, which pops that frame and sysretq's back
+ * to the same user-space instruction with RAX=0.  It does NOT traverse
+ * syscall_trap(), so no flag is needed (or set) to fix up its return value;
+ * S10 removed the stale is_fork_child flag that used to swallow the child's
+ * first later syscall.
  */
 /* CLONE_VFORK flag for vfork semantics */
 #define CLONE_VFORK 0x00004000
@@ -1520,7 +1519,18 @@ long sys_fork(int flags) {
      * child; task_free() only releases an owned CR3 (vfork children that
      * would share the parent's tables must leave this 0). */
     child->cr3_owned = 1;
-    child->is_fork_child = 1;   /* child will return 0 */
+    /*
+     * FIXED (1.0 backlog S10): the child no longer carries
+     * is_fork_child.  That flag made syscall_trap() force RAX=0 *and skip
+     * the syscall entirely*, but the child does not pass through
+     * syscall_trap() for its fork return: its pre-populated frame already
+     * has RAX = 0 and it resumes at syscall_return_point directly (see the
+     * frame fill below).  The stale flag therefore consumed the child's
+     * FIRST later syscall: it returned 0 without being executed — observed
+     * from userspace as `int self = getpid()` right after fork returning 0
+     * (and getpgid(0) in an argument list returning 0).  One real userspace
+     * call was silently lost per fork child.
+     */
     /* FIXED (v4.5.1): P0-PGID — fork children inherit the parent's
      * process group and session (POSIX), unlike fresh create_task
      * which defaults to self-grouping. */
@@ -2783,7 +2793,16 @@ static long sys_rename(const char *oldpath, const char *newpath) {
     knew[len_new] = '\0';
 
     int ret = vfs_rename(kold, knew);
-    if (ret < 0) { current->t_errno = EXDEV; return -1; }
+    if (ret < 0) {
+        /*
+         * 1.0 backlog S10: keep the VFS's specific error instead of
+         * forcing EXDEV on every failure.  The userspace `mv` command needs
+         * to tell "cross-filesystem" (EXDEV -> copy + unlink fallback)
+         * apart from a real error (ENOENT/ENOTDIR/EACCES...).
+         */
+        if (current->t_errno == 0) current->t_errno = EXDEV;
+        return -1;
+    }
     return 0;
 }
 
@@ -7269,10 +7288,14 @@ void syscall_trap(struct trapframe *tf) {
 
     /*
      * Fork child returns 0 to user space.
-     * The child's kernel stack is set up by create_task() with fn=NULL,
-     * so when the child is first scheduled, context_switch's ret jumps
-     * to syscall.S's return path.  The trapframe's RAX was set by the
-     * parent's syscall handler, but we override it here for the child.
+     *
+     * NOTE (1.0 backlog S10): fork children do NOT pass through this
+     * function for their fork-return path — sys_fork() pre-populates the
+     * child's frame with RAX=0 and the child resumes at syscall.S's
+     * syscall_return_point directly.  is_fork_child is no longer set by
+     * sys_fork(); this branch is kept as a defensive fallback for a future
+     * child that does enter here, but it must not run for a normal child
+     * (it skips the syscall entirely).
      */
     if (current && current->is_fork_child) {
         current->is_fork_child = 0;
