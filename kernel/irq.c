@@ -59,6 +59,8 @@ extern void exc_handler_3(void);
 /* KGDB (v4.2.6) - KGDB-specific exception handlers */
 extern void kgdb_exc_handler_1(void);
 extern void kgdb_exc_handler_3(void);
+/* KGDB_RSP (S2, v4.8.0): COM2 RX interrupt entry (kernel/kgdb.c) */
+extern void kgdb_serial_irq(void *frame);
 extern void exc_handler_4(void);
 extern void exc_handler_5(void);
 extern void exc_handler_6(void);
@@ -214,7 +216,8 @@ void irq_init(void) {
      * delivers an unexpected interrupt. */
     {
         /* Vectors already registered: 0-31 (exceptions), 32 (IRQ0), 33 (IRQ1),
-         * 0x2C (IRQ12 PS/2 mouse), 0xFD (IPI_TLB), 0xFE (IPI_RESCHED) */
+         * 0x2C (IRQ12 PS/2 mouse), 0xFD (IPI_TLB), 0xFE (IPI_RESCHED).
+         * IRQ3/COM2 KGDB (vector 35) is installed after this sweep. */
         for (int i = 34; i < 0xFD; i++) {
             if (i == 0x2C) continue;   /* IRQ12 stub, set below */
             idt_set_gate(i, (uint64_t)(uintptr_t)&irq_default_handler, 0x08, 0, 0x8E);
@@ -226,6 +229,17 @@ void irq_init(void) {
      * The gate is installed at boot; ps2_mouse_init() only enables the
      * controller's IRQ12 line after its bounded probe succeeds. */
     idt_set_gate(0x2C, (uint64_t)(uintptr_t)irq12_handler, 0x08, 0, 0x8E);
+
+    /*
+     * KGDB_RSP (S2, v4.8.0): COM2 receive interrupt at IRQ3 -> vector 0x23.
+     * Registered AFTER the default-handler sweep above (that loop covers
+     * every vector 34..0xFC and would otherwise overwrite this gate with
+     * irq_default_handler).  The 16550 only asserts the line once the stub
+     * arms it (kgdb_init() enables IER bit0 when the `kgdb` cmdline option
+     * is present), so normal boots never take this interrupt.  The handler
+     * drains the RX FIFO into the debugger's ring buffer.
+     */
+    idt_set_gate(35, (uint64_t)(uintptr_t)kgdb_serial_irq, 0x08, 0, 0x8E);
 
     load_idt();
     pic_remap();
