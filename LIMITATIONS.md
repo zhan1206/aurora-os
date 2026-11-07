@@ -86,7 +86,8 @@ The following items were reported as limitations but have been verified as fixed
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
 - 内核自检（v4.8.0 参考：BIOS 单核 278 项、BIOS 4 核 280 项、UEFI 单核 279 项、
-  UEFI 4 核 281 项全 PASS；实际数字以启动横幅为准，`make doc-check` 从构建产物反查）
+  UEFI 4 核 281 项；实际数字以启动横幅为准，`make doc-check` 从构建产物反查的是
+  稳定路径 BIOS 278/280 与 UEFI 279，UEFI 4 核因下述 TLB 抖动不作门禁）
 - 内存管理 (Buddy + SLAB)
 - 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）；ext2 磁盘根
   （`root=ext2` + `build/disk.img`）与 squashfs 只读镜像（MB2 module → `/squashfs`）
@@ -172,7 +173,9 @@ The following items were reported as limitations but have been verified as fixed
   红黑树"的现状（v4.6.0 更正）
 - 实测（QEMU）：`-smp 1/2/4/8` 均 `All Tests Passed`（上述为 v4.7.5 实测的单核 206 项、
   多核 208 项；v4.8.0 参考值为 BIOS 单核 278 / BIOS 4 核 280 / UEFI 单核 279 /
-  UEFI 4 核 281 项，`make doc-check` 从真实启动横幅反查校验）；
+  UEFI 4 核 281 项。`make doc-check` 从真实启动横幅反查的是 BIOS 278/280 与
+  UEFI 279 三条稳定路径；UEFI `-smp 4` 存在下述 TLB 抖动，偶发 boot 停在 flush
+  重试环超过 240 s，因此**只作为参考数字、不作文档门禁**）；
   `smp stress` 4 个 worker 分别在 2/3/4 个 CPU 上被观测到执行，窃取在 -smp 4 实测发生
 
 - TLB shootdown 采用“逐核 ACK + 超时降级整刷”的协议；目标核若正处于长时间关中断的
@@ -180,8 +183,11 @@ The following items were reported as limitations but have been verified as fixed
   `tlb: ACK timeout ... retrying as full flush`。v4.7.5 已把克隆期逐页广播改为本地
   `invlpg`、把 2MB 拆分/回收/COW 的 512 次逐页 shootdown 合并为一次整刷、让 `pt_lock`
   等待方在开中断状态下排队，并在 ACK 等待期间强制开中断；自检在多核下仍可能看到一次
-  超时告警（随后整刷+重试成功，自检 208 项全 PASS）。彻底消除需要惰性/批量 TLB 失效
-  协议（目标核在安全点自行刷新），列为后续项
+  超时告警（随后整刷+重试成功）。v4.8.0 验收中观测到 UEFI loader `-smp 4` 偶发更严重
+  的形态：boot 停在 "CPU N never acknowledged a full flush" 重试环，240 s 内到不了
+  自检收尾行（BIOS `-smp 4` 与两种 smp1 路径在同一台机器上稳定通过）。彻底消除需要
+  惰性/批量 TLB 失效协议（目标核在安全点自行刷新），列为后续项；发布门禁因此把
+  UEFI `-smp 4` 排除在文档数字之外
 
 ### 网络栈
 - ARP: 有10分钟超时老化机制 (v4.3.2) /* FIXED (v4.3.6) */

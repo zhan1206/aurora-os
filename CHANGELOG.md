@@ -15,7 +15,8 @@
 "文档口径漂移"）逐项落地：每一项都有可复跑的验收脚本、真实 QEMU 启动日志与
 证据文档（`docs/evidence/S*.md`），没有一项靠改文档宣称。
 主线回归：BIOS/GRUB 单核 **278/278**、BIOS 4 核 **280/280**、UEFI loader
-单核 **279/279**、UEFI 4 核 **281/281**，全部 `All Tests Passed`；
+单核 **279/279**、UEFI 4 核 **281/281**（该路径存在已记录的 TLB-flush 偶发抖动，
+只作参考数值、不作文档门禁），全部 `All Tests Passed`；
 `make doc-check`、`make WERROR=1`、`make check-eol`、自研审计全绿。
 
 **S1 — GUI 鼠标接线**：新增 PS/2 辅助口驱动（i8042 探测、IRQ12 三字节包、

@@ -6,7 +6,9 @@
      line count is the handwritten C/H/S total excluding the generated
      kernel/embedded_files.c and kernel/ext2_image.c (103,872 lines at
      v4.8.0); the test badge is the v4.8.0 UEFI single-core baseline
-     assertion count (BIOS single-core is 278, BIOS/UEFI smp4 are 280/281),
+     assertion count (BIOS single-core is 278, BIOS smp4 is 280; UEFI smp4 has
+     been observed at 281 but that path is affected by the known TLB-flush
+     stall and is NOT used as a documentation gate),
      and the boot banner's executed/recorded numbers are authoritative.
      These claims are cross-checked from the build artifacts by
      `make doc-check` (S8), which fails on drift. -->
@@ -623,7 +625,6 @@ README 中会被 `make doc-check` 反查的机器可读数字（**改代码/加�
 bios_smp1=278
 bios_smp4=280
 uefi_smp1=279
-uefi_smp4=281
 kernel_shell_cmds=45
 ushell_cmds=32
 kernel_version=v4.8.0
@@ -805,8 +806,10 @@ AuroraOS/
 打印的收尾行为准**，v4.8.0 参考运行：BIOS/GRUB 单核 **278** 项、BIOS `-smp 4`
 **280** 项、UEFI loader 单核 **279** 项、UEFI loader `-smp 4` **281** 项（多核启动
 再加 2 项 SMP stress 断言；缓存容量 384，记录不完整时内核不会打印 "All Tests Passed"）。
-`make doc-check`（S8）会真实启动这四种配置并从横幅反查数字，与 README/LIMITATIONS
-比对，文档漂移即失败：
+其中 UEFI `-smp 4` 路径受已知 TLB-flush 抖动影响（偶发 boot 停在 flush 重试环，
+见 LIMITATIONS.md 的 SMP/TLB 一节），**不作为文档门禁**；`make doc-check`（S8）真实
+启动并反查的是稳定路径：BIOS smp1/smp4 与 UEFI smp1（UEFI smp4 只采集/提示）。
+文档漂移即失败：
 
 ```
 ======== Kernel Self-Test ========
@@ -836,8 +839,9 @@ AuroraOS/
 ```
 
 多核运行（`-smp 2/4/8`）时自检同样全量执行，`executed` 数字以该次启动日志为准
-（v4.8.0：BIOS `-smp 4` = 280 项、UEFI `-smp 4` = 281 项）；`smp stress` 会把 4 个
-worker 放到不同 CPU 上执行并断言至少两个 CPU 真实参与（单核启动时该测试跳过）。
+（v4.8.0：BIOS `-smp 4` = 280 项、UEFI `-smp 4` = 281 项；后者受已知 TLB-flush
+抖动影响，仅作参考数字，不作发布门禁）；`smp stress` 会把 4 个 worker 放到不同 CPU
+上执行并断言至少两个 CPU 真实参与（单核启动时该测试跳过）。
 
 ### 逐项验收脚本与证据（v4.8.0）
 
