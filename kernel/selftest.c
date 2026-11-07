@@ -59,6 +59,53 @@
 extern int fb_format_selftest(void);
 
 /*
+ * 1.0 backlog (2026-11-07) — subsystem self-tests for the S1..S10 work.
+ *
+ * Each item's tests live next to the subsystem they exercise (the v4.7.9
+ * pattern: fb_format_selftest / efi_runtime_selftest) so that adding a test
+ * never means editing this file — that kept five parallel branches from
+ * fighting over the same hunk.  The hooks are declared weak: a tree that has
+ * not implemented one simply has no symbol for it and the hook is skipped,
+ * which keeps the executed/recorded contract honest instead of inventing a
+ * PASS line for a test that does not exist.
+ *
+ * S1  drm_input_selftest        GUI input: PS/2 + HID events reach the cursor
+ * S2  kgdb_selftest             GDB RSP framing/registers/breakpoints
+ * S3  ipv6_selftest             IPv6 receive path + ICMPv6 echo (loopback)
+ * S4  module_embed_selftest     production-key module signing / embedded .ko
+ * S5  ext2_root_selftest        root=ext2 disk root (when a disk is attached)
+ * S6  squashfs_mount_selftest   squashfs image registration + mount + read
+ * S7  timezone_selftest         local time + UTC (-u) formatting and TZ data
+ * S9  proc_efi_selftest         /proc/efi runtime-services status file
+ * (S8 doc-check and S10 userspace-shell commands are verified by scripts;
+ *  neither has a meaningful kernel-space self-test.)
+ */
+extern int drm_input_selftest(void)      __attribute__((weak));
+extern int kgdb_selftest(void)           __attribute__((weak));
+extern int ipv6_selftest(void)           __attribute__((weak));
+extern int module_embed_selftest(void)   __attribute__((weak));
+extern int ext2_root_selftest(void)      __attribute__((weak));
+extern int squashfs_mount_selftest(void) __attribute__((weak));
+extern int timezone_selftest(void)       __attribute__((weak));
+extern int proc_efi_selftest(void)       __attribute__((weak));
+
+static void selftest_run_1_0_hooks(void) {
+    static int (*const hooks[])(void) = {
+        drm_input_selftest,
+        kgdb_selftest,
+        ipv6_selftest,
+        module_embed_selftest,
+        ext2_root_selftest,
+        squashfs_mount_selftest,
+        timezone_selftest,
+        proc_efi_selftest,
+    };
+    for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        if (hooks[i]) (void)hooks[i]();
+    }
+}
+
+/*
  * FIXED (v4.6.0): RPT-§4.1/§15.5 — kernel-internal pipe creation used by
  * the self-test.  sys_pipe() takes a user pointer and the strict user
  * pointer policy (correctly) rejects a kernel stack array; this variant
@@ -3342,6 +3389,9 @@ skip_sched_tests:
      */
     fb_format_selftest();
     efi_runtime_selftest();
+
+    /* 1.0 backlog subsystem hooks (see the weak declarations near the top). */
+    selftest_run_1_0_hooks();
 
     /*
      * FIXED (v4.3.2): BSS-001 — Check stack canary AFTER all tests.
