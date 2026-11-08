@@ -11,12 +11,16 @@
  * differ across boots, but it is NOT a hardware-grade entropy source and
  * the header no longer claims otherwise.
  *
- * KASLR NOTE (FIXED (v4.6.0): RPT-§5.4): kernel text/data randomization is
- * NOT implemented and is not claimed.  This kernel is linked at a fixed
- * physical address, identity-mapped, and not position independent, so there
- * is nothing to slide.  kaslr_init() reports that plainly; kaslr_get_slide()
- * returns 0 and kaslr_apply()/kaslr_apply_slide() are identity functions.
- * The kaslr_randomize_*() helpers are unused design hooks, not a feature.
+ * KASLR NOTE (L1, 2026-11): kernel text/data randomization IS implemented.
+ * The kernel is now linked as a PIE (`ld -pie`, see linker.ld); the 32-bit
+ * boot stub in kernel/entry.S picks a 2 MiB-aligned destination above the
+ * bootloader's own payload, copies the image there, applies every
+ * R_X86_64_RELATIVE entry in .rela.dyn, rebuilds the identity page tables
+ * and jumps to the relocated entry.  kaslr_offset holds the slide that was
+ * actually applied (0 only when no suitable window exists, which the boot
+ * log states explicitly).  kaslr_get_slide() returns it and
+ * kaslr_apply()/kaslr_apply_slide() map a *link-time* address to its
+ * runtime address.
  */
 #ifndef ASLR_H
 #define ASLR_H
@@ -76,18 +80,31 @@
 void aslr_init(void);
 
 /*
- * kaslr_init: Reports that kernel ASLR is not applied (see the KASLR note)
- * and re-seeds the PRNG with fresh entropy.  Must be called after aslr_init().
+ * kaslr_init: Reports the slide the boot stub actually applied (0 = the
+ * stub could not find a window and stayed at the link-time base) and folds
+ * that value into the PRNG state.  Must be called after aslr_init().
  */
 void kaslr_init(void);
 
 /*
- * kaslr_get_slide: returns 0 — no kernel slide is ever applied.
+ * kaslr_set_slide: called once from kernel_main() with the third boot
+ * argument (the slide the relocation stub used).  Must run before any
+ * consumer of kaslr_get_slide().
+ */
+void kaslr_set_slide(uint64_t slide);
+
+/* Statistics exported by entry.S: applied/skipped .rela.dyn entries. */
+void kaslr_set_relocations(uint64_t applied, uint64_t skipped);
+uint32_t kaslr_relocations_applied(void);
+uint32_t kaslr_relocations_skipped(void);
+
+/*
+ * kaslr_get_slide: returns the slide applied to the kernel image.
  */
 uint64_t kaslr_get_slide(void);
 
 /*
- * kaslr_apply_slide: identity function (no kernel slide exists).
+ * kaslr_apply_slide: map a link-time address to its runtime address.
  */
 uint64_t kaslr_apply_slide(uint64_t base);
 
@@ -121,13 +138,13 @@ int chacha20_random_bytes(uint8_t *out, size_t len);
 const char *aslr_prng_name(void);
 
 /* ================================================================
- * KASLR symbols kept for API compatibility (all no-ops today)
+ * KASLR state
  * ================================================================ */
 
-/* Kernel text offset.  Always 0: see the KASLR note at the top of aslr.h. */
+/* Slide applied to the kernel image by the boot stub (0 = none). */
 extern uint64_t kaslr_offset;
 
-/* Apply the kernel text offset (identity while kaslr_offset == 0). */
+/* Map a link-time address to its runtime address. */
 static inline uint64_t kaslr_apply(uint64_t addr) {
     return addr + kaslr_offset;
 }

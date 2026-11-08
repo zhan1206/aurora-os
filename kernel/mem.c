@@ -31,6 +31,7 @@
 
 #include "mem.h"
 #include "pagetable.h"
+#include "aslr.h"     /* L1: kaslr_offset for the relocated-image reservation */
 #include "include/log.h"
 #include "include/assert.h"
 #include "../boot/boot_info.h"
@@ -627,9 +628,30 @@ void phys_mem_init(void *mb_info) {
      * footprint instead. */
     extern uint8_t __kernel_end[];
     uint64_t kernel_end_addr = (uint64_t)(uintptr_t)__kernel_end;
-    uint64_t kernel_reserved_pages =
-        (kernel_end_addr + PAGE_SIZE - 1) / PAGE_SIZE;
+    /*
+     * L1: __kernel_end is the runtime end of the image (linker symbols are
+     * PC-relative, so they follow the KASLR move).  Two ranges must be kept
+     * out of the buddy allocator:
+     *   - [0, link-time end): the bootloader's copy of the image, plus the
+     *     low-memory structures GRUB/UEFI left there;
+     *   - [runtime start, runtime end): the relocated image itself, which may
+     *     sit near the top of RAM where the allocator would otherwise hand
+     *     out pages that are part of .text/.data.
+     */
+    extern uint8_t __kernel_start[];
+    uint64_t link_end = kernel_end_addr - kaslr_offset;
+    uint64_t kernel_reserved_pages = (link_end + PAGE_SIZE - 1) / PAGE_SIZE;
     buddy_mark_reserved(0, kernel_reserved_pages);
+    if (kaslr_offset) {
+        uint64_t rt_start = (uint64_t)(uintptr_t)__kernel_start;
+        uint64_t rt_end   = kernel_end_addr;
+        log_printf(LOG_LEVEL_INFO,
+                   "phys_mem: reserving relocated kernel 0x%llx-0x%llx (slide 0x%llx)\n",
+                   (unsigned long long)rt_start, (unsigned long long)rt_end,
+                   (unsigned long long)kaslr_offset);
+        buddy_mark_reserved(rt_start / PAGE_SIZE,
+                            (rt_end + PAGE_SIZE - 1) / PAGE_SIZE);
+    }
 
     uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
     uint64_t heap_end_pfn   = (32 * 1024 * 1024) / PAGE_SIZE;
@@ -760,9 +782,30 @@ void phys_mem_init_uefi(void *bi_raw) {
      * the Multiboot path (see phys_mem_init); 2MB was far too small. */
     extern uint8_t __kernel_end[];
     uint64_t kernel_end_addr = (uint64_t)(uintptr_t)__kernel_end;
-    uint64_t kernel_reserved_pages =
-        (kernel_end_addr + PAGE_SIZE - 1) / PAGE_SIZE;
+    /*
+     * L1: __kernel_end is the runtime end of the image (linker symbols are
+     * PC-relative, so they follow the KASLR move).  Two ranges must be kept
+     * out of the buddy allocator:
+     *   - [0, link-time end): the bootloader's copy of the image, plus the
+     *     low-memory structures GRUB/UEFI left there;
+     *   - [runtime start, runtime end): the relocated image itself, which may
+     *     sit near the top of RAM where the allocator would otherwise hand
+     *     out pages that are part of .text/.data.
+     */
+    extern uint8_t __kernel_start[];
+    uint64_t link_end = kernel_end_addr - kaslr_offset;
+    uint64_t kernel_reserved_pages = (link_end + PAGE_SIZE - 1) / PAGE_SIZE;
     buddy_mark_reserved(0, kernel_reserved_pages);
+    if (kaslr_offset) {
+        uint64_t rt_start = (uint64_t)(uintptr_t)__kernel_start;
+        uint64_t rt_end   = kernel_end_addr;
+        log_printf(LOG_LEVEL_INFO,
+                   "phys_mem: reserving relocated kernel 0x%llx-0x%llx (slide 0x%llx)\n",
+                   (unsigned long long)rt_start, (unsigned long long)rt_end,
+                   (unsigned long long)kaslr_offset);
+        buddy_mark_reserved(rt_start / PAGE_SIZE,
+                            (rt_end + PAGE_SIZE - 1) / PAGE_SIZE);
+    }
 
     uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
     uint64_t heap_end_pfn   = (32 * 1024 * 1024) / PAGE_SIZE;

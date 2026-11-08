@@ -1,5 +1,16 @@
 /*
- * linker.ld - AuroraOS kernel linker script
+ * linker.ld - AuroraOS kernel linker script (PIE / KASLR capable)
+ *
+ * L1 (2026-11): the kernel is now linked as a position-independent
+ * executable (ET_DYN, `ld -pie`).  Every absolute address that the compiler
+ * leaves in .data/.rodata (string tables, ops structures, function pointer
+ * tables) is emitted as an R_X86_64_RELATIVE entry in .rela.dyn, which the
+ * boot stub processes before the first C function runs (see kernel/entry.S).
+ *
+ * The link-time address stays at 16 MiB: GRUB/UEFI still load the image
+ * there, and the 32-bit entry stub copies it to a randomized 2 MiB-aligned
+ * physical base and applies .rela.dyn.  `kaslr_offset` records the actual
+ * slide and is printed in the boot log.
  */
 ENTRY(start)
 
@@ -48,6 +59,26 @@ SECTIONS
     }
 
     /*
+     * L1: dynamic relocation table.  ld -pie converts every absolute
+     * pointer in the image into an R_X86_64_RELATIVE record here.  The
+     * table is read (never written) by the boot stub, so it lives with
+     * .rodata; it must stay inside a PT_LOAD segment (PROGBITS).
+     */
+    . = ALIGN(8);
+    .rela.dyn : {
+        __rela_start = .;
+        KEEP(*(.rela.dyn))
+        KEEP(*(.rela.data))
+        KEEP(*(.rela.data.*))
+        KEEP(*(.rela.rodata))
+        KEEP(*(.rela.rodata.*))
+        KEEP(*(.rela.text))
+        /* __rela_end is defined after the layout with SIZEOF(): an
+         * in-section assignment can be evaluated before ld appends an input
+         * section it discovered later, which silently truncated the table. */
+    }
+
+    /*
      * .data must be page-aligned because entry.S places page tables
      * (pml4/pdpt/pd) in .data with .align 4096.
      * Without ALIGN here, the alignment directive in entry.S
@@ -55,7 +86,21 @@ SECTIONS
      */
     . = ALIGN(4096);
     .data : {
+        /* L1: the 32-bit relocation stub and its bootstrap page tables live
+         * in one input section so every address inside it is an
+         * assembler-time constant.  It is placed here (writable) because the
+         * page tables it builds stay writable for the lifetime of the
+         * kernel (PD entries are split/patched later).  The section is
+         * executed only once, before paging is enabled. */
+        KEEP(*(.bootstub))
         *(.data .data.*)
+        /* L1: PIE emits relocated read-only data (.data.rel.ro) and a GOT;
+         * both must be writable while .rela.dyn is applied. */
+        *(.data.rel.ro)
+        *(.data.rel.ro.*)
+        *(.got)
+        *(.got.plt)
+        *(.dynamic)
     }
 
     . = ALIGN(16);
@@ -97,9 +142,34 @@ SECTIONS
 
     __kernel_end = .;
 
+    /* L1: assembled by the 32-bit boot stub to size the image copy; two
+     * symbols from different sections cannot be subtracted at assembly time. */
+    __kernel_size = __kernel_end - __kernel_start;
+
     /DISCARD/ : {
         *(.note.GNU-stack)
         *(.note.gnu.property)
         *(.comment)
+        *(.interp)
     }
+
+    /* ================================================================
+     * L1: absolute (ABS) aliases used by the 32-bit relocation stub.
+     *
+     * entry.S runs before paging with physical == link-time address, so it
+     * needs the *link-time* value of these symbols as a plain 32-bit
+     * immediate.  Referring to the section symbols directly would emit
+     * R_X86_64_32 dynamic relocations, which a PIE link refuses.  Assigning
+     * them to ABS symbols makes the linker resolve the value statically.
+     * ================================================================ */
+    __lma_start        = __kernel_start;
+    __lma_end          = __kernel_end;
+    __lma_size         = __kernel_size;
+    __lma_stack_top    = __stack_top;
+    __lma_stack_bottom = __stack_bottom;
+    __lma_bss_start    = __bss_start;
+    __lma_bss_end      = __bss_end;
+    __rela_end         = __rela_start + SIZEOF(.rela.dyn);
+    __lma_rela_start   = __rela_start;
+    __lma_rela_end     = __rela_end;
 }

@@ -1,13 +1,48 @@
 /*
- * entry.S - Multiboot1 entry point for 64-bit kernel
+ * entry.S - Multiboot entry point + self-relocating KASLR stub
  *
- * Uses Multiboot1 (not Multiboot2) for maximum GRUB compatibility.
- * GRUB loads us in 32-bit protected mode, we switch to long mode.
+ * L1 (2026-11): the kernel is linked as a PIE (`ld -pie`, see linker.ld) and
+ * this 32-bit stub performs a real kernel address-space randomization before
+ * the first C function runs:
+ *
+ *   1. pick a 2 MiB-aligned destination above everything the bootloader has
+ *      loaded (kernel image + Multiboot modules) and below the RAM ceiling,
+ *      seeded from TSC / PIT entropy;
+ *   2. copy the whole image there (backwards, overlap-safe);
+ *   3. walk .rela.dyn and apply every R_X86_64_RELATIVE entry
+ *      (target = load_base + addend);
+ *   4. rebuild the identity page tables at the new base;
+ *   5. enter long mode at the relocated entry and pass the actual slide to
+ *      kernel_main(), which stores it in `kaslr_offset` and prints it.
+ *
+ * Addressing rules (the delicate part of a PIE boot stub):
+ *   - everything the 32-bit code touches lives in ONE input section
+ *     (.bootstub), so every address is an assembler-time difference from a
+ *     local label.  Absolute 32-bit relocations (R_X86_64_32/32S) are
+ *     rejected by the PIE linker and a 32-bit stub cannot use RIP-relative
+ *     addressing;
+ *   - `call 1f / 1: pop %ebx` recovers the link-time section base (the stub
+ *     runs unpaged, so physical == link-time address at that moment);
+ *   - addresses of symbols outside this section (kernel bounds, bss, stack,
+ *     .rela.dyn) come from a .quad table inside .bootstub.  The linker
+ *     resolves those against the ABS aliases (__lma_*) in linker.ld, so they
+ *     are link-time constants with no dynamic relocation.
+ *
+ * Boot protocol: Multiboot1 (0x1BADB002) and Multiboot2 (0xE85250D6) headers.
+ * Only the ELF program headers / e_entry are used for loading: the MB2
+ * address and entry tags are omitted on purpose, because their 32-bit
+ * absolute fields would require a forbidden relocation.
  */
 .set MB_MAGIC,    0x1BADB002
 .set MB_FLAGS,    0x00000003   /* ALIGN + MEMINFO */
 .set MB_CHECKSUM, -(MB_MAGIC + MB_FLAGS)
 
+.set MB1_BOOT_MAGIC, 0x2BADB002
+.set MB2_BOOT_MAGIC, 0x36d76289
+
+/* ------------------------------------------------------------------
+ * Multiboot headers (must be inside the first 8 KiB of the file).
+ * ------------------------------------------------------------------ */
 .section .multiboot
 .align 8
     .long MB_MAGIC
@@ -21,47 +56,15 @@
     .long 0  /* bss_end_addr */
     .long 0  /* entry_addr */
 
-/* FIXED (v4.3.3): MB2-001 — Add Multiboot2 header alongside Multiboot1.
- * Previously only Multiboot1 was used even though code claimed MB2 support.
- * Now adds proper Multiboot2 header for GRUB2 compatibility. */
+/* FIXED (v4.3.3): MB2-001 — Add Multiboot2 header alongside Multiboot1. */
 .align 8
-# Multiboot2 header
 mb2_header_start:
     .long 0xE85250D6          # magic
     .long 0                    # architecture: i386
     .long mb2_header_end - mb2_header_start  # header_length
     .long -(0xE85250D6 + 0 + (mb2_header_end - mb2_header_start))  # checksum
 
-    # Address tag
-    .align 8
-    .word 2                    # type: address
-    .word 0                    # flags
-    .long 24                   # size
-    .long mb2_header_start     # header_addr
-    /* FIXED (v4.7.0): load_addr must match the link base.  It was
-     * hard-coded to 0x100000, so after the kernel moved to 16 MiB GRUB
-     * computed file offsets for the old address and aborted with
-     * "attempt to seek outside of the file". */
-    .long __kernel_start       # load_addr
-    .long 0                    # load_end_addr (0 = entire file)
-    .long __kernel_end         # bss_end_addr (reserve .bss+.stack so GRUB keeps mb_info clear of them)
-
-    # Entry tag
-    .align 8
-    .word 3                    # type: entry
-    .word 0                    # flags
-    .long 12                   # size
-    .long start                # entry_addr (Multiboot2 entry)
-
-    # M8: framebuffer request tag.  In the Multiboot2 *header* the tag type
-    # is 5 (MULTIBOOT_HEADER_TAG_FRAMEBUFFER); type 8 is the framebuffer
-    # tag in the *information* list and is rejected here ("unsupported
-    # tag: 0x8" from GRUB).  Without this request GRUB keeps the VGA text
-    # mode, so the kernel never saw a linear framebuffer on the BIOS path
-    # and the 24/16bpp pixel code could only run in unit tests.
-    # All-zero geometry means "no preference": GRUB sets the mode requested
-    # with `set gfxpayload=1024x768x24` (or its default) and describes it in
-    # the information framebuffer tag.
+    # M8: framebuffer request tag (type 5 in the header).
     .align 8
     .word 5                    # type: framebuffer request
     .word 0                    # flags (0 = required)
@@ -77,22 +80,34 @@ mb2_header_start:
     .long 8                    # size
 mb2_header_end:
 
-.section .text
+/* ------------------------------------------------------------------
+ * The stub: code, page tables, boot variables, GDT and trace strings in a
+ * single input section (see the addressing note above).
+ * ------------------------------------------------------------------ */
+.section .bootstub,"ax"
 .code32
 .global start
 .type start,@function
+stub_base:
 start:
     cli
     cld
 
-    /* Set up temporary 32-bit stack first (push needs a valid stack) */
-    lea stack_top, %esp
+    /* Save the Multiboot info pointer before %ebx becomes the section base. */
+    mov %ebx, %edx
 
-    /* Save Multiboot info: magic → esi (cpuid does not clobber esi),
-     * multiboot_info → stack (cpuid clobbers ebx/ecx/edx, and the
-     * page-table setup below clobbers edi). */
-    mov %eax, %esi               /* magic */
-    push %ebx                    /* multiboot_info pointer */
+    /* Recover the link-time address of this section. */
+    call 1f
+1:  pop %ebx
+    sub $(1b - stub_base), %ebx
+
+    /* Save the boot arguments: they survive the image copy because they are
+     * part of the image.  (The CPUID check below clobbers %ebx/%edx.) */
+    mov %eax, OFF_MAGIC(%ebx)
+    mov %edx, OFF_MBI(%ebx)
+
+    /* Temporary 32-bit stack (link-time address; still valid pre-move). */
+    mov PTR_STACK_TOP(%ebx), %esp
 
     /* Check if CPU supports CPUID */
     pushf
@@ -117,85 +132,459 @@ start:
     test $0x20000000, %edx       /* LM bit */
     jz no_long_mode
 
-    /* Set up 4-level paging: PML4[0] → PDPT[0] → PD[0] (2MB pages, 0-1GB)
-     * plus PML4[256] → the M9 0..4GiB high window (see below). */
-    /* Clear page tables */
+    /* cpuid clobbers %ebx, so the section base has to be re-derived.
+     * (The boot arguments were saved to .bootstub already.) */
+    call 2f
+2:  pop %ebx
+    sub $(2b - stub_base), %ebx
+
+    /* ============================================================
+     * KASLR phase 1: choose the destination base.
+     *
+     * lower  = max(__kernel_end, every Multiboot module end), rounded up
+     *          to 2 MiB.  Modules are loaded right after the image by
+     *          GRUB, so this keeps the moved kernel clear of them.
+     * upper  = min(RAM ceiling, 1 GiB) - image_size - 2 MiB, because the
+     *          boot page tables only identity-map the first GiB.
+     * slots  = (upper - lower) / 2 MiB, capped at 64 (128 MiB of entropy).
+     * ============================================================ */
+    xor %ebp, %ebp                    /* %ebp = slide (0 = no KASLR) */
+    movl $0, OFF_MEMKB(%ebx)
+    mov PTR_KERNEL_END(%ebx), %esi    /* %esi = lowest usable address */
+    mov OFF_MBI(%ebx), %edi
+    test %edi, %edi
+    jz .Lkaslr_no_info
+
+    cmpl $MB2_BOOT_MAGIC, OFF_MAGIC(%ebx)
+    jne .Lkaslr_mb1
+
+    /* ---- Multiboot2: walk the tag list (type 4 meminfo, type 3 module) */
+    lea 8(%edi), %edi
+.Lmb2_tag_loop:
+    mov (%edi), %eax
+    test %eax, %eax
+    jz .Lkaslr_no_info
+    mov 4(%edi), %edx
+    test %edx, %edx
+    jz .Lkaslr_no_info
+    cmp $4, %eax
+    jne .Lmb2_not_mem
+    mov 12(%edi), %ecx                /* basic meminfo: mem_upper (KiB) */
+    mov %ecx, OFF_MEMKB(%ebx)
+.Lmb2_not_mem:
+    cmp $3, %eax
+    jne .Lmb2_next
+    mov 12(%edi), %ecx                /* module end */
+    cmp %ecx, %esi
+    jae .Lmb2_next
+    mov %ecx, %esi
+.Lmb2_next:
+    add $7, %edx
+    and $-8, %edx
+    add %edx, %edi
+    jmp .Lmb2_tag_loop
+
+    /* ---- Multiboot1: flags at 0, mem_upper at 8, mods at 20/24 */
+.Lkaslr_mb1:
+    mov (%edi), %eax
+    mov %eax, %ecx
+    test $1, %eax
+    jz .Lmb1_no_mem
+    mov 8(%edi), %edx
+    mov %edx, OFF_MEMKB(%ebx)
+.Lmb1_no_mem:
+    test $8, %ecx
+    jz .Lkaslr_no_info
+    mov 20(%edi), %ecx                /* mods_count */
+    test %ecx, %ecx
+    jz .Lkaslr_no_info
+    mov 24(%edi), %edi                /* mods_addr */
+.Lmb1_mod_loop:
+    mov 4(%edi), %edx                 /* mod_end */
+    cmp %edx, %esi
+    jae 1f
+    mov %edx, %esi
+1:  add $16, %edi
+    loop .Lmb1_mod_loop
+
+.Lkaslr_no_info:
+    /* ---- RAM ceiling in MiB; default to 128 MiB when unreported. */
+    mov OFF_MEMKB(%ebx), %eax
+    test %eax, %eax
+    jnz 1f
+    mov $128, %ecx
+    jmp 2f
+1:  shr $10, %eax                     /* KiB above 1 MiB -> MiB */
+    lea 1(%eax), %ecx                 /* total MiB */
+2:  cmp $1024, %ecx                   /* the boot page tables map 0..1 GiB */
+    jbe 3f
+    mov $1024, %ecx
+3:  mov %ecx, OFF_RAM(%ebx)
+
+    /* ---- lower bound (%edi), rounded up to an even MiB */
+    lea 0xFFFFF(%esi), %eax
+    shr $20, %eax
+    inc %eax
+    and $-2, %eax
+    mov %eax, %edi
+
+    /* ---- image size in MiB (rounded up) */
+    mov PTR_KERNEL_SIZE(%ebx), %edx
+    add $0xFFFFF, %edx
+    shr $20, %edx
+
+    /* ---- upper bound in MiB, leaving a 2 MiB safety margin */
+    mov OFF_RAM(%ebx), %ecx
+    sub %edx, %ecx
+    sub $2, %ecx
+    jbe .Lkaslr_off
+    cmp %edi, %ecx
+    jbe .Lkaslr_off
+
+    /* ---- slots = (upper - lower) / 2 MiB, capped at 64, rounded down to
+     *      the nearest power of two so the index needs only an AND. */
+    sub %edi, %ecx
+    shr $1, %ecx
+    jz .Lkaslr_off
+    cmp $64, %ecx
+    jbe 4f
+    mov $64, %ecx
+4:  bsr %ecx, %ecx
+    mov $1, %eax
+    shl %cl, %eax
+    dec %eax
+    mov %eax, %ecx                    /* %ecx = index mask */
+
+    /* ---- entropy: TSC ^ PIT ^ mbi pointer (accumulated in %edx) */
+    rdtsc
+    xor %edx, %eax
+    mov %eax, %edx
+    inb $0x40, %al
+    movzbl %al, %eax
+    shl $5, %eax
+    xor %eax, %edx
+    xor OFF_MBI(%ebx), %edx
+    and %ecx, %edx                    /* index = entropy & mask */
+
+    /* Compute: dest_mib = lower + index * 2 ; slide = dest - link base */
+    lea (%edx,%edx), %esi             /* index * 2 MiB */
+    add %edi, %esi                    /* dest MiB */
+    shl $20, %esi                     /* dest address */
+    mov %esi, OFF_DEST(%ebx)
+    mov PTR_KERNEL_START(%ebx), %eax
+    sub %eax, %esi
+    mov %esi, %ebp                    /* slide */
+
+    test %ebp, %ebp
+    jz .Lkaslr_off
+
+    /* ---- Early serial trace (COM1, polled) so a failed move is visible. */
+    lea OFF_MSG_SLIDE(%ebx), %esi
+    call early_puts
+    mov %ebp, %eax
+    call early_put_hex
+    mov OFF_DEST(%ebx), %eax
+    call early_put_hex
+
+    /* ============================================================
+     * KASLR phase 2: copy the image (backwards; destination > source).
+     * No stack use here: the destination may overlap the live stack.
+     * ============================================================ */
+    mov PTR_KERNEL_END(%ebx), %esi
+    dec %esi
+    mov PTR_KERNEL_END(%ebx), %edi
+    add %ebp, %edi
+    dec %edi
+    mov PTR_KERNEL_SIZE(%ebx), %ecx
+    std
+    rep movsb
+    cld
+
+    /* ============================================================
+     * KASLR phase 3: apply .rela.dyn (Elf64_Rela: offset, info, addend).
+     * Only R_X86_64_RELATIVE (8) is expected in a static PIE; anything
+     * else is skipped and counted.  All target values are < 4 GiB.
+     * ============================================================ */
+    movl $0, OFF_RELOC(%ebx)
+    movl $0, OFF_SKIP(%ebx)
+    mov PTR_RELA_START(%ebx), %esi
+    add %ebp, %esi
+    mov PTR_RELA_END(%ebx), %edi
+    add %ebp, %edi
+.Lreloc_loop:
+    cmp %edi, %esi
+    jae .Lreloc_done
+    mov 8(%esi), %eax                 /* r_info */
+    test %eax, %eax                   /* R_X86_64_NONE: table padding */
+    jz .Lreloc_next
+    cmp $8, %eax                      /* R_X86_64_RELATIVE */
+    jne .Lreloc_skip
+
+    /* r_offset is section-relative in an ET_DYN image and absolute in an
+     * ET_EXEC image.  ld currently emits ET_EXEC here (the linker script
+     * pins the load address), so the value is normally already absolute;
+     * the comparison keeps the stub correct for both encodings. */
+    mov (%esi), %eax                  /* r_offset */
+    mov PTR_KERNEL_START(%ebx), %edx
+    cmp %edx, %eax
+    jb 1f                             /* below the link base: relative */
+    add %ebp, %eax                    /* absolute: target += slide */
+    jmp 2f
+1:  lea (%eax,%edx), %eax             /* relative: target = base + offset */
+    add %ebp, %eax                    /* then slide it */
+2:
+    mov 16(%esi), %edx                /* r_addend (image is < 4 GiB) */
+    add %ebp, %edx
+    mov %edx, (%eax)
+    movl $0, 4(%eax)                  /* upper half stays zero */
+    incl OFF_RELOC(%ebx)
+    jmp .Lreloc_next
+.Lreloc_skip:
+    incl OFF_SKIP(%ebx)
+.Lreloc_next:
+    add $24, %esi
+    jmp .Lreloc_loop
+.Lreloc_done:
+    /* The counters were incremented at the *link-time* copy of .bootstub
+     * (the image was copied before this phase).  Publish the final values
+     * into the relocated copy, which is what the C code reads. */
+    lea OFF_RELOC(%ebx), %edi
+    add %ebp, %edi
+    mov OFF_RELOC(%ebx), %eax
+    mov %eax, (%edi)
+    lea OFF_SKIP(%ebx), %edi
+    add %ebp, %edi
+    mov OFF_SKIP(%ebx), %eax
+    mov %eax, (%edi)
+
+    lea OFF_MSG_RELOCS(%ebx), %esi
+    call early_puts
+    mov OFF_RELOC(%ebx), %eax
+    call early_put_hex
+    lea OFF_MSG_NL(%ebx), %esi
+    call early_puts
+
+    /* ============================================================
+     * KASLR phase 4: rebuild the boot page tables at the new base.
+     * The identity map itself always covers physical 0..1 GiB; only the
+     * table pages moved, so every entry that points at a table needs the
+     * slide added.  %esi = runtime address of pml4 from here on.
+     * ============================================================ */
+    lea OFF_PML4(%ebx), %esi
+    add %ebp, %esi
+    mov %esi, %edi
     xor %eax, %eax
-    mov $pml4, %edi
-    mov $((4096*8)/4), %ecx
+    mov $((4096*8)/4), %ecx           /* 8 pages: pml4 pdpt pd wpdpt wpd0..3 */
     rep stosl
 
-    /* PML4[0] = pdpt | PRESENT | RW */
-    movl $(pdpt + 0x003), pml4
+    lea PT_PDPT(%esi), %eax
+    or $0x003, %eax
+    mov %eax, (%esi)
 
-    /* PDPT[0] = pd | PRESENT | RW */
-    movl $(pd + 0x003), pdpt
+    lea PT_PD(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_PDPT(%esi)
 
-    /* PD: 512 entries × 2MB pages = 1GB identity mapping */
-    mov $pd, %edi
-    mov $0x00000083, %eax        /* 2MB page, PRESENT, RW, PS */
+    /* PD: 512 entries x 2MB pages = 1 GiB identity mapping */
+    lea PT_PD(%esi), %edi
+    mov $0x00000083, %eax
     mov $512, %ecx
 1:  stosl
-    movl $0, (%edi)               /* upper 32 bits = 0 */
+    movl $0, (%edi)
     add $4, %edi
-    add $0x200000, %eax          /* next 2MB */
+    add $0x200000, %eax
     loop 1b
 
-    /*
-     * M9/M8: high kernel window at 0xFFFF800000000000 → physical 0..4GiB.
-     *
-     * Built here rather than in C because the kernel needs it before the
-     * page allocator exists: the BIOS/VBE framebuffer lives at 0xFD000000,
-     * outside the 0..1GiB identity map, and the splash console writes to it
-     * in the first phase of kernel_main().  PML4[256] is part of the shared
-     * kernel half, so clone_kernel_pml4() (exec) copies it and every task
-     * address space can reach the firmware framebuffer and UEFI runtime
-     * code.  kernel_window_init() (pagetable.c) detects this mapping and
-     * skips its own copy.
-     */
-    movl $(wpdpt + 0x003), pml4 + 257*8
-    movl $(wpd0 + 0x003), wpdpt + 0
-    movl $(wpd1 + 0x003), wpdpt + 8
-    movl $(wpd2 + 0x003), wpdpt + 16
-    movl $(wpd3 + 0x003), wpdpt + 24
+    /* M9/M8: high kernel window 0xFFFF800000000000 -> physical 0..4 GiB */
+    lea PT_WPDPT(%esi), %eax
+    or $0x003, %eax
+    mov %eax, 257*8(%esi)
 
-    mov $wpd0, %edi
-    mov $0x00000083, %eax        /* 2MB page, PRESENT, RW, PS */
-    mov $2048, %ecx              /* 4 GiB / 2 MiB */
+    lea PT_WPD0(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+0(%esi)
+    lea PT_WPD1(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+8(%esi)
+    lea PT_WPD2(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+16(%esi)
+    lea PT_WPD3(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+24(%esi)
+
+    lea PT_WPD0(%esi), %edi
+    mov $0x00000083, %eax
+    mov $2048, %ecx                   /* 4 GiB / 2 MiB */
 2:  stosl
     movl $0, (%edi)
     add $4, %edi
     add $0x200000, %eax
     loop 2b
 
-    /* Enable PAE */
+    /* Switch to the relocated stack before the far jump. */
+    mov PTR_STACK_TOP(%ebx), %esp
+    add %ebp, %esp
+
+    mov %cr4, %eax
+    or $0x20, %eax                    /* PAE */
+    mov %eax, %cr4
+
+    mov %esi, %cr3
+
+    mov $0xC0000080, %ecx             /* EFER.LME */
+    rdmsr
+    or $0x100, %eax
+    wrmsr
+
+    mov %cr0, %eax                    /* CR0.PG */
+    or $0x80000000, %eax
+    mov %eax, %cr0
+
+    lgdt OFF_GDTDESC(%ebx)
+
+    lea OFF_LONG(%ebx), %eax
+    add %ebp, %eax
+    pushl $0x08
+    pushl %eax
+    lretl
+
+.Lkaslr_off:
+    /* No room for a randomized base (tiny RAM / unusual layout): keep the
+     * link-time base.  The kernel log reports slide=0 honestly. */
+    xor %ebp, %ebp
+    movl $0, OFF_RELOC(%ebx)
+    movl $0, OFF_SKIP(%ebx)
+    lea OFF_MSG_OFF(%ebx), %esi
+    call early_puts
+
+    lea OFF_PML4(%ebx), %esi
+    mov %esi, %edi
+    xor %eax, %eax
+    mov $((4096*8)/4), %ecx
+    rep stosl
+
+    lea PT_PDPT(%esi), %eax
+    or $0x003, %eax
+    mov %eax, (%esi)
+    lea PT_PD(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_PDPT(%esi)
+
+    lea PT_PD(%esi), %edi
+    mov $0x00000083, %eax
+    mov $512, %ecx
+3:  stosl
+    movl $0, (%edi)
+    add $4, %edi
+    add $0x200000, %eax
+    loop 3b
+
+    lea PT_WPDPT(%esi), %eax
+    or $0x003, %eax
+    mov %eax, 257*8(%esi)
+    lea PT_WPD0(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+0(%esi)
+    lea PT_WPD1(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+8(%esi)
+    lea PT_WPD2(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+16(%esi)
+    lea PT_WPD3(%esi), %eax
+    or $0x003, %eax
+    mov %eax, PT_WPDPT+24(%esi)
+
+    lea PT_WPD0(%esi), %edi
+    mov $0x00000083, %eax
+    mov $2048, %ecx
+4:  stosl
+    movl $0, (%edi)
+    add $4, %edi
+    add $0x200000, %eax
+    loop 4b
+
     mov %cr4, %eax
     or $0x20, %eax
     mov %eax, %cr4
 
-    /* Load PML4 */
-    mov $pml4, %eax
-    mov %eax, %cr3
+    mov %esi, %cr3
 
-    /* Enable Long Mode in EFER */
     mov $0xC0000080, %ecx
     rdmsr
     or $0x100, %eax
     wrmsr
 
-    /* Enable paging */
     mov %cr0, %eax
     or $0x80000000, %eax
     mov %eax, %cr0
 
-    /* Load 64-bit GDT */
-    lgdt gdt64_desc
+    lgdt OFF_GDTDESC(%ebx)
 
-    /* Restore multiboot_info before entering 64-bit code */
-    pop %ebx
+    lea OFF_LONG(%ebx), %eax
+    pushl $0x08
+    pushl %eax
+    lretl
 
-    /* Far jump to 64-bit code */
-    ljmp $0x08, $long_mode_start
+/* ================================================================
+ * Early polled serial helpers (COM1 = 0x3F8).  Used only by the KASLR
+ * stub, before the kernel's own serial driver exists.
+ * ================================================================ */
+early_putc:
+    push %eax
+    push %ecx
+    push %edx
+    mov %al, %cl
+.lputc_wait:
+    mov $0x3FD, %dx
+    inb %dx, %al
+    test $0x20, %al
+    jz .lputc_wait
+    mov %cl, %al
+    mov $0x3F8, %dx
+    outb %al, %dx
+    pop %edx
+    pop %ecx
+    pop %eax
+    ret
+
+early_puts:
+    push %eax
+1:  movzbl (%esi), %eax
+    test %al, %al
+    jz 2f
+    call early_putc
+    inc %esi
+    jmp 1b
+2:  pop %eax
+    ret
+
+/* Print %eax as 0x + 8 hex digits. */
+early_put_hex:
+    push %eax
+    push %ecx
+    push %edx
+    mov %eax, %edx
+    mov $'0', %al
+    call early_putc
+    mov $'x', %al
+    call early_putc
+    mov $8, %ecx
+1:  rol $4, %edx
+    mov %dl, %al
+    and $0x0F, %al
+    cmp $10, %al
+    jb 2f
+    add $('a' - 10), %al
+    jmp 3f
+2:  add $'0', %al
+3:  call early_putc
+    loop 1b
+    pop %edx
+    pop %ecx
+    pop %eax
+    ret
 
 no_long_mode:
     /* Write 'ERR' to VGA */
@@ -226,31 +615,23 @@ long_mode_start:
     mov %rax, %cr4
     fninit                        /* Initialize x87 FPU */
 
-    /* 
- * FIXED (v4.1.8): Zero BSS section before calling kernel_main.
- * Previously, bss_start and bss_end pointed to the same address
- * (both defined right next to each other in entry.S), so BSS was
- * never cleared.  This caused uninitialized static variables to
- * contain garbage values.  (BUG C-17 / H-4)
- *
- * Now uses linker-defined __bss_start and __bss_end symbols.
- */
-    movabs $__bss_start, %rdi
-    movabs $__bss_end, %rcx
+    /* L1: the slide lives in %ebp; zero-extend it into %rdx so it can be
+     * passed to kernel_main() as the third argument. */
+    mov %ebp, %edx
+
+    /* Zero BSS at its relocated address (RIP-relative => already slided). */
+    lea __bss_start(%rip), %rdi
+    lea __bss_end(%rip), %rcx
     sub %rdi, %rcx                /* rcx = BSS size in bytes */
     jz 2f
     xor %eax, %eax
-    /* FIXED (v4.5.0): P3-BSS-TAIL — the old loop only zeroed whole
-     * qwords (shr $3 discards the remainder), leaving up to 7 tail
-     * bytes stale.  Save the byte count, zero qwords, then zero the
-     * remaining tail bytes. */
-    mov %rcx, %rdx                /* rdx = byte count for tail */
+    mov %rcx, %rsi                /* rsi = byte count for tail */
     shr $3, %rcx                  /* convert to qwords */
     jz 3f
 1:  mov %rax, (%rdi)
     add $8, %rdi
     loop 1b
-3:  mov %rdx, %rcx
+3:  mov %rsi, %rcx
     and $7, %rcx                  /* tail bytes */
     jz 2f
 4:  mov %al, (%rdi)
@@ -258,25 +639,23 @@ long_mode_start:
     loop 4b
 2:
 
-    /* Set up 64-bit stack */
-    movabs $__stack_top, %rsp
+    /* Set up 64-bit stack (relocated). */
+    lea __stack_top(%rip), %rsp
 
-    /* FIXED (v4.3.2): BSS-001 — Write stack canary at bottom of kernel stack.
-     * __stack_bottom is a linker-defined symbol at the bottom of the .stack
-     * section.  We write a magic value there so that sched_init() can detect
-     * stack overflow.  If the canary is ever overwritten, we know the stack
-     * overflowed past its 64KB boundary. */
-    movabs $__stack_bottom, %rdi
+    /* BSS-001: stack canary at the bottom of the test stack. */
+    lea __stack_bottom(%rip), %rdi
     movabs $0xDEAD0000BEEFCAFE, %rax
     mov %rax, (%rdi)
 
-    /* Zero-extend saved 32-bit values */
-    mov %esi, %esi               /* magic */
-    mov %ebx, %ebx               /* multiboot_info (FIXED: %edi was clobbered in 32-bit code) */
-
-    /* Pass arguments to kernel_main */
-    mov %rsi, %rdi               /* magic */
-    mov %rbx, %rsi               /* multiboot info (FIXED: was %rdi which was overwritten) */
+    /* Pass arguments to kernel_main(magic, mb_info, slide) */
+    lea boot_magic_save(%rip), %rax
+    mov (%rax), %edi
+    lea boot_mbi_save(%rip), %rax
+    mov (%rax), %esi
+    /* %rdx already holds the slide.  4th argument: the relocation count the
+     * stub published into the relocated copy of .bootstub. */
+    lea reloc_applied(%rip), %rax
+    mov (%rax), %ecx
 
     call kernel_main
 
@@ -284,7 +663,34 @@ long_mode_start:
 1:  hlt
     jmp 1b
 
-.section .data
+/* ================================================================
+ * Stub data block (same input section as the code, see the note at the top)
+ * ================================================================ */
+.align 8
+boot_magic_save:  .long 0
+boot_mbi_save:    .long 0
+mem_upper_kb:     .long 0
+ram_mib_save:     .long 0
+kaslr_dest_save:  .long 0
+.global reloc_applied, reloc_skipped
+reloc_applied:    .long 0
+reloc_skipped:    .long 0
+
+/* Absolute link-time addresses of symbols outside this section.  The linker
+ * resolves these against the ABS aliases from linker.ld, so they are plain
+ * constants in the image (no dynamic relocation). */
+.align 8
+ptr_table:
+    .quad __lma_start          /* 0  */
+    .quad __lma_end            /* 8  */
+    .quad __lma_size           /* 16 */
+    .quad __lma_stack_top      /* 24 */
+    .quad __lma_stack_bottom   /* 32 */
+    .quad __lma_bss_start      /* 40 */
+    .quad __lma_bss_end        /* 48 */
+    .quad __lma_rela_start     /* 56 */
+    .quad __lma_rela_end       /* 64 */
+
 .align 4096
 pml4:
     .space 4096
@@ -315,14 +721,49 @@ gdt64_desc:
     .word gdt64_end - gdt64 - 1
     .quad gdt64
 
+/* Early KASLR trace strings */
+msg_kaslr:      .asciz "\nKASLR: relocate slide="
+msg_kaslr_dest: .asciz " dest="
+msg_kaslr_off:  .asciz "\nKASLR: no suitable window, running at link address\n"
+msg_kaslr_rel:  .asciz " relocs="
+msg_nl:         .asciz "\n"
+
+/* Assembler-time offsets inside this section (all labels above are in the
+ * same section, so these are absolute constants; no relocation needed). */
+.set OFF_MAGIC,   boot_magic_save - stub_base
+.set OFF_MBI,     boot_mbi_save - stub_base
+.set OFF_MEMKB,   mem_upper_kb - stub_base
+.set OFF_RAM,     ram_mib_save - stub_base
+.set OFF_DEST,    kaslr_dest_save - stub_base
+.set OFF_RELOC,   reloc_applied - stub_base
+.set OFF_SKIP,    reloc_skipped - stub_base
+.set OFF_PML4,    pml4 - stub_base
+.set OFF_GDTDESC, gdt64_desc - stub_base
+.set OFF_LONG,    long_mode_start - stub_base
+.set OFF_MSG_SLIDE, msg_kaslr - stub_base
+.set OFF_MSG_DEST,  msg_kaslr_dest - stub_base
+.set OFF_MSG_RELOCS, msg_kaslr_rel - stub_base
+.set OFF_MSG_OFF,   msg_kaslr_off - stub_base
+.set OFF_MSG_NL,    msg_nl - stub_base
+.set PT_PDPT,     pdpt - pml4
+.set PT_PD,       pd - pml4
+.set PT_WPDPT,    wpdpt - pml4
+.set PT_WPD0,     wpd0 - pml4
+.set PT_WPD1,     wpd1 - pml4
+.set PT_WPD2,     wpd2 - pml4
+.set PT_WPD3,     wpd3 - pml4
+.set PTR_KERNEL_START, ptr_table + 0  - stub_base
+.set PTR_KERNEL_END,   ptr_table + 8  - stub_base
+.set PTR_KERNEL_SIZE,  ptr_table + 16 - stub_base
+.set PTR_STACK_TOP,    ptr_table + 24 - stub_base
+.set PTR_STACK_BOTTOM, ptr_table + 32 - stub_base
+.set PTR_BSS_START,    ptr_table + 40 - stub_base
+.set PTR_BSS_END,      ptr_table + 48 - stub_base
+.set PTR_RELA_START,   ptr_table + 56 - stub_base
+.set PTR_RELA_END,     ptr_table + 64 - stub_base
+
 .section .bss
 .global bss_start, bss_end
-/* FIXED (v4.3.2): BSS-001 — Stack moved to linker-defined .stack section.
- * The old 32KB stack allocation in .bss has been removed.  Stack is now
- * defined in linker.ld as a 64KB .stack section AFTER .bss with a guard
- * page.  This prevents stack overflow from corrupting BSS globals.
- * bss_start/bss_end are kept for backward compatibility (they were
- * already unused after v4.1.8). */
 bss_start:
 bss_end:
 

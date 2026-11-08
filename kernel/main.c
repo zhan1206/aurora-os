@@ -297,8 +297,19 @@ static void bootstrap_task(void) {
  *
  * @magic:    Multiboot magic (0x2BADB002 for MB1, 0x36d76289 for MB2)
  * @mb_info:  Multiboot info structure pointer (physical address)
+ * @kaslr:    L1 — slide the boot stub applied to the kernel image, in bytes
+ *            (0 when the stub had no usable window).  The UEFI loader passes
+ *            the same value through uefi_kernel_entry().
  * ================================================================ */
-void kernel_main(uint32_t magic, void *mb_info) {
+void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs) {
+    /* L1: record the KASLR slide before anything derives an address from a
+     * link-time symbol.  mem_init() in particular reserves the kernel's
+     * physical footprint, which moved with the image. */
+    kaslr_set_slide(kaslr);
+    /* The UEFI loader applies .rela.dyn itself and reports the count here;
+     * the Multiboot stub leaves its own counters in .bootstub (relocs = 0). */
+    if (relocs) kaslr_set_relocations(relocs, 0);
+
     /* FIXED (v4.5.0): P3-MAGIC — validate the boot magic.  Previously any
      * non-UEFI value was silently treated as Multiboot (audit finding).
      * Accept MB1 (0x2BADB002), MB2 (0x36d76289) and the UEFI handoff. */
@@ -533,19 +544,18 @@ void kernel_main(uint32_t magic, void *mb_info) {
     BOOT_STEP();
 
     /*
-     * FIXED (v4.1.9): Initialize the kernel-ASLR decision point after ASLR
-     * is ready.
-     *
-     * FIXED (v4.6.0): RPT-§5.4 — the banner below used to print
-     * "KASLR initialized (slide=0x...)" although no kernel slide was ever
-     * applied (kaslr_apply() had no caller; mem-core now makes that
-     * explicit: kaslr_get_slide() always 0, kaslr_apply_slide() identity,
-     * kaslr_init() itself warns "KASLR: not applied").  The boot log must
-     * not keep claiming a security feature that does not exist, so the
-     * status line now reports the honest state.
+     * L1: KASLR is applied by the boot stub (entry.S for the Multiboot path,
+     * uefi_kernel_entry + the loader for the UEFI path), not by kaslr_init().
+     * The banner therefore reports the *actual* slide from the boot
+     * argument, including the relocation statistics, and only degrades to a
+     * warning when the stub genuinely could not relocate.
      */
     kaslr_init();
-    console_status_warn("KASLR: not applied (kernel is not relocatable/PIE)");
+    if (kaslr_get_slide()) {
+        console_status_ok("KASLR: PIE kernel relocated to a randomized base");
+    } else {
+        console_status_warn("KASLR: not applied (no usable relocation window)");
+    }
     BOOT_STEP();
 
     page_table_init();

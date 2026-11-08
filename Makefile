@@ -38,10 +38,10 @@ KERNEL = $(BUILDDIR)/kernel.elf
 
 # ---------- 编译标志（freestanding 裸机） ----------
 # 关键：-mno-red-zone（长模式红区禁）、-mno-sse/-mgeneral-regs-only（内核态禁 SSE）、
-#       -fno-pic/-fno-pie（位置无关禁，配合 Multiboot 固定载入 0x100000）
+#       -fpie（L1：位置无关内核，配合 entry.S 的自重定位 + .rela.dyn）
 # 注意：保留 -fstack-protector-strong（main.c:stack_protect_init 依赖它插入 canary），
 #       保留 -DMODULE_SIGN_CHECK（模块签名 fail-closed，与原 Makefile 行为一致）
-CFLAGS_BASE := -ffreestanding -fno-pie -fno-pic -fstack-protector-strong \
+CFLAGS_BASE := -ffreestanding -fpie -fstack-protector-strong \
                -m64 -mno-red-zone -mno-sse -mgeneral-regs-only \
                -std=gnu17 -Wall -Wextra -Ikernel/include \
                -DMODULE_SIGN_CHECK
@@ -80,7 +80,9 @@ CFLAGS += -Werror
 endif
 
 # 链接标志：显式 elf_x86_64（x86_64-elf-ld 默认即 elf_x86_64，显式更稳）
-LDFLAGS := -nostdlib -m elf_x86_64 -T linker.ld
+# L1：-pie 生成 ET_DYN 镜像 + .rela.dyn（R_X86_64_RELATIVE），
+#     entry.S 在进入 C 代码前完成搬运与重定位。
+LDFLAGS := -nostdlib -m elf_x86_64 -pie --no-dynamic-linker -T linker.ld
 
 # ---------- 源码发现 ----------
 # FIXED (v4.6.0): RPT-§16.2 — `find` order is filesystem-dependent; the
@@ -399,6 +401,10 @@ $(BUILDDIR)/arch/%.o: arch/%.S
 $(KERNEL): $(OBJS) linker.ld
 	@echo "  LD    $(KERNEL)"
 	$(LD) $(LDFLAGS) -o $@ $(sort $(OBJS))
+	@# L1: GRUB refuses ELF images that still carry SHT_RELA sections.  The
+	@# table is only read by kernel/entry.S, so its section type is rewritten
+	@# to SHT_PROGBITS (contents, offsets and symbols unchanged).
+	python3 tools/elf_embed_relocs.py $@
 
 # ---------- UEFI 应用（F-07）：boot/efi_main.c ----------
 # boot/efi_main.c 是独立 UEFI 应用（PE32+ EFI binary），不是 multiboot 内核的

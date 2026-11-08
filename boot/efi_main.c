@@ -95,6 +95,16 @@ typedef struct {
     uint64_t st_size;
 } __attribute__((packed)) Elf64_Sym;
 
+/* L1: one entry of .rela.dyn (R_X86_64_RELATIVE in a PIE kernel). */
+typedef struct {
+    uint64_t r_offset;
+    uint64_t r_info;
+    int64_t  r_addend;
+} __attribute__((packed)) Elf64_Rela;
+
+#define KERNEL_LINK_BASE   0x2000000ULL   /* must match linker.ld */
+#define R_X86_64_RELATIVE  8
+
 /* ================================================================
  * Page table constants (matching the kernel's expectations)
  * ================================================================ */
@@ -723,6 +733,57 @@ static int bytes_equal(const void *a, const void *b, uint64_t n) {
  * Both the hash and the RSA verification are self-written (sb_sha256.c /
  * sb_rsa.c); no external crypto library is involved.
  */
+/*
+ * L1: pick a randomized kernel load base.
+ *
+ * The kernel is a PIE: this loader copies it to a 2 MiB-aligned base above
+ * the firmware's low allocations and applies .rela.dyn before jumping to
+ * uefi_kernel_entry().  Entropy comes from RDRAND when the CPU has it and
+ * from the TSC otherwise; the range is deliberately inside the 0..1 GiB
+ * identity window that the kernel's own page tables cover.
+ *
+ * A collision with firmware-owned memory is detected by the per-segment
+ * AllocateAddress() call and handled by retrying at the link-time base, so
+ * this function only has to produce a *candidate*.
+ */
+static uint64_t pick_kernel_slide(uint64_t image_span) {
+    uint32_t eax, ebx, ecx, edx;
+    uint64_t rnd = 0;
+    int have_rdrand = 0;
+
+    eax = 1; ebx = ecx = edx = 0;
+    asm volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                  : "0"(eax), "2"(ecx) : "memory");
+    have_rdrand = (ecx & (1u << 30)) != 0;
+
+    if (have_rdrand) {
+        uint8_t carry = 0;
+        asm volatile ("rdrand %0\n\tsetc %1" : "=r"(rnd), "=qm"(carry) : : "cc");
+        if (!carry) have_rdrand = 0;
+    }
+    if (!have_rdrand) {
+        uint32_t lo, hi;
+        asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+        rnd = ((uint64_t)hi << 32) | lo;
+        rnd ^= rnd >> 29;
+        rnd *= 0x9E3779B97F4A7C15ULL;
+        rnd ^= rnd >> 32;
+    }
+
+    /* 16 MiB floor keeps clear of the firmware's own low allocations;
+     * 240 MiB ceiling keeps base + image inside the 0..1 GiB identity map
+     * for every kernel image this project can produce. */
+    const uint64_t floor = 16ULL * 1024 * 1024;
+    const uint64_t ceiling = 240ULL * 1024 * 1024;
+    if (image_span == 0 || floor + image_span >= ceiling) return 0;
+
+    uint64_t slots = (ceiling - floor - image_span) / 0x200000ULL;
+    if (slots == 0) return 0;
+    if (slots > 64) slots = 64;
+    uint64_t pick = (rnd % slots) * 0x200000ULL;
+    return floor + pick;
+}
+
 static int read_secure_boot_variable(EFI_RUNTIME_SERVICES *rt) {
     static CHAR16 var_name[] = {
         'S','e','c','u','r','e','B','o','o','t', 0
@@ -997,7 +1058,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * code (RDI/RSI), so the kernel read a garbage boot magic from RCX and
      * halted with "bad boot magic" even after every loader bug was fixed.
      * The pointer type must carry the same calling convention. */
-    void (__attribute__((ms_abi)) *kernel_entry)(uint32_t, void *) = (void *)0;
+    void (__attribute__((ms_abi)) *kernel_entry)(uint32_t, void *, uint64_t, uint64_t) = (void *)0;
 
     struct uefi_boot_info *boot_info = (void *)0;
     EFI_PHYSICAL_ADDRESS boot_info_pa = 0;
@@ -1011,6 +1072,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     uint64_t pt_base = 0;
     uint64_t pml4_pa = 0;
+    uint64_t kaslr_slide = 0;      /* L1: applied to every segment */
+    uint64_t rela_start = 0;       /* L1: .rela.dyn bounds (link-time) */
+    uint64_t rela_end = 0;
 
     /* Frame buffer description (filled before EBS, consumed by the kernel) */
     int fb_valid = 0;
@@ -1327,64 +1391,98 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             }
         }
 
+        /* ------------------------------------------------------------
+         * L1: load every PT_LOAD segment at a randomized base.
+         *
+         * The kernel is a PIE; the slide chosen here is applied to every
+         * segment, to the .rela.dyn table and to the entry symbol.  A
+         * collision with firmware memory shows up as a failed
+         * AllocateAddress(); the loader then frees what it took and retries
+         * at the link-time base (slide = 0), reporting that honestly.
+         * ------------------------------------------------------------ */
+        uint64_t image_span = 0;
         for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
             Elf64_Phdr *ph = &phdrs[i];
-            if (ph->p_type != PT_LOAD) continue;
-            if (ph->p_memsz == 0) continue;
-            if (ph->p_filesz > ph->p_memsz) {
-                conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel segment has filesz > memsz\r\n");
-                status = EFI_LOAD_ERROR;
-                goto fail;
-            }
-
-            if (ph->p_vaddr != ph->p_paddr || ph->p_paddr < PAGE_SIZE_4K ||
-                ph->p_paddr + ph->p_memsz > BOOT_IDENTITY_SIZE) {
-                conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel segment is not identity-loadable\r\n");
-                status = EFI_LOAD_ERROR;
-                goto fail;
-            }
-
-            uint64_t pages = (ph->p_memsz + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
-            EFI_PHYSICAL_ADDRESS alloc_addr = ph->p_paddr;
-            status = BS->AllocatePages(AllocateAddress, EfiLoaderData, pages,
-                                       &alloc_addr);
-            if (EFI_ERROR(status) || alloc_addr != ph->p_paddr) {
-                /* FIXED (v4.7.0): name the conflict instead of a bare
-                 * "cannot reserve".  OVMF reserves 0x800000-0x900000 as
-                 * ACPI NVS; a kernel linked at 1 MiB overlapped it and
-                 * this allocation could never succeed.  The kernel is now
-                 * linked at 16 MiB (linker.ld). */
-                conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot reserve kernel segment at its link address (firmware memory map conflict)\r\n");
-                conout(SystemTable, (CHAR16 *)L"       segment physical range begins at ");
-                conout_hex(SystemTable, ph->p_paddr);
-                conout(SystemTable, (CHAR16 *)L", size ");
-                conout_hex(SystemTable, ph->p_memsz);
-                print_map_entry(BS, SystemTable, ph->p_paddr);
-                conout(SystemTable, (CHAR16 *)L"\r\n       rebuild the kernel at a free physical base if this repeats\r\n");
-                status = EFI_LOAD_ERROR;
-                goto fail;
-            }
-
-            /* Zero the whole segment (covers .bss past p_filesz). */
-            zero_mem((void *)(uintptr_t)alloc_addr, ph->p_memsz);
-
-            if (ph->p_filesz > 0) {
-                status = KernelFile->SetPosition(KernelFile, ph->p_offset);
-                if (EFI_ERROR(status)) {
-                    conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot seek to kernel segment\r\n");
-                    status = EFI_LOAD_ERROR;
-                    goto fail;
-                }
-                uint64_t to_read = ph->p_filesz;
-                status = KernelFile->Read(KernelFile, &to_read,
-                                          (void *)(uintptr_t)alloc_addr);
-                if (EFI_ERROR(status) || to_read != ph->p_filesz) {
-                    conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot read kernel segment data\r\n");
-                    status = EFI_LOAD_ERROR;
-                    goto fail;
-                }
-            }
+            if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+            uint64_t end = ph->p_paddr + ph->p_memsz;
+            if (end > image_span) image_span = end;
         }
+        if (image_span > KERNEL_LINK_BASE)
+            image_span -= KERNEL_LINK_BASE;
+        else
+            image_span = 0;
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            uint64_t slide = (attempt == 0) ? pick_kernel_slide(image_span) : 0;
+            int loaded = 1;
+            uint16_t loaded_last = 0;
+
+            for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+                Elf64_Phdr *ph = &phdrs[i];
+                if (ph->p_type != PT_LOAD) continue;
+                if (ph->p_memsz == 0) continue;
+                if (ph->p_filesz > ph->p_memsz) {
+                    conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel segment has filesz > memsz\r\n");
+                    status = EFI_LOAD_ERROR;
+                    goto fail;
+                }
+
+                if (ph->p_vaddr != ph->p_paddr || ph->p_paddr < PAGE_SIZE_4K ||
+                    ph->p_paddr + slide + ph->p_memsz > BOOT_IDENTITY_SIZE) {
+                    conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel segment is not identity-loadable\r\n");
+                    status = EFI_LOAD_ERROR;
+                    goto fail;
+                }
+
+                uint64_t pages = (ph->p_memsz + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
+                EFI_PHYSICAL_ADDRESS alloc_addr = ph->p_paddr + slide;
+                status = BS->AllocatePages(AllocateAddress, EfiLoaderData, pages,
+                                           &alloc_addr);
+                if (EFI_ERROR(status) || alloc_addr != ph->p_paddr + slide) {
+                    loaded = 0;
+                    loaded_last = i;
+                    break;
+                }
+
+                /* Zero the whole segment (covers .bss past p_filesz). */
+                zero_mem((void *)(uintptr_t)alloc_addr, ph->p_memsz);
+
+                if (ph->p_filesz > 0) {
+                    status = KernelFile->SetPosition(KernelFile, ph->p_offset);
+                    if (EFI_ERROR(status)) {
+                        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot seek to kernel segment\r\n");
+                        status = EFI_LOAD_ERROR;
+                        goto fail;
+                    }
+                    uint64_t to_read = ph->p_filesz;
+                    status = KernelFile->Read(KernelFile, &to_read,
+                                              (void *)(uintptr_t)alloc_addr);
+                    if (EFI_ERROR(status) || to_read != ph->p_filesz) {
+                        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot read kernel segment data\r\n");
+                        status = EFI_LOAD_ERROR;
+                        goto fail;
+                    }
+                }
+            }
+
+            if (loaded) {
+                kaslr_slide = slide;
+                break;
+            }
+
+            /* Release every segment this attempt reserved, then retry. */
+            for (uint16_t j = 0; j <= loaded_last && j < ehdr.e_phnum; j++) {
+                Elf64_Phdr *ph = &phdrs[j];
+                if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+                uint64_t pages = (ph->p_memsz + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;
+                BS->FreePages(ph->p_paddr + slide, pages);
+            }
+            conout(SystemTable, (CHAR16 *)L"KASLR: candidate base occupied, retrying at the link address\r\n");
+        }
+
+        conout(SystemTable, (CHAR16 *)L"KASLR: loader slide=");
+        conout_hex(SystemTable, kaslr_slide);
+        conout(SystemTable, (CHAR16 *)L"\r\n");
     }
 
     /* ============================================================
@@ -1481,18 +1579,28 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         {
             uint64_t sym_count = symtab->sh_size / sizeof(Elf64_Sym);
             for (uint64_t i = 0; i < sym_count; i++) {
+                if (syms[i].st_name < strtab->sh_size) {
+                    const char *nm = strs + syms[i].st_name;
+                    uint64_t avail = strtab->sh_size - syms[i].st_name;
+                    if (str_eq_limited(nm, avail, "__rela_start"))
+                        rela_start = syms[i].st_value;
+                    else if (str_eq_limited(nm, avail, "__rela_end"))
+                        rela_end = syms[i].st_value;
+                }
                 if (syms[i].st_shndx == 0) continue;            /* undefined */
                 if (syms[i].st_value == 0) continue;
                 uint8_t type = syms[i].st_info & 0x0F;
                 if (type != STT_FUNC && type != STT_NOTYPE) continue;
                 if (syms[i].st_name >= strtab->sh_size) continue;
-                if (str_eq_limited(strs + syms[i].st_name,
+                if (!kernel_entry &&
+                    str_eq_limited(strs + syms[i].st_name,
                                    strtab->sh_size - syms[i].st_name,
                                    "uefi_kernel_entry")) {
                     kernel_entry =
-                        (void (__attribute__((ms_abi)) *)(uint32_t, void *))
-                        (uintptr_t)syms[i].st_value;
-                    break;
+                        (void (__attribute__((ms_abi)) *)(uint32_t, void *, uint64_t, uint64_t))
+                        (uintptr_t)(syms[i].st_value + kaslr_slide);
+                    /* No early break: the same pass also collects the
+                     * .rela.dyn bounds, and symbol order is not guaranteed. */
                 }
             }
         }
@@ -1502,6 +1610,51 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         conout(SystemTable, (CHAR16 *)L"\r\nERROR: uefi_kernel_entry symbol not found\r\n");
         status = EFI_LOAD_ERROR;
         goto fail;
+    }
+
+    /* ============================================================
+     * L1: apply .rela.dyn to the relocated image.
+     *
+     * The kernel is loaded as a PIE; every absolute pointer in its
+     * .data/.rodata is recorded as an R_X86_64_RELATIVE entry.  The table is
+     * located through the __rela_start/__rela_end symbols (the section
+     * itself is an ordinary PROGBITS section, see tools/elf_embed_relocs.py).
+     * ============================================================ */
+    uint64_t reloc_applied = 0;    /* L1: reported to the kernel */
+    if (kaslr_slide) {
+        uint64_t applied = 0, skipped = 0;
+        if (rela_start == 0 || rela_end <= rela_start ||
+            (rela_end - rela_start) % sizeof(Elf64_Rela) != 0) {
+            conout(SystemTable, (CHAR16 *)L"ERROR: .rela.dyn bounds are unusable\r\n");
+            status = EFI_LOAD_ERROR;
+            goto fail;
+        }
+        Elf64_Rela *rel = (Elf64_Rela *)(uintptr_t)(rela_start + kaslr_slide);
+        uint64_t count = (rela_end - rela_start) / sizeof(Elf64_Rela);
+        for (uint64_t i = 0; i < count; i++) {
+            uint64_t rtype = rel[i].r_info & 0xFFFFFFFFULL;
+            if (rtype == 0) continue;          /* R_X86_64_NONE: padding */
+            if (rtype != R_X86_64_RELATIVE) {
+                skipped++;
+                continue;
+            }
+            uint64_t target = rel[i].r_offset;
+            if (target < KERNEL_LINK_BASE) target += KERNEL_LINK_BASE;
+            target += kaslr_slide;
+            *(uint64_t *)(uintptr_t)target = (uint64_t)rel[i].r_addend + kaslr_slide;
+            applied++;
+        }
+        reloc_applied = applied;
+        conout(SystemTable, (CHAR16 *)L"KASLR: relocations applied=");
+        conout_hex(SystemTable, applied);
+        conout(SystemTable, (CHAR16 *)L", skipped=");
+        conout_hex(SystemTable, skipped);
+        conout(SystemTable, (CHAR16 *)L"\r\n");
+        if (skipped != 0) {
+            conout(SystemTable, (CHAR16 *)L"ERROR: unexpected relocation types in the kernel image\r\n");
+            status = EFI_LOAD_ERROR;
+            goto fail;
+        }
     }
 
     /* The kernel file is no longer needed.  Close it now (before EBS) and
@@ -1894,7 +2047,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     asm volatile ("cli" ::: "memory");
     asm volatile ("mov %0, %%cr3" : : "r"(pml4_pa) : "memory");
 
-    kernel_entry(UEFI_BOOT_MAGIC, boot_info);
+    /* L1: hand the slide to the kernel so kaslr_offset matches reality. */
+    kernel_entry(UEFI_BOOT_MAGIC, boot_info, kaslr_slide, reloc_applied);
 
     /* Should never return. */
     for (;;) {

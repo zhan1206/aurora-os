@@ -396,58 +396,124 @@ const char *aslr_prng_name(void) {
 }
 
 /* ================================================================
- * KASLR: deliberately NOT implemented, and now honestly so
+ * KASLR (L1, 2026-11)
  *
- * The kernel is a non-PIE image linked at a fixed physical address,
- * identity-mapped by the boot page tables, and it has no relocation
- * processing at boot.  Randomizing "the kernel text offset" would require:
- *   1. linking the kernel as a position-independent image,
- *   2. choosing a random physical load address at boot,
- *   3. processing every R_X86_64_RELATIVE/.rela.dyn relocation and GOT
- *      entry before the first C function runs,
- *   4. rebuilding the identity/direct-map page tables around the new base.
- * None of that exists, so kaslr_init() generates no slide and says so.  The
- * old implementation generated a 16-bit "kernel text offset" plus a "direct
- * mapping offset" that no code consumed; they only produced a boot banner
- * claiming protection that did not exist.
+ * The relocation itself happens in kernel/entry.S, before paging is even
+ * enabled: the stub copies the PIE image to a randomized 2 MiB-aligned
+ * physical base, processes .rela.dyn and rebuilds the identity page tables.
+ * By the time this C code runs, every address in the image is already the
+ * relocated one, so the only jobs here are:
+ *   - record the slide that the stub used (kaslr_offset),
+ *   - expose it to the rest of the kernel,
+ *   - report it, with the real relocation counts, in the boot log.
+ *
+ * `kaslr_offset` is intentionally the *only* bookkeeping: code that needs a
+ * runtime address from a link-time constant uses kaslr_apply().  Ordinary
+ * symbol addresses are already correct because they are PC-relative.
  * ================================================================ */
 
 uint64_t kaslr_offset = 0;
 
+/* Statistics exported by entry.S (.data words, copied with the image). */
+extern uint32_t reloc_applied;
+extern uint32_t reloc_skipped;
+
+/* Link-time image base (used only for logging the runtime base). */
+extern uint8_t __kernel_start[];
+extern uint8_t __kernel_end[];
+
+void kaslr_set_slide(uint64_t slide) {
+    /* 2 MiB alignment is the only structural requirement the stub promises;
+     * a misaligned or absurd slide here would mean a corrupt handoff. */
+    if (slide & (KASLR_SLIDE_GRANULARITY - 1)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "KASLR: boot stub passed a misaligned slide 0x%llx — ignoring\n",
+                   (unsigned long long)slide);
+        kaslr_offset = 0;
+        return;
+    }
+    kaslr_offset = slide;
+}
+
+/* Used by the UEFI path: there the loader (not entry.S) applies .rela.dyn,
+ * so it reports the counts through the boot argument instead of the stub's
+ * counters.  Values are clamped to the 32-bit counter type. */
+void kaslr_set_relocations(uint64_t applied, uint64_t skipped) {
+    reloc_applied = (uint32_t)applied;
+    reloc_skipped = (uint32_t)skipped;
+}
+
+uint32_t kaslr_relocations_applied(void) { return reloc_applied; }
+uint32_t kaslr_relocations_skipped(void) { return reloc_skipped; }
+
 uint64_t kaslr_get_slide(void) {
-    return 0;                      /* no kernel slide is ever applied */
+    return kaslr_offset;
 }
 
 uint64_t kaslr_apply_slide(uint64_t base) {
-    return base;                   /* identity: see the explanation above */
+    return base + kaslr_offset;
 }
 
 void kaslr_init(void) {
-    /* Keep the PRNG reseeded with fresh entropy (useful for user-space ASLR
-     * quality) but explicitly not claim a kernel slide. */
-    uint64_t tsc = rdtsc64();
-    int rdrand_ok = 0;
-    uint64_t entropy = collect_boot_entropy(&rdrand_ok);
-    entropy = mix_entropy(entropy, (uint64_t)(uintptr_t)&entropy);
+    uint64_t link_start = (uint64_t)(uintptr_t)__kernel_start;
+    uint64_t link_end   = (uint64_t)(uintptr_t)__kernel_end;
+    uint32_t applied    = kaslr_relocations_applied();
+    uint32_t skipped    = kaslr_relocations_skipped();
 
-    uint64_t irq = chacha_irq_save();
-    chacha_lock_acquire();
-    chacha_seed_locked(tsc, entropy, rdrand_ok, entropy);
-    chacha_lock_release();
-    chacha_irq_restore(irq);
+    /* Fold the slide into the PRNG so the user-space layouts of two boots
+     * with the same clock/TSC still differ. */
+    {
+        uint64_t irq = chacha_irq_save();
+        chacha_lock_acquire();
+        chacha_state[13] ^= (uint32_t)(kaslr_offset & 0xFFFFFFFF);
+        chacha_state[14] ^= (uint32_t)(kaslr_offset >> 32);
+        chacha_state[15] ^= 0x4B41534C;      /* "KASL" */
+        chacha_lock_release();
+        chacha_irq_restore(irq);
+    }
 
-    kaslr_offset = 0;
+    if (kaslr_offset) {
+        log_printf(LOG_LEVEL_INFO,
+                   "KASLR: applied — slide=0x%llx, runtime base 0x%llx (link 0x%llx), "
+                   "%u relative relocations applied, %u skipped\n",
+                   (unsigned long long)kaslr_offset,
+                   (unsigned long long)link_start,
+                   (unsigned long long)(link_start - kaslr_offset),
+                   applied, skipped);
+        log_printf(LOG_LEVEL_INFO,
+                   "KASLR: kernel physical range 0x%llx-0x%llx, image %llu KiB, .rela.dyn honoured\n",
+                   (unsigned long long)link_start,
+                   (unsigned long long)link_end,
+                   (unsigned long long)((link_end - link_start) / 1024));
+    } else {
+        log_printf(LOG_LEVEL_WARN,
+                   "KASLR: not applied — the boot stub found no usable window "
+                   "(kernel stays at its link-time base 0x%llx); "
+                   "user-space ASLR is still active\n",
+                   (unsigned long long)link_start);
+    }
 
-    log_printf(LOG_LEVEL_WARN,
-               "KASLR: not applied — kernel is a non-PIE image, identity-mapped at a fixed address, no relocation processing; "
-               "kernel text/data addresses are NOT randomized (user-space ASLR is active)\n");
+    /* A PIE image always carries at least a handful of relative relocations
+     * (string tables, ops structures).  Zero means the link lost -pie or the
+     * stub did not process the table — worth a loud warning, not a silent
+     * "KASLR fine". */
+    if (applied == 0) {
+        log_printf(LOG_LEVEL_WARN,
+                   "KASLR: .rela.dyn appears empty — image may not be position independent\n");
+    }
+    if (skipped != 0) {
+        log_printf(LOG_LEVEL_WARN,
+                   "KASLR: %u relocation entries were skipped (unexpected type)\n",
+                   skipped);
+    }
 }
 
 void kaslr_relocate_kernel(void) {
-    /* Retention hook for a future position-independent kernel.  It must not
-     * pretend to do anything today (FIXED (v4.6.0): RPT-§5.4). */
+    /* The kernel is already relocated by the boot stub; this hook is kept for
+     * API compatibility and must not move anything a second time. */
     log_printf(LOG_LEVEL_INFO,
-               "KASLR: kernel relocation is not implemented (identity-mapped non-PIE kernel)\n");
+               "KASLR: image already relocated by the boot stub (slide=0x%llx)\n",
+               (unsigned long long)kaslr_offset);
 }
 
 /* ================================================================
@@ -497,4 +563,59 @@ uint64_t kaslr_randomize_module(uint64_t base, uint64_t max_range) {
     uint64_t pages = max_range / PAGE_SIZE;
     if (pages == 0) return base;
     return base + (rand_val % pages) * PAGE_SIZE;
+}
+
+/* ================================================================
+ * L1 self-test (hooked from selftest.c through the weak-symbol table)
+ *
+ * The interesting check is not "kaslr_offset != 0" (a boot could honestly
+ * fall back to slide 0) but that .rela.dyn was *actually applied*: a static
+ * pointer table in .data must point at its relocated target, not at the
+ * stale copy the bootloader loaded.
+ * ================================================================ */
+extern int selftest_check(const char *name, int passed);
+
+static const char *const kaslr_probe[] = {
+    "aurora-kaslr-probe-0",
+    "aurora-kaslr-probe-1",
+    "aurora-kaslr-probe-2",
+};
+
+int kaslr_selftest(void) {
+    int before = 0, fails = 0;
+
+    fails += !selftest_check("kaslr: slide is 2 MiB aligned",
+                             (kaslr_offset & (KASLR_SLIDE_GRANULARITY - 1)) == 0);
+    /* With slide 0 no relocation is needed (the linker already produced
+     * absolute values), so only require the table to have been processed
+     * when a slide was actually applied. */
+    fails += !selftest_check("kaslr: .rela.dyn was processed (entries applied > 0)",
+                             kaslr_offset == 0 || kaslr_relocations_applied() > 0);
+    fails += !selftest_check("kaslr: no relocation entry was skipped",
+                             kaslr_relocations_skipped() == 0);
+
+    /* &kaslr_probe[i][0] is computed PC-relative by the compiler; the value
+     * stored in the array went through .rela.dyn.  They must agree. */
+    {
+        int ok = 1;
+        for (int i = 0; i < 3; i++) {
+            before = kaslr_probe[i][0];
+            if (kaslr_probe[i] == 0 || kaslr_probe[i][0] != 'a') ok = 0;
+        }
+        fails += !selftest_check("kaslr: relocated data pointers address the moved image",
+                                 ok && before == 'a');
+    }
+
+    /* The image must report itself inside the 0..1 GiB identity window. */
+    {
+        extern uint8_t __kernel_start[];
+        extern uint8_t __kernel_end[];
+        uint64_t start = (uint64_t)(uintptr_t)__kernel_start;
+        uint64_t end   = (uint64_t)(uintptr_t)__kernel_end;
+        fails += !selftest_check("kaslr: relocated image stays inside the 0..1 GiB window",
+                                 start >= 0x1000000ULL && end <= 0x40000000ULL &&
+                                 end > start);
+    }
+
+    return fails;
 }

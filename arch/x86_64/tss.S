@@ -106,19 +106,19 @@ tss_init:
      * FIXED (v4.5.1): P0-IRQ-STACK — use the dedicated interrupt stack,
      * NOT the boot stack (see the comment on int_stack above). */
     lea int_stack_top(%rip), %rax
-    mov %rax, tss + 0x04
+    mov %rax, tss + 0x04(%rip)
 
     /* Set IST1 (Double Fault stack) */
     lea ist1_stack_top(%rip), %rax
-    mov %rax, tss + 0x24
+    mov %rax, tss + 0x24(%rip)
 
     /* Set IST2 (NMI stack) */
     lea ist2_stack_top(%rip), %rax
-    mov %rax, tss + 0x2C
+    mov %rax, tss + 0x2C(%rip)
 
     /* Set IST3 (Machine Check stack) */
     lea ist3_stack_top(%rip), %rax
-    mov %rax, tss + 0x34
+    mov %rax, tss + 0x34(%rip)
 
     /* Load TSS via LTR instruction.
      * TSS selector must be in GDT. Our GDT has 6 entries:
