@@ -89,6 +89,7 @@ extern int squashfs_mount_selftest(void) __attribute__((weak));
 extern int timezone_selftest(void)       __attribute__((weak));
 extern int proc_efi_selftest(void)       __attribute__((weak));
 extern int kaslr_selftest(void)          __attribute__((weak));  /* L1 */
+extern int usb_storage_selftest(void)    __attribute__((weak));  /* L2 */
 
 /* 1.0 backlog M1..M5 (2026-11-07) — same pattern: each test lives next to
  * the subsystem it exercises. */
@@ -108,6 +109,7 @@ static void selftest_run_1_0_hooks(void) {
         timezone_selftest,
         proc_efi_selftest,
         kaslr_selftest,
+        usb_storage_selftest,
         /* M series (v4.9.0) */
         m_abi_selftest,
         tcp_rst_selftest,

@@ -155,11 +155,14 @@
 #define XHCI_CONFIG_MAX_SLOTS_SHIFT 0
 
 /* ---- HCSPARAMS1 Register Bits ---- */
+/* xHCI 1.1 §5.3.1: MaxSlots[7:0], MaxIntrs[15:8], MaxPorts[31:24].
+ * L2: these were decoded at bits [10:8]/[23:16], so MaxPorts always read 0
+ * and the driver never probed a single port on real hardware. */
 #define XHCI_HCSPARAMS1_MAX_SLOTS_MASK    0x000000FFU
-#define XHCI_HCSPARAMS1_MAX_INTR_MASK     0x00000700U
+#define XHCI_HCSPARAMS1_MAX_INTR_MASK     0x0000FF00U
 #define XHCI_HCSPARAMS1_MAX_INTR_SHIFT    8
-#define XHCI_HCSPARAMS1_MAX_PORTS_MASK    0x00FF0000U
-#define XHCI_HCSPARAMS1_MAX_PORTS_SHIFT   16
+#define XHCI_HCSPARAMS1_MAX_PORTS_MASK    0xFF000000U
+#define XHCI_HCSPARAMS1_MAX_PORTS_SHIFT   24
 
 /* ---- HCCPARAMS1 Register Bits ---- */
 #define XHCI_HCCPARAMS1_AC64              0x00000001U  /* 64-bit Addressing Capability */
@@ -550,6 +553,12 @@ struct xhci_controller {
 
     /* Routed events + serialization (v4.6.0, RPT-§12.1) */
     struct xhci_event_record pending[XHCI_PENDING_EVENTS];
+
+    /* L2: port-status-change events are latched here and handled outside
+     * the command path.  Handling them inline deadlocked: the handler
+     * issues xHCI commands and the caller already holds cmd_lock. */
+    uint8_t  pending_port_change[XHCI_MAX_PORTS];
+    uint8_t  port_retry[XHCI_MAX_PORTS];   /* L2: bounded hotplug retries */
     uint32_t                 pending_count;
     spinlock_t               event_lock;
     spinlock_t               cmd_lock;
@@ -604,6 +613,18 @@ void xhci_interrupt_handler(void *stack);
  * xhci_interrupt_in_poll() returns 1 and the number of bytes the device
  * returned when the transfer completed, 0 while it is still in flight.
  */
+/* L2: generic bulk transfer (mass-storage BOT).  Returns 0 on success and
+ * stores the number of bytes actually moved in *transferred. */
+/* Handle latched port-status-change events (task context, no locks held). */
+void xhci_process_port_changes(struct xhci_controller *hc);
+
+/* Drain the event ring and handle latched port changes (task context). */
+void xhci_poll(void);
+
+int  xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
+                        uint8_t ep_id, void *buf, uint32_t len,
+                        uint32_t timeout_ms, uint32_t *transferred);
+
 int  xhci_interrupt_in_submit(struct xhci_controller *hc, uint8_t slot_id,
                               uint8_t ep_id, void *buf, uint16_t len);
 int  xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,

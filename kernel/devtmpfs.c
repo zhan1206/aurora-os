@@ -21,6 +21,7 @@
  */
 
 #include "devtmpfs.h"
+#include "block_dev.h"   /* L2: /dev/sd0 raw block access */
 #include "fs.h"
 #include "vfs.h"
 #include "mem.h"
@@ -45,6 +46,7 @@
 #define DEV_TYPE_STDERR  8   /* POSIX (v4.2.6) */
 #define DEV_TYPE_USB_KBD  9   /* FIXED (v4.3.2): USB-001 */
 #define DEV_TYPE_USB_MOUSE 10 /* FIXED (v4.3.2): USB-001 */
+#define DEV_TYPE_BLK     11   /* L2: raw block device (USB mass storage) */
 
 /* Device id for devtmpfs (diagnostics / *at paths). */
 #define DEVTMPFS_DEV_ID   0x00000500u
@@ -83,6 +85,10 @@ static struct dev_entry dev_entries[] = {
     /* FIXED (v4.3.2): USB-001 — USB HID device nodes */
     { "kbd0",   DEV_TYPE_USB_KBD   },
     { "mouse0", DEV_TYPE_USB_MOUSE },
+    /* L2: /dev/sd0 is the first USB mass-storage medium.  Reads and writes
+     * go straight to the block layer, so `cat /dev/sd0` shows raw sectors
+     * and a filesystem tool can operate on the device. */
+    { "sd0",    DEV_TYPE_BLK      },
     { NULL,      0                },  /* sentinel */
 };
 
@@ -109,6 +115,90 @@ static ssize_t dev_null_read(struct file *filp, void *buf, size_t count,
 /*
  * dev_null_write: Discards all data (returns count as if written).
  */
+/*
+ * L2: raw block-device access for /dev/sdN.
+ *
+ * The node is backed by the block layer (block_dev_find), so a read at
+ * offset X returns the bytes the medium holds at X.  Unaligned requests are
+ * served from a one-sector bounce buffer; aligned multi-sector requests go
+ * straight into the caller's buffer.
+ */
+static ssize_t dev_blk_read(struct file *filp, void *buf, size_t count,
+                            off_t *offset) {
+    (void)filp;
+    extern struct block_device *block_dev_find(const char *name);
+    extern int block_dev_read(struct block_device *bdev, void *buf,
+                              uint64_t sector, int count, size_t len);
+    struct block_device *bdev = block_dev_find("sd0");
+    if (!bdev || !buf || !offset || count == 0) return 0;
+
+    size_t done = 0;
+    uint8_t *out = (uint8_t *)buf;
+    uint8_t *tmp = (uint8_t *)kmalloc(bdev->block_size);
+    if (!tmp) return -1;
+
+    while (done < count) {
+        uint64_t pos = (uint64_t)(*offset + (off_t)done);
+        uint64_t sector = pos / bdev->block_size;
+        uint32_t off = (uint32_t)(pos % bdev->block_size);
+        if (sector >= bdev->total_sectors * (bdev->block_size / 512)) break;
+
+        if (off == 0 && (count - done) >= bdev->block_size) {
+            if (block_dev_read(bdev, out + done, sector, 1,
+                               bdev->block_size) != 0) break;
+            done += bdev->block_size;
+        } else {
+            if (block_dev_read(bdev, tmp, sector, 1, bdev->block_size) != 0) break;
+            size_t n = bdev->block_size - off;
+            if (n > count - done) n = count - done;
+            memcpy(out + done, tmp + off, n);
+            done += n;
+        }
+    }
+    kfree(tmp);
+    *offset += (off_t)done;
+    return (ssize_t)done;
+}
+
+static ssize_t dev_blk_write(struct file *filp, const void *buf, size_t count,
+                             off_t *offset) {
+    (void)filp;
+    extern struct block_device *block_dev_find(const char *name);
+    extern int block_dev_write(struct block_device *bdev, const void *buf,
+                               uint64_t sector, int count, size_t len);
+    struct block_device *bdev = block_dev_find("sd0");
+    if (!bdev || !buf || !offset || count == 0) return 0;
+
+    size_t done = 0;
+    const uint8_t *in = (const uint8_t *)buf;
+    uint8_t *tmp = (uint8_t *)kmalloc(bdev->block_size);
+    if (!tmp) return -1;
+
+    while (done < count) {
+        uint64_t pos = (uint64_t)(*offset + (off_t)done);
+        uint64_t sector = pos / bdev->block_size;
+        uint32_t off = (uint32_t)(pos % bdev->block_size);
+        if (sector >= bdev->total_sectors * (bdev->block_size / 512)) break;
+
+        if (off == 0 && (count - done) >= bdev->block_size) {
+            if (block_dev_write(bdev, in + done, sector, 1,
+                                bdev->block_size) != 0) break;
+            done += bdev->block_size;
+        } else {
+            /* Read-modify-write for a partial sector. */
+            if (block_dev_read(bdev, tmp, sector, 1, bdev->block_size) != 0) break;
+            size_t n = bdev->block_size - off;
+            if (n > count - done) n = count - done;
+            memcpy(tmp + off, in + done, n);
+            if (block_dev_write(bdev, tmp, sector, 1, bdev->block_size) != 0) break;
+            done += n;
+        }
+    }
+    kfree(tmp);
+    *offset += (off_t)done;
+    return (ssize_t)done;
+}
+
 static ssize_t dev_null_write(struct file *filp, const void *buf, size_t count,
                               off_t *offset) {
     (void)filp; (void)buf; (void)offset;
@@ -384,6 +474,7 @@ static ssize_t devtmpfs_read(struct file *filp, void *buf, size_t count,
         case DEV_TYPE_STDERR:  return 0;  /* EOF on read */
         /* FIXED (v4.3.2): USB-001 — USB HID device nodes */
         case DEV_TYPE_USB_KBD:   return dev_usb_kbd_read(filp, buf, count, offset);
+        case DEV_TYPE_BLK:       return dev_blk_read(filp, buf, count, offset);
         case DEV_TYPE_USB_MOUSE: return dev_usb_mouse_read(filp, buf, count, offset);
         default:               return -ENXIO;
     }
@@ -411,6 +502,7 @@ static ssize_t devtmpfs_write(struct file *filp, const void *buf, size_t count,
         case DEV_TYPE_STDERR:  return dev_console_write(filp, buf, count, offset);
         /* FIXED (v4.3.2): USB-001 — USB HID device nodes */
         case DEV_TYPE_USB_KBD:   return dev_usb_kbd_write(filp, buf, count, offset);
+        case DEV_TYPE_BLK:       return dev_blk_write(filp, buf, count, offset);
         case DEV_TYPE_USB_MOUSE: return dev_usb_mouse_write(filp, buf, count, offset);
         default:               return -ENXIO;
     }

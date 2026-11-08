@@ -62,7 +62,7 @@ static void xhci_release_slot(struct xhci_controller *hc, uint8_t slot_id) {
 
     if (hc->dcbaa) hc->dcbaa[slot_id] = 0;
     if (slot->ctx) {
-        xhci_dma_free(slot->ctx);
+        free_page(slot->ctx);      /* L2: page-aligned device context */
         slot->ctx = NULL;
     }
     for (int ep = 0; ep < 32; ep++) {
@@ -294,17 +294,17 @@ static struct xhci_trb *xhci_ring_enqueue(struct xhci_transfer_ring *ring) {
     return &ring->trbs[idx];
 }
 
-static void xhci_ring_enqueue_trb(struct xhci_transfer_ring *ring,
-                                  struct xhci_trb *trb) {
-    if (!ring || !trb) return;
-    uint32_t pcs = ring->pcs;
+static uint64_t xhci_ring_enqueue_trb(struct xhci_transfer_ring *ring,
+                                      struct xhci_trb *trb) {
+    if (!ring || !trb) return 0;
     struct xhci_trb *dst = xhci_ring_enqueue(ring);
-    if (!dst) return;
+    if (!dst) return 0;
     /* The cycle bit of the *new* segment is the PCS after a possible wrap. */
     dst->parameter = trb->parameter;
     dst->status = trb->status;
     dst->control = (trb->control & ~XHCI_TRB_C) | ring->pcs;
-    (void)pcs;
+    /* Physical address of the TRB, used to match the completion event. */
+    return ring->phys_addr + (uint64_t)((uintptr_t)dst - (uintptr_t)ring->trbs);
 }
 
 /* ================================================================
@@ -392,10 +392,33 @@ static int xhci_event_record_pop(struct xhci_controller *hc, uint8_t type,
     return found;
 }
 
+/* Pop a command-completion record that belongs to the given command TRB. */
+static int xhci_event_record_pop_cmd(struct xhci_controller *hc,
+                                     uint64_t cmd_phys,
+                                     struct xhci_event_record *out) {
+    int found = 0;
+    uint64_t irq_flags = irq_save();
+    spin_lock(&xhci_event_lock);
+    for (uint32_t i = 0; i < XHCI_PENDING_EVENTS; i++) {
+        struct xhci_event_record *r = &hc->pending[i];
+        if (!r->valid || r->type != XHCI_EVT_COMMAND_COMPLETE) continue;
+        if (r->param != cmd_phys) continue;
+        if (out) *out = *r;
+        r->valid = 0;
+        found = 1;
+        break;
+    }
+    spin_unlock(&xhci_event_lock);
+    irq_restore(irq_flags);
+    return found;
+}
+
 /* Consume the next event from the ring and route it. */
 static void xhci_event_dispatch(struct xhci_controller *hc) {
     struct xhci_trb *ring_evt = xhci_event_ring_dequeue_raw(hc);
-    if (!ring_evt) return;
+    if (!ring_evt) {
+        return;
+    }
 
     struct xhci_trb evt = *ring_evt;   /* copy before ERDP lets the HC reuse it */
     uint32_t type = (evt.control & XHCI_TRB_TYPE_MASK) >> XHCI_TRB_TYPE_SHIFT;
@@ -417,7 +440,8 @@ static void xhci_event_dispatch(struct xhci_controller *hc) {
     case XHCI_EVT_PORT_STATUS_CHANGE: {
         uint32_t port_id = (uint32_t)((evt.parameter >> 24) & 0xFF);
         if (port_id >= 1 && port_id <= hc->num_ports) {
-            xhci_handle_port_status_change(hc, port_id - 1);
+            /* Latch only: see the comment on pending_port_change. */
+            hc->pending_port_change[port_id - 1] = 1;
         }
         break;
     }
@@ -488,10 +512,13 @@ static int xhci_command_execute(struct xhci_controller *hc,
                                 uint8_t slot_filter,
                                 struct xhci_event_record *out) {
     if (!hc || !cmd_trb || !hc->cmd_ring.trbs) return -1;
+    /* Completion matching is by command-TRB address; the slot hint is kept
+     * for the callers' convenience and logging only. */
+    (void)slot_filter;
 
     uint64_t flags = spin_lock_irqsave_ex(&hc->cmd_lock);
 
-    xhci_ring_enqueue_trb(&hc->cmd_ring, cmd_trb);
+    uint64_t cmd_phys = xhci_ring_enqueue_trb(&hc->cmd_ring, cmd_trb);
     __sync_synchronize();
     xhci_write_doorbell(hc, 0, 0);
     __sync_synchronize();
@@ -503,8 +530,10 @@ static int xhci_command_execute(struct xhci_controller *hc,
 
     for (;;) {
         xhci_event_dispatch(hc);
-        if (xhci_event_record_pop(hc, XHCI_EVT_COMMAND_COMPLETE,
-                                  slot_filter ? slot_filter : 0xFF, 0, &rec)) {
+        /* A command completion carries the address of *its* command TRB.
+         * Matching on it (instead of type+slot only) is what keeps a stale
+         * completion from a previous command from being consumed here. */
+        if (xhci_event_record_pop_cmd(hc, cmd_phys, &rec)) {
             if (rec.cc == XHCI_CC_SUCCESS) {
                 if (out) *out = rec;
                 result = 0;
@@ -569,8 +598,12 @@ int xhci_enable_slot(struct xhci_controller *hc) {
     hc->slots[slot_id].enabled = 1;
 
     /* Allocate device context (DMA-safe, zeroed) */
-    size_t full_ctx_size = sizeof(struct xhci_device_context);
-    hc->slots[slot_id].ctx = (struct xhci_device_context *)xhci_dma_alloc(full_ctx_size, &hc->slots[slot_id].ctx_phys);
+    /* L2: the device context must be 64-byte aligned (xHCI 6.1); kmalloc
+     * only guarantees 8/16 bytes, which made Address Device fail. */
+    hc->slots[slot_id].ctx = (struct xhci_device_context *)alloc_page();
+    hc->slots[slot_id].ctx_phys = (uint64_t)(uintptr_t)hc->slots[slot_id].ctx;
+    if (hc->slots[slot_id].ctx)
+        memset(hc->slots[slot_id].ctx, 0, sizeof(struct xhci_device_context));
     if (!hc->slots[slot_id].ctx) {
         log_printf(LOG_LEVEL_WARN, "xHCI: no memory for slot %d context\n", slot_id);
         hc->slots[slot_id].enabled = 0;
@@ -601,19 +634,27 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
      * hard-coded 8 made every control transfer on those ports fail with a
      * babble/transaction error).  Low/full speed devices start at 8.
      */
-    size_t ictx_size = sizeof(struct xhci_input_context) + sizeof(struct xhci_ep_context);
     uint64_t ictx_phys = 0;
-    struct xhci_input_context *ictx =
-        (struct xhci_input_context *)xhci_dma_alloc(ictx_size, &ictx_phys);
+    struct xhci_input_context *ictx = (struct xhci_input_context *)alloc_page();
     if (!ictx) return -1;
+    memset(ictx, 0, PAGE_SIZE);
+    ictx_phys = (uint64_t)(uintptr_t)ictx;
 
     /* Set add flags: add slot context (bit 0) and EP0 context (bit 1) */
     ictx->add_flags = XHCI_INPUT_ADD_SLOT | XHCI_INPUT_ADD_EP1;
 
-    /* Slot context: set root hub port, speed, and context entries (1 = EP0) */
-    ictx->slot.ctx_0 = ((uint32_t)root_port << XHCI_SLOT_CTX_RH_PORT_SHIFT)
-                     | ((uint32_t)speed << XHCI_SLOT_CTX_SPEED_SHIFT)
+    /*
+     * L2: xHCI 6.2.2 field placement.
+     *   DW0: Route String[19:0], Speed[23:20], Context Entries[31:27]
+     *   DW1: Max Exit Latency[15:0], Root Hub Port Number[23:16]
+     * The root hub port used to be written into DW0[23:16] (inside the
+     * speed/route fields) and DW1 stayed zero, so every Address Device
+     * command failed with TRB Error.
+     */
+    ictx->slot.ctx_0 = ((uint32_t)speed << XHCI_SLOT_CTX_SPEED_SHIFT)
                      | (1U << XHCI_SLOT_CTX_ENTRIES_SHIFT);
+    ictx->slot.ctx_1 = ((uint32_t)root_port & 0xFFU)
+                     << XHCI_SLOT_CTX_RH_PORT_SHIFT;
 
     uint16_t ep0_mps = 8;
     if (speed == 3) {           /* High Speed */
@@ -622,9 +663,16 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
         ep0_mps = 512;
     }
 
-    /* EP0 context: control endpoint */
+    /*
+     * EP0 context.  Endpoint Context DW1: MaxPacketSize[31:16],
+     * MaxBurstSize[15:8], EP Type[5:3], CErr[2:1].  The old code put the
+     * packet size in bits 15:0 and the type at bit 27, which is why
+     * Address Device rejected the input context (MPS read as 0).
+     */
     struct xhci_ep_context *ep0 = (struct xhci_ep_context *)(ictx + 1);
-    ep0->ctx_1 = ep0_mps;  /* Max Packet Size */
+    ep0->ctx_1 = ((uint32_t)ep0_mps << 16)
+               | ((uint32_t)XHCI_EP_TYPE_CONTROL << 3)
+               | (3U << 1);            /* CErr = 3 */
 
     /* Allocate transfer ring for EP0 */
     xhci_ring_init(&slot->ep_ring[1], 16);
@@ -635,12 +683,6 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
     ep0->ctx_2 = (uint32_t)(slot->ep_ring[1].phys_addr & 0xFFFFFFFFU)
                | XHCI_EP_CTX_DCS;
     ep0->ctx_3 = (uint32_t)(slot->ep_ring[1].phys_addr >> 32);
-
-    /* FIXED (v4.7.0): EP Type lives in DW1 bits 27:29, i.e. bits 3:5 of
-     * byte 3 — `(type << 3) << 8` wrote it into bits 11:13 (inside Max
-     * Burst Size), so the controller saw EP Type 0 (Not Valid) and the
-     * Address Device command could not bring EP0 up. */
-    ep0->ctx_1 |= (uint32_t)XHCI_EP_TYPE_CONTROL << 27;
 
     /* Average TRB length = 8 */
     ep0->ctx_4 = 8;
@@ -662,7 +704,7 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
         slot->address = (uint8_t)(slot->ctx->slot.ctx_3 & XHCI_SLOT_CTX_ADDR_MASK);
     }
 
-    xhci_dma_free(ictx);
+    free_page(ictx);
     return result;
 }
 
@@ -692,11 +734,11 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
     if (!slot->ep_ring[ep_id].trbs) return -1;
 
     /* Build input context (DMA memory) */
-    size_t ctx_size = sizeof(struct xhci_input_context) + (size_t)ep_id * sizeof(struct xhci_ep_context);
     uint64_t ictx_phys = 0;
-    struct xhci_input_context *ictx =
-        (struct xhci_input_context *)xhci_dma_alloc(ctx_size, &ictx_phys);
+    struct xhci_input_context *ictx = (struct xhci_input_context *)alloc_page();
     if (!ictx) return -1;
+    memset(ictx, 0, PAGE_SIZE);
+    ictx_phys = (uint64_t)(uintptr_t)ictx;
 
     /*
      * FIXED (v4.6.0): RPT-§12.1 — the add-flags bit for DCI N is bit N
@@ -706,9 +748,10 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
      * the new endpoint.
      */
     ictx->add_flags = XHCI_INPUT_ADD_SLOT | (uint32_t)(1U << ep_id);
-    ictx->slot.ctx_0 = ((uint32_t)slot->root_port << XHCI_SLOT_CTX_RH_PORT_SHIFT)
-                     | ((uint32_t)slot->speed << XHCI_SLOT_CTX_SPEED_SHIFT)
+    ictx->slot.ctx_0 = ((uint32_t)slot->speed << XHCI_SLOT_CTX_SPEED_SHIFT)
                      | ((uint32_t)ep_id << XHCI_SLOT_CTX_ENTRIES_SHIFT);
+    ictx->slot.ctx_1 = ((uint32_t)slot->root_port & 0xFFU)
+                     << XHCI_SLOT_CTX_RH_PORT_SHIFT;
 
     /* Locate the EP context in the input context */
     struct xhci_ep_context *ep = (struct xhci_ep_context *)(ictx + 1);
@@ -725,15 +768,17 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
      *     interrupt/bulk endpoints this driver uses.
      */
     ep->ctx_0 = ((uint32_t)interval & 0xFFU) << 16;
-    ep->ctx_1 = (uint32_t)(max_packet_size & 0xFFFFU);
-    ep->ctx_1 |= ((uint32_t)max_burst & 0xFFU) << 16;
-    ep->ctx_1 |= (uint32_t)ep_type << 27;
+    /* EP DW1: MPS[31:16], MaxBurst[15:8], EP Type[5:3], CErr[2:1]. */
+    ep->ctx_1 = ((uint32_t)(max_packet_size & 0xFFFFU) << 16)
+              | ((uint32_t)(max_burst & 0xFFU) << 8)
+              | ((uint32_t)ep_type << 3)
+              | (3U << 1);
 
     ep->ctx_2 = (uint32_t)(slot->ep_ring[ep_id].phys_addr & 0xFFFFFFFFU)
               | XHCI_EP_CTX_DCS;
     ep->ctx_3 = (uint32_t)(slot->ep_ring[ep_id].phys_addr >> 32);
 
-    ep->ctx_4 = (uint32_t)(max_packet_size & 0xFFFF);
+    ep->ctx_4 = 8;                    /* Average TRB Length */
 
     /* Send Configure Endpoint command */
     struct xhci_trb cmd;
@@ -744,7 +789,7 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
 
     int result = xhci_send_command(hc, &cmd);
 
-    xhci_dma_free(ictx);
+    free_page(ictx);
     return result;
 }
 
@@ -821,8 +866,18 @@ int xhci_reset_port(struct xhci_controller *hc, uint32_t port_index) {
 
     if (xhci_address_device(hc, (uint8_t)slot_id, (uint8_t)(port_index + 1), speed) < 0) {
         log_printf(LOG_LEVEL_WARN, "xHCI: failed to address device on slot %d\n", slot_id);
+        /* L2: a failed enumeration must release the slot, otherwise the
+         * device stays bound to it and every retry fails with TRB Error. */
+        xhci_release_slot(hc, (uint8_t)slot_id);
         return -1;
     }
+
+    /*
+     * L2: give the device a moment after Address Device.  The first control
+     * transfer right after the state transition is otherwise lost on this
+     * controller (observed with usb-storage: the setup TD never completes).
+     */
+    for (volatile int i = 0; i < 2000000; i++) asm volatile ("pause" ::: "memory");
 
     return slot_id;
 }
@@ -1067,6 +1122,20 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
         /* Device connected */
         log_printf(LOG_LEVEL_INFO, "xHCI: port %d — device connected (hotplug)\n", port_id);
 
+        /* L2: if a device is already tracked on this port (e.g. a retry after
+         * a failed enumeration), release it first so the new slot can be
+         * addressed. */
+        {
+            struct usb_device *stale = usb_dev_list;
+            while (stale) {
+                struct usb_device *next = stale->next;
+                if (stale->hc == hc && stale->root_port == (uint8_t)(port_id + 1)) {
+                    usb_device_remove_dev(stale);
+                }
+                stale = next;
+            }
+        }
+
         uint32_t speed_id = (portsc & XHCI_PORTSC_SPEED_MASK) >> XHCI_PORTSC_SPEED_SHIFT;
         uint8_t speed = 0;
         switch (speed_id) {
@@ -1167,6 +1236,13 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
                                 udev->num_interfaces = iface_idx;
                             }
                             kfree(cfg_buf);
+
+                            /* L2: hot-plugged mass storage is attached right
+                             * here, mirroring the boot-time probe. */
+                            {
+                                extern int usb_storage_probe(struct usb_device *);
+                                (void)usb_storage_probe(udev);
+                            }
                         }
                     }
                 }
@@ -1178,6 +1254,7 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
         /* Device disconnected */
         log_printf(LOG_LEVEL_INFO, "xHCI: port %d — device disconnected (hotplug)\n", port_id);
 
+        hc->port_retry[port_id] = 0;   /* L2: re-arm the retry budget */
         /* Find and remove the device attached to this port */
         struct usb_device *dev = usb_dev_list;
         while (dev) {
@@ -1191,6 +1268,27 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
             }
             dev = next;
         }
+    }
+}
+
+/* ================================================================
+ * L2: deferred port-status-change processing
+ *
+ * The event dispatcher only latches which ports changed.  This routine runs
+ * from task context with no command lock held and performs the actual
+ * reset/enumerate work, which issues xHCI commands of its own.
+ * ================================================================ */
+void xhci_process_port_changes(struct xhci_controller *hc) {
+    if (!hc) return;
+    for (uint32_t port = 0; port < hc->num_ports && port < XHCI_MAX_PORTS; port++) {
+        if (!hc->pending_port_change[port]) continue;
+        hc->pending_port_change[port] = 0;
+        /* L2: a port that keeps reporting a change without ever enumerating
+         * (unsupported/babbling device) must not spin the idle loop.  After
+         * 8 attempts the port is parked until it is unplugged. */
+        if (hc->port_retry[port] >= 8) continue;
+        hc->port_retry[port]++;
+        xhci_handle_port_status_change(hc, port);
     }
 }
 
@@ -1501,7 +1599,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
          * event ring, command ring, DCBAA, ERST). */
         for (uint32_t s = 1; s <= hc->max_slots; s++) {
             if (hc->slots[s].ctx) {
-                xhci_dma_free(hc->slots[s].ctx);
+                free_page(hc->slots[s].ctx);
                 hc->slots[s].ctx = NULL;
             }
             for (int ep = 0; ep < 32; ep++) {
@@ -1738,8 +1836,80 @@ int xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,
 }
 
 /* ================================================================
+ * Bulk transfers (used by the USB mass-storage BOT driver)
+ *
+ * A bulk endpoint moves one NORMAL TRB per call with IOC set; the caller
+ * gets the number of bytes the device actually transferred, which is what
+ * BOT needs to validate the CSW residue.  The direction is encoded in the
+ * endpoint id (odd = IN), exactly like the interrupt path.
+ * ================================================================ */
+int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
+                       uint8_t ep_id, void *buf, uint32_t len,
+                       uint32_t timeout_ms, uint32_t *transferred) {
+    if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (ep_id == 0 || ep_id > 31) return -1;
+    if (len && !buf) return -1;
+
+    struct xhci_device_slot *slot = &hc->slots[slot_id];
+    if (!slot->addressed) return -1;
+
+    struct xhci_transfer_ring *ring = &slot->ep_ring[ep_id];
+    if (!ring->trbs) return -1;
+    if (ring->pending) return 0;          /* one TD in flight per endpoint */
+    if (len > XHCI_TRB_LEN_MASK) return -1;
+
+    if (len) {
+        struct xhci_trb trb;
+        memset(&trb, 0, sizeof(trb));
+        trb.parameter = virt_to_phys(buf);
+        trb.status = len & XHCI_TRB_LEN_MASK;
+        trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
+                    | XHCI_TRB_IOC;
+        xhci_ring_enqueue_trb(ring, &trb);
+        ring->pending = 1;
+        ring->pending_len = len;
+        __sync_synchronize();
+        xhci_ring_doorbell(hc, slot_id, ep_id);
+    } else {
+        /* Zero-length packet (BOT uses one for the CSW stage on some
+         * devices); a NORMAL TRB with length 0 and IOC is enough. */
+        struct xhci_trb trb;
+        memset(&trb, 0, sizeof(trb));
+        trb.parameter = 0;
+        trb.status = 0;
+        trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
+                    | XHCI_TRB_IOC;
+        xhci_ring_enqueue_trb(ring, &trb);
+        ring->pending = 1;
+        ring->pending_len = 0;
+        __sync_synchronize();
+        xhci_ring_doorbell(hc, slot_id, ep_id);
+    }
+
+    uint32_t residual = 0;
+    if (xhci_wait_transfer(hc, slot_id, ep_id,
+                           timeout_ms ? timeout_ms : XHCI_TIMEOUT_MS,
+                           &residual) != 0) {
+        ring->pending = 0;
+        return -1;
+    }
+    ring->pending = 0;
+
+    if (residual > len) residual = len;
+    if (transferred) *transferred = len - residual;
+    return 0;
+}
+
+/* ================================================================
  * Initialize xHCI subsystem
  * ================================================================ */
+void xhci_poll(void) {
+    for (struct xhci_controller *hc = xhci_ctrl_list; hc; hc = hc->next) {
+        xhci_event_dispatch(hc);
+        xhci_process_port_changes(hc);
+    }
+}
+
 void xhci_init(void) {
     log_printf(LOG_LEVEL_INFO, "xHCI: scanning for USB controllers...\n");
 

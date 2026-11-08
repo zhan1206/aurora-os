@@ -828,6 +828,25 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
     console_status_ok("VFS + RamFS mounted");
     BOOT_STEP();
 
+    /*
+     * L2: attach USB mass-storage devices now that the VFS exists (the
+     * driver publishes /dev/sdN through the block layer and mounts a FAT32
+     * volume at /mnt/usb).  Devices enumerated by xhci_init() earlier in
+     * the boot are picked up here; hotplug goes through the same probe.
+     */
+    {
+        extern int usb_storage_count(void);
+        extern void usb_storage_probe_all(void);
+        usb_storage_probe_all();
+        int n = usb_storage_count();
+        if (n > 0) {
+            console_status_ok("USB mass storage (BOT/SCSI) attached");
+        } else {
+            console_status_warn("USB mass storage: no medium present");
+        }
+        BOOT_STEP();
+    }
+
     module_init();
     console_status_ok("Module loader (kernel symbol table)");
     BOOT_STEP();
@@ -995,6 +1014,10 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
          * cheap) xHCI event ring whenever the CPU is otherwise idle —
          * which is exactly when a user is typing. */
         hid_poll();
+        /* L2: USB hotplug is processed from the idle loop; the event ring is
+         * drained here and latched port changes are handled without any
+         * command lock held. */
+        xhci_poll();
         /* S1 (1.0 backlog): drain mouse input (PS/2 IRQ12 latches + USB HID
          * events) into the compositor and repaint on visible GUI changes. */
         drm_input_poll();

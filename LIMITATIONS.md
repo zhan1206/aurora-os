@@ -1,5 +1,13 @@
 # AuroraOS 已知限制 (v4.8.0)
 
+## L 系列进度（2026-11-08，未打 tag，工作分支）
+
+| 项 | 状态 | 证据 / 说明 |
+|---|---|---|
+| L1 KASLR | **已完成** | 内核以 PIE 链接（`ld -pie`），`kernel/entry.S` 32 位 stub 把镜像搬到随机 2 MiB 对齐基址、处理 `.rela.dyn`、重建恒等页表；UEFI loader 在 C 里做同样的事。启动日志给出真实 slide / runtime base / 重定位条数（BIOS 与 UEFI 两条路径实测：slide 0x2800000/0x3c00000/0x5e00000…，461 条 RELATIVE，0 skipped）。新增 `kaslr_selftest`（5 项）。`tools/elf_embed_relocs.py` 解决 GRUB 拒绝 SHT_RELA 的问题。 |
+| L2 USB 存储 | **进行中（未验收）** | 已实现 BOT + SCSI（INQUIRY / TEST UNIT READY / REQUEST SENSE / READ CAPACITY / READ(10) / WRITE(10)）、`sd0` 块设备、`/dev/sd0` 节点、FAT32 自动挂载到 `/mnt/usb`。过程中修掉 6 个 xHCI 底层缺陷（HCSPARAMS1 位域、Slot/EP 上下文位域、上下文 64B 对齐、命令完成按 TRB 地址匹配、端口变更延迟处理避免 cmd_lock 自死锁、失败槽位释放）。**遗留**：首次枚举后 EP0 控制传输偶发不完成（TD 已入环但无 transfer event），导致 GET_DESCRIPTOR 超时；重枚举路径可成功，正在定位时序/门铃问题。端口重试已限 8 次，不会拖住 idle。 |
+| L3–L7 | 未开始 | GUI 应用、模块签名生产化、Secure Boot 全链、网络压测、ext2/FAT32 断电注入 + fsck |
+
 ## M 系列修订说明（2026-11-07，未打 tag）
 
 `docs/RELEASE-1.0-BACKLOG.md` 的 M1–M10 已逐项实现并实测，证据见
