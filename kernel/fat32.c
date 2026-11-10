@@ -2080,6 +2080,129 @@ static int fat32_dir_unlink(struct inode *dir, const char *name) {
  * VFS file operations tables
  * ================================================================ */
 
+/* ================================================================
+ * L2: directory enumeration (getdents)
+ *
+ * The FAT32 driver implemented lookup/create/unlink but left
+ * `fat32_dir_ops.read` NULL, so `ls` on a mounted volume printed
+ * "0 entries" even though `cat <file>` worked.  Directories are rendered
+ * as the same ext2_dir_entry records ramfs uses (the layout
+ * sys_getdents64 converts to linux_dirent64), with a byte-position
+ * stream offset so repeated reads resume where they stopped.
+ * ================================================================ */
+static int fat32_emit_dirent(uint8_t *out, size_t *used, size_t count,
+                             off_t *stream_pos, off_t offset,
+                             const char *name, size_t name_len,
+                             uint8_t file_type) {
+    size_t rec_len = (8 + name_len + 3) & ~3UL;   /* 4-byte aligned */
+    off_t start = *stream_pos;
+    if (start < offset) {                         /* already consumed */
+        *stream_pos = start + (off_t)rec_len;
+        return 0;
+    }
+    if (*used + rec_len > count) return 1;        /* no room — do not consume */
+
+    uint8_t *p = out + *used;
+    p[0] = p[1] = p[2] = p[3] = 0;                /* d_ino (synthetic) */
+    p[4] = (uint8_t)(rec_len & 0xFF);
+    p[5] = (uint8_t)((rec_len >> 8) & 0xFF);
+    p[6] = (uint8_t)(name_len & 0xFF);
+    p[7] = file_type;                             /* EXT2_FT_* */
+    memcpy(p + 8, name, name_len);
+    *used += rec_len;
+    *stream_pos = start + (off_t)rec_len;
+    return 0;
+}
+
+static ssize_t fat32_dir_read(struct file *filp, void *buf, size_t count,
+                              off_t *offset) {
+    if (!filp || !filp->inode || !filp->inode->priv || !buf || !offset) return -1;
+
+    struct fat32_inode_info *info = (struct fat32_inode_info *)filp->inode->priv;
+    if (!info->is_dir) return -1;
+    struct fat32_sb_info *sbi = info->sbi;
+    if (count < 16) return 0;
+
+    uint32_t cluster_size = sbi->cluster_size;
+    uint32_t entries_per_cluster = cluster_size / sizeof(struct fat32_dir_entry);
+    uint8_t *cluster_buf = (uint8_t *)kmalloc(cluster_size);
+    if (!cluster_buf) return -1;
+
+    uint8_t *out = (uint8_t *)buf;
+    size_t used = 0;
+    off_t stream_pos = 0;
+    int stop = 0;
+
+    fat32_dir_lock_acq();
+
+    /* "." and ".." (EXT2_FT_DIR = 2) */
+    if (fat32_emit_dirent(out, &used, count, &stream_pos, *offset, ".", 1, 2))
+        stop = 1;
+    if (!stop &&
+        fat32_emit_dirent(out, &used, count, &stream_pos, *offset, "..", 2, 2))
+        stop = 1;
+
+    struct fat32_lfn_entry lfn_buf[20];
+    int lfn_count = 0;
+    uint32_t cluster = info->first_cluster;
+    uint32_t fat_steps = sbi->total_clusters + 2;
+
+    while (!stop && fat32_cluster_ok(sbi, cluster) && fat_steps-- > 0) {
+        if (read_cluster(sbi, cluster, cluster_buf) < 0) break;
+
+        for (uint32_t i = 0; i < entries_per_cluster && !stop; i++) {
+            uint8_t *raw = cluster_buf + i * sizeof(struct fat32_dir_entry);
+            if (raw[0] == 0x00) { stop = 1; break; }      /* end of directory */
+            if (raw[0] == 0xE5) { lfn_count = 0; continue; }  /* deleted */
+
+            uint8_t attr = raw[11];
+            if (attr == ATTR_LFN) {
+                if (lfn_count < 20) {
+                    memcpy(&lfn_buf[lfn_count], raw,
+                           sizeof(struct fat32_lfn_entry));
+                    lfn_count++;
+                }
+                continue;
+            }
+
+            struct fat32_dir_entry *de = (struct fat32_dir_entry *)raw;
+            if (de->attr & ATTR_VOLUME_ID) { lfn_count = 0; continue; }
+
+            char name[256];
+            int nl = 0;
+            if (lfn_count > 0) {
+                /* An LFN block is only valid when every entry carries the
+                 * checksum of the 8.3 entry that follows it (FAT spec). */
+                uint8_t sum = fat32_checksum(de->name);
+                int valid = 1;
+                for (int k = 0; k < lfn_count; k++) {
+                    if (lfn_buf[k].checksum != sum) { valid = 0; break; }
+                }
+                if (valid) nl = fat32_read_lfn(lfn_buf, lfn_count,
+                                               name, (int)sizeof(name));
+            }
+            if (nl <= 0) nl = fat32_short_name_to_str(de->name, name);
+            lfn_count = 0;
+            if (nl <= 0) continue;
+
+            /* "." / ".." were already emitted above */
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+
+            uint8_t ftype = (attr & ATTR_DIRECTORY) ? 2 : 1;
+            if (fat32_emit_dirent(out, &used, count, &stream_pos, *offset,
+                                  name, (size_t)nl, ftype))
+                stop = 1;
+        }
+
+        cluster = fat32_next_cluster(sbi, cluster);
+    }
+
+    kfree(cluster_buf);
+    fat32_dir_lock_rel();
+    *offset = stream_pos;
+    return (ssize_t)used;
+}
+
 static struct file_ops fat32_file_ops = {
     .open   = fat32_file_open,
     .read   = fat32_file_read,
@@ -2094,7 +2217,7 @@ static struct file_ops fat32_file_ops = {
 
 static struct file_ops fat32_dir_ops = {
     .open   = fat32_file_open,
-    .read   = NULL,
+    .read   = fat32_dir_read,     /* L2: directory enumeration (getdents) */
     .write  = NULL,
     .close  = fat32_file_close,
     .lookup = fat32_dir_lookup,

@@ -31,6 +31,7 @@
 #include "../vfs.h"
 #include "../include/fat32.h"
 #include "../fs.h"
+#include "../cmdline.h"
 
 /* ------------------------------------------------------------------
  * BOT (Bulk-Only Transport) constants
@@ -78,6 +79,7 @@ struct usb_storage {
     char revision[5];
 
     int mounted;
+    uint8_t *dma;                    /* page-backed bounce area for CBW/CSW */
     struct usb_storage *next;
 };
 
@@ -116,25 +118,28 @@ struct bot_csw {
 static int bot_transfer(struct usb_storage *st, const uint8_t *cb,
                         uint8_t cb_len, void *data, uint32_t data_len,
                         int dir_in) {
-    struct bot_cbw cbw;
-    struct bot_csw csw;
+    /* DMA targets must not be stack objects: the controller writes 13 bytes
+     * of CSW straight into host memory, and a stack slot next to the return
+     * address is exactly what a buggy/misbehaving device would corrupt. */
+    struct bot_cbw *cbw_p = (struct bot_cbw *)st->dma;
+    struct bot_csw *csw_p = (struct bot_csw *)(st->dma + 64);
     uint32_t transferred = 0;
 
     if (!st || !cb || cb_len == 0 || cb_len > 16) return -1;
     if (data_len > USB_STORAGE_MAX_XFER) return -1;
 
-    memset(&cbw, 0, sizeof(cbw));
-    cbw.signature    = BOT_CBW_SIGNATURE;
-    cbw.tag          = ++st->tag;
-    cbw.transfer_len = data_len;
-    cbw.flags        = dir_in ? BOT_DIR_IN : 0;
-    cbw.lun          = st->lun;
-    cbw.cb_length    = cb_len;
-    memcpy(cbw.cb, cb, cb_len);
+    memset(cbw_p, 0, sizeof(*cbw_p));
+    cbw_p->signature    = BOT_CBW_SIGNATURE;
+    cbw_p->tag          = ++st->tag;
+    cbw_p->transfer_len = data_len;
+    cbw_p->flags        = dir_in ? BOT_DIR_IN : 0;
+    cbw_p->lun          = st->lun;
+    cbw_p->cb_length    = cb_len;
+    memcpy(cbw_p->cb, cb, cb_len);
 
-    if (xhci_bulk_transfer(st->hc, st->slot_id, st->ep_out, &cbw,
-                           sizeof(cbw), BOT_TIMEOUT_MS, &transferred) != 0 ||
-        transferred != sizeof(cbw)) {
+    if (xhci_bulk_transfer(st->hc, st->slot_id, st->ep_out, cbw_p,
+                           sizeof(*cbw_p), BOT_TIMEOUT_MS, &transferred) != 0 ||
+        transferred != sizeof(*cbw_p)) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: CBW stage failed\n");
         return -1;
     }
@@ -151,34 +156,34 @@ static int bot_transfer(struct usb_storage *st, const uint8_t *cb,
         }
     }
 
-    memset(&csw, 0, sizeof(csw));
+    memset(csw_p, 0, sizeof(*csw_p));
     transferred = 0;
-    if (xhci_bulk_transfer(st->hc, st->slot_id, st->ep_in, &csw,
-                           sizeof(csw), BOT_TIMEOUT_MS, &transferred) != 0 ||
-        transferred != sizeof(csw)) {
+    if (xhci_bulk_transfer(st->hc, st->slot_id, st->ep_in, csw_p,
+                           sizeof(*csw_p), BOT_TIMEOUT_MS, &transferred) != 0 ||
+        transferred != sizeof(*csw_p)) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: CSW stage failed\n");
         return -1;
     }
 
-    if (csw.signature != BOT_CSW_SIGNATURE) {
+    if (csw_p->signature != BOT_CSW_SIGNATURE) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: bad CSW signature %08x\n",
-                   csw.signature);
+                   csw_p->signature);
         return -1;
     }
-    if (csw.tag != cbw.tag) {
+    if (csw_p->tag != cbw_p->tag) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: CSW tag mismatch (%u != %u)\n",
-                   csw.tag, cbw.tag);
+                   csw_p->tag, cbw_p->tag);
         return -1;
     }
-    if (csw.status == BOT_STATUS_PHASE_ERR) {
+    if (csw_p->status == BOT_STATUS_PHASE_ERR) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: phase error\n");
         return -1;
     }
-    if (csw.status == BOT_STATUS_FAILED) {
+    if (csw_p->status == BOT_STATUS_FAILED) {
         /* Not a transport failure: the caller decides via REQUEST SENSE. */
-        if (csw.residue) {
+        if (csw_p->residue) {
             log_printf(LOG_LEVEL_DEBUG, "usb-storage: command failed, residue=%u\n",
-                       csw.residue);
+                       csw_p->residue);
         }
         return 1;
     }
@@ -191,9 +196,9 @@ static int bot_transfer(struct usb_storage *st, const uint8_t *cb,
 
 static void scsi_request_sense(struct usb_storage *st) {
     uint8_t cb[6] = { SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0 };
-    uint8_t sense[18];
-    memset(sense, 0, sizeof(sense));
-    if (bot_transfer(st, cb, sizeof(cb), sense, sizeof(sense), 1) == 0) {
+    uint8_t *sense = (uint8_t *)(st->dma + 384);
+    memset(sense, 0, 18);
+    if (bot_transfer(st, cb, sizeof(cb), sense, 18, 1) == 0) {
         log_printf(LOG_LEVEL_WARN,
                    "usb-storage: sense key=0x%02x asc=0x%02x ascq=0x%02x\n",
                    sense[2] & 0x0F, sense[12], sense[13]);
@@ -202,9 +207,9 @@ static void scsi_request_sense(struct usb_storage *st) {
 
 static int scsi_inquiry(struct usb_storage *st) {
     uint8_t cb[6] = { SCSI_INQUIRY, 0, 0, 0, 36, 0 };
-    uint8_t buf[36];
-    memset(buf, 0, sizeof(buf));
-    int r = bot_transfer(st, cb, sizeof(cb), buf, sizeof(buf), 1);
+    uint8_t *buf = (uint8_t *)(st->dma + 256);
+    memset(buf, 0, 36);
+    int r = bot_transfer(st, cb, sizeof(cb), buf, 36, 1);
     if (r != 0) {
         scsi_request_sense(st);
         return -1;
@@ -226,9 +231,9 @@ static int scsi_test_unit_ready(struct usb_storage *st) {
 
 static int scsi_read_capacity(struct usb_storage *st) {
     uint8_t cb[10] = { SCSI_READ_CAPACITY_10, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    uint8_t buf[8];
-    memset(buf, 0, sizeof(buf));
-    if (bot_transfer(st, cb, sizeof(cb), buf, sizeof(buf), 1) != 0) {
+    uint8_t *buf = (uint8_t *)(st->dma + 320);
+    memset(buf, 0, 8);
+    if (bot_transfer(st, cb, sizeof(cb), buf, 8, 1) != 0) {
         scsi_request_sense(st);
         return -1;
     }
@@ -350,6 +355,8 @@ int usb_storage_probe(struct usb_device *udev) {
     if (!st) return -1;
     memset(st, 0, sizeof(*st));
     st->udev = udev;
+    st->dma = (uint8_t *)alloc_page();
+    if (!st->dma) { kfree(st); return -1; }
     st->hc = udev->hc;
     st->slot_id = udev->slot_id;
     st->lun = 0;
@@ -448,7 +455,8 @@ int usb_storage_probe(struct usb_device *udev) {
         }
     }
 
-    /* Try to mount a FAT32 volume (superfloppy or first MBR partition). */
+    /* Try to mount a FAT32 volume (superfloppy or first MBR partition).
+     * Its absence is not fatal: the block device stays usable raw. */
     {
         struct super_block *sb = fat32_mount(&st->bdev);
         if (sb) {

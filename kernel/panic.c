@@ -868,12 +868,50 @@ static int panic_format(char *out, int cap, const char *fmt, va_list ap) {
     return n;
 }
 
+/*
+ * panic_raw_banner - lock-free COM1 writer used before any other output.
+ *
+ * A panic can happen while the console/serial path holds a lock or while the
+ * interrupt controller is in an unknown state; the regular printer then
+ * produces nothing useful (observed on an intermittent exception that left
+ * only a partial register dump over serial).  This routine talks to the
+ * 16550 directly with polled output: no locks, no formatting, no interrupts.
+ */
+void panic_raw_banner(const char *tag, uint64_t a, uint64_t b,
+                      uint64_t c, uint64_t d) {
+    static const char hexdig[] = "0123456789abcdef";
+    uint64_t vals[4];
+    vals[0] = a; vals[1] = b; vals[2] = c; vals[3] = d;
+
+    for (const char *p = tag; p && *p; p++) {
+        while ((inb(0x3FD) & 0x20) == 0) { }
+        outb(0x3F8, (uint8_t)*p);
+    }
+    for (int i = 0; i < 4; i++) {
+        char buf[20];
+        buf[0] = ' ';
+        buf[1] = '0';
+        buf[2] = 'x';
+        for (int k = 0; k < 16; k++) {
+            buf[3 + k] = hexdig[(vals[i] >> (60 - 4 * k)) & 0xF];
+        }
+        buf[19] = '\n';
+        for (int k = 0; k < 20; k++) {
+            while ((inb(0x3FD) & 0x20) == 0) { }
+            outb(0x3F8, (uint8_t)buf[k]);
+        }
+    }
+}
+
 void panic(const char *fmt, ...) {
     /* FIXED (v4.6.0): RPT-§15.3 — every panic increments the persistent
      * counter BEFORE any output, including nested panics.  A successful
      * boot clears it again (panic_reset_boot_count from main.c, after the
      * boot sequence completed). */
     int panic_count = panic_persistent_count() + 1;
+    /* Raw banner first: survives any later deadlock in the output path. */
+    panic_raw_banner("\n[[PANIC]] caller",
+                     (uint64_t)(uintptr_t)__builtin_return_address(0), 0, 0, 0);
     panic_set_persistent_count(panic_count);
     g_auto_reboot = panic_auto_reboot_enabled();
 

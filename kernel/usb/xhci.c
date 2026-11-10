@@ -67,7 +67,7 @@ static void xhci_release_slot(struct xhci_controller *hc, uint8_t slot_id) {
     }
     for (int ep = 0; ep < 32; ep++) {
         if (slot->ep_ring[ep].trbs) {
-            xhci_dma_free(slot->ep_ring[ep].trbs);
+            free_page(slot->ep_ring[ep].trbs);
             slot->ep_ring[ep].trbs = NULL;
         }
     }
@@ -258,13 +258,21 @@ static inline void xhci_write_port(struct xhci_controller *hc, uint32_t port_ind
 static void xhci_ring_init(struct xhci_transfer_ring *ring, uint32_t size) {
     memset(ring, 0, sizeof(*ring));
     if (size < 2) return;
+    /* L2: a TRB ring must be at least 16-byte aligned — the low four bits of
+     * the TR Dequeue Pointer are the DCS flag, so an address that is only
+     * 8-byte aligned makes the controller dequeue from the wrong place and
+     * the TD is never executed (observed as "transfer timed out" on the
+     * first GET_DESCRIPTOR).  kmalloc cannot guarantee that alignment, so
+     * every ring is backed by a zeroed page (<= 256 TRBs). */
+    if (size > 256) size = 256;
     ring->size = size;
-    size_t alloc_size = size * sizeof(struct xhci_trb);
-    ring->trbs = (struct xhci_trb *)xhci_dma_alloc(alloc_size, &ring->phys_addr);
+    ring->trbs = (struct xhci_trb *)alloc_page();
     if (!ring->trbs) {
         ring->size = 0;
         return;
     }
+    memset(ring->trbs, 0, PAGE_SIZE);
+    ring->phys_addr = (uint64_t)(uintptr_t)ring->trbs;
     ring->pcs = 1;
     ring->enqueue = 0;
     ring->dequeue = 0;
@@ -677,7 +685,7 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
     /* Allocate transfer ring for EP0 */
     xhci_ring_init(&slot->ep_ring[1], 16);
     if (!slot->ep_ring[1].trbs) {
-        xhci_dma_free(ictx);
+        free_page(ictx);
         return -1;
     }
     ep0->ctx_2 = (uint32_t)(slot->ep_ring[1].phys_addr & 0xFFFFFFFFU)
@@ -727,7 +735,7 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
      * overwriting the ep_ring.  Without this, re-configuring an endpoint
      * leaks the previously-allocated TRB array. */
     if (slot->ep_ring[ep_id].trbs) {
-        xhci_dma_free(slot->ep_ring[ep_id].trbs);  /* XHCI_DMA (v4.2.7) */
+        free_page(slot->ep_ring[ep_id].trbs);   /* page-backed TRB ring */
     }
     /* Allocate transfer ring for this endpoint */
     xhci_ring_init(&slot->ep_ring[ep_id], 32);
@@ -950,7 +958,8 @@ int xhci_get_descriptor(struct xhci_controller *hc, uint8_t slot_id,
     setup_trb.parameter = sp0;
     setup_trb.status = (uint32_t)(8 & 0x1FFFF);  /* TRB Transfer Length = 8 */
     setup_trb.control = (XHCI_TRB_SETUP_STAGE << XHCI_TRB_TYPE_SHIFT)
-                      | ((uint32_t)XHCI_TRT_IN_DATA << XHCI_TRB_TRT_SHIFT);
+                      | ((uint32_t)XHCI_TRT_IN_DATA << XHCI_TRB_TRT_SHIFT)
+                      | XHCI_TRB_IDT;   /* setup packet is inline in parameter */
 
     /*
      * FIXED (v4.6.0): RPT-§12.1 — the data stage must target DMA memory;
@@ -1031,7 +1040,8 @@ int xhci_set_configuration(struct xhci_controller *hc, uint8_t slot_id,
     setup_trb.parameter = sp0;
     setup_trb.status = 8;
     setup_trb.control = (XHCI_TRB_SETUP_STAGE << XHCI_TRB_TYPE_SHIFT)
-                      | ((uint32_t)XHCI_TRT_NO_DATA << XHCI_TRB_TRT_SHIFT);
+                      | ((uint32_t)XHCI_TRT_NO_DATA << XHCI_TRB_TRT_SHIFT)
+                      | XHCI_TRB_IDT;   /* setup packet is inline in parameter */
 
     /* Status Stage (IN direction for a no-data control transfer; IOC makes
      * the controller post a Transfer Event when the TD completes). */
@@ -1122,7 +1132,22 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
         /* Device connected */
         log_printf(LOG_LEVEL_INFO, "xHCI: port %d — device connected (hotplug)\n", port_id);
 
-        /* L2: if a device is already tracked on this port (e.g. a retry after
+        /* L2: if a device is already tracked and working on this port, the
+         * change event is a leftover of our own reset.  Re-enumerating would
+         * allocate a second slot and reset the device under the driver that
+         * is already using it, so acknowledge the change bits and return. */
+        for (struct usb_device *live = usb_dev_list; live; live = live->next) {
+            if (live->hc == hc && live->root_port == (uint8_t)(port_id + 1) &&
+                live->configured) {
+                uint32_t ps = xhci_read_port(hc, port_id);
+                uint32_t cb = ps & (XHCI_PORTSC_CSC | XHCI_PORTSC_PRC |
+                                    XHCI_PORTSC_PLC | XHCI_PORTSC_CEC);
+                if (cb) xhci_write_port(hc, port_id, ps | cb);
+                return;
+            }
+        }
+
+        /* L2: if a stale device is tracked on this port (e.g. a retry after
          * a failed enumeration), release it first so the new slot can be
          * addressed. */
         {
@@ -1524,7 +1549,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     /* ---- Allocate Event Ring and ERST (both 64-byte aligned) ---- */
     hc->event_ring = (struct xhci_trb *)alloc_page();
     if (!hc->event_ring) {
-        xhci_dma_free(hc->cmd_ring.trbs);
+        free_page(hc->cmd_ring.trbs);
         free_page(hc->dcbaa);
         hc->dcbaa = NULL;
         kfree(hc);
@@ -1539,7 +1564,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     if (!hc->erst) {
         free_page(hc->event_ring);
         hc->event_ring = NULL;
-        xhci_dma_free(hc->cmd_ring.trbs);
+        free_page(hc->cmd_ring.trbs);
         free_page(hc->dcbaa);
         hc->dcbaa = NULL;
         kfree(hc);
@@ -1604,7 +1629,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
             }
             for (int ep = 0; ep < 32; ep++) {
                 if (hc->slots[s].ep_ring[ep].trbs) {
-                    xhci_dma_free(hc->slots[s].ep_ring[ep].trbs);
+                    free_page(hc->slots[s].ep_ring[ep].trbs);
                     hc->slots[s].ep_ring[ep].trbs = NULL;
                 }
             }
@@ -1615,7 +1640,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
         if (hc->scratchpad_buf_array) free_page(hc->scratchpad_buf_array);
         if (hc->event_ring) free_page(hc->event_ring);
         if (hc->erst) free_page(hc->erst);
-        if (hc->cmd_ring.trbs) xhci_dma_free(hc->cmd_ring.trbs);
+        if (hc->cmd_ring.trbs) free_page(hc->cmd_ring.trbs);
         if (hc->dcbaa) free_page(hc->dcbaa);
         kfree(hc);
         return -1;

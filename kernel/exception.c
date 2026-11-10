@@ -137,6 +137,14 @@ generic_exception_handler_c(uint64_t *raw) {
     }
 
     asm volatile ("mov %%cr2, %0" : "=r"(f.cr2));
+    {
+        /* Raw, lock-free banner: vector, error code, RIP and CR2 straight to
+         * COM1 before any console/serial lock is taken. */
+        extern void panic_raw_banner(const char *tag, uint64_t a, uint64_t b,
+                                     uint64_t c, uint64_t d);
+        panic_raw_banner("\n[[EXCEPTION]] vec/err/rip/cr2",
+                         f.vector, f.error_code, f.rip, f.cr2);
+    }
     asm volatile ("mov %%cr3, %0" : "=r"(f.cr3));
 
     /* Publish the frame BEFORE any output: even if everything below
