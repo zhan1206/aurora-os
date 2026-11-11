@@ -1,12 +1,19 @@
 # AuroraOS 已知限制 (v4.8.0)
 
-## L 系列进度（2026-11-08，未打 tag，工作分支）
+## L 系列进度（2026-11-11，未打 tag，工作分支）
 
 | 项 | 状态 | 证据 / 说明 |
 |---|---|---|
-| L1 KASLR | **已完成** | 内核以 PIE 链接（`ld -pie`），`kernel/entry.S` 32 位 stub 把镜像搬到随机 2 MiB 对齐基址、处理 `.rela.dyn`、重建恒等页表；UEFI loader 在 C 里做同样的事。启动日志给出真实 slide / runtime base / 重定位条数（BIOS 与 UEFI 两条路径实测：slide 0x2800000/0x3c00000/0x5e00000…，461 条 RELATIVE，0 skipped）。新增 `kaslr_selftest`（5 项）。`tools/elf_embed_relocs.py` 解决 GRUB 拒绝 SHT_RELA 的问题。 |
-| L2 USB 存储 | **进行中（未验收）** | 已实现 BOT + SCSI（INQUIRY / TEST UNIT READY / REQUEST SENSE / READ CAPACITY / READ(10) / WRITE(10)）、`sd0` 块设备、`/dev/sd0` 节点、FAT32 自动挂载到 `/mnt/usb`。过程中修掉 6 个 xHCI 底层缺陷（HCSPARAMS1 位域、Slot/EP 上下文位域、上下文 64B 对齐、命令完成按 TRB 地址匹配、端口变更延迟处理避免 cmd_lock 自死锁、失败槽位释放）。**遗留**：首次枚举后 EP0 控制传输偶发不完成（TD 已入环但无 transfer event），导致 GET_DESCRIPTOR 超时；重枚举路径可成功，正在定位时序/门铃问题。端口重试已限 8 次，不会拖住 idle。 |
-| L3–L7 | 未开始 | GUI 应用、模块签名生产化、Secure Boot 全链、网络压测、ext2/FAT32 断电注入 + fsck |
+| L1 KASLR | **已完成** | 内核以 PIE 链接（`ld -pie`），`kernel/entry.S` 32 位 stub 把镜像搬到随机 2 MiB 对齐基址、处理 `.rela.dyn`、重建恒等页表；UEFI loader 在 C 里做同样的 C 代码路径。启动日志给出真实 slide / runtime base / 重定位条数（BIOS 与 UEFI 两条路径实测：slide 0x2800000/0x3c00000/0x5e00000…，461 条 RELATIVE，0 skipped）。新增 `kaslr_selftest`（5 项）。`tools/elf_embed_relocs.py` 解决 GRUB 拒绝 SHT_RELA 的问题。 |
+| L2 USB 存储 | **已完成（验收 10/10）** | `scripts/verify_l2_usb_storage.sh` 全绿：INQUIRY / READ CAPACITY / READ(10) 扇区 0 签名 0xaa55 / `sd0` 注册 / `/dev/sd0` / FAT32 挂载 `/mnt/usb` / getdents 列出文件与子目录 / `cat` 返回与主机写入完全一致的字节。过程中修掉 10 个真实缺陷，其中 4 个是「USB 栈从未真正枚举过设备」的根因（HCSPARAMS1 位域使 MaxPorts 恒 0、Slot/EP 上下文位域、上下文 64 B 对齐、TRB 环 16 B 对齐），以及 **DMA 目标不得落在内核栈**（13 字节 CSW 写进调用者栈帧，破坏返回地址，数分钟后表现为无关代码的 #UD）。 |
+| L3 GUI 应用 | **基本完成（输入链路待复测）** | 新增窗口系统调用 340–347（create/map/text/fill/present/poll/move/destroy），窗口像素缓冲直接映射进用户地址空间，输入经每窗口环形队列投递，进程退出自动回收窗口。`userspace/edit.c` 是真实文本编辑器（行号栏、光标、状态栏、方向键/Home/End/PgUp/PgDn、插入/退格/删除/换行/制表、Ctrl+S 保存、Ctrl+Q 退出）。证据 `docs/evidence/L3-edit-window.ppm`（QEMU QMP 截屏，可见标题栏/行号 1–9/正文/状态栏）。启动自检 3 项全 PASS。**待复测**：QMP 注入按键进应用后进程是否稳定（一次运行出现 QMP 管道断开，尚未判定是应用侧还是注入侧）。 |
+| L4 模块签名 | **工具链就绪，CI 未跑** | `tools/module_chain.py`：init/sign/emit/verify/audit/rotate/revoke，基于项目自研 ECDSA P-256 + SHA-256；key id 由公钥派生；manifest 记录明文与签名摘要；`audit` fail-closed（header↔key↔模块↔吊销状态，`--strict` 时校验私钥权限）。`scripts/ci_module_signing.sh` 12 步门禁（含篡改、权限过宽、吊销三种必须失败的情形）。**尚未执行**（沙箱中断）。 |
+| L5 Secure Boot 全链 | 未开始 | loader 自身签名（Authenticode/PKCS#7）、db/dbx 注册、密钥轮换与撤销 |
+| L6 网络压测 | 未开始 | 吞吐/时延基准（LIM-005），真实网卡一轮 |
+| L7 断电注入 + fsck | 未开始 | ext2 与 FAT32 各跑断电注入 + fsck 修复 |
+
+补充：自检压力循环支持 `stress=N`（内核命令行）把 10 万次 churn 缩到 N 次，
+用于 TCG 下快速验证图形/CI；记录的测试名会写明实际次数，不会伪装成满量运行。
 
 ## M 系列修订说明（2026-11-07，未打 tag）
 
