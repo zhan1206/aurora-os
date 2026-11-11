@@ -63,6 +63,7 @@ OID_CONTENT_TYPE = "1.2.840.113549.1.9.3"
 OID_MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
 OID_SHA256 = "2.16.840.1.101.3.4.2.1"
 OID_RSA = "1.2.840.113549.1.1.1"
+OID_SHA256_RSA = "1.2.840.113549.1.1.11"
 
 # EFI variable attributes
 EFI_VAR_NON_VOLATILE = 0x00000001
@@ -115,6 +116,10 @@ def algo_sha256():
 
 def algo_rsa():
     return der.sequence(der.oid(OID_RSA), der.null())
+
+
+def algo_sha256_rsa():
+    return der.sequence(der.oid(OID_SHA256_RSA), der.null())
 
 
 # ===========================================================================
@@ -507,9 +512,19 @@ def cmd_gen_platform(args):
 # ===========================================================================
 
 def _efi_time(when=None):
+    """EFI_TIME is 16 bytes: year/mon/day/hour/min/sec, pad, nanosecond,
+    timezone, daylight, pad.  Writing only the first 12 shifts every following
+    field - the firmware then rejects the whole descriptor as a security
+    violation, which is exactly how this bug showed up."""
     t = time.gmtime(when)
-    return struct.pack("<HBBBBBBI", t.tm_year, t.tm_mon, t.tm_mday,
-                       t.tm_hour, t.tm_min, t.tm_sec, 0, 0)
+    return struct.pack("<HBBBBBBIhBB",
+                       t.tm_year, t.tm_mon, t.tm_mday,
+                       t.tm_hour, t.tm_min, t.tm_sec,
+                       0,          # Pad1
+                       0,          # Nanosecond
+                       0,          # TimeZone (0 = unknown, UTC for our purpose)
+                       0,          # Daylight
+                       0)          # Pad2
 
 
 def _efi_time_ascii(when=None):
@@ -519,7 +534,7 @@ def _efi_time_ascii(when=None):
 
 
 def build_auth_var(name, guid, data, attrs, signer_key, signer_cert,
-                   timestamp=None, chain=None):
+                   timestamp=None, chain=None, embed=False):
     """
     EFI_VARIABLE_AUTHENTICATION_2:
         EFI_TIME TimeStamp;
@@ -549,7 +564,7 @@ def build_auth_var(name, guid, data, attrs, signer_key, signer_cert,
         _issuer_and_serial(signer_cert),
         algo_sha256(),
         der.tlv(0xA0, attrs_body),
-        algo_rsa(),
+        algo_sha256_rsa(),
         der.octet_string(signature),
     )
     all_certs = list(chain or [])
@@ -561,9 +576,13 @@ def build_auth_var(name, guid, data, attrs, signer_key, signer_cert,
     signed_data = der.sequence(
         der.integer(1),
         der.set_of(algo_sha256()),
-        # Detached: the verifier reconstructs VariableUpdateData and passes it
-        # to the PKCS#7 check, exactly like edk2's AuthVariableLib expects.
-        der.sequence(der.oid("1.2.840.113549.1.7.1")),
+        # Detached by default: the verifier reconstructs VariableUpdateData and
+        # passes it to the PKCS#7 check, exactly like edk2's AuthVariableLib
+        # expects.  embed=True is the RFC 5652 alternative kept for testing
+        # firmware that wants the content inside the SignedData.
+        (der.sequence(der.oid("1.2.840.113549.1.7.1"),
+                      der.explicit(0, der.tlv(der.TAG_OCTET_STRING, payload)))
+         if embed else der.sequence(der.oid("1.2.840.113549.1.7.1"))),
         der.tlv(0xA0, cert_ders),
         der.set_of(signer_info),
     )

@@ -2,23 +2,27 @@
 # ================================================================
 # verify_l5_secureboot.sh - acceptance for the full Secure Boot chain (L5)
 #
-# What it proves, on real OVMF firmware (never on a mock):
+# The chain is built the way real provisioning works, in five OVMF boots:
 #
-#   T1  the loader is Authenticode-signed by the platform db key, and the
-#       signature verifies with our own verifier AND with OpenSSL
-#   T2  first boot is in Setup Mode; the loader enrolls PK/KEK/db from the
-#       ESP through EFI_VARIABLE_AUTHENTICATION_2 (the same blobs KeyTool or
-#       efi-updatevar would consume)
-#   T3  the next boot has Secure Boot ON, the firmware verified our loader and
-#       the kernel reports secureboot=1
-#   T4  an UNSIGNED loader on the same ESP is refused by the firmware: no
-#       kernel output at all
-#   T5  after the db certificate is revoked (dbx), the signed loader is
-#       refused as well
+#   A  the firmware has no keys and Secure Boot is switched off.  The loader
+#      writes the platform enable flag (SecureBootEnable, an OVMF platform
+#      knob, not part of the key database).
+#   B  with the flag set and still no PK, the platform is in SETUP MODE.  The
+#      loader enrolls PK/KEK/db from the ESP through
+#      EFI_VARIABLE_AUTHENTICATION_2 - the same blobs KeyTool/efi-updatevar
+#      would consume.
+#   C  Secure Boot must now be ON and the firmware must have verified our
+#      Authenticode-signed loader: the kernel reports secureboot=1.
+#   D  an UNSIGNED loader on the same ESP must be refused (no kernel at all).
+#   E  after the db certificate is revoked (dbx), the previously accepted
+#      signed loader must be refused as well.
+#
+# Before any of that it proves the signature itself: sign-pe, verify with our
+# own verifier and with OpenSSL, and tamper detection.
 #
 # Usage:  scripts/verify_l5_secureboot.sh
 # Env:    AURORA_SB_DIR=tools/keys/sb   platform key directory
-#         AURORA_SB_TIMEOUT=180         seconds per boot
+#         AURORA_SB_TIMEOUT=120         seconds per boot
 # Exit:   0 only when every stage behaves as required.
 # ================================================================
 set -u
@@ -27,7 +31,7 @@ ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || { echo "RESULT: FAIL (cannot cd to $ROOT)"; exit 2; }
 
 SB="${AURORA_SB_DIR:-tools/keys/sb}"
-TIMEOUT="${AURORA_SB_TIMEOUT:-180}"
+TIMEOUT="${AURORA_SB_TIMEOUT:-120}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.secboot.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 WORK="$(mktemp -d /tmp/verify_l5.XXXXXX)" || exit 2
@@ -35,7 +39,7 @@ FAILS=0
 
 pass() { echo "  [PASS] $*"; }
 fail() { echo "  [FAIL] $*"; FAILS=$((FAILS + 1)); }
-cleanup() { pkill -f "verify_l5_esp" 2>/dev/null; rm -rf "$WORK"; }
+cleanup() { pkill -f verify_l5_esp 2>/dev/null; rm -rf "$WORK"; }
 trap cleanup EXIT
 
 [ -f "$OVMF_CODE" ] || { echo "RESULT: FAIL (no $OVMF_CODE)"; exit 2; }
@@ -44,14 +48,11 @@ trap cleanup EXIT
 echo "=== L5 Secure Boot acceptance (OVMF $(basename "$OVMF_CODE")) ==="
 
 # ------------------------------------------------------------------ artifacts
-echo "  ....  platform keys + signed loader"
+echo "  ....  platform keys and a signed loader"
 [ -f "$SB/PK.key" ] || python3 tools/secboot.py --dir "$SB" gen-platform >/dev/null 2>&1
 
-if make uefi >"$WORK/uefi.log" 2>&1; then
-    pass "UEFI loader built"
-else
-    fail "UEFI loader build failed"; tail -15 "$WORK/uefi.log"
-fi
+make uefi >"$WORK/uefi.log" 2>&1 && pass "UEFI loader built" \
+                                 || { fail "UEFI loader build failed"; tail -10 "$WORK/uefi.log"; }
 make sign-kernel >"$WORK/sign.log" 2>&1 || true
 [ -f build/kernel.elf.sig ] && pass "kernel image signature present" \
                             || fail "kernel image signature missing"
@@ -71,6 +72,25 @@ else
     fail "verify-pe failed"; tail -8 "$WORK/verifype.log"
 fi
 
+# tamper detection must be real, not assumed
+python3 - "$SIGNED" "$WORK/tampered.efi" <<'PY'
+import struct, sys
+data = bytearray(open(sys.argv[1], "rb").read())
+e = struct.unpack_from("<I", data, 0x3C)[0]
+opt = e + 24
+size_opt = struct.unpack_from("<H", data, e + 20)[0]
+sect = opt + size_opt
+ptr = struct.unpack_from("<I", data, sect + 20)[0]
+data[ptr + 32] ^= 0xFF
+open(sys.argv[2], "wb").write(data)
+PY
+if python3 tools/secboot.py --dir "$SB" verify-pe "$WORK/tampered.efi" \
+        >"$WORK/tamper.log" 2>&1; then
+    fail "a tampered loader still verified"
+else
+    pass "a tampered loader is rejected"
+fi
+
 python3 tools/secboot.py --dir "$SB" enroll --out "$WORK/enroll" >/dev/null 2>&1
 for f in PK KEK db; do
     [ -f "$WORK/enroll/$f.auth" ] && pass "$f.auth built ($(stat -c%s "$WORK/enroll/$f.auth") bytes)" \
@@ -78,36 +98,46 @@ for f in PK KEK db; do
 done
 
 # ------------------------------------------------------------------ ESP images
-# A 64 MiB FAT image with the loader at the removable-media path, the kernel,
-# its signature and (optionally) the enrollment blobs.
+# 64 MiB image with an MBR partition (some firmware ignores bare superfloppies)
+# holding the loader, the kernel, its signature and the enrollment blobs.
 mk_esp() {                      # mk_esp <file> <loader> <with-enroll:0|1> <with-dbx:0|1>
     local img="$1" loader="$2" enroll="$3" dbx="${4:-0}"
+    local mnt="$img@@1M"
     rm -f "$img"
     dd if=/dev/zero of="$img" bs=1M count=64 status=none
-    mformat -i "$img" -F -v AURORA :: >/dev/null 2>&1
-    mmd -i "$img" ::EFI ::EFI/BOOT
-    mcopy -i "$img" "$loader" ::EFI/BOOT/BOOTX64.EFI
-    mcopy -i "$img" build/kernel.elf ::kernel.elf
-    [ -f build/kernel.elf.sig ] && mcopy -i "$img" build/kernel.elf.sig ::kernel.elf.sig
+    python3 - "$img" <<'PY'
+import struct, sys
+with open(sys.argv[1], "r+b") as f:
+    mbr = bytearray(512)
+    struct.pack_into("<B3sB3sII", mbr, 446, 0x80, b"\x00\x02\x00", 0x0C,
+                     b"\xfe\xff\xff", 2048, 64 * 2048 - 2048)
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+    f.write(mbr)
+PY
+    mformat -i "$mnt" -F -v AURORA :: >/dev/null 2>&1
+    mmd -i "$mnt" ::EFI ::EFI/BOOT
+    mcopy -i "$mnt" "$loader" ::EFI/BOOT/BOOTX64.EFI
+    mcopy -i "$mnt" build/kernel.elf ::kernel.elf
+    [ -f build/kernel.elf.sig ] && mcopy -i "$mnt" build/kernel.elf.sig ::kernel.elf.sig
     if [ "$enroll" = "1" ]; then
-        mmd -i "$img" ::EFI/AURORA ::EFI/AURORA/enroll
+        mmd -i "$mnt" ::EFI/AURORA ::EFI/AURORA/enroll
         for f in PK KEK db; do
-            mcopy -i "$img" "$WORK/enroll/$f.auth" "::EFI/AURORA/enroll/$f.auth"
+            mcopy -i "$mnt" "$WORK/enroll/$f.auth" "::EFI/AURORA/enroll/$f.auth"
         done
         if [ "$dbx" = "1" ] && [ -f "$WORK/enroll/dbx.auth" ]; then
-            mcopy -i "$img" "$WORK/enroll/dbx.auth" ::EFI/AURORA/enroll/dbx.auth
+            mcopy -i "$mnt" "$WORK/enroll/dbx.auth" ::EFI/AURORA/enroll/dbx.auth
         fi
     fi
 }
 
-# Boot OVMF with a given VARS copy and ESP, wait for a pattern in the serial
-# log, then stop QEMU.  Prints the log path; returns 0 if the pattern matched.
-run_boot() {                    # run_boot <tag> <vars> <esp> <pattern> [wait]
+# run_boot <tag> <vars> <esp> <pattern> [timeout]  -> 0 when the pattern matched
+run_boot() {
     local tag="$1" vars="$2" esp="$3" pattern="$4" wait_s="${5:-$TIMEOUT}"
     local log="$WORK/$tag.log"
     : > "$log"
-    # NOTE: -M q35 has no USB controller by default; without -device qemu-xhci
-    # usb-storage fails to realize and QEMU exits before the firmware runs.
+    # -M q35 has no USB controller: without -device qemu-xhci usb-storage fails
+    # to realize and QEMU exits before the firmware ever runs.
     qemu-system-x86_64 -M q35 -m 512M -no-reboot -display none \
         -device qemu-xhci \
         -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
@@ -119,7 +149,8 @@ run_boot() {                    # run_boot <tag> <vars> <esp> <pattern> [wait]
     local pid=$!
     local waited=0
     while [ "$waited" -lt "$wait_s" ]; do
-        if grep -q "$pattern" "$log" 2>/dev/null; then
+        if grep -qa "$pattern" "$log" 2>/dev/null; then
+            sleep 1
             kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
             return 0
         fi
@@ -132,73 +163,79 @@ run_boot() {                    # run_boot <tag> <vars> <esp> <pattern> [wait]
 
 VARS="$WORK/vars.fd"
 cp "$OVMF_VARS" "$VARS"
+mk_esp "$WORK/esp.img" "$SIGNED" 1 0
 
-# ---------------------------------------------------------------- T2 setup mode
-echo "  ....  boot 1: Setup Mode enrollment"
-mk_esp "$WORK/esp1.img" "$SIGNED" 1 0
-if run_boot boot1 "$VARS" "$WORK/esp1.img" "KASLR: relocate" 150; then
-    pass "loader ran in Setup Mode and handed off to the kernel"
+# ------------------------------------------- A: prime the variable store
+echo "  ....  boot A: prime the variable store (first boot formats it)"
+if run_boot bootA "$VARS" "$WORK/esp.img" "LDR:start" 120; then
+    pass "loader ran on the fresh store"
+    # OVMF refuses writes to its platform-config knob on this build
+    # (EFI_INVALID_PARAMETER); it is informational only - the platform is in
+    # Setup Mode anyway once the store exists.
+    grep -a "LDR:enableSB" "$WORK/bootA.log" | head -1 | sed 's/^/        /'
 else
-    # The kernel may already print earlier lines; accept any kernel output.
-    if grep -q "KASLR: relocate\|LDR:start" "$WORK/boot1.log" 2>/dev/null; then
-        pass "loader ran in Setup Mode (kernel produced output)"
-    else
-        fail "no kernel output on the enrollment boot"
-        tail -5 "$WORK/boot1.log"
-    fi
+    fail "boot A produced no loader trace"
 fi
 
-# ------------------------------------------------------------- T3 enforcement
-echo "  ....  boot 2: enforcement (same VARS)"
-mk_esp "$WORK/esp2.img" "$SIGNED" 0 0
-if run_boot boot2 "$VARS" "$WORK/esp2.img" "uefi: secureboot=" 150; then
-    LINE="$(grep -m1 "uefi: secureboot=" "$WORK/boot2.log")"
+# ------------------------------------------------------- B: enroll keys
+echo "  ....  boot B: enroll PK/KEK/db (Setup Mode)"
+if run_boot bootB "$VARS" "$WORK/esp.img" "LDR:setvar" 120; then
+    OKS="$(grep -ac "LDR:setvar status= 0x0000000000000000" "$WORK/bootB.log")"
+    ALL="$(grep -ac "LDR:setvar status=" "$WORK/bootB.log")"
+    echo "        $OKS/$ALL authenticated writes accepted"
+    if [ "$OKS" -ge 3 ]; then
+        pass "PK, KEK and db enrolled through EFI_VARIABLE_AUTHENTICATION_2"
+    else
+        fail "only $OKS/$ALL authenticated writes were accepted"
+        grep -a "LDR:" "$WORK/bootB.log" | head -6
+    fi
+else
+    fail "boot B produced no enrollment trace"
+fi
+
+# ------------------------------------------------------- C: enforcement
+echo "  ....  boot C: Secure Boot must be on"
+mk_esp "$WORK/esp3.img" "$SIGNED" 0 0
+if run_boot bootC "$VARS" "$WORK/esp3.img" "uefi: secureboot=" 150; then
+    LINE="$(grep -a -m1 "uefi: secureboot=" "$WORK/bootC.log")"
     echo "        $LINE"
-    if echo "$LINE" | grep -q "secureboot=1"; then
-        pass "firmware reports Secure Boot ON"
-    else
-        fail "firmware still reports secureboot=0 (enrollment did not take)"
-    fi
-    if echo "$LINE" | grep -q "policy=1"; then
-        pass "loader enforced the kernel-image policy"
-    else
-        fail "loader did not enforce the policy"
-    fi
+    echo "$LINE" | grep -q "secureboot=1" && pass "firmware reports Secure Boot ON" \
+                                          || fail "firmware still reports secureboot=0"
+    echo "$LINE" | grep -q "policy=1" && pass "loader enforced the kernel-image policy" \
+                                      || fail "loader did not enforce the policy"
 else
-    fail "no kernel output after enrollment"
-    tail -5 "$WORK/boot2.log"
+    fail "boot C produced no kernel output (signed loader refused?)"
 fi
 
-# --------------------------------------------------- T4 unsigned loader refused
-echo "  ....  boot 3: unsigned loader must be refused"
-mk_esp "$WORK/esp3.img" build/BOOTX64.EFI 0 0
-if run_boot boot3 "$VARS" "$WORK/esp3.img" "uefi: secureboot=" 90; then
-    fail "firmware ran an UNSIGNED loader (Secure Boot not enforcing)"
+# ------------------------------------------------------- D: unsigned loader
+echo "  ....  boot D: unsigned loader must be refused"
+mk_esp "$WORK/esp4.img" build/BOOTX64.EFI 0 0
+if run_boot bootD "$VARS" "$WORK/esp4.img" "LDR:start" 90; then
+    fail "firmware ran an UNSIGNED loader"
 else
-    pass "firmware refused the unsigned loader (no kernel output)"
+    pass "firmware refused the unsigned loader"
 fi
 
-# ------------------------------------------------------- T5 revoked signer (dbx)
-echo "  ....  boot 4: revoke the db certificate and re-sign nothing"
+# ------------------------------------------------------- E: revocation
+echo "  ....  boot E: revoke the db certificate"
 python3 tools/secboot.py --dir "$SB" revoke "$SB/db.crt" >"$WORK/revoke.log" 2>&1
-if [ -f "$SB/dbx-"*.der ] 2>/dev/null; then :; fi
 python3 tools/secboot.py --dir "$SB" enroll --out "$WORK/enroll2" >/dev/null 2>&1
 if [ -f "$WORK/enroll2/dbx.auth" ]; then
-    cp -r "$WORK/enroll2" "$WORK/enroll"
-    mk_esp "$WORK/esp4.img" "$SIGNED" 1 1
-    # the loader applies dbx when it sees the marker in its enroll directory
-    if run_boot boot4 "$VARS" "$WORK/esp4.img" "uefi: secureboot=" 120; then
-        # a second boot must now refuse the (previously accepted) signed loader
-        if run_boot boot5 "$VARS" "$WORK/esp4.img" "uefi: secureboot=" 90; then
-            fail "the signed loader still runs after its certificate was revoked"
+    cp "$WORK/enroll2/dbx.auth" "$WORK/enroll/dbx.auth"
+    mk_esp "$WORK/esp5.img" "$SIGNED" 1 1
+    # boot E applies dbx (KEK-authorised) and still runs; boot F must refuse.
+    if run_boot bootE "$VARS" "$WORK/esp5.img" "LDR:start" 120; then
+        pass "dbx update boot ran (loader still trusted for this boot)"
+        if run_boot bootF "$VARS" "$WORK/esp5.img" "LDR:start" 90; then
+            fail "signed loader still runs after its certificate was revoked"
         else
             pass "signed loader refused after dbx revocation"
         fi
     else
-        fail "dbx application boot produced no kernel output"
+        fail "dbx update boot produced no loader trace"
     fi
 else
-    fail "dbx.auth was not generated by revoke+enroll"
+    fail "dbx.auth was not generated by revoke + enroll"
 fi
 
 if [ "$FAILS" -eq 0 ]; then

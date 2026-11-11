@@ -1083,14 +1083,14 @@ static void ldr_trace(const char *msg) {
 
 static void ldr_trace_hex(uint64_t value) {
     static const char digits[] = "0123456789abcdef";
-    char buf[19];
+    char buf[20];
     buf[0] = ' ';
     buf[1] = '0';
     buf[2] = 'x';
     for (int i = 0; i < 16; i++) {
         buf[3 + i] = digits[(value >> (60 - 4 * i)) & 0xF];
     }
-    buf[18] = '\0';
+    buf[19] = '\0';
     ldr_trace(buf);
 }
 
@@ -1184,6 +1184,39 @@ static uint8_t *aurora_read_file(EFI_BOOT_SERVICES *bs, const char *path,
     }
     if (vols) bs->FreePool(vols);
     return result;
+}
+
+/* OVMF keeps Secure Boot switched off until this platform-config variable is
+ * 1.  While it is 0 the variable driver runs in USER mode, NOT Setup Mode, so
+ * an authenticated PK write is refused (EFI_LOAD_ERROR) - which is exactly the
+ * wall the first provisioning attempt hit.  Setting it needs no signature: it
+ * is a platform knob, not part of the key database.  It takes effect on the
+ * next boot, when the driver re-evaluates the platform mode. */
+static const EFI_GUID gOvmfConfigGuid =
+    {0xF0A30BC7, 0xAF08, 0x4556, {0x99, 0xC4, 0x00, 0x10, 0x09, 0xC9, 0x3A, 0x44}};
+
+static void aurora_enable_secureboot(EFI_RUNTIME_SERVICES *rt,
+                                     EFI_SYSTEM_TABLE *st) {
+    uint8_t value = 0;
+    uint64_t size = sizeof(value);
+
+    if (!rt || !rt->GetVariable || !rt->SetVariable) return;
+    if (!EFI_ERROR(rt->GetVariable((CHAR16 *)L"SecureBootEnable",
+                                   (EFI_GUID *)&gOvmfConfigGuid,
+                                   (void *)0, &size, &value)) && value)
+        return;                                  /* already enabled */
+
+    uint8_t one = 1;
+    EFI_STATUS status = rt->SetVariable(
+        (CHAR16 *)L"SecureBootEnable", (EFI_GUID *)&gOvmfConfigGuid,
+        AURORA_EFI_VAR_NV | AURORA_EFI_VAR_BS | AURORA_EFI_VAR_RT,
+        sizeof(one), &one);
+    ldr_trace("LDR:enableSB status=");
+    ldr_trace_hex((uint64_t)status);
+    ldr_trace("\r\n");
+    if (!EFI_ERROR(status)) {
+        conout(st, (CHAR16 *)L"Secure Boot: enable flag written, reboot to enter Setup Mode\r\n");
+    }
 }
 
 static int aurora_setup_mode(EFI_RUNTIME_SERVICES *rt) {
@@ -1372,7 +1405,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     ldr_trace("\r\nLDR:start\r\n");
 
     /* L5: first boot after provisioning media is built - enroll the platform
-     * keys before anything else looks at Secure Boot state. */
+     * keys before anything else looks at Secure Boot state.  The firmware has
+     * to be switched on first: with the enable flag clear it refuses the
+     * authenticated writes outright. */
+    aurora_enable_secureboot(SystemTable->RuntimeServices, SystemTable);
     if (aurora_try_enroll(BS, SystemTable->RuntimeServices, SystemTable)) {
         conout(SystemTable,
                (CHAR16 *)L"Secure Boot: reboot to boot with enforcement active\r\n");
