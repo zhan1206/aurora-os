@@ -101,6 +101,30 @@ void cmdline_parse_multiboot(uint32_t magic, const void *mb_info) {
     }
 }
 
+/*
+ * Copy just the value word of `key=` into `out`.
+ *
+ * cmdline_get_option() deliberately returns a pointer to the rest of the
+ * command line (callers that parse digits stop at the space by themselves),
+ * so comparing its result with strcmp() only works when the option is the
+ * LAST one on the line.  That is exactly how `root=ext2 stress=500` silently
+ * failed to select the ext2 root: the value was "ext2 stress=500".  This
+ * helper returns the word, NUL-terminated.
+ *
+ * Returns 0 on success, -1 when the option is absent or the buffer is small.
+ */
+int cmdline_get_value(const char *key, char *out, size_t cap) {
+    const char *p = cmdline_get_option(key);
+    if (!p || !out || cap == 0) return -1;
+    size_t n = 0;
+    while (p[n] && p[n] != ' ' && n + 1 < cap) {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+    return n > 0 ? 0 : -1;
+}
+
 int cmdline_has_flag(const char *flag) {
     if (!flag) return 0;
     const char *p = g_cmdline;

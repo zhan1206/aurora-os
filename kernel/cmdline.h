@@ -43,4 +43,7 @@ int cmdline_has_flag(const char *flag);
  * length checks, or compute the value length by scanning for ' ' or '\0'. */
 const char *cmdline_get_option(const char *key);
 
+/* Value of `key=` copied as a NUL-terminated word (see cmdline.c). */
+int cmdline_get_value(const char *key, char *out, unsigned long cap);
+
 #endif /* CMDLINE_H */

@@ -35,7 +35,8 @@
 #include "mem.h"
 #include "perf.h"
 #include "module.h"
-#include "block_dev.h"   /* M7: blktest/blkverify */
+#include "block_dev.h"
+#include "fsck.h"      /* L7: fsck command dispatch */   /* M7: blktest/blkverify */
 #include "rtc.h"
 #include "tz.h"              /* S7: local time / UTC formatting */
 #include "syscall.h"
@@ -232,6 +233,7 @@ static void do_autotest_cmd(const char *args); /* FIXED (v4.3.7): BUG-3G */
 static void do_df_cmd(const char *args);
 static void do_blktest_cmd(const char *args);
 static void do_blkverify_cmd(const char *args);
+static void do_fsck_cmd(const char *args);   /* L7: ext2 + FAT32 consistency check */
 static void do_bigwrite_cmd(const char *args);
 static void do_bigread_cmd(const char *args);
 static void do_wc_cmd(const char *args);
@@ -269,6 +271,7 @@ static const struct cmd_entry cmd_table[] = {
     { "exec",    do_exec,      "Execute an ELF program" },
     { "exit",    do_exit_cmd,  "Exit the shell" },
     { "free",    do_free_cmd,  "Display memory usage in human-readable format" },
+    { "fsck",    do_fsck_cmd,  "Check+repair a filesystem (fsck [dev|mountpoint])" },
     { "gui",     do_gui_cmd,    "Launch graphical user interface" },     /* FIXED (v4.3.7): BUG-3F */
     { "head",    do_head_cmd,   "Display first lines of a file" },
     { "help",    do_help_cmd,   "Show available commands" },
@@ -3267,6 +3270,13 @@ static struct block_device *blk_pick(const char *args) {
     char name[32];
     int n = 0;
     while (args && *args == ' ') args++;
+    /* Accept /dev/sd0 as well as sd0: the device node path is what a user
+     * sees in `ls /dev`, and making them retype it bare is a paper cut. */
+    if (args && args[0] == '/') {
+        const char *p = args + 1;
+        if (p[0] == 'd' && p[1] == 'e' && p[2] == 'v' && p[3] == '/') p += 4;
+        args = p;
+    }
     while (args && *args && *args != ' ' && n < (int)sizeof(name) - 1) {
         name[n++] = *args++;
     }
@@ -3323,6 +3333,73 @@ static void do_blktest_cmd(const char *args) {
             b->name, ok ? "OK" : "FAILED", BLK_SCRATCH_BYTES,
             BLK_SCRATCH_SECTOR, (unsigned long long)tail, want);
     kfree(w); kfree(r);
+}
+
+
+/*
+ * L7: `fsck [dev|mountpoint]` - run the checker that matches the volume.
+ *
+ * ext2 has had a checker for a while; FAT32 did not, so a power cut on a USB
+ * stick left damage nothing in the system could describe.  Both are dispatched
+ * from here so the recovery procedure is one command in either case:
+ *
+ *   fsck /dev/sd0        check the stick
+ *   fsck /                check the ext2 root
+ *
+ * The one-line summary is stable ("fsck: RESULT=... fs=...") so the power-loss
+ * harness can assert on it.
+ */
+static void do_fsck_cmd(const char *args) {
+    struct block_device *b = blk_pick(args);
+    if (!b) {
+        console_write("fsck: no such block device (try /dev/sd0 or /)\n");
+        return;
+    }
+
+    /* Probe: an ext2 superblock lives at byte offset 1024 and starts with the
+     * 0xEF53 magic at +56. */
+    uint8_t probe[1024];
+    int is_ext2 = 0;
+    if (block_dev_read(b, probe, 2, 2, sizeof(probe)) == 0) {
+        uint16_t magic = (uint16_t)(probe[56] | (probe[57] << 8));
+        is_ext2 = (magic == 0xEF53);
+    }
+
+    if (is_ext2) {
+        struct fsck_stats st;
+        memset(&st, 0, sizeof(st));
+        int rc = fsck_run(b, FSCK_FLAG_FIX | FSCK_FLAG_VERBOSE, &st);
+        console_write("fsck: RESULT=");
+        console_write(rc == FSCK_OK ? "ok" : (rc == FSCK_FATAL ? "fatal" : "fixed"));
+        console_write(" fs=ext2 fixed=");
+        print_int((int)(st.superblock_fixed + st.groups_fixed +
+                        st.inodes_fixed + st.blocks_fixed + st.dirs_fixed));
+        console_write(" errors=");
+        print_int((int)(st.superblock_errors + st.groups_errors +
+                        st.inodes_errors + st.blocks_errors + st.dirs_errors));
+        console_write("\n");
+        return;
+    }
+
+    struct fat32_fsck_stats fs;
+    int rc = fat32_fsck(b, FSCK_FLAG_FIX | FSCK_FLAG_VERBOSE, &fs);
+    if (rc == FSCK_FATAL) {
+        console_write("fsck: RESULT=fatal fs=unknown (neither ext2 nor FAT32)\n");
+        return;
+    }
+    console_write("fsck: RESULT=");
+    console_write(rc == FSCK_OK ? "ok" : "fixed");
+    console_write(" fs=fat32 files=");
+    print_int((int)fs.files);
+    console_write(" dirs=");
+    print_int((int)fs.dirs);
+    console_write(" orphans=");
+    print_int((int)fs.orphans);
+    console_write(" cross=");
+    print_int((int)fs.cross_links);
+    console_write(" bad_entries=");
+    print_int((int)fs.bad_entries);
+    console_write("\n");
 }
 
 static void do_blkverify_cmd(const char *args) {

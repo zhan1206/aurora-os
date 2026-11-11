@@ -21,6 +21,11 @@
 
 #include <stdint.h>
 
+/* The prototypes below take a block device; declaring the tag here keeps the
+ * incomplete type in file scope instead of the prototype scope (otherwise the
+ * definition in fsck_fat32.c is a different, incompatible type). */
+struct block_device;
+
 /* ================================================================
  * Fsck result codes
  * ================================================================ */
@@ -35,6 +40,31 @@
 #define FSCK_FLAG_FIX    0x01  /* automatically fix errors */
 #define FSCK_FLAG_FORCE  0x02  /* force check even if clean */
 #define FSCK_FLAG_VERBOSE 0x04 /* verbose output */
+
+/* ================================================================
+ * FAT32 checker (L7, kernel/fsck_fat32.c)
+ *
+ * Separate from the ext2 statistics because the two filesystems have nothing
+ * in common beyond "block device in, report out".
+ * ================================================================ */
+struct fat32_fsck_stats {
+    uint32_t files;
+    uint32_t dirs;
+    uint32_t entries;
+    uint32_t used_clusters;
+    uint32_t free_clusters;
+    uint32_t orphans;          /* allocated but unreachable */
+    uint32_t cross_links;      /* cluster with two owners */
+    uint32_t bad_entries;      /* directory entry with an impossible cluster */
+    uint32_t truncated;        /* chain cut at a loop or a free cluster */
+    uint32_t bad_clusters;     /* 0x0FFFFFF7 markers found */
+    uint32_t read_errors;
+    int      fsinfo_updated;
+    int      fatal;
+};
+
+int fat32_fsck(struct block_device *bdev, uint32_t flags,
+               struct fat32_fsck_stats *stats);
 
 /* ================================================================
  * Fsck statistics

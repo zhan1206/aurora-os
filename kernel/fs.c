@@ -69,10 +69,10 @@ static struct block_device *g_ext2_root_bdev = NULL;
  * or NULL when the command line did not ask for an ext2 disk root.
  * The historical default `root=/dev/ram0` must NOT match here. */
 static const char *fs_ext2_root_request(void) {
-    const char *root = cmdline_get_option("root");
-    if (!root) return NULL;
-    if (strcmp(root, "ext2") == 0) return EXT2_DISK_DEFAULT_DEV;
-    if (strncmp(root, "ext2:", 5) == 0 && root[5] != '\0') return root + 5;
+    static char value[64];
+    if (cmdline_get_value("root", value, sizeof(value)) != 0) return NULL;
+    if (strcmp(value, "ext2") == 0) return EXT2_DISK_DEFAULT_DEV;
+    if (strncmp(value, "ext2:", 5) == 0 && value[5] != '\0') return value + 5;
     return NULL;
 }
 
@@ -191,10 +191,10 @@ static struct super_block *fs_mount_ext2_disk(const char *devname) {
  * root=ext2 exactly, including the honest ramfs fallback.
  * ================================================================ */
 static const char *fs_fat32_root_request(void) {
-    const char *root = cmdline_get_option("root");
-    if (!root) return NULL;
-    if (strcmp(root, "fat32") == 0) return "vda";
-    if (strncmp(root, "fat32:", 6) == 0 && root[6] != '\0') return root + 6;
+    static char value[64];
+    if (cmdline_get_value("root", value, sizeof(value)) != 0) return NULL;
+    if (strcmp(value, "fat32") == 0) return "vda";
+    if (strncmp(value, "fat32:", 6) == 0 && value[6] != '\0') return value + 6;
     return NULL;
 }
 
@@ -203,6 +203,11 @@ static const char *fs_fat32_root_request(void) {
  * ================================================================ */
 void fs_init(void) {
     vfs_init();
+
+    /* L7 diagnostic: which root= did the command line actually deliver? */
+    log_printf(LOG_LEVEL_INFO, "fs: cmdline root='%s'\n",
+               cmdline_get_option("root") ? cmdline_get_option("root")
+                                          : "(null)");
 
     /* Phase 0a (M6): explicit root=fat32 -> FAT32 root from the disk. */
     {
