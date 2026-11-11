@@ -1,0 +1,43 @@
+{
+  "environment": {
+    "accel": "tcg",
+    "chunk": 32768,
+    "mib": 2,
+    "smp": 1
+  },
+  "failures": [],
+  "ok": true,
+  "stages": {
+    "tcp_concurrency": {
+      "connections": 4,
+      "roundtrips": 240,
+      "rtt_per_s": 48.8,
+      "seconds": 4.918,
+      "wall_s": 4.92
+    },
+    "tcp_latency": {
+      "max_ms": 59.13,
+      "mean_ms": 20.53,
+      "p50_ms": 20.05,
+      "p95_ms": 20.29,
+      "p99_ms": 40.61,
+      "rounds": 120,
+      "wall_s": 2.46
+    },
+    "tcp_throughput": {
+      "bytes": 2097152,
+      "chunk": 32768,
+      "mib_per_s": 0.072,
+      "seconds": 27.672,
+      "wall_s": 27.67
+    },
+    "udp_loss": {
+      "delivered": 400,
+      "loss_pct": 0.0,
+      "p50_ms": 50.03,
+      "p95_ms": 64.95,
+      "sent": 400,
+      "wall_s": 20.33
+    }
+  }
+}
