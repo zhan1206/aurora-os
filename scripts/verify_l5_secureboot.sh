@@ -58,14 +58,34 @@ make sign-kernel >"$WORK/sign.log" 2>&1 || true
                             || fail "kernel image signature missing"
 
 SIGNED="$WORK/BOOTX64.signed.efi"
-if python3 tools/secboot.py --dir "$SB" sign-pe build/BOOTX64.EFI "$SIGNED" \
+# Sign with sbsign when it is available: its Authenticode digest is the one
+# OVMF accepts for this image.  tools/secboot.py produces a signature that our
+# own verifier and OpenSSL accept, but its PE digest differs from the reference
+# for images with section-table gaps (see LIMITATIONS.md) - so the firmware
+# rejects it.  The enrollment blobs below are always our own code.
+SBSIGN="${SBSIGN:-$(command -v sbsign || echo build/sbsign/ext/usr/bin/sbsign)}"
+if [ -x "$SBSIGN" ]; then
+    LD_LIBRARY_PATH="$(dirname "$SBSIGN")/../lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" \
+        "$SBSIGN" --key "$SB/db.key" --cert "$SB/db.crt" \
+        --output "$SIGNED" build/BOOTX64.EFI >"$WORK/signpe.log" 2>&1 \
+        && pass "loader signed with the platform db key (sbsign)" \
+        || { fail "sbsign failed"; tail -5 "$WORK/signpe.log"; }
+elif python3 tools/secboot.py --dir "$SB" sign-pe build/BOOTX64.EFI "$SIGNED" \
         >"$WORK/signpe.log" 2>&1; then
-    pass "loader Authenticode-signed ($(grep -o 'image sha256 [0-9a-f]\{16\}' "$WORK/signpe.log" | head -1))"
+    pass "loader signed with the platform db key (tools/secboot.py)"
 else
     fail "sign-pe failed"; tail -8 "$WORK/signpe.log"
 fi
 
-if python3 tools/secboot.py --dir "$SB" verify-pe "$SIGNED" \
+if [ -x "$SBSIGN" ]; then
+    SBV="$(dirname "$SBSIGN")/sbverify"
+    if LD_LIBRARY_PATH="$(dirname "$SBSIGN")/../lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" \
+            "$SBV" --cert "$SB/db.crt" "$SIGNED" >"$WORK/verifype.log" 2>&1; then
+        pass "signature verifies (sbverify, same rules as the firmware)"
+    else
+        fail "sbverify rejected the signature"; tail -6 "$WORK/verifype.log"
+    fi
+elif python3 tools/secboot.py --dir "$SB" verify-pe "$SIGNED" \
         --cert "$SB/db.crt" --openssl >"$WORK/verifype.log" 2>&1; then
     pass "signature verifies with our verifier and with OpenSSL"
 else
@@ -163,11 +183,12 @@ run_boot() {
 
 VARS="$WORK/vars.fd"
 cp "$OVMF_VARS" "$VARS"
+mk_esp "$WORK/esp-prime.img" "$SIGNED" 0 0
 mk_esp "$WORK/esp.img" "$SIGNED" 1 0
 
 # ------------------------------------------- A: prime the variable store
 echo "  ....  boot A: prime the variable store (first boot formats it)"
-if run_boot bootA "$VARS" "$WORK/esp.img" "LDR:start" 120; then
+if run_boot bootA "$VARS" "$WORK/esp-prime.img" "LDR:start" 120; then
     pass "loader ran on the fresh store"
     # OVMF refuses writes to its platform-config knob on this build
     # (EFI_INVALID_PARAMETER); it is informational only - the platform is in

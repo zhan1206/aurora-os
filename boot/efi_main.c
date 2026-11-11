@@ -1121,6 +1121,13 @@ static void ldr_trace_hex(uint64_t value) {
 static const EFI_GUID gGlobalVariableGuid =
     {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
 
+/* db / dbx are NOT global variables: UEFI keeps the image security database
+ * under its own vendor GUID.  Writing "db" with the global GUID is an unknown
+ * variable to the firmware (EFI_INVALID_PARAMETER), which is what made the
+ * enrollment look like a signature problem. */
+static const EFI_GUID gImageSecurityDbGuid =
+    {0xD719B2CB, 0x3D3A, 0x4596, {0xA3, 0xBC, 0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F}};
+
 /* Read a whole file from the first volume that has it.  The caller owns the
  * buffer (AllocatePool'd) and must FreePool it. */
 static uint8_t *aurora_read_file(EFI_BOOT_SERVICES *bs, const char *path,
@@ -1262,8 +1269,11 @@ static void aurora_enroll_one(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
         conout(st, (CHAR16 *)L".auth on the ESP)\r\n");
         return;
     }
-    EFI_STATUS status = rt->SetVariable((CHAR16 *)name,
-                                        (EFI_GUID *)&gGlobalVariableGuid,
+    const EFI_GUID *guid = &gGlobalVariableGuid;
+    /* name is "PK"/"KEK" or "db"/"dbx" - compare the first char and length */
+    if (name[0] == 'd' && name[1] == 'b')
+        guid = &gImageSecurityDbGuid;
+    EFI_STATUS status = rt->SetVariable((CHAR16 *)name, (EFI_GUID *)guid,
                                         AURORA_EFI_VAR_NV | AURORA_EFI_VAR_BS |
                                         AURORA_EFI_VAR_RT | AURORA_EFI_VAR_AT,
                                         len, blob);
@@ -1306,10 +1316,13 @@ static void aurora_apply_dbx(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
     if (!blob) return;
 
     EFI_STATUS status = rt->SetVariable(
-        (CHAR16 *)L"dbx", (EFI_GUID *)&gGlobalVariableGuid,
+        (CHAR16 *)L"dbx", (EFI_GUID *)&gImageSecurityDbGuid,
         AURORA_EFI_VAR_NV | AURORA_EFI_VAR_BS | AURORA_EFI_VAR_RT |
         AURORA_EFI_VAR_AT | AURORA_EFI_VAR_APPEND, len, blob);
     bs->FreePool(blob);
+    ldr_trace("LDR:dbx status=");
+    ldr_trace_hex((uint64_t)status);
+    ldr_trace("\r\n");
     if (EFI_ERROR(status)) {
         conout(st, (CHAR16 *)L"Secure Boot: dbx update FAILED, status=");
         conout_hex(st, (uint64_t)status);

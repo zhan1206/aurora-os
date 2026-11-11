@@ -74,6 +74,18 @@ EFI_VAR_APPEND_WRITE = 0x00000040
 
 EFI_GLOBAL_VARIABLE = bytes.fromhex("61dfe48bca93d211aa0d00e098032b8c")
 
+# PK and KEK live under the global variable GUID, but db/dbx/dbt live under the
+# image-security database GUID.  Writing "db" with the global GUID is an
+# unknown variable to the firmware - which is exactly why it answered
+# EFI_INVALID_PARAMETER.
+EFI_IMAGE_SECURITY_DATABASE_GUID = bytes.fromhex(
+    "cbb219d73a3d9645a3bcdad00e67656f")
+
+
+def variable_guid_for(name):
+    return (EFI_IMAGE_SECURITY_DATABASE_GUID
+            if name in ("db", "dbx", "dbt") else EFI_GLOBAL_VARIABLE)
+
 
 def sha256(data):
     return hashlib.sha256(data).digest()
@@ -87,6 +99,21 @@ def guid_bytes(text):
 
 EFI_CERT_X509_GUID = "a5c059a1-94e4-4aa7-87b5-ab155c2bf072"
 EFI_CERT_SHA256_GUID = "c1c41626-504c-4092-aca9-41f936934328"
+
+
+def esl_from_sha256(digests, owner=None):
+    """EFI_SIGNATURE_LIST of type EFI_CERT_SHA256_GUID (hash-based trust).
+    A db entry like this authorises an image by its digest, bypassing the
+    signature check entirely - useful to tell "db not consulted" apart from
+    "signature rejected"."""
+    out = b""
+    owner_guid = guid_bytes(owner or "00000000-0000-0000-0000-000000000000")
+    for digest in digests:
+        entry = owner_guid + digest
+        header = guid_bytes(EFI_CERT_SHA256_GUID) + struct.pack("<III", 0, 0, len(entry))
+        header = header[:16] + struct.pack("<I", 16 + 12 + len(entry)) + header[20:]
+        out += header + entry
+    return out
 
 
 def esl_from_certs(certs, owner=None):
@@ -189,14 +216,21 @@ def pe_hash(data, pe=None):
     h.update(data[pe.checksum_offset + 4:pe.cert_dir])
     h.update(data[pe.cert_dir + 8:pe.size_of_headers])
 
-    last = pe.size_of_headers
+    # Everything in the file is hashed except three things: the CheckSum
+    # field, the certificate-table directory entry and the certificate table
+    # itself.  That includes the gaps between sections - this image has them,
+    # and skipping them is exactly why sbverify reported "Image fails hash
+    # check" while our own verifier (which skipped them too) was happy.
+    pos = pe.size_of_headers
     for ptr, size in pe.sections(data):
-        if ptr < last:            # overlapping headers: clamp
+        if ptr < pos:
             continue
+        if ptr > pos:
+            h.update(data[pos:ptr])
         h.update(data[ptr:ptr + size])
-        last = ptr + size
-    if extra_end > last:
-        h.update(data[last:extra_end])
+        pos = ptr + size
+    if extra_end > pos:
+        h.update(data[pos:extra_end])
     return h.digest()
 
 
@@ -815,9 +849,15 @@ def cmd_enroll(args):
         ("KEK", kek_cert, "PK", [kek_cert]),
         ("db", db_cert, "KEK", [db_cert]),
     ]
-    guid = EFI_GLOBAL_VARIABLE
     for name, cert, signer, certs in plan:
+        guid = variable_guid_for(name)
         payload = esl_from_certs(certs)
+        if name == "db" and getattr(args, "trust_hash", ""):
+            import hashlib
+            digest = hashlib.sha256(open(args.trust_hash, "rb").read()).digest()
+            payload += esl_from_sha256([digest])
+            print("enroll: db also authorises %s by SHA-256 %s"
+                  % (args.trust_hash, digest.hex()[:16]))
         if signer == "PK":
             key = _read_key(os.path.join(d, "PK.key"))
             signer_cert = pk_cert
@@ -857,8 +897,8 @@ def cmd_enroll(args):
                 attrs = (EFI_VAR_NON_VOLATILE | EFI_VAR_BOOTSERVICE_ACCESS |
                          EFI_VAR_RUNTIME_ACCESS | EFI_VAR_TIME_BASED_AUTHENTICATED_WRITE |
                          EFI_VAR_APPEND_WRITE)
-                blob, ts = build_auth_var("dbx", guid, payload, attrs, kek_key,
-                                          kek_cert, chain=[kek_cert, pk_cert])
+                blob, ts = build_auth_var("dbx", variable_guid_for("dbx"),
+                                          payload, attrs, kek_key, kek_cert)
                 path = os.path.join(outdir, "dbx.auth")
                 with open(path, "wb") as f:
                     f.write(blob)
@@ -941,6 +981,9 @@ def main(argv=None):
 
     p = sub.add_parser("enroll")
     p.add_argument("--out", required=True, help="directory for PK/KEK/db.auth")
+    p.add_argument("--trust-hash", default="",
+                   help="also authorise this PE file by its SHA-256 digest "
+                        "(adds a hash entry to db)")
     p.set_defaults(func=cmd_enroll)
 
     p = sub.add_parser("self-test")
