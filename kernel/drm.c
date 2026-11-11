@@ -1440,3 +1440,12 @@ struct drm_compositor *drm_get_compositor(void) {
 int g_compositor_ready(void) {
     return g_compositor.initialized ? 1 : 0;
 }
+
+/* L3: does the focused window have a user-space client attached?  The
+ * keyboard driver asks this to decide between "typing goes to the app" and
+ * "typing goes to the kernel shell". */
+int drm_keyboard_focus_owned(void) {
+    extern int gui_window_has_client(struct drm_window *win);
+    if (!g_compositor.initialized || !g_compositor.active_window) return 0;
+    return gui_window_has_client(g_compositor.active_window);
+}

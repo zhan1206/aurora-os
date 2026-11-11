@@ -386,6 +386,10 @@ void drm_buf_draw_text(void *fb, int pitch, int width, int height,
 /* L3: 1 when a linear framebuffer (and therefore the compositor) exists. */
 int g_compositor_ready(void);
 
+/* L3: 1 when the focused window belongs to a user-space client, i.e. the
+ * keyboard must go to the application instead of the kernel console. */
+int drm_keyboard_focus_owned(void);
+
 /* Get window client area width. */
 static inline int drm_window_client_width(struct drm_window *w) {
     return w ? w->width : 0;

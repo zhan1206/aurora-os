@@ -177,6 +177,8 @@ static const EFI_GUID gGopGuid =
  * 0x0964E5B2, so HandleProtocol()/LocateProtocol() could never find any
  * filesystem: the OVMF boot died at "Cannot open filesystem" while the
  * very same firmware had just loaded this loader from that FAT volume. */
+static const EFI_GUID gFileInfoGuid = EFI_FILE_INFO_GUID;
+
 static const EFI_GUID gSfsGuid =
     {0x964E5B22, 0x6459, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 
@@ -1039,6 +1041,277 @@ static uint64_t build_fb_mapping(uint64_t pt_base, uint64_t fb_pa,
 /* ================================================================
  * UEFI entry point
  * ================================================================ */
+
+/* ================================================================
+ * COM1 trace
+ *
+ * OVMF release builds print nothing on the serial port, and the loader's
+ * ConOut goes to the framebuffer, so a boot that dies before the kernel is
+ * handed off is invisible in CI.  These two lines of port I/O give the loader
+ * the same always-works channel the kernel's panic banner uses.
+ * ================================================================ */
+static inline void ldr_outb(uint16_t port, uint8_t value) {
+    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint8_t ldr_inb(uint16_t port) {
+    uint8_t value;
+    __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+/* The firmware leaves COM1 in an unknown state (and OVMF's own console may
+ * not own it at all), so bring the UART up before the first byte. */
+static void ldr_serial_init(void) {
+    ldr_outb(0x3F9, 0x00);   /* no interrupts */
+    ldr_outb(0x3FB, 0x80);   /* DLAB on */
+    ldr_outb(0x3F8, 0x01);   /* divisor 1 = 115200 */
+    ldr_outb(0x3F9, 0x00);
+    ldr_outb(0x3FB, 0x03);   /* 8N1, DLAB off */
+    ldr_outb(0x3FA, 0xC7);   /* FIFO enable + clear */
+    ldr_outb(0x3FC, 0x03);   /* DTR + RTS */
+}
+
+static void ldr_trace(const char *msg) {
+    static int ready;
+    if (!ready) { ldr_serial_init(); ready = 1; }
+    for (const char *p = msg; p && *p; p++) {
+        while ((ldr_inb(0x3FD) & 0x20) == 0) { }
+        ldr_outb(0x3F8, (uint8_t)*p);
+    }
+}
+
+static void ldr_trace_hex(uint64_t value) {
+    static const char digits[] = "0123456789abcdef";
+    char buf[19];
+    buf[0] = ' ';
+    buf[1] = '0';
+    buf[2] = 'x';
+    for (int i = 0; i < 16; i++) {
+        buf[3 + i] = digits[(value >> (60 - 4 * i)) & 0xF];
+    }
+    buf[18] = '\0';
+    ldr_trace(buf);
+}
+
+/* ================================================================
+ * L5: first-boot platform-key provisioning
+ *
+ * Secure Boot can only be switched on by enrolling a Platform Key, and the
+ * firmware accepts that only while it is in Setup Mode (no PK yet) - which is
+ * also the single state in which it runs an image that is not yet trusted.
+ * That makes the first boot the one window in which the chain can be built,
+ * so the loader does it:
+ *
+ *   \EFI\AURORA\enroll\PK.auth   EFI_VARIABLE_AUTHENTICATION_2, self-signed
+ *   \EFI\AURORA\enroll\KEK.auth  signed by the PK
+ *   \EFI\AURORA\enroll\db.auth   signed by the KEK
+ *   \EFI\AURORA\enroll\dbx.auth  optional, signed by the KEK (revocation)
+ *
+ * The blobs come from tools/secboot.py `enroll`; this code only hands them to
+ * SetVariable, exactly like KeyTool or efi-updatevar would.  Missing files
+ * mean "nothing to provision" and are not an error.
+ * ================================================================ */
+#define AURORA_EFI_VAR_NV        0x00000001u
+#define AURORA_EFI_VAR_BS        0x00000002u
+#define AURORA_EFI_VAR_RT        0x00000004u
+#define AURORA_EFI_VAR_AT       0x00000020u   /* time-based authenticated */
+#define AURORA_EFI_VAR_APPEND   0x00000040u
+
+static const EFI_GUID gGlobalVariableGuid =
+    {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
+
+/* Read a whole file from the first volume that has it.  The caller owns the
+ * buffer (AllocatePool'd) and must FreePool it. */
+static uint8_t *aurora_read_file(EFI_BOOT_SERVICES *bs, const char *path,
+                                 uint64_t *out_len) {
+    EFI_HANDLE *vols = (void *)0;
+    uint64_t count = 0;
+    uint8_t *result = (void *)0;
+
+    if (out_len) *out_len = 0;
+    if (!bs || !bs->LocateHandleBuffer) return (void *)0;
+    if (EFI_ERROR(bs->LocateHandleBuffer(2 /* ByProtocol */,
+                                         (EFI_GUID *)&gSfsGuid, (void *)0,
+                                         &count, &vols)) || !vols)
+        return (void *)0;
+
+    for (uint64_t v = 0; v < count && !result; v++) {
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = (void *)0;
+        EFI_FILE_PROTOCOL *root = (void *)0;
+
+        if (EFI_ERROR(bs->HandleProtocol(vols[v], (EFI_GUID *)&gSfsGuid,
+                                         (void **)&sfs)) || !sfs)
+            continue;
+        if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root) continue;
+
+        CHAR16 wpath[160];
+        EFI_FILE_PROTOCOL *f = (void *)0;
+        ascii_to_wide(wpath, path);
+        if (!EFI_ERROR(root->Open(root, &f, wpath, EFI_FILE_MODE_READ, 0)) && f) {
+            uint64_t info_size = 0;
+            EFI_FILE_INFO *info = (void *)0;
+            /* A NULL buffer makes GetInfo return EFI_BUFFER_TOO_SMALL and
+             * fill in the required size - that is the documented idiom, not
+             * an error. */
+            EFI_STATUS gs = f->GetInfo(f, (EFI_GUID *)&gFileInfoGuid,
+                                       &info_size, (void *)0);
+            if ((!EFI_ERROR(gs) || gs == EFI_BUFFER_TOO_SMALL) && info_size) {
+                if (!EFI_ERROR(bs->AllocatePool(4 /* EfiLoaderData */, info_size,
+                                                (void **)&info)) && info) {
+                    if (!EFI_ERROR(f->GetInfo(f, (EFI_GUID *)&gFileInfoGuid,
+                                              &info_size, info)) &&
+                        info->FileSize > 0 && info->FileSize < (1u << 20)) {
+                        uint64_t size = info->FileSize;
+                        uint8_t *buf = (void *)0;
+                        if (!EFI_ERROR(bs->AllocatePool(4, size + 8,
+                                                        (void **)&buf)) && buf) {
+                            uint64_t got = size;
+                            if (!EFI_ERROR(f->Read(f, &got, buf))) {
+                                result = buf;
+                                if (out_len) *out_len = got;
+                            } else {
+                                bs->FreePool(buf);
+                            }
+                        }
+                    }
+                    bs->FreePool(info);
+                }
+            }
+            f->Close(f);
+        }
+        root->Close(root);
+    }
+    if (vols) bs->FreePool(vols);
+    return result;
+}
+
+static int aurora_setup_mode(EFI_RUNTIME_SERVICES *rt) {
+    uint8_t value = 0;
+    uint64_t size = sizeof(value);
+    EFI_STATUS status;
+
+    if (!rt || !rt->GetVariable) return 0;
+    status = rt->GetVariable((CHAR16 *)L"SetupMode",
+                             (EFI_GUID *)&gGlobalVariableGuid,
+                             (void *)0, &size, &value);
+    if (!EFI_ERROR(status)) {
+        ldr_trace("LDR:setupvar=");
+        ldr_trace_hex((uint64_t)value);
+        ldr_trace("\r\n");
+        return value != 0;
+    }
+
+    /* A virgin variable store may not expose SetupMode yet (it is derived
+     * state).  "No Platform Key enrolled" means provisionable either way. */
+    ldr_trace("LDR:setupvar status=");
+    ldr_trace_hex((uint64_t)status);
+    ldr_trace("\r\n");
+
+    uint8_t pk_probe = 0;
+    uint64_t pk_size = sizeof(pk_probe);
+    status = rt->GetVariable((CHAR16 *)L"PK", (EFI_GUID *)&gGlobalVariableGuid,
+                             (void *)0, &pk_size, &pk_probe);
+    ldr_trace("LDR:pk status=");
+    ldr_trace_hex((uint64_t)status);
+    ldr_trace("\r\n");
+    return EFI_ERROR(status) ? 1 : 0;
+}
+
+static void aurora_enroll_one(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
+                              EFI_SYSTEM_TABLE *st, const CHAR16 *name,
+                              const char *path) {
+    uint64_t len = 0;
+    uint8_t *blob = aurora_read_file(bs, path, &len);
+    if (!blob) {
+        conout(st, (CHAR16 *)L"    (no ");
+        conout(st, (CHAR16 *)(name));
+        conout(st, (CHAR16 *)L".auth on the ESP)\r\n");
+        return;
+    }
+    EFI_STATUS status = rt->SetVariable((CHAR16 *)name,
+                                        (EFI_GUID *)&gGlobalVariableGuid,
+                                        AURORA_EFI_VAR_NV | AURORA_EFI_VAR_BS |
+                                        AURORA_EFI_VAR_RT | AURORA_EFI_VAR_AT,
+                                        len, blob);
+    bs->FreePool(blob);
+    ldr_trace("LDR:setvar status=");
+    ldr_trace_hex((uint64_t)status);
+    ldr_trace("\r\n");
+    if (EFI_ERROR(status)) {
+        conout(st, (CHAR16 *)L"    set ");
+        conout(st, (CHAR16 *)(name));
+        conout(st, (CHAR16 *)L" FAILED, status=");
+        conout_hex(st, (uint64_t)status);
+        conout(st, (CHAR16 *)L"\r\n");
+    } else {
+        conout(st, (CHAR16 *)L"    enrolled ");
+        conout(st, (CHAR16 *)(name));
+        conout(st, (CHAR16 *)L"\r\n");
+    }
+}
+
+/*
+ * Revocation update.  A dbx append is authorised by the KEK, so it is legal
+ * with Secure Boot ON (unlike PK/KEK/db, which need Setup Mode).  The marker
+ * variable keeps the append from repeating on every boot.
+ */
+static void aurora_apply_dbx(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
+                             EFI_SYSTEM_TABLE *st) {
+    uint8_t marker = 0;
+    uint64_t marker_size = sizeof(marker);
+    uint64_t len = 0;
+    uint8_t *blob;
+
+    if (!rt || !rt->SetVariable || !rt->GetVariable) return;
+    if (!EFI_ERROR(rt->GetVariable((CHAR16 *)L"AuroraDbxRev",
+                                   (EFI_GUID *)&gGlobalVariableGuid,
+                                   (void *)0, &marker_size, &marker)))
+        return;                                  /* already applied once */
+
+    blob = aurora_read_file(bs, "\\EFI\\AURORA\\enroll\\dbx.auth", &len);
+    if (!blob) return;
+
+    EFI_STATUS status = rt->SetVariable(
+        (CHAR16 *)L"dbx", (EFI_GUID *)&gGlobalVariableGuid,
+        AURORA_EFI_VAR_NV | AURORA_EFI_VAR_BS | AURORA_EFI_VAR_RT |
+        AURORA_EFI_VAR_AT | AURORA_EFI_VAR_APPEND, len, blob);
+    bs->FreePool(blob);
+    if (EFI_ERROR(status)) {
+        conout(st, (CHAR16 *)L"Secure Boot: dbx update FAILED, status=");
+        conout_hex(st, (uint64_t)status);
+        conout(st, (CHAR16 *)L"\r\n");
+        return;
+    }
+    uint8_t one = 1;
+    rt->SetVariable((CHAR16 *)L"AuroraDbxRev", (EFI_GUID *)&gGlobalVariableGuid,
+                    AURORA_EFI_VAR_NV | AURORA_EFI_VAR_BS | AURORA_EFI_VAR_RT,
+                    sizeof(one), &one);
+    conout(st, (CHAR16 *)L"Secure Boot: dbx revocation applied\r\n");
+}
+
+/* Provision PK/KEK/db(+dbx) from the ESP when the firmware is in Setup Mode.
+ * Returns 1 when keys were enrolled (the next boot is enforced). */
+static int aurora_try_enroll(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
+                             EFI_SYSTEM_TABLE *st) {
+    ldr_trace("LDR:rt=");
+    ldr_trace_hex((uint64_t)(uintptr_t)rt);
+    ldr_trace(" setvar=");
+    ldr_trace_hex(rt ? (uint64_t)(uintptr_t)rt->SetVariable : 0);
+    ldr_trace(" setup=");
+    ldr_trace_hex((uint64_t)aurora_setup_mode(rt));
+    ldr_trace("\r\n");
+
+    if (!rt || !rt->SetVariable || !aurora_setup_mode(rt)) return 0;
+
+    conout(st, (CHAR16 *)L"Secure Boot: Setup Mode - provisioning platform keys\r\n");
+    aurora_enroll_one(bs, rt, st, L"PK",  "\\EFI\\AURORA\\enroll\\PK.auth");
+    aurora_enroll_one(bs, rt, st, L"KEK", "\\EFI\\AURORA\\enroll\\KEK.auth");
+    aurora_enroll_one(bs, rt, st, L"db",  "\\EFI\\AURORA\\enroll\\db.auth");
+    conout(st, (CHAR16 *)L"Secure Boot: enrollment done (dbx applied on next boot if present)\r\n");
+    return 1;
+}
+
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_STATUS status;
     EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
@@ -1095,6 +1368,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     int candidate_count = 0;
     EFI_RUNTIME_SERVICES *RT = SystemTable->RuntimeServices;
     int rt_ready = 0;
+
+    ldr_trace("\r\nLDR:start\r\n");
+
+    /* L5: first boot after provisioning media is built - enroll the platform
+     * keys before anything else looks at Secure Boot state. */
+    if (aurora_try_enroll(BS, SystemTable->RuntimeServices, SystemTable)) {
+        conout(SystemTable,
+               (CHAR16 *)L"Secure Boot: reboot to boot with enforcement active\r\n");
+    }
 
     /* FIXED (v4.7.9): signed-kernel authentication result (published in
      * boot_info v3; the kernel logs it instead of assuming a policy). */

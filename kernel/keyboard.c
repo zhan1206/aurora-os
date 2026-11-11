@@ -18,7 +18,9 @@
 #include "signal.h"
 #include "perf.h"
 #include "drm.h"
+#include "include/gui.h"   /* L3: GUI_KEY_* / GUI_MOD_* */
 #include <stdint.h>
+#include <string.h>
 
 /* ================================================================
  * Modifier key state
@@ -238,6 +240,55 @@ void keyboard_c_handler(void *stack) {
     }
 
     if (ch == 0) goto done;  /* unmapped key */
+
+    /*
+     * L3: when the focused compositor window belongs to a user-space client,
+     * the keyboard belongs to that application, not to the kernel console.
+     *
+     * The app gets the *unmodified* character plus the modifier bits, so
+     * Ctrl+S arrives as ('s', MOD_CTRL) instead of the ASCII control code
+     * that the console path below would produce.  Extended (E0-prefixed)
+     * navigation keys carry GUI_KEY_* codes because they have no ASCII
+     * representation.
+     */
+    if (drm_keyboard_focus_owned()) {
+        int gk = 0;
+        if (e0_prefix) {
+            switch (make_code) {
+            case 0x48: gk = GUI_KEY_UP;     break;
+            case 0x50: gk = GUI_KEY_DOWN;   break;
+            case 0x4B: gk = GUI_KEY_LEFT;   break;
+            case 0x4D: gk = GUI_KEY_RIGHT;  break;
+            case 0x47: gk = GUI_KEY_HOME;   break;
+            case 0x4F: gk = GUI_KEY_END;    break;
+            case 0x49: gk = GUI_KEY_PGUP;   break;
+            case 0x51: gk = GUI_KEY_PGDN;   break;
+            case 0x53: gk = GUI_KEY_DELETE; break;
+            default:   gk = 0;              break;
+            }
+        } else {
+            switch (make_code) {
+            case 0x01: gk = GUI_KEY_ESCAPE;    break;
+            case 0x0E: gk = GUI_KEY_BACKSPACE; break;
+            case 0x0F: gk = GUI_KEY_TAB;       break;
+            case 0x1C: gk = GUI_KEY_ENTER;     break;
+            default:   gk = (unsigned char)ch; break;
+            }
+        }
+        if (gk) {
+            struct drm_input_event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = DRM_EV_KEY;
+            ev.key_code = gk;
+            ev.key_modifiers =
+                (((modifiers & (MOD_LSHIFT | MOD_RSHIFT)) ? GUI_MOD_SHIFT : 0) |
+                 ((modifiers & (MOD_LCTRL | MOD_RCTRL)) ? GUI_MOD_CTRL : 0) |
+                 ((modifiers & (MOD_LALT | MOD_RALT)) ? GUI_MOD_ALT : 0) |
+                 (caps_lock_on ? GUI_MOD_CAPS : 0));
+            drm_input_dispatch_event(&ev);
+            goto done;
+        }
+    }
 
     /* --- Ctrl combinations --- */
     if (modifiers & (MOD_LCTRL | MOD_RCTRL)) {

@@ -1,0 +1,9 @@
+{
+  "adopted": true,
+  "created": "2026-11-11T00:51:27Z",
+  "curve": "secp256r1 (NIST P-256)",
+  "key_id": 538801719,
+  "public_key_sha256": "201d76371033713d1bf71253849932c88a3ab460ae12a34ef73419de206e68bc",
+  "revoked_key_ids": [],
+  "status": "active"
+}

@@ -1,0 +1,22 @@
+{
+  "KEK": {
+    "serial": "1c0a8339497ec20e1224949ec88fac07af9df1a1",
+    "sha256": "796024ec799c3773392976797f3c982b9d52d7be9b64c5a61d89df51d3fbc9ef"
+  },
+  "PK": {
+    "serial": "549134c50c5a2fa53b2d284acef050838e1161f4",
+    "sha256": "251bde7d786ae031114b4ba6384e3516c46a579035e4e1dbd3906160782760be"
+  },
+  "bits": 2048,
+  "created": "2026-11-11T00:54:34Z",
+  "db": {
+    "serial": "12c461465267e633f5c000605f51269e4b4fec9",
+    "sha256": "6dc5e73c5ab1a762f1f85b2e5e8c16feff33dcf1bd18814a9f3c7121dae97aa8"
+  },
+  "revoked": [
+    {
+      "serial": "12c461465267e633f5c000605f51269e4b4fec9",
+      "sha256": "6dc5e73c5ab1a762f1f85b2e5e8c16feff33dcf1bd18814a9f3c7121dae97aa8"
+    }
+  ]
+}

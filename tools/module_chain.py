@@ -72,10 +72,37 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _key_id_for_pubkey(pub_path):
+    """Derive the key id from the public key: two keys can never share one."""
+    qx, qy = ms.load_public_key(pub_path)
+    pk_hash = hashlib.sha256(struct.pack(">32s32s", qx.to_bytes(32, "big"),
+                                         qy.to_bytes(32, "big"))).hexdigest()
+    return int(pk_hash[:8], 16), pk_hash
+
+
 def load_keyinfo(keydir):
     path = os.path.join(keydir, KEYINFO_NAME)
     if not os.path.isfile(path):
-        die("no %s in %s (run `init` first)" % (KEYINFO_NAME, keydir))
+        # Adopt a keypair that predates this tool (the repository ships one so
+        # that `make` works out of the box).  Only metadata is derived from the
+        # public key; the key files are never modified.
+        pub = os.path.join(keydir, PUB_NAME)
+        if not os.path.isfile(pub):
+            die("no %s in %s (run `init` first)" % (KEYINFO_NAME, keydir))
+        key_id, pk_hash = _key_id_for_pubkey(pub)
+        info = {
+            "key_id": key_id,
+            "curve": "secp256r1 (NIST P-256)",
+            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "public_key_sha256": pk_hash,
+            "status": "active",
+            "revoked_key_ids": [],
+            "adopted": True,
+        }
+        write_keyinfo(keydir, info)
+        print("note: adopted the existing keypair in %s as key id %d"
+              % (keydir, key_id), file=sys.stderr)
+        return info
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
@@ -175,6 +202,7 @@ def cmd_sign(args):
     if args.fresh:
         manifest = {"key_id": info["key_id"], "modules": {}}
     manifest["key_id"] = info["key_id"]
+    manifest.setdefault("modules", {})
 
     for module in args.modules:
         if not os.path.isfile(module):

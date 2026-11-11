@@ -331,6 +331,36 @@ $(MODULE_PUBKEY_H): $(MODULE_SIGN_PUB) tools/module_sign.py
 
 modules: $(MODULE_KO) $(MODULE_KO_SIGNED)
 
+# ---- L4: module signing lifecycle (tools/module_chain.py) ----
+# KEYDIR holds the signing keypair.  The tree ships a development key so that
+# `make` works out of the box; release builds point KEYDIR at an external
+# 0600 key (see tools/keys/README.md) and gate on `module-audit`.
+KEYDIR ?= tools/keys
+
+.PHONY: module-key-init module-audit module-rotate
+
+module-key-init:
+	python3 tools/module_chain.py --keydir $(KEYDIR) init
+
+# Regenerate the manifest from the current module, then audit the whole
+# delivery (header <-> key <-> signed modules <-> revocation state).
+module-audit: $(MODULE_KO) $(MODULE_PUBKEY_H)
+	@mkdir -p $(dir $(MODULE_KO_SIGNED))
+	python3 tools/module_chain.py --keydir $(KEYDIR) sign $(MODULE_KO) \
+		--outdir $(dir $(MODULE_KO_SIGNED))
+	python3 tools/module_chain.py --keydir $(KEYDIR) audit \
+		--header $(MODULE_PUBKEY_H) --signed-dir $(dir $(MODULE_KO_SIGNED))
+
+# Rotate: new key id, re-sign, regenerate the kernel header.  The previous
+# key is archived and recorded as revoked.
+module-rotate:
+	python3 tools/module_chain.py --keydir $(KEYDIR) rotate
+	python3 tools/module_chain.py --keydir $(KEYDIR) sign $(MODULE_KO) \
+		--outdir $(dir $(MODULE_KO_SIGNED)) --fresh
+	python3 tools/module_chain.py --keydir $(KEYDIR) emit \
+		--output $(MODULE_PUBKEY_H)
+	@echo "  KEY   rotated; rebuild so the kernel compiles in the new public key"
+
 # Verify (not regenerate) that the embedded public key matches the committed
 # public key file: a drifted header would silently break every mod load.
 .PHONY: check-module-key

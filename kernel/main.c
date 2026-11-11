@@ -592,6 +592,16 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
                    "uefi: Secure Boot policy active, kernel image signature %s\n",
                    uefi_bi->sb_verified ? "verified" : "NOT verified");
     }
+    /* L5: always report the firmware's Secure Boot state, not just when the
+     * loader enforced a policy.  This is the only line that distinguishes
+     * "firmware verified the loader" from "Secure Boot is off", which is
+     * exactly what the Secure Boot acceptance script greps for. */
+    if (is_uefi && uefi_bi && uefi_bi->version >= 3) {
+        log_printf(LOG_LEVEL_INFO,
+                   "uefi: secureboot=%u policy=%u kernel_sig=%u reason=%u\n",
+                   uefi_bi->secure_boot, uefi_bi->sb_policy,
+                   uefi_bi->sb_verified, uefi_bi->sb_fail_reason);
+    }
 
     /*
      * FIXED (v4.5.1): P0-GDT-USER — The boot GDT from entry.S has only

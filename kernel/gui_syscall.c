@@ -297,6 +297,15 @@ long gui_syscall_dispatch(long num, uint64_t a1, uint64_t a2, uint64_t a3,
     }
 }
 
+/* 1 when @win is owned by a user-space client (used for keyboard focus). */
+int gui_window_has_client(struct drm_window *win) {
+    if (!win) return 0;
+    for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
+        if (g_wins[i].used && g_wins[i].win == win) return g_wins[i].pid != 0;
+    }
+    return 0;
+}
+
 /* ================================================================
  * Input routing
  * ================================================================ */
