@@ -88,6 +88,57 @@ static inline long sys_call6(long num, long a1, long a2, long a3,
     return ret;
 }
 
+/* ================================================================
+ * L3: windowing syscalls
+ *
+ * Thin wrappers over the ABI in kernel/include/gui.h.  gui_create and
+ * gui_text/gui_fill take five or six arguments and use the 6-register path.
+ * ================================================================ */
+int gui_create(int x, int y, int w, int h, const char *title) {
+    return (int)sys_call6(SYS_gui_create, x, y, w, h, (long)(size_t)title, 0);
+}
+
+int gui_destroy(int wid) {
+    return (int)sys_call(SYS_gui_destroy, wid, 0, 0);
+}
+
+long gui_map(int wid) {
+    return sys_call(SYS_gui_map, wid, 0, 0);
+}
+
+int gui_present(int wid) {
+    return (int)sys_call(SYS_gui_present, wid, 0, 0);
+}
+
+int gui_poll(int wid, struct gui_event *ev) {
+    return (int)sys_call(SYS_gui_poll, wid, (long)(size_t)ev, 0);
+}
+
+int gui_text(int wid, int x, int y, const char *s, unsigned int fg,
+             unsigned int bg) {
+    return (int)sys_call6(SYS_gui_text, wid, x, y, (long)(size_t)s,
+                          (long)fg, (long)bg);
+}
+
+int gui_fill(int wid, int x, int y, int w, int h, unsigned int color) {
+    return (int)sys_call6(SYS_gui_fill, wid, x, y, w, h, (long)color);
+}
+
+int gui_move(int wid, int x, int y) {
+    return (int)sys_call(SYS_gui_move, wid, x, y);
+}
+
+/* Sleep for @usec microseconds (SYS_nanosleep).  The GUI event loop uses it
+ * instead of spinning, so the kernel's idle loop (which polls the input
+ * devices into the compositor) gets to run between key presses. */
+int usleep(unsigned long usec) {
+    long ts[2];
+    ts[0] = (long)(usec / 1000000UL);
+    ts[1] = (long)((usec % 1000000UL) * 1000UL);
+    return (int)sys_call(SYS_nanosleep, (long)(size_t)ts, 0, 0);
+}
+
+
 ssize_t write(int fd, const void *buf, unsigned long count) {
     return (ssize_t)sys_call(SYS_write, fd, (long)buf, (long)count);
 }

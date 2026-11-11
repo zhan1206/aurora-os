@@ -21,4 +21,16 @@ int selftest_get_result_count(void);
  */
 int selftest_check(const char *name, int passed);
 
+/*
+ * Scale a stress loop for the boot environment.
+ *
+ * The full suite runs 100000-iteration churn loops (AF_UNIX socketpairs,
+ * pipe create/destroy) to catch leaks that only show up at volume.  Under
+ * TCG emulation those loops dominate the boot time (~10 minutes), which makes
+ * graphical/CI verification impractical.  `stress=N` on the kernel command
+ * line caps them at N iterations; the checks are still real, just smaller.
+ * Without the option the historical full counts are used.
+ */
+int selftest_stress_count(int default_count);
+
 #endif /* SELFTEST_H */

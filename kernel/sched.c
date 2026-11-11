@@ -1690,6 +1690,13 @@ void do_exit_current(int code) {
     extern void explain_exit(int pid, int code, int signal);
     explain_exit(current->pid, code, 0);
 
+    /* L3: tear down every window this task owns before its address space
+     * (and the mapped client buffers) disappears. */
+    {
+        extern void gui_release_pid(int pid);
+        gui_release_pid(current->pid);
+    }
+
     /* Close all fds */
     fd_close_all(current);
 

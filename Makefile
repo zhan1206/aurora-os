@@ -130,7 +130,7 @@ USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-Ttext-segment=0x40000000
 # the README's dynamic-linking feature was missing from the `make` image.
 # The full set is restored here, with the PIC/shared/PIE rules they need.
 USER_BINS    := userspace/hello userspace/shell userspace/syscall_test \
-                userspace/cat userspace/echo userspace/ls \
+                userspace/cat userspace/echo userspace/ls userspace/edit \
                 userspace/fault_test userspace/stub_test \
                 userspace/mstress \
                 userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
@@ -237,6 +237,10 @@ userspace/echo: user/echo.c userspace/libc.c
 	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 userspace/ls: user/ls.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
+
+# L3: reference GUI application (window + mapped buffer + event loop).
+userspace/edit: userspace/edit.c userspace/libc.c
 	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 # Dynamic-linking chain: libdyn.so is a shared library, dynhello is a PIE

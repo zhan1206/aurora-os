@@ -90,6 +90,7 @@ extern int timezone_selftest(void)       __attribute__((weak));
 extern int proc_efi_selftest(void)       __attribute__((weak));
 extern int kaslr_selftest(void)          __attribute__((weak));  /* L1 */
 extern int usb_storage_selftest(void)    __attribute__((weak));  /* L2 */
+extern int gui_selftest(void)            __attribute__((weak));  /* L3 */
 
 /* 1.0 backlog M1..M5 (2026-11-07) — same pattern: each test lives next to
  * the subsystem it exercises. */
@@ -110,6 +111,7 @@ static void selftest_run_1_0_hooks(void) {
         proc_efi_selftest,
         kaslr_selftest,
         usb_storage_selftest,
+        gui_selftest,
         /* M series (v4.9.0) */
         m_abi_selftest,
         tcp_rst_selftest,
@@ -229,6 +231,26 @@ int selftest_check(const char *name, int passed) {
         log_printf(LOG_LEVEL_ERR, "  [FAIL] %s\n", name);
     }
     return passed ? 1 : 0;
+}
+
+/*
+ * `stress=N` on the kernel command line caps the 100000-iteration churn
+ * loops; see the declaration in include/selftest.h for why.
+ */
+int selftest_stress_count(int default_count) {
+    extern const char *cmdline_get_option(const char *key);
+    const char *opt = cmdline_get_option("stress");
+    if (!opt || !*opt) return default_count;
+
+    int v = 0, digits = 0;
+    while (*opt >= '0' && *opt <= '9' && digits < 9) {
+        v = v * 10 + (*opt++ - '0');
+        digits++;
+    }
+    if (digits == 0) return default_count;
+    if (v < 16) v = 16;                  /* keep the check meaningful */
+    if (v > default_count) v = default_count;
+    return v;
 }
 
 /* FIXED (v4.4.3): P2-2.2 — Track results in g_selftest_results array */

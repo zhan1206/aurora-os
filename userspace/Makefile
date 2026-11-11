@@ -40,7 +40,7 @@ LDSO_CFLAGS := -fPIC -ffreestanding -nostdlib -fno-stack-protector \
                -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only \
                -mno-red-zone -O2 -std=gnu17 -Wall -Wextra
 
-PROGS := hello shell syscall_test cat echo ls
+PROGS := hello shell syscall_test cat echo ls edit
 
 .PHONY: all clean check libs ldso
 
@@ -52,6 +52,10 @@ hello: hello.c libc.c libc.h
 
 shell: shell.c libc.c libc.h
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ shell.c libc.c
+
+# L3: the reference GUI application (window + mapped buffer + event loop)
+edit: edit.c libc.c libc.h
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ edit.c libc.c
 
 syscall_test: syscall_test.c libc.c libc.h
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ syscall_test.c libc.c

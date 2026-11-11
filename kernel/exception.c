@@ -144,6 +144,14 @@ generic_exception_handler_c(uint64_t *raw) {
                                      uint64_t c, uint64_t d);
         panic_raw_banner("\n[[EXCEPTION]] vec/err/rip/cr2",
                          f.vector, f.error_code, f.rip, f.cr2);
+        /* The first stack words identify the faulting call site: the
+         * exception frame sits above them, and panic()'s own frames are
+         * pushed later.  Only for kernel-mode faults — a user stack pointer
+         * is not ours to read here. */
+        if (f.rsp && (f.cs & 3) == 0) {
+            volatile uint64_t *sp = (volatile uint64_t *)(uintptr_t)f.rsp;
+            panic_raw_banner("\n[[STK]] rsp+0..3", sp[0], sp[1], sp[2], sp[3]);
+        }
     }
     asm volatile ("mov %%cr3, %0" : "=r"(f.cr3));
 

@@ -39,6 +39,7 @@
 #include "cmdline.h"
 #include "include/panic.h"
 #include "drm.h"
+#include "include/gui.h"
 #include "nvme.h"
 #include "kgdb.h"
 #include "pci.h"
@@ -448,6 +449,7 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
 
     /* GUI (v4.2.6) — Initialize compositor and input subsystem */
     drm_compositor_init();
+    gui_syscall_init();      /* L3: windowing syscalls for user programs */
     drm_input_init();
 
     /* Center logo vertically: 5 logo + 2 subtitle + 1 top-pad + 1 top-sep + 3 version + 1 bot-pad + 1 bot-sep = 15 */

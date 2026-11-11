@@ -377,6 +377,15 @@ void drm_fill_rect(void *fb, int pitch, int x, int y, int w, int h, uint32_t col
 /* Get the compositor instance. */
 struct drm_compositor *drm_get_compositor(void);
 
+/* L3: draw text straight into a client window's 32bpp buffer (BGRX words,
+ * pitch = width * 4).  Clipped to [0,width) x [0,height). */
+void drm_buf_draw_text(void *fb, int pitch, int width, int height,
+                       int x, int y, const char *text, uint32_t fg,
+                       uint32_t bg);
+
+/* L3: 1 when a linear framebuffer (and therefore the compositor) exists. */
+int g_compositor_ready(void);
+
 /* Get window client area width. */
 static inline int drm_window_client_width(struct drm_window *w) {
     return w ? w->width : 0;

@@ -8,6 +8,11 @@
  * VGA text mode console.
  */
 #include "drm.h"
+#include "include/gui.h"
+
+/* Implemented in gui_syscall.c: route a compositor event to the window's
+ * client queue (no-op for kernel-owned windows). */
+void gui_input_push(struct drm_window *win, const struct drm_input_event *ev);
 #include "mem.h"
 #include "include/log.h"
 #include "include/errno.h"
@@ -485,6 +490,45 @@ void drm_fb_draw_text(int fb_id, int x, int y, const char *text,
             continue;
         }
         drm_fb_draw_char(fb_id, cx, y, text[i], fg, bg);
+        cx += DRM_FONT_WIDTH;
+    }
+}
+
+/* ================================================================
+ * L3: draw text into a raw 32bpp client buffer
+ *
+ * Window buffers are plain memory (BGRX words, pitch = width * 4); the DRM
+ * framebuffer helpers above go through fb_format and a framebuffer id, which
+ * a client window does not have.  This is the same 8x16 glyph data, clipped
+ * to the client area.
+ * ================================================================ */
+void drm_buf_draw_text(void *fb, int pitch, int width, int height,
+                       int x, int y, const char *text, uint32_t fg,
+                       uint32_t bg) {
+    if (!fb || !text) return;
+    uint8_t *base = (uint8_t *)fb;
+    int cx = x;
+
+    for (const char *p = text; *p; p++) {
+        if (*p == '\n') { cx = x; y += DRM_FONT_HEIGHT; continue; }
+        if (*p == '\r') continue;
+
+        int gi = (unsigned char)*p;
+        if (gi < 32 || gi > 126) gi = 32;
+        gi -= 32;
+        const unsigned char *glyph = font_data[gi];
+
+        for (int row = 0; row < DRM_FONT_HEIGHT; row++) {
+            int py = y + row;
+            if (py < 0 || py >= height) continue;
+            uint32_t *line = (uint32_t *)(base + (size_t)py * (size_t)pitch);
+            for (int col = 0; col < DRM_FONT_WIDTH; col++) {
+                int px = cx + col;
+                if (px < 0 || px >= width) continue;
+                int bit = (glyph[row] >> (7 - col)) & 1;
+                line[px] = bit ? fg : bg;
+            }
+        }
         cx += DRM_FONT_WIDTH;
     }
 }
@@ -1210,6 +1254,11 @@ void drm_input_dispatch_event(struct drm_input_event *event) {
     struct drm_window *target = g_compositor.active_window;
     if (!target) return;
 
+    /* L3: deliver to the client that owns the focused window.  Windows
+     * created by the kernel (demo/shell) have no client slot and are simply
+     * ignored by the queue. */
+    gui_input_push(target, event);
+
     /* For now, just log the event */
     switch (event->type) {
         case DRM_EV_KEY:
@@ -1380,4 +1429,14 @@ void drm_fill_rect(void *fb, int pitch, int x, int y, int w, int h, uint32_t col
 
 struct drm_compositor *drm_get_compositor(void) {
     return g_compositor.initialized ? &g_compositor : NULL;
+}
+
+/* ================================================================
+ * L3: compositor availability
+ *
+ * The windowing syscalls must fail cleanly (ENODEV) instead of drawing into
+ * a NULL surface when the firmware booted us in text mode.
+ * ================================================================ */
+int g_compositor_ready(void) {
+    return g_compositor.initialized ? 1 : 0;
 }

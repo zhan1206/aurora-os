@@ -8,6 +8,11 @@
 /* FIXED (v4.3.6): UA-001 — Centralized user memory access validation.
  * All user memory access is validated through user_access.h wrappers. */
 #include "include/user_access.h"
+#include "include/gui.h"
+
+/* L3: windowing syscalls live in gui_syscall.c to keep this file navigable. */
+long gui_syscall_dispatch(long num, uint64_t a1, uint64_t a2, uint64_t a3,
+                          uint64_t a4, uint64_t a5, uint64_t a6);
 #include "include/trapframe.h"
 #include "include/errno.h"
 #include "include/net.h"
@@ -7461,6 +7466,17 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_MSGSND: ret = sys_msgsnd((int)a1, (const void *)a2, (size_t)a3, (int)a4); break;
         case SYS_MSGRCV: ret = sys_msgrcv((int)a1, (void *)a2, (size_t)a3, (long)a4, (int)a5); break;
         case SYS_MSGCTL: ret = sys_msgctl((int)a1, (int)a2, (void *)a3); break;
+        /* L3: windowing syscalls (kernel/gui_syscall.c) */
+        case SYS_gui_create:
+        case SYS_gui_destroy:
+        case SYS_gui_map:
+        case SYS_gui_present:
+        case SYS_gui_poll:
+        case SYS_gui_text:
+        case SYS_gui_fill:
+        case SYS_gui_move:
+            ret = gui_syscall_dispatch(num, a1, a2, a3, a4, a5, a6);
+            break;
         default:
             current->t_errno = ENOSYS;
             ret = -1;

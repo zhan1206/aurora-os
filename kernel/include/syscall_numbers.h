@@ -195,4 +195,15 @@
  * definition at the 257 slot (audit S-D14). */
 #define SYS_setenv       325
 
+/* L3: windowing syscalls for user-space applications (see kernel/include/gui.h).
+ * 340..347 are outside every range used above. */
+#define SYS_gui_create   340
+#define SYS_gui_destroy  341
+#define SYS_gui_map      342
+#define SYS_gui_present  343
+#define SYS_gui_poll     344
+#define SYS_gui_text     345
+#define SYS_gui_fill     346
+#define SYS_gui_move     347
+
 #endif /* SYSCALL_NUMBERS_H */

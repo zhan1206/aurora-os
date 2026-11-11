@@ -47,6 +47,19 @@ int access(const char *path, int mode);
 int fstat(int fd, void *st);
 long lseek(int fd, long offset, int whence);
 
+/* ---- L3: windowing (kernel/include/gui.h defines the ABI) ---- */
+struct gui_event;
+int  gui_create(int x, int y, int w, int h, const char *title);
+int  gui_destroy(int wid);
+long gui_map(int wid);
+int  gui_present(int wid);
+int  gui_poll(int wid, struct gui_event *ev);
+int  gui_text(int wid, int x, int y, const char *s, unsigned int fg,
+              unsigned int bg);
+int  gui_fill(int wid, int x, int y, int w, int h, unsigned int color);
+int  gui_move(int wid, int x, int y);
+int  usleep(unsigned long usec);
+
 /* ---- process ---- */
 int execve(const char *path, char *const argv[], char *const envp[]);
 int getpid(void);

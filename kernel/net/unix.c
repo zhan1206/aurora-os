@@ -1171,7 +1171,24 @@ int unix_close_stress(int iterations) {
  * corrupted heap long before this loop finishes.
  * ================================================================ */
 int unix_m3_selftest(void) {
-    int ok = unix_close_stress(100000);
-    selftest_check("M3: 100000 AF_UNIX socketpair create/close cycles", ok);
+    extern int selftest_stress_count(int default_count);
+    const int rounds = selftest_stress_count(100000);
+    int ok = unix_close_stress(rounds);
+    {
+        /* Name records the volume that actually ran (see pipe.c). */
+        char name[96];
+        int n = 0;
+        const char *pfx = "M3: ";
+        while (*pfx && n < (int)sizeof(name) - 1) name[n++] = *pfx++;
+        char num[12];
+        int k = 0, v = rounds;
+        if (v == 0) num[k++] = '0';
+        while (v > 0 && k < 11) { num[k++] = (char)('0' + v % 10); v /= 10; }
+        while (k > 0 && n < (int)sizeof(name) - 1) name[n++] = num[--k];
+        const char *sfx = " AF_UNIX socketpair create/close cycles";
+        while (*sfx && n < (int)sizeof(name) - 1) name[n++] = *sfx++;
+        name[n] = '\0';
+        selftest_check(name, ok);
+    }
     return 0;
 }

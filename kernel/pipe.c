@@ -679,14 +679,34 @@ int sys_pipe(int *fds) {
  * reference-counted lifetime is really unbounded.
  * ================================================================ */
 int pipe_lifetime_selftest(void) {
+    extern int selftest_stress_count(int default_count);
+    const int rounds = selftest_stress_count(100000);
     int ok = 1;
-    for (int i = 0; i < 100000; i++) {
+    for (int i = 0; i < rounds; i++) {
         int fds[2];
         if (pipe_create_internal(fds) != 0) { ok = 0; break; }
         fd_close(current, fds[0]);
         fd_close(current, fds[1]);
+        if ((i % 10000) == 9999)
+            log_printf(LOG_LEVEL_INFO, "  ....  pipe churn %d/%d\n", i + 1, rounds);
     }
-    selftest_check("M5: 100000 pipe create/destroy cycles", ok);
+    {
+        /* The recorded name states what actually ran, so a scaled-down boot
+         * can never masquerade as the full-volume run. */
+        char name[96];
+        int n = 0;
+        const char *pfx = "M5: ";
+        while (*pfx && n < (int)sizeof(name) - 1) name[n++] = *pfx++;
+        char num[12];
+        int k = 0, v = rounds;
+        if (v == 0) num[k++] = '0';
+        while (v > 0 && k < 11) { num[k++] = (char)('0' + v % 10); v /= 10; }
+        while (k > 0 && n < (int)sizeof(name) - 1) name[n++] = num[--k];
+        const char *sfx = " pipe create/destroy cycles";
+        while (*sfx && n < (int)sizeof(name) - 1) name[n++] = *sfx++;
+        name[n] = '\0';
+        selftest_check(name, ok);
+    }
 
     /* Data still flows through a pipe that coexists with churn.  The VFS
      * entry points are used directly: sys_read()/sys_write() validate their
