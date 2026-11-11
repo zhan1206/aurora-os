@@ -1427,6 +1427,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                (CHAR16 *)L"Secure Boot: reboot to boot with enforcement active\r\n");
     }
 
+    /* L5: revocation.  A dbx append is authorised by the KEK, so it is legal
+     * with Secure Boot already on - unlike PK/KEK/db, which need Setup Mode.
+     * This call was lost once when the enrollment block above was rewritten;
+     * the acceptance script only notices because the *next* boot must refuse
+     * the revoked signer, so keep the two together. */
+    aurora_apply_dbx(BS, SystemTable->RuntimeServices, SystemTable);
+
     /* FIXED (v4.7.9): signed-kernel authentication result (published in
      * boot_info v3; the kernel logs it instead of assuming a policy). */
     int sb_secure_boot = 0;
