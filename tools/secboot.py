@@ -534,7 +534,8 @@ def _efi_time_ascii(when=None):
 
 
 def build_auth_var(name, guid, data, attrs, signer_key, signer_cert,
-                   timestamp=None, chain=None, embed=False):
+                   timestamp=None, chain=None, embed=False, name_nul=False,
+                   signed_attrs=False):
     """
     EFI_VARIABLE_AUTHENTICATION_2:
         EFI_TIME TimeStamp;
@@ -545,28 +546,50 @@ def build_auth_var(name, guid, data, attrs, signer_key, signer_cert,
     """
     ts = _efi_time(timestamp)
     ts_ascii = _efi_time_ascii(timestamp)
-    name_utf16 = name.encode("utf-16-le")
+    # edk2 builds the signed payload from StrSize(variable name), i.e. WITH the
+    # terminating NUL, while the spec text reads "without".  Both forms exist in
+    # the wild, so this is a switch rather than a guess.
+    name_utf16 = name.encode("utf-16-le") + (b"\x00\x00" if name_nul else b"")
     payload = (name_utf16 + guid + struct.pack("<I", attrs) + ts + data)
 
-    # PKCS#7 SignedData over `payload` with an authenticatedAttributes set that
-    # carries contentType=data and messageDigest=sha256(payload).
-    digest = sha256(payload)
-    attr_ct = der.sequence(der.oid(OID_CONTENT_TYPE),
-                           der.set_of(der.oid("1.2.840.113549.1.7.1")))
-    attr_md = der.sequence(der.oid(OID_MESSAGE_DIGEST),
-                           der.set_of(der.octet_string(digest)))
-    attrs_body = b"".join(sorted([attr_ct, attr_md]))
-    attrs_signed = der.tlv(der.TAG_SET, attrs_body)
-    signature = signer_key.sign(attrs_signed, padding.PKCS1v15(), hashes.SHA256())
+    # PKCS#7 SignedData over `payload`.
+    #
+    # UEFI firmware comes in two flavours here: some implementations verify a
+    # SignerInfo *with* authenticatedAttributes (Authenticode style), others
+    # expect the signature to cover the payload directly.  This OVMF build is
+    # the second kind - proven by comparing against efitools'
+    # sign-efi-sig-list, which emits no signedAttrs and is accepted where the
+    # authenticatedAttributes form is rejected with EFI_SECURITY_VIOLATION.
+    # `signed_attrs=True` keeps the other variant available for firmware that
+    # wants it.
+    if signed_attrs:
+        digest = sha256(payload)
+        attr_ct = der.sequence(der.oid(OID_CONTENT_TYPE),
+                               der.set_of(der.oid("1.2.840.113549.1.7.1")))
+        attr_md = der.sequence(der.oid(OID_MESSAGE_DIGEST),
+                               der.set_of(der.octet_string(digest)))
+        attrs_body = b"".join(sorted([attr_ct, attr_md]))
+        attrs_signed = der.tlv(der.TAG_SET, attrs_body)
+        signature = signer_key.sign(attrs_signed, padding.PKCS1v15(),
+                                    hashes.SHA256())
+        signer_info = der.sequence(
+            der.integer(1),
+            _issuer_and_serial(signer_cert),
+            algo_sha256(),
+            der.tlv(0xA0, attrs_body),
+            algo_rsa(),
+            der.octet_string(signature),
+        )
+    else:
+        signature = signer_key.sign(payload, padding.PKCS1v15(), hashes.SHA256())
+        signer_info = der.sequence(
+            der.integer(1),
+            _issuer_and_serial(signer_cert),
+            algo_sha256(),
+            algo_rsa(),
+            der.octet_string(signature),
+        )
 
-    signer_info = der.sequence(
-        der.integer(1),
-        _issuer_and_serial(signer_cert),
-        algo_sha256(),
-        der.tlv(0xA0, attrs_body),
-        algo_sha256_rsa(),
-        der.octet_string(signature),
-    )
     all_certs = list(chain or [])
     if signer_cert not in all_certs:
         all_certs.insert(0, signer_cert)
@@ -586,15 +609,27 @@ def build_auth_var(name, guid, data, attrs, signer_key, signer_cert,
         der.tlv(0xA0, cert_ders),
         der.set_of(signer_info),
     )
-    pkcs7 = der.sequence(der.oid(OID_SIGNED_DATA), der.explicit(0, signed_data))
+    # UEFI's WinCertificate payload is the bare PKCS#7 SignedData, NOT a
+    # ContentInfo wrapper.  efitools' sign-efi-sig-list emits the bare form and
+    # this firmware accepts it; wrapping it in ContentInfo (as CMS usually
+    # does) is rejected with EFI_SECURITY_VIOLATION.
+    pkcs7 = signed_data
 
     # WIN_CERTIFICATE_UEFI_GUID: dwLength, wRevision=0x0200, wCertificateType=0x0EF1,
     # CertType = EFI_CERT_TYPE_PKCS7_GUID, CertData
     # EFI_CERT_TYPE_PKCS7_GUID = 4aafd29d-68df-49ee-8aa9-347d375665a7
     pkcs7_guid = bytes.fromhex("9dd2af4adf68ee498aa9347d375665a7")
+    # WIN_CERTIFICATE header: dwLength covers the header fields + GUID + PKCS#7
+    # only, NOT the payload.
     cert = struct.pack("<IHH", 0, 0x0200, 0x0EF1) + pkcs7_guid + pkcs7
     cert = struct.pack("<I", len(cert)) + cert[4:]
-    return ts + cert, ts_ascii
+
+    # The .auth file is the descriptor FOLLOWED BY the payload.  The firmware
+    # rebuilds the signed content as Name||Guid||Attrs||TimeStamp||<the data
+    # that follows the descriptor>, so omitting `data` here makes it verify an
+    # empty payload - which is exactly why the same signature that OpenSSL
+    # accepts was rejected by the firmware with EFI_SECURITY_VIOLATION.
+    return ts + cert + data, ts_ascii
 
 
 def cmd_auth_var(args):
@@ -786,11 +821,14 @@ def cmd_enroll(args):
         if signer == "PK":
             key = _read_key(os.path.join(d, "PK.key"))
             signer_cert = pk_cert
-            chain = [kek_cert, db_cert] if name == "PK" else [pk_cert]
+            # One certificate only: the firmware builds the trust chain from
+            # the PK/KEK variables it already has, and an over-sized blob is
+            # rejected (EFI_INVALID_PARAMETER) rather than ignored.
+            chain = [signer_cert]
         else:
             key = _read_key(os.path.join(d, "KEK.key"))
             signer_cert = kek_cert
-            chain = [kek_cert, pk_cert]
+            chain = [signer_cert]     # see above: one cert, firmware builds the chain
         attrs = (EFI_VAR_NON_VOLATILE | EFI_VAR_BOOTSERVICE_ACCESS |
                  EFI_VAR_RUNTIME_ACCESS | EFI_VAR_TIME_BASED_AUTHENTICATED_WRITE)
         blob, ts = build_auth_var(name, guid, payload, attrs, key, signer_cert,
