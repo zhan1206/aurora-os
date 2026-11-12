@@ -304,15 +304,59 @@ The following items were reported as limitations but have been verified as fixed
 | LIM-002 | SEEK_END 仅 RamFS 有效 | 已修复 (v4.5.1)：SEEK_END 统一走 inode->size |
 | LIM-003 | EXT2 三重间接块不支持 | 已修复（v4.7.0 核对：读/写/分配三条路径均实现） |
 | LIM-004 | VIRTIO_NET O(n) 扫描 | 性能差 |
-| LIM-005 | 无自动化压力/网络测试框架 | 未实现 |
+| LIM-005 | 无自动化压力/网络测试框架 | 已实现（L6）：`scripts/net_bench.py` 吞吐/时延/并发/丢包四段基线 + `scripts/verify_l6_network.sh` 断言，基线落在 `docs/evidence/L6-network-baseline.{json,md}` |
 | LIM-006 | /dev/usb 节点未创建 | 已修复 (v4.4.0) |
 | LIM-007 | 三 RISC 架构仅 bootstrap-only 端口 | 未实现（诚实降级） |
-| LIM-008 | GUI 无上层应用（v4.8.0 起窗口/鼠标/点击已真实接线，仍无应用） | 未实现 |
+| LIM-008 | GUI 无上层应用 | 已实现（L3）：Aurora Edit 文本编辑器跑在合成器上，PS/2 键盘经 `drm_keyboard_focus_owned()` 路由到焦点窗口，QMP 注入按键可见文本、脏标记与光标移动（证据 `docs/evidence/L3-edit-window.png`） |
 | LIM-009 | 无软中断/下半部（softirq 仅占位设计，可推迟工作已被 sleep guard 覆盖） | 未实现（有意延后：无运行时验证条件不冒险） |
 | LIM-010 | futex 超时/唤醒区分 | 已修复 (v4.5.1)：FUTEX-002 超时强制 + was_woken 区分；仍存差异：CLOCK_REALTIME 语义按单调 tick 解释、requeue 计数经 utime 槽（非标准） |
 | LIM-011 | swap 换页（内存热插拔仍不支持） | 已实现 (v4.5.1)：匿名页换出/换入，内核保留内存后备（非磁盘交换分区） |
 | LIM-012 | doc-check 依赖真实 QEMU/OVMF 启动（约 4 次），无 QEMU 的环境只能跑 `--allow-missing-block` 的降级模式 | 设计如此（S8 要求从构建产物反查） |
 | LIM-013 | KGDB 需要第二个串口 COM2 与 `kgdb` 内核命令行；gdb 不支持 vCont/非 stop 模式 | v4.8.0 设计边界（见 S2 证据） |
+
+
+## L5 遗留：自研 PE 签名器的 Authenticode 摘要差异（待收尾）
+
+L5 的功能链已全部通过验收（`scripts/verify_l5_secureboot.sh` 五段 `RESULT: PASS`），
+唯一没闭合的是**签名工具本身**：loader 的 PE 签名目前由 sbsign 产出，自研
+`tools/secboot.py sign-pe` 产出的签名固件不接受。本节把已知事实固化，便于后续接着做。
+
+### 现象
+
+- 自研 `sign-pe` 的结果：**自研 verifier 通过 + `openssl smime -verify` 通过**，
+  但 `sbverify`（与 OVMF `DxeImageVerificationLib` 同规则）报
+  `Hash doesn't match image`，随即 OVMF 以 `Access Denied` 拒绝加载。
+- 同一证书、同一密钥下，sbsign 产出的签名被 `sbverify` 与 OVMF 接受。
+- 差异定位在**PE 镜像摘要**，不在 PKCS#7 结构（两者 66 行 ASN.1 树逐行相同，仅签名值不同）。
+
+### 已排除的口径（全部不匹配 sbsign 的摘要 `4b27e0ef…`）
+
+对同一份 `build/BOOTX64.EFI`（69632 B，`SizeOfHeaders=0x1000`，节表末尾 0x188，
+5 个节：`0x1000/0x4E00`、`0x6000/0x2000`、`0x9000/0x200`、`0xA000/0x200`、`0x10000/0x200`）
+穷举了 16 种组合，无一命中：
+
+| 维度 | 取值 |
+|---|---|
+| 头部哈希终点 | `SizeOfHeaders`(0x1000) ／ 节表末尾(0x188) |
+| 节间空洞 | 计入 ／ 跳过 |
+| 末节之后的数据 | 计入 ／ 不计入 |
+| 校验和 + 证书目录项 | 跳过 ／ 清零 |
+
+### 两条可行路径（按代价排序）
+
+1. **拿到 sbsign 的 `imagehash` 实现照着写**（最省事）。sbsigntool 是 GPL 源码，
+   `image.c` 里 `imagehash()` 就是那几十行；对照它把 `pe_hash()` 改成同一口径即可，
+   改完用 `sbverify --cert tools/keys/sb/db.crt <img>` 立刻可验，不需要启动虚拟机。
+2. **改造 `scripts/elf2efi.py` 做 RVA→文件偏移映射**，让节在文件里连续，从而消除口径歧义。
+   注意：该转换器刻意维持「RVA == 文件偏移」（`SizeOfHeaders == 0x1000`，节按 RVA 落盘），
+   直接把节对齐改成 0x200 会被它自己的校验拒绝（headers 需要 0x400，而首节 RVA 只有 0x200），
+   所以这条要先解耦「虚拟地址」与「文件偏移」，改动面比路径 1 大。
+
+### 收尾验收标准
+
+- `python3 tools/secboot.py --dir tools/keys/sb sign-pe build/BOOTX64.EFI out.efi`
+  之后 `sbverify --cert tools/keys/sb/db.crt out.efi` 输出 `Signature verification OK`；
+- `scripts/verify_l5_secureboot.sh` 在 `SBSIGN=/nonexistent` 下仍五段全绿（即强制走自研签名器）。
 
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
