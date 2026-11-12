@@ -358,6 +358,37 @@ L5 的功能链已全部通过验收（`scripts/verify_l5_secureboot.sh` 五段 
   （Ubuntu 的 pool 里只有 0.6 源码，0.9.4 需要从上游 git 取）；② 直接改用
   `osslsigncode` 之类的另一实现交叉验证，确认是「标准口径」还是「sbsign 特有口径」。
 
+### 2026-11-12 突破：摘要算法已与参考实现逐字节一致
+
+从 kernel.org 取到 sbsigntools 的 `src/image.c`，按 `image_find_regions()` 逐行移植后，
+**自研 `pe_hash()` 与 sbsign 对同一镜像算出的摘要完全相同**（`d15679fa…`）。关键点有两个：
+
+1. **尾部 region 的起点不是末节末尾，而是「已哈希字节数」的累加值**
+   （`bytes = SizeOfHeaders + Σ SizeOfRawData`）。镜像有节间空洞时两者不等，
+   这就是此前所有「头部+节[+尾部]」口径都对不上的根因；
+2. 每个节按其 `SizeOfRawData` 原样哈希，**空洞不单独计入**，但会被上面的尾部
+   region 顺带覆盖。
+
+顺带确认了两处与本问题无关但同样致命的细节（已一并修正）：
+
+- `sign-pe` 的 PKCS#7 **只放签名证书**（内嵌三级链会让 blob 从 1354 B 涨到 2864 B）；
+- Authenticode 的 eContent 是**裸 `SpcIndirectDataContent` 序列**，不套 CMS 要求的
+  OCTET STRING（套了 OpenSSL 能过、固件不过；不套则相反——以固件为准）。
+
+### 仍未闭合的最后一层：PKCS#7 里还差内容
+
+`sbverify` 现在**不再报 hash 不匹配**（说明摘要已对），但仍静默失败。结构对比：
+
+| | sbsign | 自研 |
+|---|---|---|
+| PKCS#7 长度 | 1503 B | 1350 B |
+| ASN.1 行数 | 122 | 95 |
+| SpcIndirectDataContent | 104 B | 107 B |
+| 额外元素 | `spcSpOpusInfo`、更完整的 `SpcPeImageData` | 无 |
+
+下一步非常明确：**照 sbsign 补齐 `spcSpOpusInfo` 等 signed attributes**，并用
+`openssl asn1parse` 对两棵树做逐行 diff（现有 95 vs 122 行差异即清单）。
+
 ### 两条可行路径（按代价排序）
 
 1. **拿到 sbsign 的 `imagehash` 实现照着写**（最省事）。sbsigntool 是 GPL 源码，

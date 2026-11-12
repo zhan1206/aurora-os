@@ -216,20 +216,22 @@ def pe_hash(data, pe=None):
     h.update(data[pe.checksum_offset + 4:pe.cert_dir])
     h.update(data[pe.cert_dir + 8:pe.size_of_headers])
 
-    # Everything in the file is hashed except three things: the CheckSum
-    # field, the certificate-table directory entry and the certificate table
-    # itself.  That includes the gaps between sections - this image has them,
-    # and skipping them is exactly why sbverify reported "Image fails hash
-    # check" while our own verifier (which skipped them too) was happy.
+    # Byte-for-byte port of sbsigntools' image.c::image_find_regions(), which is
+    # what OVMF's DxeImageVerificationLib also implements.  The subtle part is
+    # the trailing region: its start is the *accumulated size of everything
+    # hashed so far*, not the end of the last section.  When the image has gaps
+    # between sections those two differ, and every "clean" recipe (headers +
+    # sections [+ trailing data]) produces a digest the firmware rejects.
+    #
+    #   bytes = |begin->cksum| + 4 + |cksum->certdir| + 8 + |certdir->headers|
+    #         = SizeOfHeaders
+    #   bytes += each section's SizeOfRawData
+    #   tail   = [bytes, file_size - cert_table_size)
     pos = pe.size_of_headers
     for ptr, size in pe.sections(data):
-        if ptr < pos:
-            continue
-        if ptr > pos:
-            h.update(data[pos:ptr])
         h.update(data[ptr:ptr + size])
-        pos = ptr + size
-    if extra_end > pos:
+        pos += size
+    if pos < extra_end:
         h.update(data[pos:extra_end])
     return h.digest()
 
@@ -280,6 +282,11 @@ def build_pkcs7(spc_der, certs, key, signer_cert):
 
     cert_ders = b"".join(sorted(c.public_bytes(serialization.Encoding.DER)
                                 for c in certs))
+    # Authenticode is Microsoft's variation on PKCS#7: the [0] EXPLICIT
+    # carries the SpcIndirectDataContent *sequence* directly, without the
+    # OCTET STRING that CMS mandates.  With the OCTET STRING, OpenSSL is happy
+    # but sbverify/OVMF reject the image; with the bare sequence it is the
+    # other way round.  The firmware is the target, so follow Microsoft.
     content_info = der.sequence(
         der.oid(OID_SPC_INDIRECT_DATA),
         der.explicit(0, spc_der),
@@ -369,7 +376,8 @@ def verify_pe(data, expected_cert=None):
     content_info = fields[2].parse_children()
     if content_info[0].as_oid() != OID_SPC_INDIRECT_DATA:
         return False, "content type is not SPC_INDIRECT_DATA", {}
-    spc_der = content_info[1].parse_children()[0].raw
+    inner = content_info[1].parse_children()[0]
+    spc_der = inner.content if inner.tag == der.TAG_OCTET_STRING else inner.raw
 
     # PE digest
     pe_digest = pe_hash(data)
@@ -714,11 +722,10 @@ def cmd_sign_pe(args):
 
     key = _read_key(os.path.join(args.dir, "db.key"))
     cert = _read_cert(os.path.join(args.dir, "db.crt"))
+    # Signer certificate only, like sbsign: the firmware builds the trust chain
+    # from its db entry, and an embedded chain makes the blob twice the size
+    # (sbverify then fails to validate it).
     chain = [cert]
-    for name in ("KEK.crt", "PK.crt"):
-        p = os.path.join(args.dir, name)
-        if os.path.isfile(p):
-            chain.append(_read_cert(p))
 
     pkcs7 = build_pkcs7(spc, chain, key, cert)
     signed = attach_signature(data, pkcs7)
