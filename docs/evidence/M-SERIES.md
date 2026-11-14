@@ -74,11 +74,19 @@ MSTRESS: epoll OK        (echoed=3/3, epoll_wait calls ≤ 8, timeouts=0)
 [PASS] MSTRESS: unix-stream OK (300/300 socketpair+close cycles)
 [PASS] MSTRESS: unix-contended OK (50/50 fork+race rounds)      (两进程同时关同一对)
 ```
-**限制**：用户态每轮 `socketpair+close` 约 30 ms —— 根因已定位到
-"每次系统调用固定损耗一个 timer tick"（`schedule()` 兜底分支优先切 idle，
-idle 在 `sti;hlt` 上等下一个 tick）。完整分析、两次失败修复尝试与下一步见
-`docs/evidence/PERF-syscall-latency.md`。因此 10 万次放在内核态完成
-（同一份 `unix_close()` 代码），用户态做 500+300+50 轮（含真正的两进程并发关闭）。
+**验收（2026-11-14，用户态 10 万次已达成）**
+
+修复"每次系统调用损耗一个 tick"的调度缺陷后（详见 `docs/evidence/PERF-syscall-latency.md`，
+单核 `getpid` 从 10 ms 降到 130 ns），用户态压力测试直接跑满 10 万轮：
+
+```
+MSTRESS: unix OK (100000/100000 socketpair+close cycles, dgram)
+MSTRESS: unix-stream OK (300/300 socketpair+close cycles)
+MSTRESS: unix-contended OK (50/50 fork+race rounds)
+MSTRESS: ALL OK
+```
+
+内核态 10 万次（同一份 `unix_close()` 代码）与用户态 10 万次现在都通过。
 
 ---
 

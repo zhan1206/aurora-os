@@ -1120,6 +1120,55 @@ retry_pick:
 
     /* If no runnable task found (or only current), fall back to idle or round-robin */
     if (!next) {
+        /*
+         * M3 性能修复（单核）：继续运行 current，而不是把 CPU 让给 idle。
+         *
+         * 诊断（临时日志）显示：这里 cur=4 st=READY idle_st=READY cnt=3，
+         * 而 rb_find_min() 返回的 key 正是 current 自己的 vruntime ——
+         * 树里最小的就是它，于是 next 保持 NULL，旧代码把 CPU 交给 idle，
+         * idle 在 sti;hlt 上等下一个 tick 才切回来。结果**每次系统调用
+         * 固定损耗 10 ms**（TSC 实测 getpid 32,045,016 cycles ≈ 10 ms，
+         * pipe+close×2 ≈ 96,165,914 cycles ≈ 30 ms）。
+         *
+         * 三件事缺一不可：
+         *   1. 判据接受 TASK_READY —— check_resched() 在调用 schedule()
+         *      之前就把任务从 RUNNING 改成了 READY；只认 RUNNING 的话
+         *      这个分支永远不成立（第一版修复"无效"正是这个原因）。
+         *   2. 记账 —— 给 current 累加它消费的 tick，否则它永远是最小
+         *      vruntime，其它任务（bootstrap_task）饿死。
+         *   3. 重键回树 —— 任务必须留在公平队列里；"摘出树"的写法会让
+         *      它再也回不来（SMP 上表现为 rq_has_runnable() 恒假）。
+         *
+         * 只在单核启用：记账/重键与跨核偷任务（rq_runnable_count）的
+         * 交互尚未验证，4 核实测会 panic。多核保持原路径（慢一个 tick，
+         * 但稳定）。
+         */
+        {
+            /* 单核判据：本 CPU 之外没有第二个 idle 任务（AP 上线时才建）。
+             * 不能调用 get_cpu_count() —— 它在启动早期（SMP 尚未初始化）
+             * 读未初始化的状态，实测会让内核在自检前 panic。 */
+            extern struct task_struct *idle_tasks[];
+            if (idle_tasks[1] == NULL && current != local_idle &&
+                (current->state == TASK_RUNNING ||
+                 current->state == TASK_READY)) {
+                uint64_t full = (uint64_t)(BASE_SLICE *
+                                           (256 - current->priority) / 256);
+                if (full < 1) full = 1;
+                int64_t consumed = (int64_t)full - (int64_t)current->time_slice;
+                if (consumed <= 0) consumed = 1;
+                uint64_t weight = (uint64_t)(current->priority + 1);
+                uint64_t inc = ((uint64_t)consumed * 128u + weight - 1) / weight;
+                if (inc == 0) inc = 1;
+                current->vruntime += inc;
+                current->time_slice = (int)full;
+                rq_tree_erase(rq, current);
+                rq_tree_insert(rq, current);
+                current->state = TASK_RUNNING;
+                spin_unlock(&rq->lock);
+                irq_restore(irq_flags);
+                return;
+            }
+        }
         if (local_idle && local_idle != current && local_idle->state == TASK_READY) {
             next = local_idle;
         } else if (current->state == TASK_RUNNING || current == local_idle) {

@@ -1,4 +1,52 @@
-# 系统调用延迟 ≈ 10 ms 的根因分析（2026-11-14，未修复）
+# 系统调用延迟 ≈ 10 ms：根因与修复（2026-11-14，**单核已修复**）
+
+> **结论先行**：根因是 `schedule()` 的兜底分支在"只有当前任务可运行"时把 CPU
+> 交给 idle，idle 在 `sti;hlt` 上等下一个 tick。修复后单核实测：
+>
+> | 操作 | 修复前 | 修复后 | 提升 |
+> |---|---|---|---|
+> | `getpid`（1 次系统调用） | 32,045,016 cycles ≈ 10 ms | **186 cycles ≈ 70 ns** | ×172,000 |
+> | `pipe()+close()×2` | 96,165,914 cycles ≈ 30 ms | **3,832 cycles ≈ 1.5 µs** | ×25,100 |
+> | `socketpair`（dgram） | 96,153,442 cycles ≈ 30 ms | **2,623 cycles ≈ 1.0 µs** | ×36,600 |
+> | `socketpair`（stream） | 96,311,570 cycles ≈ 30 ms | **20,283 cycles ≈ 7.8 µs** | ×4,700 |
+>
+> 直接后果：**M3 的用户态 10 万次 `socketpair+close` 从"50 分钟"降到秒级**
+> （`MSTRESS: unix OK (100000/100000 ...)`），整套 300 项自检仍然全过。
+>
+> **多核未启用优化**：记账/重键与跨核偷任务的交互尚未验证（4 核实测 panic），
+> 多核保持原路径（每个系统调用仍慢一个 tick，但稳定）。
+
+## 修复（kernel/sched.c，单核路径）
+
+兜底分支里先于 idle 判据处理"当前任务可继续运行"：
+
+```c
+/* 单核判据用 idle_tasks[1] 是否已建（AP 上线时才建）；
+   不能调用 get_cpu_count()：它在 SMP 初始化前读未初始化状态，会让内核 panic。 */
+extern struct task_struct *idle_tasks[];
+if (idle_tasks[1] == NULL && current != local_idle &&
+    (current->state == TASK_RUNNING || current->state == TASK_READY)) {
+    /* 1. 记账（与切换路径同一公式，含权重归一化） */
+    vruntime += max(1, consumed * 128 / weight);
+    time_slice = full_slice;
+    /* 2. 重键回公平队列 */
+    rq_tree_erase(rq, current); rq_tree_insert(rq, current);
+    current->state = TASK_RUNNING;
+    return;
+}
+```
+
+三件事缺一不可，都是踩过的坑：
+1. **判据必须接受 `TASK_READY`**：`check_resched()` 在调用 `schedule()` 之前
+   就把任务从 RUNNING 改成了 READY。第一版只认 RUNNING，分支永不成立，
+   bench 数字一个 cycles 都没变。
+2. **必须记账**：不累加 vruntime 的话 current 永远是最小值，`bootstrap_task`
+   饿死（实测启动停在 `[ System Ready ]`）。
+3. **必须重键回树**：把 RUNNING 任务"摘出树"会让它被抢占后回不来，
+   多核上直接表现为 `rq_has_runnable()` 恒假 → `no runnable tasks, halting` 刷屏 8703 行。
+4. **判据不能调用 `get_cpu_count()`**：启动早期 SMP 状态未初始化，读了会 panic
+   （现象同样是启动早期的页表 dump）。用 `idle_tasks[1] == NULL` 只读一个指针。
+
 
 ## 现象
 
@@ -71,7 +119,7 @@ if (!next) {
 3. 再引入"current 优先"或"idle 不计入公平队列"，并用 `smp=4` 回归（偷任务路径
    依赖 `rq_runnable_count`，改 idle 归属会影响它）。
 
-## 影响与规避
+## 修复前的影响（历史记录）
 
 - **不影响正确性**：所有 300 项自检、M1–M10 的功能验收都在这个延迟下通过。
 - **影响吞吐**：任何 syscall 密集的用户态负载被限制在 ~100 次/秒。

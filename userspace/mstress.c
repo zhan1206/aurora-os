@@ -419,6 +419,14 @@ static int m4_futex(long iters) {
  * socketpair dgram/stream) so the M3 throughput question is answered with
  * numbers, not guesses.
  * ====================================================================== */
+/* TSC：用户态直接读，不经过内核，分辨率远高于 gettimeofday（后者在本内核
+ * 里被量化到 10 ms 的 tick，用它测微秒级操作只会得到 tick 的整数倍）。 */
+static inline unsigned long long rdtsc_now(void) {
+    unsigned int lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+
 static unsigned long long now_us(void) {
     struct timeval_u t;
     gettimeofday(&t, 0);
@@ -428,6 +436,7 @@ static unsigned long long now_us(void) {
 static void bench_one(const char *name, long iters, int kind) {
     int sv[2];
     unsigned long long t0 = now_us();
+    unsigned long long c0 = rdtsc_now();
     long done = 0;
     for (long i = 0; i < iters; i++) {
         switch (kind) {
@@ -452,11 +461,13 @@ static void bench_one(const char *name, long iters, int kind) {
         done++;
     }
     unsigned long long dt = now_us() - t0;
+    unsigned long long cyc = rdtsc_now() - c0;
     /* libc 的 printf 不支持 %llu/宽度修饰，这里统一降成 32 位再打印。 */
     unsigned dt_ms = (unsigned)(dt / 1000ULL);
     unsigned ns_op = done ? (unsigned)((dt * 1000ULL) / (unsigned long long)done) : 0u;
-    printf("MSTRESS: bench %s: %u ms / %u ops = %u ns/op\n",
-           name, dt_ms, (unsigned)done, ns_op);
+    printf("MSTRESS: bench %s: %u ms / %u ops = %u ns/op, %u cycles/op\n",
+           name, dt_ms, (unsigned)done, ns_op,
+           done ? (unsigned)(cyc / (unsigned long long)done) : 0u);
 }
 
 static int m0_bench(long iters) {
