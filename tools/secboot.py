@@ -258,7 +258,13 @@ def _issuer_and_serial(cert):
 
 def build_pkcs7(spc_der, certs, key, signer_cert):
     """Detached PKCS#7 SignedData over SpcIndirectDataContent (Authenticode)."""
-    content_digest = sha256(spc_der)
+    # The signed attributes' messageDigest covers the *value* of the
+    # SpcIndirectDataContent, not its outer SEQUENCE header: sbsigntools'
+    # IDC_get() strips the TLV header before handing the bytes to
+    # PKCS7_verify().  Digesting the full TLV makes the signature fail silently
+    # (the image-hash check has already passed by then, so no "hash mismatch"
+    # is printed).
+    content_digest = sha256(der.parse(spc_der).content)
 
     attr_content_type = der.sequence(der.oid(OID_CONTENT_TYPE),
                                      der.set_of(der.oid(OID_SPC_INDIRECT_DATA)))
@@ -430,7 +436,7 @@ def verify_pe(data, expected_cert=None):
         return False, "signature does not verify: %s" % exc, {}
 
     # messageDigest attribute must equal sha256(spc)
-    want = sha256(spc_der)
+    want = sha256(der.parse(spc_der).content)
     found = None
     for attr in attrs_field.parse_children():
         parts = attr.parse_children()

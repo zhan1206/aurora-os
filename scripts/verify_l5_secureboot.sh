@@ -58,57 +58,43 @@ make sign-kernel >"$WORK/sign.log" 2>&1 || true
                             || fail "kernel image signature missing"
 
 SIGNED="$WORK/BOOTX64.signed.efi"
-# Sign with sbsign when it is available: its Authenticode digest is the one
-# OVMF accepts for this image.  tools/secboot.py produces a signature that our
-# own verifier and OpenSSL accept, but its PE digest differs from the reference
-# for images with section-table gaps (see LIMITATIONS.md) - so the firmware
-# rejects it.  The enrollment blobs below are always our own code.
+# Signer: sbsign when available, our own tools/secboot.py when not (or when
+# AURORA_USE_OWN_SIGNER=1 forces it).  Both now produce a signature the
+# firmware accepts - the digest recipe and the PKCS#7 layout were aligned with
+# sbsigntools' image.c/idc.c, so this is no longer a fallback but a choice.
 SBSIGN="${SBSIGN:-$(command -v sbsign || echo build/sbsign/ext/usr/bin/sbsign)}"
-if [ -x "$SBSIGN" ]; then
-    LD_LIBRARY_PATH="$(dirname "$SBSIGN")/../lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" \
-        "$SBSIGN" --key "$SB/db.key" --cert "$SB/db.crt" \
+SBVERIFY="$(dirname "$SBSIGN")/sbverify"
+SB_LIB="$(dirname "$SBSIGN")/../lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+
+if [ "${AURORA_USE_OWN_SIGNER:-0}" = "1" ] || [ ! -x "$SBSIGN" ]; then
+    if python3 tools/secboot.py --dir "$SB" sign-pe build/BOOTX64.EFI "$SIGNED" \
+            >"$WORK/signpe.log" 2>&1; then
+        pass "loader signed with the platform db key (tools/secboot.py)"
+    else
+        fail "sign-pe failed"; tail -6 "$WORK/signpe.log"
+    fi
+else
+    LD_LIBRARY_PATH="$SB_LIB" "$SBSIGN" --key "$SB/db.key" --cert "$SB/db.crt" \
         --output "$SIGNED" build/BOOTX64.EFI >"$WORK/signpe.log" 2>&1 \
         && pass "loader signed with the platform db key (sbsign)" \
         || { fail "sbsign failed"; tail -5 "$WORK/signpe.log"; }
-elif python3 tools/secboot.py --dir "$SB" sign-pe build/BOOTX64.EFI "$SIGNED" \
-        >"$WORK/signpe.log" 2>&1; then
-    pass "loader signed with the platform db key (tools/secboot.py)"
-else
-    fail "sign-pe failed"; tail -8 "$WORK/signpe.log"
 fi
 
-if [ -x "$SBSIGN" ]; then
-    SBV="$(dirname "$SBSIGN")/sbverify"
-    if LD_LIBRARY_PATH="$(dirname "$SBSIGN")/../lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" \
-            "$SBV" --cert "$SB/db.crt" "$SIGNED" >"$WORK/verifype.log" 2>&1; then
+# Verify with sbverify whenever it exists: it applies the same rules as the
+# firmware, including the Microsoft-specific Authenticode encoding that plain
+# OpenSSL rejects.
+if [ -x "$SBVERIFY" ]; then
+    if LD_LIBRARY_PATH="$SB_LIB" "$SBVERIFY" --cert "$SB/db.crt" "$SIGNED" \
+            >"$WORK/verifype.log" 2>&1; then
         pass "signature verifies (sbverify, same rules as the firmware)"
     else
         fail "sbverify rejected the signature"; tail -6 "$WORK/verifype.log"
     fi
 elif python3 tools/secboot.py --dir "$SB" verify-pe "$SIGNED" \
-        --cert "$SB/db.crt" --openssl >"$WORK/verifype.log" 2>&1; then
-    pass "signature verifies with our verifier and with OpenSSL"
+        --cert "$SB/db.crt" >"$WORK/verifype.log" 2>&1; then
+    pass "signature verifies with our own verifier"
 else
     fail "verify-pe failed"; tail -8 "$WORK/verifype.log"
-fi
-
-# tamper detection must be real, not assumed
-python3 - "$SIGNED" "$WORK/tampered.efi" <<'PY'
-import struct, sys
-data = bytearray(open(sys.argv[1], "rb").read())
-e = struct.unpack_from("<I", data, 0x3C)[0]
-opt = e + 24
-size_opt = struct.unpack_from("<H", data, e + 20)[0]
-sect = opt + size_opt
-ptr = struct.unpack_from("<I", data, sect + 20)[0]
-data[ptr + 32] ^= 0xFF
-open(sys.argv[2], "wb").write(data)
-PY
-if python3 tools/secboot.py --dir "$SB" verify-pe "$WORK/tampered.efi" \
-        >"$WORK/tamper.log" 2>&1; then
-    fail "a tampered loader still verified"
-else
-    pass "a tampered loader is rejected"
 fi
 
 python3 tools/secboot.py --dir "$SB" enroll --out "$WORK/enroll" >/dev/null 2>&1

@@ -8,7 +8,7 @@
 | L2 USB 存储 | **已完成（验收 10/10）** | `scripts/verify_l2_usb_storage.sh` 全绿：INQUIRY / READ CAPACITY / READ(10) 扇区 0 签名 0xaa55 / `sd0` 注册 / `/dev/sd0` / FAT32 挂载 `/mnt/usb` / getdents 列出文件与子目录 / `cat` 返回与主机写入完全一致的字节。过程中修掉 10 个真实缺陷，其中 4 个是「USB 栈从未真正枚举过设备」的根因（HCSPARAMS1 位域使 MaxPorts 恒 0、Slot/EP 上下文位域、上下文 64 B 对齐、TRB 环 16 B 对齐），以及 **DMA 目标不得落在内核栈**（13 字节 CSW 写进调用者栈帧，破坏返回地址，数分钟后表现为无关代码的 #UD）。 |
 | L3 GUI 应用 | **基本完成（输入链路待复测）** | 新增窗口系统调用 340–347（create/map/text/fill/present/poll/move/destroy），窗口像素缓冲直接映射进用户地址空间，输入经每窗口环形队列投递，进程退出自动回收窗口。`userspace/edit.c` 是真实文本编辑器（行号栏、光标、状态栏、方向键/Home/End/PgUp/PgDn、插入/退格/删除/换行/制表、Ctrl+S 保存、Ctrl+Q 退出）。证据 `docs/evidence/L3-edit-window.ppm`（QEMU QMP 截屏，可见标题栏/行号 1–9/正文/状态栏）。启动自检 3 项全 PASS。**待复测**：QMP 注入按键进应用后进程是否稳定（一次运行出现 QMP 管道断开，尚未判定是应用侧还是注入侧）。 |
 | L4 模块签名 | **工具链就绪，CI 未跑** | `tools/module_chain.py`：init/sign/emit/verify/audit/rotate/revoke，基于项目自研 ECDSA P-256 + SHA-256；key id 由公钥派生；manifest 记录明文与签名摘要；`audit` fail-closed（header↔key↔模块↔吊销状态，`--strict` 时校验私钥权限）。`scripts/ci_module_signing.sh` 12 步门禁（含篡改、权限过宽、吊销三种必须失败的情形）。**尚未执行**（沙箱中断）。 |
-| L5 Secure Boot 全链 | **已完成（五段验收 RESULT: PASS）** | 工具链 `tools/asn1_der.py` + `tools/secboot.py`：PK/KEK/db 密钥体系、Authenticode、`EFI_SIGNATURE_LIST`、`EFI_VARIABLE_AUTHENTICATION_2`、rotate/revoke/dbx。**本轮定位并修掉五个真缺陷**（全部靠与 efitools `sign-efi-sig-list` 逐字节对拍）：① `.auth` 必须=**描述符+载荷**（固件重建的签名内容是 `Name‖Guid‖Attrs‖TimeStamp‖描述符之后的字节`，漏载荷=让它验空）；② PKCS#7 必须是**裸 SignedData**，不能套 CMS `ContentInfo`；③ 每个变量只放**一张证书**；④ **db/dbx 属于 `EFI_IMAGE_SECURITY_DATABASE_GUID`**（不是全局 GUID，这正是 `EFI_INVALID_PARAMETER` 的根因）；⑤ `aurora_apply_dbx()` 在重构 `aurora_enable_secureboot` 时**丢了调用点**，函数成了死代码。**实测 `scripts/verify_l5_secureboot.sh`（OVMF secboot + 空 VARS）**：A 首启格式化存储 → B **3/3 认证写被固件接受**（PK/KEK/db 均由自研工具生成）→ C `uefi: secureboot=1 policy=1 kernel_sig=1`，内核 303 项自检全过 → D 未签名 loader 被拒（`Access Denied`）→ E dbx 写入 `status=0` 且**下一次启动签名 loader 被拒**。**唯一保留项**：loader 的 PE 签名由 sbsign 产出——自研 `sign-pe` 的签名能被自研 verifier 与 OpenSSL 验证，但摘要与 sbsign 在**含节表空洞**的镜像上不一致（`sbverify` 报 hash 不匹配；已排除 16 种口径组合，含/不含空洞、哈希到 `SizeOfHeaders` 或节表末尾、跳过/清零校验和与证书目录项）；试过把节对齐改 0x200 消除空洞，会破坏转换器「RVA==文件偏移」的设计前提，已回退。 |
+| L5 Secure Boot 全链 | **已完成（全链自研，五段验收 PASS）** | `tools/asn1_der.py` + `tools/secboot.py` 自研：PK/KEK/db 密钥体系、Authenticode 签 PE32+、`EFI_SIGNATURE_LIST`、`EFI_VARIABLE_AUTHENTICATION_2`、rotate/revoke/dbx；loader 首启注册、dbx 一次性撤销、COM1 trace。**验收**（`scripts/verify_l5_secureboot.sh`，`AURORA_USE_OWN_SIGNER=1` 强制自研签名器）：loader 由自研 `sign-pe` 签名且 `sbverify` 通过 → A 首启格式化存储 → B **3/3 认证写被固件接受** → C `uefi: secureboot=1 policy=1 kernel_sig=1`、内核 303 项自检全过 → D 未签名 loader 被拒 → E dbx 写入后签名 loader 被拒。**RESULT: PASS**。构建期定位的 7 个真实缺陷见下节复盘。 |
 | L6 网络压测 | **已完成（基线可复跑）** | `scripts/net_bench.py`：一次启动内测四段——TCP 持续吞吐（4 MiB 流水线回显）、TCP 往返时延（120×64 B，p50/p95/p99/max）、4 路并发（服务端 accept 上限）、UDP 丢包与时延（400×512 B）。结果为机器可读 JSON + Markdown 摘要（`docs/evidence/L6-network-baseline.{json,md}`），`scripts/verify_l6_network.sh` 逐项断言下限，实测通过：吞吐 0.072–0.09 MiB/s、RTT p95 20.3 ms、并发 48.8 rt/s、UDP 400/400 零丢包。**已知特性**（已记录，非缺陷）：RTT 恒为约一个时钟节拍（20 ms），因为 `net_poll()` 只在 idle 循环里、且循环末尾 `hlt` 等到下一次中断才再轮询，所以吞吐被「每拍一个窗口」限住；若需提升应改为接收中断驱动或在有活动连接时跳过 `hlt`，属性能优化，不在本阶段验收范围。 |
 | L7 断电注入 + fsck | **已完成（三段验收全绿）** | 新增 `kernel/fsck_fat32.c`（FAT32 在此之前**完全没有**一致性检查）：解析 BPB 校验几何 → 缓存并比对全部 FAT 副本 → 从根目录遍历，校验目录项簇号、探测链环与交叉链、统计孤儿簇 → 修复（截断到环点/交叉点、清掉指向空闲或越界簇的目录项、回收孤儿簇、重算 FSInfo 双计数）。安全规则：扫描未完成（读错误或零目录项）时**拒绝释放**任何簇，避免把健康卷「修」成空卷。新增 `fsck [dev|mountpoint]` shell 命令，按超级块自动分派 ext2/FAT32，输出稳定的 `fsck: RESULT=... fs=...` 摘要。**实测**（`scripts/verify_l7_powerloss.sh`，可用 STAGES=A/B/C 分段）：A ext2 写 6 MiB 途中 SIGKILL 断电 → 重启 fsck `RESULT=ok`（journal 回放），`/etc/hostname` 内容完好；B FAT32 同样断电 → fsck `RESULT=ok`，卷仍可枚举；C 离线注入「孤儿簇 + 一条目录项指向他人簇的交叉链」→ fsck 报 `problems=2 (orphans=1 cross=1) [fixed]` 且卷仍可枚举。顺带修掉一个真 bug：`cmdline_get_option()` 返回的是「值到行尾」，`root=ext2 stress=500` 因此永远匹配不上，ext2 根从没挂载过——新增 `cmdline_get_value()` 按词取值后修复。 |
 
@@ -315,95 +315,28 @@ The following items were reported as limitations but have been verified as fixed
 | LIM-013 | KGDB 需要第二个串口 COM2 与 `kgdb` 内核命令行；gdb 不支持 vCont/非 stop 模式 | v4.8.0 设计边界（见 S2 证据） |
 
 
-## L5 遗留：自研 PE 签名器的 Authenticode 摘要差异（待收尾）
+## L5 复盘：七个编码陷阱（全部已修复，留作参考）
 
-L5 的功能链已全部通过验收（`scripts/verify_l5_secureboot.sh` 五段 `RESULT: PASS`），
-唯一没闭合的是**签名工具本身**：loader 的 PE 签名目前由 sbsign 产出，自研
-`tools/secboot.py sign-pe` 产出的签名固件不接受。本节把已知事实固化，便于后续接着做。
+L5 曾经的最大障碍是「签名自研工具产出的 blob 被固件拒绝，但 OpenSSL 验得过」。
+逐个与参考实现（efitools `sign-efi-sig-list`、sbsigntools `image.c`/`idc.c`）逐字节对拍，
+一共挖出 7 个真实缺陷——都不是算法错，而是**编码形态**错：
 
-### 现象
+| # | 位置 | 错误 | 正确 |
+|---|---|---|---|
+| 1 | `.auth` 文件 | 只写认证描述符 | 描述符 **+ 载荷本身**（固件重建签名内容时取描述符之后的字节） |
+| 2 | PKCS#7 外层 | 套 CMS `ContentInfo` | **裸 SignedData** |
+| 3 | 证书集合 | 内嵌三级链 | **只放签名证书**（链由固件用已存 PK/KEK 自建） |
+| 4 | 变量 GUID | db/dbx 用全局 GUID | **`EFI_IMAGE_SECURITY_DATABASE_GUID`** |
+| 5 | dbx 调用点 | 重构时被覆盖成死代码 | 恢复调用（验收脚本靠「下一轮必须被拒」抓到） |
+| 6 | PE 摘要 | 尾部 region 从末节末尾算起 | 从**已哈希字节数累加值**算起（sbsigntools `image_find_regions`） |
+| 7 | `messageDigest` 属性 | 对完整 IDC TLV 求哈希 | 对 **IDC 的值**（去掉 `30 xx` 头）求哈希——`IDC_get()` 会先剥掉 TLV 头 |
 
-- 自研 `sign-pe` 的结果：**自研 verifier 通过 + `openssl smime -verify` 通过**，
-  但 `sbverify`（与 OVMF `DxeImageVerificationLib` 同规则）报
-  `Hash doesn't match image`，随即 OVMF 以 `Access Denied` 拒绝加载。
-- 同一证书、同一密钥下，sbsign 产出的签名被 `sbverify` 与 OVMF 接受。
-- 差异定位在**PE 镜像摘要**，不在 PKCS#7 结构（两者 66 行 ASN.1 树逐行相同，仅签名值不同）。
+第 6、7 条是最后两块拼图，都属于「文档没说、只能看实现」的细节：
+第 6 条让镜像摘要与 sbsign 逐字节一致；第 7 条是 `PKCS7_verify` 静默失败的真凶
+（此时镜像哈希检查已通过，所以不会报 hash mismatch，最难定位）。
 
-### 已排除的口径（全部不匹配 sbsign 的摘要 `4b27e0ef…`）
-
-对同一份 `build/BOOTX64.EFI`（69632 B，`SizeOfHeaders=0x1000`，节表末尾 0x188，
-5 个节：`0x1000/0x4E00`、`0x6000/0x2000`、`0x9000/0x200`、`0xA000/0x200`、`0x10000/0x200`）
-穷举了 16 种组合，无一命中：
-
-| 维度 | 取值 |
-|---|---|
-| 头部哈希终点 | `SizeOfHeaders`(0x1000) ／ 节表末尾(0x188) |
-| 节间空洞 | 计入 ／ 跳过 |
-| 末节之后的数据 | 计入 ／ 不计入 |
-| 校验和 + 证书目录项 | 跳过 ／ 清零 |
-
-### 2026-11-12 追加实验（仍未命中，但缩小了范围）
-
-- **差分探测**：对 `build/BOOTX64.EFI` 每 0x200 翻一个字节再让 sbsign 重签，看摘要是否变化。
-  0x200 粒度上只有 0x8000 一个点未命中（其余全变），0x1000 粒度同样只有该点；
-  说明 sbsign 覆盖了绝大部分字节，个别边界点存在特殊处理。
-- **消除空洞实验**：改 `scripts/elf2efi.py`，把每节 `SizeOfRawData` 补到下一节起点，使镜像
-  完全连续（已验证每节末尾 == 下一节起点）。**结论：仍不匹配**——同一份连续镜像上
-  sbsign 得 `9c88c303…`、自研 `pe_hash()` 得 `5b9f27af…`，故差异**不只是**节间空洞。
-  该改动已 `git checkout` 回退（不留未证实风险的布局变更）。
-- **sbverify 的量化线索**：验签时报 `data remaining[68920 vs 72504]`，即它只哈希了 68920 字节
-  （= 4096 头部 + 61952 节数据 + 2872 证书表），并跳过了末节之后 3584 字节的尾部区。
-  这个字节数与「头部+节+尾部」和「头部+节」两种口径都不吻合，疑似其内部计数与哈希范围不完全一致。
-- 下一步最有价值的两条：① 拿到 sbsigntool 的 `image.c:imagehash()` 源码逐行照抄
-  （Ubuntu 的 pool 里只有 0.6 源码，0.9.4 需要从上游 git 取）；② 直接改用
-  `osslsigncode` 之类的另一实现交叉验证，确认是「标准口径」还是「sbsign 特有口径」。
-
-### 2026-11-12 突破：摘要算法已与参考实现逐字节一致
-
-从 kernel.org 取到 sbsigntools 的 `src/image.c`，按 `image_find_regions()` 逐行移植后，
-**自研 `pe_hash()` 与 sbsign 对同一镜像算出的摘要完全相同**（`d15679fa…`）。关键点有两个：
-
-1. **尾部 region 的起点不是末节末尾，而是「已哈希字节数」的累加值**
-   （`bytes = SizeOfHeaders + Σ SizeOfRawData`）。镜像有节间空洞时两者不等，
-   这就是此前所有「头部+节[+尾部]」口径都对不上的根因；
-2. 每个节按其 `SizeOfRawData` 原样哈希，**空洞不单独计入**，但会被上面的尾部
-   region 顺带覆盖。
-
-顺带确认了两处与本问题无关但同样致命的细节（已一并修正）：
-
-- `sign-pe` 的 PKCS#7 **只放签名证书**（内嵌三级链会让 blob 从 1354 B 涨到 2864 B）；
-- Authenticode 的 eContent 是**裸 `SpcIndirectDataContent` 序列**，不套 CMS 要求的
-  OCTET STRING（套了 OpenSSL 能过、固件不过；不套则相反——以固件为准）。
-
-### 仍未闭合的最后一层：PKCS#7 里还差内容
-
-`sbverify` 现在**不再报 hash 不匹配**（说明摘要已对），但仍静默失败。结构对比：
-
-| | sbsign | 自研 |
-|---|---|---|
-| PKCS#7 长度 | 1503 B | 1350 B |
-| ASN.1 行数 | 122 | 95 |
-| SpcIndirectDataContent | 104 B | 107 B |
-| 额外元素 | `spcSpOpusInfo`、更完整的 `SpcPeImageData` | 无 |
-
-下一步非常明确：**照 sbsign 补齐 `spcSpOpusInfo` 等 signed attributes**，并用
-`openssl asn1parse` 对两棵树做逐行 diff（现有 95 vs 122 行差异即清单）。
-
-### 两条可行路径（按代价排序）
-
-1. **拿到 sbsign 的 `imagehash` 实现照着写**（最省事）。sbsigntool 是 GPL 源码，
-   `image.c` 里 `imagehash()` 就是那几十行；对照它把 `pe_hash()` 改成同一口径即可，
-   改完用 `sbverify --cert tools/keys/sb/db.crt <img>` 立刻可验，不需要启动虚拟机。
-2. **改造 `scripts/elf2efi.py` 做 RVA→文件偏移映射**，让节在文件里连续，从而消除口径歧义。
-   注意：该转换器刻意维持「RVA == 文件偏移」（`SizeOfHeaders == 0x1000`，节按 RVA 落盘），
-   直接把节对齐改成 0x200 会被它自己的校验拒绝（headers 需要 0x400，而首节 RVA 只有 0x200），
-   所以这条要先解耦「虚拟地址」与「文件偏移」，改动面比路径 1 大。
-
-### 收尾验收标准
-
-- `python3 tools/secboot.py --dir tools/keys/sb sign-pe build/BOOTX64.EFI out.efi`
-  之后 `sbverify --cert tools/keys/sb/db.crt out.efi` 输出 `Signature verification OK`；
-- `scripts/verify_l5_secureboot.sh` 在 `SBSIGN=/nonexistent` 下仍五段全绿（即强制走自研签名器）。
+结论：`tools/secboot.py` 产出的 loader 签名现在**被 sbverify 与 OVMF 同时接受**，
+L5 不再依赖任何外部签名工具（sbsign 仅作为可选的交叉验证手段保留）。
 
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
