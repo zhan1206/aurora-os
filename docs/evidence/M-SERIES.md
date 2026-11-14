@@ -74,9 +74,11 @@ MSTRESS: epoll OK        (echoed=3/3, epoll_wait calls ≤ 8, timeouts=0)
 [PASS] MSTRESS: unix-stream OK (300/300 socketpair+close cycles)
 [PASS] MSTRESS: unix-contended OK (50/50 fork+race rounds)      (两进程同时关同一对)
 ```
-**限制**：用户态每轮 `socketpair+close` 约 10 ms（本内核一次系统调用周转≈一个 tick），
-因此 10 万次放在内核态完成（同一份 `unix_close()` 代码），用户态做 500+300+50 轮
-（含真正的两进程并发关闭）。
+**限制**：用户态每轮 `socketpair+close` 约 30 ms —— 根因已定位到
+"每次系统调用固定损耗一个 timer tick"（`schedule()` 兜底分支优先切 idle，
+idle 在 `sti;hlt` 上等下一个 tick）。完整分析、两次失败修复尝试与下一步见
+`docs/evidence/PERF-syscall-latency.md`。因此 10 万次放在内核态完成
+（同一份 `unix_close()` 代码），用户态做 500+300+50 轮（含真正的两进程并发关闭）。
 
 ---
 
@@ -93,10 +95,27 @@ MSTRESS: epoll OK        (echoed=3/3, epoll_wait calls ≤ 8, timeouts=0)
 [PASS] M4: FUTEX_WAKE with no waiter returns 0
 [PASS] MSTRESS: futex OK (eagain=1 timeout=1 wake=1)
 ```
-**限制（诚实）**：验收表要求的"用户态 pthread 级压力测试"**未完成**：
-本内核没有 `CLONE_VM`，SysV `shmget/shmat` 的段是**创建者专属**（fork 出的子进程
-`shmat` 返回 `EINVAL`），两个进程无法共享 futex 字。用户态因此只验证单地址空间
-协议；跨进程唤醒由内核自检覆盖，双进程 ping-pong 留待实现 `CLONE_VM` 或共享映射。
+**用户态线程（2026-11-14 补齐，已达成）**
+
+`sys_clone()` 实现最小 `CLONE_VM|CLONE_THREAD`：
+- 子任务共享调用者 cr3（`cr3_owned = 0`，`task_free()` 只释放自有 CR3 的规则因此跳过释放）；
+- 子任务使用 `clone(flags, stack, ...)` 传入的新用户栈（写进子任务 trapframe 的 user RSP）；
+- 不复制 VMA 表（VMA 属于进程，线程退出时不能释放第二份）。
+
+`userspace/mstress.c` 提供 pthread_create 形态的封装（内联汇编：切栈 → syscall 56 →
+子线程 `fn(arg)` 后 `exit`），并跑真实的双线程 futex ping-pong：
+
+```
+mtest: launching /mstress (futex)
+mstress: M4 thread started, tid=7, stack=0x400160c0
+MSTRESS: futex-threads OK (20000 round-trips, 0 timeout fallbacks, peer_done=1, turn=40000)
+```
+
+`0 timeout fallbacks` = 两万个往返里没有丢过一次唤醒。
+
+**范围（诚实）**：fd 表与信号状态是**复制**而非共享（一个线程 `close()` 不影响另一个）；
+无线程组信号投递、无 TLS、无 `pthread_join`。完整 pthread 语义（TLS / 线程取消 / join /
+CLONE_FILES 真共享）已记为 **L8**（`docs/RELEASE-1.0-BACKLOG.md`）。
 
 ---
 
@@ -246,7 +265,8 @@ run 1/10: PASS ... run 10/10: PASS
 |---|---|
 | M1 guest 内 TCP 回环写 | 未修（连接可建立，write 立即 ECONNRESET）；验收改用真实远端对端 |
 | M3 用户态 10 万次 | 内核态 10 万次已过；用户态受 ~10 ms/系统调用限制，做 850 轮（含并发关闭） |
-| M4 pthread 级双进程压力 | 未完成：无 CLONE_VM，shm 段创建者专属（fork 子进程 shmat→EINVAL） |
+| ~~M4 pthread 级压力~~ | **已达成**（2026-11-14）：最小 `CLONE_VM\|CLONE_THREAD` + 用户态线程封装，双线程 futex 往返 20000 轮、0 次丢失唤醒；完整 pthread 语义（TLS/取消/join）另立为 L8 |
+| 系统调用延迟 10 ms | 未修复，根因与失败尝试见 `docs/evidence/PERF-syscall-latency.md` |
 | M6 fsck 工具 | 容器无 dosfstools、mtools mcheck 不可用 → 自写 `tools/fat32_check.py` |
 | M8 16bpp 端到端 | 未达成：GRUB/QEMU 始终回落 24bpp；16bpp 仅像素层 32 项断言 |
 | M8 24bpp GOP | 未达成（OVMF 只给 32bpp）；改用 VBE 24bpp 真实扫描输出 + 截图 |

@@ -100,6 +100,7 @@ QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自
 | L5 | **Secure Boot 完整链** | 只闭合"内核镜像"一环：loader 自身未签名，测试私钥公开 | loader 被平台密钥签名、`db` 注册、密钥轮换与撤销流程 |
 | L6 | **网络压测框架** | TCP/UDP echo、长连接、RST 重连有夹具；无吞吐/丢包/并发压测 | 可重复的吞吐与时延基线（LIM-005），真实网卡一轮 |
 | L7 | **ext2/fat32 完整写 + fsck** | ext2 有写路径与 journal/fsck 自检；FAT32 写未压测 | 两文件系统各跑断电注入 + fsck 修复 |
+| L8 | **完整 pthread 语义** | M4 只做了最小 `CLONE_VM\|CLONE_THREAD`：共享地址空间、独立用户栈；**无 TLS、无线程取消、无 `pthread_join`**，fd 表与信号状态是复制而非共享 | 能直接跑真实 pthread 程序：`pthread_create/join/cancel`、`__thread` TLS（`fs_base` 每线程独立）、`CLONE_FILES` 真共享、线程组信号投递；用一份现成的 pthread 测试程序验收 |
 
 ---
 
