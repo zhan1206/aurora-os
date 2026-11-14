@@ -1161,6 +1161,10 @@ int unix_close_stress(int iterations) {
         unix_link_pair(a, b);
         unix_close(a);
         unix_close(b);
+        /* 进度打点：崩溃时能知道停在第几轮（每 5000 轮一条）。 */
+        if ((i % 5000) == 4999) {
+            log_printf(LOG_LEVEL_INFO, "  m3: %d/%d\n", i + 1, iterations);
+        }
     }
     return 1;
 }

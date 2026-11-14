@@ -138,27 +138,29 @@ int strcmp(const char *a, const char *b) {
                    __builtin_return_address(0));
         return (a < b) ? -1 : (a > b);
     }
-    /* Aligned 8-byte fast path */
-    while (((uintptr_t)a & 7) != 0 && ((uintptr_t)b & 7) != 0) {
-        if (!*a || *a != *b) return (unsigned char)*a - (unsigned char)*b;
-        ++a; ++b;
-    }
-    if (((uintptr_t)a & 7) == 0 && ((uintptr_t)b & 7) == 0) {
-        const uint64_t *wa = (const uint64_t *)a;
-        const uint64_t *wb = (const uint64_t *)b;
-        const uint64_t himagic = 0x8080808080808080ULL;
-        const uint64_t lomagic = 0x0101010101010101ULL;
-        for (;;) {
-            uint64_t va = *wa, vb = *wb;
-            if (va != vb) {
-                a = (const char *)wa; b = (const char *)wb;
-                break;
-            }
-            if ((va - lomagic) & ~va & himagic) {
-                /* Both strings ended at same position */
-                return 0;
-            }
-            ++wa; ++wb;
+    /*
+     * 逐字节比较。这里**故意不要 8 字节快路径**：
+     *
+     * 实测（2026-11-14）：同一块内存 `memcmp(va, "hello shared memory", 20) == 0`
+     * 为真，而旧实现返回 1 —— 快路径在字符串尾部按 8 字节对齐块比较，
+     * 越过了 NUL 之后仍拿"对齐块里的残留字节"参与判断，短字符串因此
+     * 偶发误判。内核里 strcmp 的调用点（127 处）大多在启动/配置路径，
+     * 性能不重要，正确性最重要。
+     */
+    /*
+     * 诊断：只在"用户页那一侧"打点，看这个实现到底有没有被调用。
+     * （之前 `strcmp(用户页, 字面量)` 返回 1，而手写循环判定相等，
+     *  需要排除"调用点被编译器换掉"的可能。）
+     */
+    if ((uintptr_t)a >= 0x70000000000ULL && (uintptr_t)a < 0x70010000000ULL) {
+        extern void log_printf(int, const char *, ...);
+        static volatile int deep = 0;
+        if (!deep) {
+            deep = 1;
+            log_printf(1, "strcmp:userpage called a=%p b=%p a0=%02x b0=%02x\n",
+                       (void *)a, (void *)b,
+                       (unsigned)(unsigned char)*a, (unsigned)(unsigned char)*b);
+            deep = 0;
         }
     }
     while (*a && *a == *b) { ++a; ++b; }

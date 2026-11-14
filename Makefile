@@ -52,7 +52,15 @@ KERNEL = $(BUILDDIR)/kernel.elf
 #       -fpie（L1：位置无关内核，配合 entry.S 的自重定位 + .rela.dyn）
 # 注意：保留 -fstack-protector-strong（main.c:stack_protect_init 依赖它插入 canary），
 #       保留 -DMODULE_SIGN_CHECK（模块签名 fail-closed，与原 Makefile 行为一致）
-CFLAGS_BASE := -ffreestanding -fpie -fstack-protector-strong \
+# M（2026-11-14）：**必须** -fno-builtin。
+#
+# -ffreestanding 并不阻止 GCC 用内建替换 strcmp/memcpy 这类调用。实测：
+# selftest 里 `strcmp(用户页, "hello shared memory")` 返回 1，而同一块内存
+# 手写逐字节循环判定相等、memcmp 也返回 0 —— GCC 把调用换成了自己的 SIMD
+# 实现，内核那份带边界检查的 strcmp 从未生效。内核的字符串函数跑在
+# 特殊上下文里（stac/clac 包裹的用户页、恒等映射区、高位窗口），内建版
+# 不认这些前提，轻则误判，重则 #PF。
+CFLAGS_BASE := -ffreestanding -fno-builtin -fpie -fstack-protector-strong \
                -m64 -mno-red-zone -mno-sse -mgeneral-regs-only \
                -std=gnu17 -Wall -Wextra -Ikernel/include \
                -DMODULE_SIGN_CHECK

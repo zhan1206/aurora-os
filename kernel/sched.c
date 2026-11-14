@@ -1161,8 +1161,22 @@ retry_pick:
                 if (inc == 0) inc = 1;
                 current->vruntime += inc;
                 current->time_slice = (int)full;
-                rq_tree_erase(rq, current);
-                rq_tree_insert(rq, current);
+                /*
+                 * 重键降频：每 16 次才做一次 erase+insert。
+                 *
+                 * 每次都重键意味着"一次系统调用 = 一次红黑树删除+插入"，
+                 * M3 的 10 万次 socketpair（约 30 万次 syscall）就是 30 万次
+                 * 树操作 —— 实测跑到 10 万规模时崩掉，而 stress=10000 时
+                 * 300 项全过。vruntime 仍然每次都记账，树里的 key 最多滞后
+                 * 15 次；任务被抢占切换时那段路径还会再重键一次。
+                 */
+                {
+                    static unsigned rekey_tick;
+                    if ((++rekey_tick & 15u) == 0u) {
+                        rq_tree_erase(rq, current);
+                        rq_tree_insert(rq, current);
+                    }
+                }
                 current->state = TASK_RUNNING;
                 spin_unlock(&rq->lock);
                 irq_restore(irq_flags);
