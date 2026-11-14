@@ -106,6 +106,25 @@ loader 用 `窗口+物理地址` 调 `SetVirtualAddressMap()` 并换算 `rt_tabl
 
 ---
 
+## 未合并 — M3/M4 与「系统调用 10 ms」修复（分支 `wip-m-series`）
+
+**没有合并到主线。** 功能与数据都成立，但同一份源码重新构建后约 2/3 的产物会在自检
+中途崩（崩点分散，同一镜像连跑 3 次只通过 1 次），稳定性没达标。
+
+成果：M4 达成（最小 `CLONE_VM|CLONE_THREAD`，用户态双线程 futex 20000 轮
+**0 次丢失唤醒**）；M3 的用户态 10 万次 `socketpair+close` 跑满；`schedule()`
+兜底分支不再把 CPU 让给 idle，`getpid` 从 10 ms 降到 **70 ns**（×172,000）；
+panic 的串口忙等加了超时（此前 panic 会在第一行自锁，现场全丢）。
+
+已定位的崩溃链：`test_sysv_ipc()` 用 `strcmp` 比较 `shmat` 返回的用户页字符串，
+缺少终止符时读越界到下一页（`CR2 = va + 0x1000`）→ `#PF` → panic 又因串口忙等
+无超时而静默。
+
+完整交接见 **`docs/evidence/WIP-M-SERIES-REPORT.md`**（含 6 个提交的清单、
+已验证的数据、已排除的四个原因、以及继续处理的三步）。
+
+---
+
 ## v4.8.0 (2026-11-07) — 1.0 差距清单 S1–S10 全清
 
 本轮把 `docs/RELEASE-1.0-BACKLOG.md` 里 10 项 S 级差距（"实现了但没接线"或
