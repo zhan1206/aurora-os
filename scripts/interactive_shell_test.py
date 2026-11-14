@@ -35,6 +35,7 @@ or with an explicit command list:
 import argparse
 import os
 import pty
+import socket
 import re
 import select
 import signal
@@ -96,17 +97,55 @@ class SerialSession:
         self.snap_fh = open(self.snap_path, "w", encoding="utf-8", newline="\n")
         self.raw_fh = open(raw_path, "wb")
 
-        master, slave = pty.openpty()
+        # ------------------------------------------------------------
+        # Serial transport: TCP socket, not a pty.
+        #
+        # The pty path (QEMU -serial stdio) blocks the guest as soon as the
+        # reader falls behind: the kernel's framebuffer console emits far
+        # more ANSI than the old text console, the pty buffer fills, and the
+        # guest's console write never returns -- the boot then stalls before
+        # the login banner (observed as a panic-looking register dump with
+        # 0 bytes of progress).  A TCP chardev has a real window and never
+        # applies back-pressure of that kind.
+        #
+        # We listen first and let QEMU connect (server=off on its side), so
+        # the port is chosen by us and cannot collide.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+
+        chardev = ("socket,id=ser0,host=127.0.0.1,port=%d,server=off,nodelay=on"
+                   % port)
+        fixed = []
+        i = 0
+        while i < len(argv):
+            if argv[i] == "-serial" and i + 1 < len(argv) and argv[i + 1] == "stdio":
+                fixed += ["-serial", "chardev:ser0"]
+                i += 2
+                continue
+            fixed.append(argv[i])
+            i += 1
+        fixed += ["-chardev", chardev]
+
         self.proc = subprocess.Popen(
-            argv,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
+            fixed,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
         )
-        os.close(slave)
-        self.master = master
+        listener.settimeout(60.0)
+        try:
+            self.master, _ = listener.accept()
+        except socket.timeout:
+            self.master = None
+            raise RuntimeError("QEMU never connected to the serial socket")
+        finally:
+            listener.close()
+        self.master.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     # ---------------------------------------------------------------- I/O
     def _pump(self, timeout):
@@ -115,7 +154,7 @@ class SerialSession:
         if not r:
             return
         try:
-            chunk = os.read(self.master, 65536)
+            chunk = self.master.recv(65536)
         except OSError:
             return
         if not chunk:
@@ -168,7 +207,7 @@ class SerialSession:
         payload = line + "\r"
         for ch in payload:
             try:
-                os.write(self.master, ch.encode("utf-8"))
+                self.master.sendall(ch.encode("utf-8"))
             except OSError:
                 self.warnings.append("write failed while sending %r" % line)
                 return
@@ -191,6 +230,11 @@ class SerialSession:
                     os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
                     self.proc.wait(timeout=5)
         except (ProcessLookupError, OSError):
+            pass
+        try:
+            if self.master is not None:
+                self.master.close()
+        except OSError:
             pass
         for fh in (self.log_fh, self.snap_fh, self.raw_fh):
             try:

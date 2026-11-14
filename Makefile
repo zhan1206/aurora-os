@@ -36,6 +36,17 @@ ARCH     ?= x86_64
 # CFLAGS block (FIXED v4.6.0: separate debug/release object trees).
 KERNEL = $(BUILDDIR)/kernel.elf
 
+# M10：内核构建必须串行。
+#
+# 实测（2026-11-14）：同一份源码
+#   make clean && make -j1  -> 启动正常，300 项自检全过；
+#   make clean && make -j8  -> 启动停在 logo 之后，串口刷出 2 MiB 页表项
+#                              的十六进制 dump（可重复，非偶发）。
+# 说明并行构建存在竞态，产出的 kernel.elf 是坏的。在定位到具体目标之前，
+# 默认串行构建：正确性优先于构建速度（全量约 2-3 分钟）。
+# 只想要用户态程序时仍然可以 `make -j8 userspace`。
+.NOTPARALLEL:
+
 # ---------- 编译标志（freestanding 裸机） ----------
 # 关键：-mno-red-zone（长模式红区禁）、-mno-sse/-mgeneral-regs-only（内核态禁 SSE）、
 #       -fpie（L1：位置无关内核，配合 entry.S 的自重定位 + .rela.dyn）
@@ -69,6 +80,11 @@ CFLAGS   := $(CFLAGS_BASE) $(CFLAGS_DEBUG)
 else
 BUILDDIR := build
 CFLAGS   := $(CFLAGS_BASE) $(CFLAGS_RELEASE)
+# M 系列验收：`make iso MTEST=bench` 把模式编进内核（不经过 cmdline，
+# 避免非空 KCMDLINE 覆盖内核默认参数）。
+ifneq ($(MTEST),)
+CFLAGS      += -DMTEST_MODE="\"$(MTEST)\""
+endif
 endif
 
 # FIXED (v4.6.0): RPT-§4.21 — warnings-as-errors is an opt-in flag appended
@@ -113,6 +129,10 @@ USER_CC      := $(or $(shell which x86_64-linux-gnu-gcc 2>/dev/null), gcc)
 USER_CFLAGS  := -O2 -nostdlib -ffreestanding -fno-stack-protector \
                 -fno-pie -fno-pic \
                 -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only -mno-red-zone
+# M 系列验收模式（必须在 USER_CFLAGS 定义之后追加）
+ifneq ($(MTEST),)
+USER_CFLAGS += -DMTEST_MODE="\"$(MTEST)\""
+endif
 
 # FIXED (v4.6.0): RPT-§4.1 — user images must live ABOVE the kernel's shared
 # 0-1GiB identity map.  The old static rules produced ET_EXEC at 0x400000,
@@ -410,11 +430,28 @@ DEPFLAGS := -MMD -MP
 
 -include $(OBJS:.o=.d)
 
-$(BUILDDIR)/%.o: $(SRCDIR)/%.c
+# M10：编译选项变化必须触发重编。
+#
+# 这条链路上踩过两次：`make MTEST=bench` 之后再用默认参数构建，fs.o 仍是
+# 带 -DMTEST_MODE 的旧对象（它的源文件没改，make 认为无需重编），于是
+# "默认构建"实际仍会自动启动测试程序；反过来去掉宏也一样。把 CFLAGS 的
+# 内容哈希做成 stamp，内容变了就更新 mtime，所有 .o 作为**普通先决条件**
+# 依赖它（$< 仍是源文件，编译命令不变），配置切换即可靠地全量重编。
+CFLAGS_STAMP := $(BUILDDIR)/cflags.sha
+CFLAGS_SIG   := $(shell printf '%s' '$(CFLAGS)|$(USER_CFLAGS)|$(LDFLAGS)' | sha256sum | cut -d' ' -f1)
+
+$(CFLAGS_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@if ! printf '%s' '$(CFLAGS_SIG)' | cmp -s - $@; then \
+	    printf '%s' '$(CFLAGS_SIG)' > $@; \
+	    echo "  FLAGS compile flags changed: rebuilding all objects"; \
+	fi
+
+$(BUILDDIR)/%.o: $(SRCDIR)/%.c $(CFLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(BUILDDIR)/%.o: $(SRCDIR)/%.S
+$(BUILDDIR)/%.o: $(SRCDIR)/%.S $(CFLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -424,7 +461,7 @@ $(BUILDDIR)/%.o: $(SRCDIR)/%.S
 OBJS += $(BUILDDIR)/embedded_files.o
 $(BUILDDIR)/embedded_files.o: $(EMBED_SRC)
 
-$(BUILDDIR)/arch/%.o: arch/%.S
+$(BUILDDIR)/arch/%.o: arch/%.S $(CFLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

@@ -67,6 +67,13 @@ struct ts {
 #define FUTEX_WAIT   0
 #define FUTEX_WAKE   1
 
+/* clone(2) flags —— 与内核 kernel/syscall.c 的实现对应 */
+#define CLONE_VM      0x00000100
+#define CLONE_FS      0x00000200
+#define CLONE_FILES   0x00000400
+#define CLONE_SIGHAND 0x00000800
+#define CLONE_THREAD  0x00001000
+
 #define IPC_PRIVATE  0
 #define IPC_CREAT    01000
 
@@ -238,6 +245,108 @@ struct shared_page {
     volatile int stop;
 };
 
+
+/* ======================================================================
+ * M4 - real threads (CLONE_VM)
+ *
+ * 内核实现了最小的 CLONE_VM|CLONE_THREAD：子任务共享调用者的 cr3，因此
+ * 共享全部全局变量、堆和 mmap 区域。这里的封装是 pthread_create 的最简
+ * 形态——没有 TLS、没有 join、线程返回即 exit(0)。
+ * ====================================================================== */
+static long clone_thread(void *(*fn)(void *), void *arg, void *stack_top) {
+    long ret;
+    register void *(*fn_r)(void *) __asm__("r12") = fn;
+    register void *arg_r __asm__("r13") = arg;
+    register void *stk __asm__("r14") = stack_top;
+    __asm__ volatile (
+        "mov  %[stk], %%rsi\n"       /* arg2: 新用户栈顶 */
+        "mov  $0x1D00, %%rdi\n"      /* arg1: CLONE_VM|FS|FILES|SIGHAND|THREAD */
+        "xor  %%rdx, %%rdx\n"
+        "xor  %%r10, %%r10\n"
+        "xor  %%r8,  %%r8\n"
+        "mov  $56, %%rax\n"          /* SYS_clone */
+        "syscall\n"
+        "test %%rax, %%rax\n"
+        "jnz  1f\n"                  /* 父：返回线程 id */
+        "mov  %%r13, %%rdi\n"        /* 子：fn(arg) */
+        "call *%%r12\n"
+        "xor  %%rdi, %%rdi\n"
+        "mov  $60, %%rax\n"          /* SYS_exit */
+        "syscall\n"
+        "1:\n"
+        : "=a"(ret)
+        : [stk] "r"(stk), "r"(fn_r), "r"(arg_r)
+        : "rcx", "r11", "memory", "rdx", "r10", "r8", "rdi", "rsi");
+    return ret;
+}
+
+#define FUTEX_ITERS  2000
+static volatile int  g_turn;        /* 共享的 futex 字 */
+static volatile long g_timeouts;    /* 等不到唤醒、靠超时兜底的次数 */
+static volatile int  g_peer_done;
+static char g_tstack[64 * 1024] __attribute__((aligned(16)));
+
+static int futex_wait_ms(int *uaddr, int val, int ms) {
+    struct ts t;
+    t.tv_sec  = ms / 1000;
+    t.tv_nsec = (long)(ms % 1000) * 1000000L;
+    return (int)sc6a(SYS_futex, (long)uaddr, FUTEX_WAIT, val, (long)&t, 0, 0);
+}
+
+static void *futex_peer(void *arg) {
+    long iters = (long)arg;
+    for (long i = 1; i <= iters; i++) {
+        while (g_turn != (int)(2 * i - 1)) {
+            int cur = g_turn;
+            if (futex_wait_ms((int *)&g_turn, cur, 200) < 0) g_timeouts++;
+        }
+        g_turn = (int)(2 * i);
+        sc6a(SYS_futex, (long)&g_turn, FUTEX_WAKE, 1, 0, 0, 0);
+    }
+    g_peer_done = 1;
+    return 0;
+}
+
+static int m4_threads(long iters) {
+    if (iters <= 0) iters = FUTEX_ITERS;
+    g_turn = 0;
+    g_timeouts = 0;
+    g_peer_done = 0;
+
+    long tid = clone_thread(futex_peer, (void *)iters,
+                            g_tstack + sizeof(g_tstack));
+    if (tid <= 0) {
+        printf("MSTRESS: futex FAILED (clone_thread returned %d)\n", (int)tid);
+        g_fail++;
+        return 1;
+    }
+    printf("mstress: M4 thread started, tid=%d, stack=%p\n",
+           (int)tid, (void *)(g_tstack + sizeof(g_tstack)));
+
+    for (long i = 1; i <= iters; i++) {
+        g_turn = (int)(2 * i - 1);
+        sc6a(SYS_futex, (long)&g_turn, FUTEX_WAKE, 1, 0, 0, 0);
+        while (g_turn != (int)(2 * i)) {
+            int cur = g_turn;
+            if (futex_wait_ms((int *)&g_turn, cur, 200) < 0) g_timeouts++;
+        }
+    }
+
+    /* 等对端线程跑完（它退出后 g_peer_done=1）；这里不能 join，
+     * 用轮询 + 上限等待模拟 join 的可见结果。 */
+    for (int spin = 0; spin < 2000 && !g_peer_done; spin++) {
+        struct ts t = { 0, 10 * 1000 * 1000 };
+        (void)sc2(SYS_nanosleep, (long)&t, 0);
+    }
+
+    int ok = (g_timeouts == 0) && g_peer_done && (g_turn == (int)(2 * iters));
+    printf("MSTRESS: futex-threads %s (%ld round-trips, %ld timeout fallbacks, "
+           "peer_done=%d, turn=%d)\n",
+           ok ? "OK" : "FAILED", iters, g_timeouts, g_peer_done, g_turn);
+    if (!ok) g_fail++;
+    return ok ? 0 : 1;
+}
+
 static int m4_futex(long iters) {
     /*
      * Futex protocol test from ring 3.
@@ -303,6 +412,63 @@ static int m4_futex(long iters) {
 /* ======================================================================
  * M5 - pipe create/destroy churn
  * ====================================================================== */
+/* ======================================================================
+ * bench - measure what a create/destroy cycle actually costs
+ *
+ * Splits the per-syscall overhead (getpid) from object creation (pipe,
+ * socketpair dgram/stream) so the M3 throughput question is answered with
+ * numbers, not guesses.
+ * ====================================================================== */
+static unsigned long long now_us(void) {
+    struct timeval_u t;
+    gettimeofday(&t, 0);
+    return (unsigned long long)t.tv_sec * 1000000ULL + (unsigned long long)t.tv_usec;
+}
+
+static void bench_one(const char *name, long iters, int kind) {
+    int sv[2];
+    unsigned long long t0 = now_us();
+    long done = 0;
+    for (long i = 0; i < iters; i++) {
+        switch (kind) {
+        case 0:
+            (void)sc0(SYS_getpid);
+            break;
+        case 1:
+            if (pipe(sv) != 0) return;
+            close(sv[0]); close(sv[1]);
+            break;
+        case 2:
+            if (sc4(SYS_socketpair, AF_UNIX, SOCK_DGRAM, 0, sv) != 0) return;
+            close(sv[0]); close(sv[1]);
+            break;
+        case 3:
+            if (sc4(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, sv) != 0) return;
+            close(sv[0]); close(sv[1]);
+            break;
+        default:
+            break;
+        }
+        done++;
+    }
+    unsigned long long dt = now_us() - t0;
+    /* libc 的 printf 不支持 %llu/宽度修饰，这里统一降成 32 位再打印。 */
+    unsigned dt_ms = (unsigned)(dt / 1000ULL);
+    unsigned ns_op = done ? (unsigned)((dt * 1000ULL) / (unsigned long long)done) : 0u;
+    printf("MSTRESS: bench %s: %u ms / %u ops = %u ns/op\n",
+           name, dt_ms, (unsigned)done, ns_op);
+}
+
+static int m0_bench(long iters) {
+    if (iters <= 0) iters = 1000;
+    bench_one("getpid", iters, 0);
+    bench_one("pipe+close", iters / 4, 1);
+    bench_one("socketpair dgram", iters / 4, 2);
+    bench_one("socketpair stream", iters / 8, 3);
+    printf("MSTRESS: bench OK\n");
+    return 0;
+}
+
 static int m5_pipe(long iters) {
     int fds[2];
     long i;
@@ -332,8 +498,54 @@ static unsigned int parse_ip(const char *s) {
     return parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24);
 }
 
+
+/* 从 /proc/cmdline 读 `mtest=<mode>`：内核按命令行自动启动本程序时用它
+ * 选择模式。环境变量在本内核里只走 SYS_getenv（内核 env 数组），跨 exec
+ * 传递不可靠，/proc/cmdline 是唯一稳定的通道。 */
+static int cmdline_mode(char *out, int cap) {
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[512];
+    int n = (int)read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    /* libc 没有 strstr：手写一个子串定位（只用得上这一处） */
+    const char *p = 0;
+    for (const char *q = buf; *q; q++) {
+        if (q[0] == 'm' && q[1] == 't' && q[2] == 'e' && q[3] == 's' &&
+            q[4] == 't' && q[5] == '=') {
+            p = q + 6;
+            break;
+        }
+    }
+    if (!p) return 0;
+    int i = 0;
+    while (p[i] && p[i] != ' ' && p[i] != '\n' && p[i] != '\r' && i < cap - 1) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
 int main(int argc, char **argv) {
-    const char *mode = argc > 1 ? argv[1] : "all";
+    /* 内核用 cmdline `mtest=<mode>` 启动时通过 /proc/cmdline 传模式 */
+    char cmd_mode[32];
+    const char *env_mode = getenv("MTEST");
+#ifdef MTEST_MODE
+    const char *mode = MTEST_MODE;   /* 验收构建：模式编进程序本身 */
+    (void)env_mode; (void)cmd_mode;
+#else
+    const char *mode = "all";
+    if (argc > 1) {
+        mode = argv[1];
+    } else if (cmdline_mode(cmd_mode, sizeof(cmd_mode))) {
+        mode = cmd_mode;
+    } else if (env_mode && *env_mode) {
+        mode = env_mode;
+    }
+#endif
     long n = argc > 2 ? atoi(argv[2]) : 0;
     if (argc > 3) g_dst_ip = parse_ip(argv[3]);
     if (argc > 4) {
@@ -353,6 +565,10 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "futex") || !strcmp(mode, "all")) {
         m4_futex(n > 0 ? n : 20000);
+        m4_threads(n > 0 ? n : 20000);   /* M4: 真 CLONE_VM 双线程 */
+    }
+    if (!strcmp(mode, "bench")) {
+        m0_bench(n > 0 ? n : 1000);
     }
     if (!strcmp(mode, "pipe") || !strcmp(mode, "all")) {
         m5_pipe(n > 0 ? n : 100000);

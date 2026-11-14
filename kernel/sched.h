@@ -308,6 +308,16 @@ struct task_struct {
      * state_lock protects task state transitions (e.g., RUNNING→ZOMBIE). */
     int       ref_count;       /* reference count for task lifecycle */
     int       state_lock;      /* spinlock for state transitions */
+
+    /* M4: CLONE_VM 线程标志。与进程的区别：地址空间是借来的
+     * （cr3_owned == 0，退出时不释放）、没有自己的 VMA 副本。
+     *
+     * ⚠️ 必须留在结构体**最后**：arch/x86_64/*.S 里有硬编码的
+     * task_struct 字段偏移（current_tf / preempt_count / cr3 等），
+     * 在中间插入字段会移动所有后续字段，导致汇编读到错误位置 ——
+     * 实测表现为启动 logo 之后 kernel panic（panic 输出又依赖被破坏的
+     * console，串口上只剩页表 dump）。新字段一律追加在这里。 */
+    int       is_thread;
 };
 
 /* FIXED (v4.3.8): HDR-001 — Include signal.h at end of file to avoid

@@ -131,6 +131,20 @@ static void fs_mount_pseudo_fs(const char *root_label) {
         log_printf(LOG_LEVEL_INFO, "fs: exec_elf returned pid=%d\n", pid);
     }
 
+#ifdef MTEST_MODE
+    /*
+     * M 系列验收：`make iso MTEST=<mode>` 在这条与 /hello 完全相同的、
+     * 每次启动都成功的加载路径上再拉起一个 /mstress（模式已编进程序
+     * 本身，不依赖 cmdline 或环境传递）。
+     */
+    if (vfs_lookup("/mstress")) {
+        log_printf(LOG_LEVEL_INFO, "mtest: launching /mstress (%s)\n",
+                   MTEST_MODE);
+        int mpid = exec_elf("/mstress");
+        log_printf(LOG_LEVEL_INFO, "mtest: /mstress pid=%d\n", mpid);
+    }
+#endif
+
     /* Try to mount squashfs if available */
     {
         struct block_device *sq_bdev = block_dev_find("squashfs0");

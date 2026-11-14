@@ -39,7 +39,7 @@ trap cleanup EXIT
 echo "=== M1..M5 acceptance (accel=$ACCEL, timeout=${TIMEOUT}s) ==="
 
 info "building kernel + user-space programs + ISO"
-make -j8 WERROR=1 >"$WORK/build.log" 2>&1 || {
+make -j1 WERROR=1 >"$WORK/build.log" 2>&1 || {
     tail -25 "$WORK/build.log"; echo "RESULT: FAIL (build)"; exit 1
 }
 make iso >"$WORK/iso.log" 2>&1 || {

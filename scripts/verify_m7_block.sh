@@ -45,7 +45,7 @@ run_shell() {   # run_shell <log> <cmd> <extra qemu args...>
 echo "=== M7 block-device acceptance (accel=$ACCEL, timeout=${TIMEOUT}s) ==="
 
 info "building kernel + ISO"
-make -j8 WERROR=1 >"$WORK/build.log" 2>&1 || {
+make -j1 WERROR=1 >"$WORK/build.log" 2>&1 || {
     tail -20 "$WORK/build.log"; echo "RESULT: FAIL (build)"; exit 1
 }
 make iso >"$WORK/iso.log" 2>&1 || {
