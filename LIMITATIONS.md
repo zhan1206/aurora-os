@@ -117,9 +117,9 @@ The following items were reported as limitations but have been verified as fixed
 ## 可以正常工作的功能
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
-- 内核自检（v4.8.0 参考：BIOS 单核 278 项、BIOS 4 核 280 项、UEFI 单核 279 项、
-  UEFI 4 核 281 项；实际数字以启动横幅为准，`make doc-check` 从构建产物反查的是
-  稳定路径 BIOS 278/280 与 UEFI 279，UEFI 4 核因下述 TLB 抖动不作门禁）
+- 内核自检（v4.8.0 参考：BIOS 单核 300 项、BIOS 4 核 302 项、UEFI 单核 301 项、
+  UEFI 4 核 303 项；实际数字以启动横幅为准，`make doc-check` 从构建产物反查的是
+  稳定路径 BIOS 300/302 与 UEFI 301，UEFI 4 核因下述 TLB 抖动不作门禁）
 - 内存管理 (Buddy + SLAB)
 - 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）；ext2 磁盘根
   （`root=ext2` + `build/disk.img`）与 squashfs 只读镜像（MB2 module → `/squashfs`）
@@ -263,7 +263,7 @@ The following items were reported as limitations but have been verified as fixed
   `%fs:0x28`，FS 基址必须固定；两个 GS MSR 也被 per-CPU 状态占用。`ARCH_SET_FS/GS`
   返回 ENOTSUP，`ARCH_GET_*` 返回真实基址 0。要做真正的线程局部存储，需要先把内核
   金丝雀改到 GS 段或关闭 `-fstack-protector`。
-- 内核 Shell: 45 个命令条目（含 la/ll 别名，唯一命令 43 个；v4.8.0 新增 ping6）；
+- 内核 Shell: 50 个命令条目（含 la/ll 别名；v4.8.0 新增 ping6，L7 新增 fsck）；
   用户态 Shell（v4.8.0 重写为表驱动）32 条命令、help 与分派同一张表（ls/cat/cp/mv/
   rm/mkdir/rmdir/touch/ps/kill/df/free/uname/bg/exec/... 全部基于真实系统调用，
   验收见 scripts/verify_s10_ushell.sh）
@@ -341,8 +341,8 @@ L5 不再依赖任何外部签名工具（sbsign 仅作为可选的交叉验证�
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
 <!-- DOC-NUMBERS: subset checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=291
-uefi_smp1=292
+bios_smp1=300
+uefi_smp1=301
 <!-- /DOC-NUMBERS -->
 
 完整机器可读块在 README.md；本文件只声明与限制说明直接相关的子集。

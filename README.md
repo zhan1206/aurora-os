@@ -13,7 +13,7 @@
      These claims are cross-checked from the build artifacts by
      `make doc-check` (S8), which fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~104,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-292%20baseline-brightgreen)](kernel/selftest.c)
+[![Self Tests](https://img.shields.io/badge/tests-301%20baseline-brightgreen)](kernel/selftest.c)
 [![Version](https://img.shields.io/badge/version-v4.8.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
@@ -41,7 +41,7 @@
 - 根文件系统默认为 RamFS（内存文件系统，重启后数据不持久）；v4.8.0 起支持 ext2 磁盘根：`make disk` 生成 `build/disk.img`，`make iso KCMDLINE="root=ext2"` 后带 `-drive if=virtio` 启动即以 ext2 挂 `/`（日志 `fs: ext2 mounted from vda`）；squashfs 只读镜像作为 Multiboot2 module 挂到 `/squashfs`
 - TCP 栈为动态连接池、固定缓冲的简化实现；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM 与 TCG 均通过），真实物理网卡未验证
 - SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行；v4.7.5 起为真实 per-CPU 调度——每个在线 CPU 独立运行队列与调度循环，任务跨核放置、IPI 唤醒、空闲时 pull 式窃取，`sched_setaffinity` 对就绪任务真实迁移（运行中任务推迟到下次唤醒）
-- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.8.0：UEFI 279/279 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 等非 32bpp GOP 模式只有内核逐字节自检，未在真实 24bpp 硬件上验证；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
+- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.8.0：UEFI 301/301 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 等非 32bpp GOP 模式只有内核逐字节自检，未在真实 24bpp 硬件上验证；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
@@ -622,11 +622,11 @@ README 中会被 `make doc-check` 反查的机器可读数字（**改代码/加�
 否则门禁失败；这是 S8 的目的）：
 
 <!-- DOC-NUMBERS: checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=291
-bios_smp4=293
-uefi_smp1=292
-uefi_smp4=294
-kernel_shell_cmds=49
+bios_smp1=300
+bios_smp4=302
+uefi_smp1=301
+uefi_smp4=303
+kernel_shell_cmds=50
 ushell_cmds=32
 kernel_version=v4.8.0
 embedded_mod_hello=yes

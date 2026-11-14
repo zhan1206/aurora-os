@@ -9,6 +9,43 @@
 
 ---
 
+## 未发布（L 系列收官，2026-11-14）— L1–L7 全部完成（全链自研）
+
+七项差距逐项闭环，每项都有可复跑的验收脚本与证据。自检规模从
+**BIOS 291/293、UEFI 292/294** 涨到 **BIOS 300/302、UEFI 301/303**
+（单核/4 核，数字由 `make doc-check` 从构建产物反查）。
+
+**L1 KASLR**：PIE 内核 + 随机物理装载 + `.rela.dyn` 处理，启动日志给出真实 slide
+与重定位条数，不再是 `not applied`。
+
+**L2 USB 存储**：xHCI → BOT → SCSI READ(10)/WRITE(10)/INQUIRY/READ CAPACITY，
+U 盘出现 `/dev/sd0` 并可读写 FAT32。`scripts/verify_l2_usb_storage.sh` 10/10。
+
+**L3 GUI 应用生态**：Aurora Edit 文本编辑器跑在合成器上（真实 back buffer + 窗口树 +
+swap）；PS/2 键盘经 `drm_keyboard_focus_owned()` 路由到焦点窗口，不再只喂控制台。
+
+**L4 模块签名生产化**：自研 ECDSA P-256（模幂/点加/点乘全在 `tools/module_sign.py`）、
+DER、manifest；`scripts/ci_module_signing.sh` 13 项门禁含 3 个必须失败的负例；
+交付树 `make module-audit` 通过。
+
+**L5 Secure Boot 全链（全链自研）**：PK/KEK/db 体系、Authenticode 签 PE32+、
+`EFI_SIGNATURE_LIST`、`EFI_VARIABLE_AUTHENTICATION_2`、rotate/revoke/dbx，
+loader 首启注册与 dbx 一次性撤销。`scripts/verify_l5_secureboot.sh`（可加
+`AURORA_USE_OWN_SIGNER=1` 强制自研签名器）五段全绿：注册 3/3 被固件接受 →
+`secureboot=1 policy=1 kernel_sig=1` → 未签名被拒 → dbx 撤销后被拒。
+过程中定位并修复 7 个编码陷阱，复盘见 LIMITATIONS.md。
+
+**L6 网络压测框架**：`scripts/net_bench.py` 一次启动测吞吐/时延/并发/丢包四段，
+基线落在 `docs/evidence/L6-network-baseline.{json,md}`；RTT 恒等于一个时钟节拍的
+成因（idle 循环 `hlt`）已记录在 `docs/evidence/L6-notes.md`。
+
+**L7 双文件系统写 + 断电 + fsck**：新增 `kernel/fsck_fat32.c`（FAT32 此前完全没有
+一致性检查）：BPB 校验、双 FAT 比对、目录项/链环/交叉链/孤儿簇检测与修复，
+并带「扫描未完成时拒绝释放簇」的安全规则；新增 `fsck` shell 命令。
+`scripts/verify_l7_powerloss.sh` 三段全绿：ext2 断电、FAT32 断电、注入损伤修复。
+
+---
+
 ## 未发布（目标 v4.9.0，2026-11-07）— 1.0 差距清单 M1–M10
 
 本轮清 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 M 级差距。每项都有可复跑的验收脚本
