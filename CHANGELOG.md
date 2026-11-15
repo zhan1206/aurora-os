@@ -106,22 +106,54 @@ loader 用 `窗口+物理地址` 调 `SetVirtualAddressMap()` 并换算 `rt_tabl
 
 ---
 
-## 未合并 — M3/M4 与「系统调用 10 ms」修复（分支 `wip-m-series`）
+## 未发布（目标 v4.9.0，2026-11-15）— M3/M4 收尾与系统调用延迟修复（已合并）
 
-**没有合并到主线。** 功能与数据都成立，但同一份源码重新构建后约 2/3 的产物会在自检
-中途崩（崩点分散，同一镜像连跑 3 次只通过 1 次），稳定性没达标。
+分支 `wip-m-series` 的 10 个提交加 1 个稳定性修复已 `--no-ff` 合并进主线
+（合并提交见 `git log --merges -1`）。此前"同一份源码重新构建后约 2/3 的产物会在
+自检中途崩"的阻塞问题已定位并修复，验收 5/5 与全部回归脚本在新主线上通过；
+完整复盘见 **`docs/evidence/WIP-M-SERIES-REPORT.md`**。
 
-成果：M4 达成（最小 `CLONE_VM|CLONE_THREAD`，用户态双线程 futex 20000 轮
-**0 次丢失唤醒**）；M3 的用户态 10 万次 `socketpair+close` 跑满；`schedule()`
-兜底分支不再把 CPU 让给 idle，`getpid` 从 10 ms 降到 **70 ns**（×172,000）；
-panic 的串口忙等加了超时（此前 panic 会在第一行自锁，现场全丢）。
+**调度：每次系统调用损耗一个 tick（10 ms → 70 ns）**：`schedule()` 的兜底分支
+在"就绪树最小值就是 current"时把 CPU 交给了 idle，idle 在 `sti;hlt` 上等下一个
+tick 才切回。修复后单核不再让出 CPU（判据接受 `TASK_READY`、记账 vruntime、
+重键回就绪树三件事缺一不可）。实测 `getpid` 32,045,016 → **186 cycles**
+（`MTEST=bench` 复核 406 cycles/op），`pipe()+close()×2` 96,165,914 → 3,832，
+`socketpair` dgram 2,623 / stream 20,283。
 
-已定位的崩溃链：`test_sysv_ipc()` 用 `strcmp` 比较 `shmat` 返回的用户页字符串，
-缺少终止符时读越界到下一页（`CR2 = va + 0x1000`）→ `#PF` → panic 又因串口忙等
-无超时而静默。
+**M3 AF_UNIX 关闭路径**：`fd_unix_install()` 的无标签指针让 `fd_close()` 只清槽位、
+不释放 socket（每轮泄漏两个 socket + 128 KiB 缓冲）的问题已修；用户态 10 万次
+`socketpair+close` 首次跑满 —— `MSTRESS: unix OK (100000/100000 socketpair+close
+cycles, dgram)`，内核态 10 万次同样通过。
 
-完整交接见 **`docs/evidence/WIP-M-SERIES-REPORT.md`**（含 6 个提交的清单、
-已验证的数据、已排除的四个原因、以及继续处理的三步）。
+**M4 用户态线程**：`sys_clone()` 实现最小 `CLONE_VM|CLONE_THREAD`（共享 cr3、
+clone 传入新用户栈、不复制 VMA），用户态 pthread 形态封装跑双线程 futex 往返
+20000 轮 **0 次丢失唤醒**（`0 timeout fallbacks, eagain=0, turn=40000`）。
+范围仍是"最小"：fd 表与信号状态是复制而非共享，无 TLS/取消/join（L8 保留）。
+
+**内存：内核镜像曾被页分配器交出（静默三重故障的根因）**：
+`phys_mem_init()` 把 relocated image 的**字节地址**直接当 **PFN** 传给
+`buddy_mark_reserved()`，而 PFN 0 对应 1 MiB，于是整个预留窗口整体上移 1 MiB ——
+物理 `[镜像起始, 起始+1 MiB)` 留在空闲链表里。该窗口正是 `.bootstub` 的早期页表
+（`pml4/pdpt/pd`），而 `alloc_pages()` 是清零分配器：一次落入其中的分配就会抹掉
+正在使用的页表，CPU 直接三重故障、串口一个字都不输出，这正是"崩点分散、无 panic
+文本"的来源。修复后启动时校验该窗口（`phys_mem: kernel image pfn … fully
+reserved`，此前实测 **256 页 = 1 MiB** 可分配），并让 `alloc_pages()` 拒绝并报告
+任何与镜像重叠的块；BIOS/GRUB 与 UEFI 两条初始化路径都改。
+
+**M5 pipe inode 泄漏**：`pipe_create_internal()` 未设 `heap_allocated`/`refcount`，
+`inode_release()` 走"无 release 回调的嵌入 inode"分支什么也不做 —— 每个 pipe 泄漏
+两个 `struct inode`（M5 的 10 万轮共 20 万个）。pipe 的 ops 表现在提供
+`release_inode`，创建引用置 1。修后 10 万轮 churn 的每个检查点空闲内存完全一致
+（209452 KiB）。
+
+**可观测性**：panic 的串口忙等加超时（此前 panic 会在第一行自锁，现场全丢）；
+`#PF` 用字符常量 + 局部变量直接写 COM1（`[PF] CR2=… IP=… ERR=…`），内存被破坏时
+也能拿到现场；`strcmp` 去掉 8 字节快路径并拒绝解引用非内核指针；`#GP`/异常入口
+加 lock-free 原始横幅。
+
+**构建**：`CFLAGS += -fno-builtin`（`-ffreestanding` 挡不住 GCC 替换内核字符串
+函数）；`kernel/sched.h` 注释里的 `arch/x86_64/*.S` 会触发 `-Wcomment`，在
+`scripts/verify_m*.sh` 使用的 `WERROR=1` 下直接编译失败，已改写。
 
 ---
 

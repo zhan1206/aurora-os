@@ -1003,6 +1003,14 @@ struct task_struct *create_task(void (*fn)(void)) {
  * practical (all tasks have same vruntime, e.g., at boot).
  * ================================================================ */
 
+/*
+ * Per-CPU "the next schedule() call comes from yield()" flag (v4.9.0).
+ * See the comment at the top of schedule(): an explicit yield must still be
+ * allowed to hand the CPU to the idle task, otherwise a yield-loop starves
+ * the idle loop that polls serial/NIC/USB input.
+ */
+static volatile int sched_yield_pending[MAX_CPUS];
+
 void schedule(void) {
     if (!current) return;
 
@@ -1014,6 +1022,24 @@ void schedule(void) {
     int cpu_id = current_cpu_id();
     if (cpu_id < 0 || cpu_id >= MAX_CPUS) cpu_id = 0;
     struct run_queue *rq = &per_cpu_rq[cpu_id];
+
+    /*
+     * FIXED (v4.9.0): was this schedule() entered from yield()?
+     *
+     * The single-core "keep current running instead of handing the CPU to
+     * idle" shortcut below must NOT apply to an explicit yield: yield() is
+     * how a kernel task says "let someone else run", and on a single core
+     * with nothing else runnable the only possible "someone else" is the
+     * idle task.  Without this distinction yield() became a no-op, and any
+     * yield-loop deadlocked everything behind it because the idle loop is
+     * what polls the serial port (console_poll_serial()), the NIC
+     * (net_poll()), USB HID and the compositor.  Observed: the login prompt
+     * appeared on serial and then never accepted a single keystroke
+     * (scripts/interactive_shell_test.py could not type "guest"), which in
+     * turn broke scripts/verify_m1_m5.sh and verify_m6_fat32.sh.
+     */
+    int voluntary_yield = sched_yield_pending[cpu_id];
+    sched_yield_pending[cpu_id] = 0;
 
     /* FIXED (v4.6.0): RPT-§4.7 — release the running reference of a task
      * that exited on this CPU earlier.  Runs before rq->lock is taken
@@ -1148,7 +1174,8 @@ retry_pick:
              * 不能调用 get_cpu_count() —— 它在启动早期（SMP 尚未初始化）
              * 读未初始化的状态，实测会让内核在自检前 panic。 */
             extern struct task_struct *idle_tasks[];
-            if (idle_tasks[1] == NULL && current != local_idle &&
+            if (!voluntary_yield && idle_tasks[1] == NULL &&
+                current != local_idle &&
                 (current->state == TASK_RUNNING ||
                  current->state == TASK_READY)) {
                 uint64_t full = (uint64_t)(BASE_SLICE *
@@ -1529,6 +1556,20 @@ void yield(void) {
         if (inc == 0) inc = 1;
         current->vruntime += inc;
         current->state = TASK_READY;
+
+        /*
+         * FIXED (v4.9.0): tell schedule() that this is a voluntary yield,
+         * so the single-core "keep current running" optimisation does not
+         * apply.  Without it yield() could not reach the idle task, and
+         * everything the idle loop services (serial input, net_poll, USB
+         * HID, compositor) stopped as soon as a kernel task yielded in a
+         * loop -- the login prompt accepted no keystrokes at all.
+         */
+        {
+            int cpu = current_cpu_id();
+            if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+            sched_yield_pending[cpu] = 1;
+        }
     }
     schedule();
 }

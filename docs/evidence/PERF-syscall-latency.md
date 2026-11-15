@@ -128,6 +128,13 @@ if (!next) {
 
 ## 已知风险：构建产物不稳定（2026-11-14，未定位）
 
+> **已解决（2026-11-15）**：不是"构建产物不确定"，而是一个**只与 KASLR slide
+> 有关**的内存预留缺陷 —— `phys_mem_init()` 把搬移后镜像的字节地址当 PFN 传给
+> `buddy_mark_reserved()`，整个预留窗口上移 1 MiB，于是物理
+> `[镜像起始, 起始 + 1 MiB)`（`.bootstub` 的 `pml4/pdpt/pd`）留在空闲链表里，
+> 而 `alloc_pages()` 是清零分配器。根因、修复与 5/5 验收见
+> `docs/evidence/WIP-M-SERIES-REPORT.md` 的最后一节。本节保留当时的过程记录。
+
 修复本身在多次验证里成立（`build/bz.log` 的 186/3832/2623/20283 cycles、
 `build/m3f.log` 的 100000/100000、`build/m4f.log` 的双线程 0 丢唤醒、
 `build/z2.log` 的 300 项全过）。

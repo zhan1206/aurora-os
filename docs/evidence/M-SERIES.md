@@ -272,9 +272,10 @@ run 1/10: PASS ... run 10/10: PASS
 | 项 | 状态 |
 |---|---|
 | M1 guest 内 TCP 回环写 | 未修（连接可建立，write 立即 ECONNRESET）；验收改用真实远端对端 |
-| M3 用户态 10 万次 | 内核态 10 万次已过；用户态受 ~10 ms/系统调用限制，做 850 轮（含并发关闭） |
+| M3 用户态 10 万次 | **已达成**（2026-11-14）：`MSTRESS: unix OK (100000/100000 socketpair+close cycles, dgram)`；此前受每次系统调用 ~10 ms 的限制只能做 850 轮 |
 | ~~M4 pthread 级压力~~ | **已达成**（2026-11-14）：最小 `CLONE_VM\|CLONE_THREAD` + 用户态线程封装，双线程 futex 往返 20000 轮、0 次丢失唤醒；完整 pthread 语义（TLS/取消/join）另立为 L8 |
-| 系统调用延迟 10 ms | 未修复，根因与失败尝试见 `docs/evidence/PERF-syscall-latency.md` |
+| 系统调用延迟 10 ms | **已修复**（2026-11-14）：`schedule()` 兜底分支不再把 CPU 让给 idle，`getpid` 32,045,016 → 186 cycles（`MTEST=bench` 复核 406 cycles/op）。根因、四个陷阱与前后数据见 `docs/evidence/PERF-syscall-latency.md` |
+| 100k 压力测试不稳定 | **已修复**（2026-11-15）：两处根因 —— 页分配器把 relocated 内核镜像最低 1 MiB（`.bootstub` 早期页表）留在空闲链表里（字节地址当 PFN 传），以及 `pipe_create_internal()` 泄漏 inode；见 `docs/evidence/WIP-M-SERIES-REPORT.md` |
 | M6 fsck 工具 | 容器无 dosfstools、mtools mcheck 不可用 → 自写 `tools/fat32_check.py` |
 | M8 16bpp 端到端 | 未达成：GRUB/QEMU 始终回落 24bpp；16bpp 仅像素层 32 项断言 |
 | M8 24bpp GOP | 未达成（OVMF 只给 32bpp）；改用 VBE 24bpp 真实扫描输出 + 截图 |

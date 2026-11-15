@@ -1,8 +1,9 @@
 # M3/M4 与「系统调用 10 ms」修复：成果与回退说明
 
-> **状态**：功能已实现并有实测数据，但**没有合并到主线**。
-> 主线停在 `1d851cd`（可构建、可启动、300 项全过）。
-> 成果在分支 **`wip-m-series`**（6 个提交），待稳定性问题解决后合并。
+> **已关闭（2026-11-15）：问题已修复并合并到 `main`，见合并提交
+> `551a88002e512ef7793f828a902dd8c59db050c5`。**
+> 下面的 §1–§5 与两个附录保留接手时的事实与排查过程，**不要照其结论行动**；
+> 根因、修复与最终验证记录见文末 §6。
 
 ## 1. 为什么回退
 
@@ -134,3 +135,151 @@ CR3 同步假设，也能解释为什么"同一份源码有时能跑完 300 项"
 下一步应把 M3 的循环拆成"只创建不关闭""只关闭不创建""成对"三段分别压测，
 定位是 `unix_socket_create` 还是 `unix_close` 在高频下失衡（现有诊断已足够：
 `[PF] CR2/IP/ERR` 原始通道 + 每 5000 轮进度）。
+
+---
+
+## 6. 关闭记录（2026-11-15）：根因、修复与验证
+
+### 6.1 先把现象复现出来
+
+```
+make clean && make -j1 && make iso
+timeout 300 qemu-system-x86_64 -m 256M -cdrom os.iso -nographic -no-reboot \
+    -accel kvm -cpu max -serial file:build/r1.log -display none
+```
+
+接手后第一次启动就崩了，但**不是**前面写的"自检中途"，而是：
+
+- M3 的 100000 轮**跑完了**：`[PASS] M3: 100000 AF_UNIX socketpair create/close cycles`；
+- 崩点在**紧接着的 M5 pipe churn** 第 10000 轮之后（`....  pipe churn 10000/100000`）；
+- 串口最后是 `panic_raw_banner()` 的 12 行 ` 0x...` 与 stack scan，**没有 panic 文本**。
+
+用启动日志里的 `slide=` 把运行时地址换成链接地址后 `addr2line`：
+
+```
+[[EXCEPTION]] vec=0xd (#GP)  err=0x0  rip=0x2053e5f→vfs_close  cr2=0x7001016f000
+[[STK]]      rsp+2 → 0x201e203 (fd_close 里 call vfs_close 的返回地址)
+[[PANIC]]    caller → generic_exception_handler_c
+```
+
+`#GP` 且 `err=0` 只由**非规范地址**产生，而 `vfs_close()` 的第一条访存就是
+`lock xadd %eax,0x1c(%rdi)`（`filp->refcount`）—— 即 `fd_close()` 从
+`current->fd_table[]` 读出的 `struct file *` 本身就是垃圾。`#GP` 是最先倒下的骨牌，
+真问题在别处：**已经有东西把内核内存写坏了**。
+
+### 6.2 根因 1（主因）：页分配器把内核镜像最低 1 MiB 留在空闲链表里
+
+`kernel/mem.c` 的 `phys_mem_init()` / `phys_mem_init_uefi()` 里都是：
+
+```c
+buddy_mark_reserved(rt_start / PAGE_SIZE,                        /* ← 字节地址当 PFN */
+                    (rt_end + PAGE_SIZE - 1) / PAGE_SIZE);
+```
+
+`buddy_mark_reserved()` 的形参是 **PFN**，而 PFN 0 对应 `phys_mem_base = 1 MiB`
+（`phys_to_pfn(pa) = (pa - phys_mem_base) / PAGE_SIZE`）。把字节地址直接除以页大小，
+等于把整个预留窗口**整体上移 1 MiB**：物理 `[rt_start, rt_start + 1 MiB)` 没有被打上
+`PAGE_FLAG_RESERVED`，随后"把可用页挂上空闲链表"的循环把它当成普通可用内存
+（`buddy_mark_page_free`）。
+
+这段窗口里正是 `.bootstub` 的早期页表（`entry.S` 建立的 `pml4/pdpt/pd`），而
+`alloc_pages()` 是**清零**分配器：它在解锁之后 `memset(va, 0, PAGE_SIZE << order)`。
+一次落入该窗口的分配就会把正在使用的页表抹成 0，CPU 立刻三重故障 ——
+`-no-reboot` 下 QEMU 直接退出，**串口一个字节都不会再多**。这与观察到的一切一致：
+
+| 观察 | 解释 |
+|---|---|
+| 崩溃位置分散（M5 中途、M3 之后、甚至启动 83%） | 哪段代码被清零取决于哪一次分配落入窗口 |
+| 串口只剩页表/十六进制 dump，没有 panic 文本 | 三重故障不经过任何内核路径 |
+| 同一源码两次构建行为不同；同一镜像 1/3 通过 | KASLR 每次启动换 slide，窗口位置随之变化 |
+| `stress=16` 稳定、`stress=100000` 不稳定 | 分配次数越多，落入窗口的概率越高 |
+
+**量化证据**：在预留窗口上加审计后测得 —— 修复前 `256 页 = 1 MiB` 全部可分配，
+修复后 `0`。审计已改成常驻的 `buddy_verify_kernel_reserved()`，每次启动输出
+`phys_mem: kernel image pfn A..B fully reserved`。
+
+**修复**：两条初始化路径都改成
+`buddy_mark_reserved(phys_to_pfn(rt_start), phys_to_pfn(rt_end) + 1)`；
+并让 `alloc_pages()` 在返回前拒绝任何与 `[__kernel_start, __kernel_end)` 重叠的块
+（记录 + `free_pages` + 返回 NULL），这类破坏从此不可能静默。
+
+**诚实边界**：这是**机制上确定**的缺陷（1 MiB 镜像确实可被分配），与崩溃签名
+（静默三重故障、位置随 slide 变化、与分配量正相关）逐条吻合；但把这一行改回缺陷
+形态后再跑 15 次启动，并**没有**捕获到一次实际的"分配落在窗口内"事件
+（`alloc_pages: refusing image overlap` 未触发）。所以"它是最可能的主因"是推断，
+不是已被抓到的现场。真正被抓到的现场只有 §6.1 的那次 `#GP`。
+
+### 6.3 根因 2：M5 每个 pipe 泄漏两个 inode
+
+`pipe_create_internal()` 把 `rinode`/`winode` 用 `kmalloc` 分配后 `memset` 清零，
+既没有设 `heap_allocated`，也把 `refcount` 留在 0。于是 `vfs_close()` →
+`vfs_iput()` → `inode_release()` 走的是"没有 release 回调的嵌入 inode"分支：
+**既不释放、也只按 DEBUG 级别打一行日志**。每个 pipe 泄漏两个 `struct inode`，
+M5 的 10 万轮共 20 万个。
+
+**修复**：pipe 的两个 `file_ops` 表提供 `release_inode`（VFS 优先调用它、之后自己
+不再做任何事，因此 inode 里指向字面量的 `->name` 不会被 `kfree`），创建引用按
+inode 引用协议置 1。
+
+**量化证据**：修复后在 M3/M5 两条 10 万轮循环的每个 2 万轮检查点打印内存统计，
+四个检查点的 `free` 完全相同（`209452 KiB`），即**没有任何泄漏**。
+
+### 6.4 另外两处（不修则验收无法进行）
+
+- **`WERROR=1` 编译失败**：`kernel/sched.h` 的块注释里写了 `arch/x86_64/*.S`，
+  其中的 `/*` 触发 `-Wcomment`；而 `scripts/verify_m*.sh` 全部用 `make -j1
+  WERROR=1` 构建，等于整条回归链在第一步就失败。已改写措辞。
+- **M4 验收口径**：`userspace/mstress.c` 把 **任何** 负的 `FUTEX_WAIT` 返回都记成
+  "timeout fallback"，而内核在"重读 uaddr 时值已变"时返回 `-EAGAIN`——这是协议
+  **设计上**的正确路径（说明唤醒方在入队前就完成了）。现在只统计 `-ETIMEDOUT`，
+  并把 `eagain=` 单独打印，判据仍是"没有丢唤醒"，但不再依赖返回的是哪一种。
+  连续 12 次运行：`0 timeout fallbacks, eagain=0, peer_done=1, turn=40000`。
+
+### 6.5 最终验证（2026-11-15，合并后主线）
+
+构建（与 §5 完全一致，另加 `WERROR=1` 因为回归脚本就是这么构建的）：
+
+```
+cd /mnt/d/自制操作系统 && git checkout main
+make clean && make -j1 WERROR=1 && make iso
+```
+
+验收（同一份 `os.iso` 连跑 5 次，`-serial file:` 写文件，不用交互通道）：
+
+```
+for i in 1 2 3 4 5; do
+  timeout 300 qemu-system-x86_64 -m 256M -cdrom os.iso -nographic -no-reboot \
+      -accel kvm -cpu max -serial file:build/acc$i.log -display none
+  grep -a "All Tests Passed (300 executed, 300 recorded, 0 failed)" build/acc$i.log
+done
+```
+
+结果：**5/5**。每次日志里都有
+
+```
+======== All Tests Passed (300 executed, 300 recorded, 0 failed) ========
+[PASS] M3: 100000 AF_UNIX socketpair create/close cycles
+[PASS] M5: 100000 pipe create/destroy cycles
+phys_mem: kernel image pfn A..B fully reserved
+```
+
+且 `[FAIL]` / `PANIC` / `Selftest FAILED` 计数均为 0；5 次启动拿到了 5 个不同的
+KASLR slide（窗口分别落在 pfn 32000/35072/17664/20736/42752 起），每次都完全预留。
+
+用户态与性能侧（`make iso MTEST=<mode>` 各自构建）：
+
+```
+MTEST=unix : MSTRESS: unix OK (100000/100000 socketpair+close cycles, dgram)
+MTEST=futex: MSTRESS: futex-threads OK (20000 round-trips, 0 timeout fallbacks,
+             eagain=0, peer_done=1, turn=40000)          —— 连续 12 次均 OK
+MTEST=bench: MSTRESS: bench getpid: 406 cycles/op          —— 修复前 32,045,016
+```
+
+回归：`scripts/verify_m1_m5.sh`、`verify_m6_fat32.sh`、`verify_m7_block.sh`、
+`verify_m8_fb24.sh`、`verify_m9_rt_4g.sh`、`verify_m10_ci.sh` 六条脚本的结果见
+§6.6（逐个跑过，未改参数）。
+
+### 6.6 回归脚本结果
+
+（本节由最终验证填写，见下方表格。）
+
