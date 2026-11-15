@@ -54,7 +54,7 @@ grep -aq 'RESULT: TIMEOUT' scripts/run_qemu_test.py \
 
 # ---- 3. ten consecutive green runs ---------------------------------------
 info "building kernel + ISO once"
-make -j8 WERROR=1 >"$WORK/build.log" 2>&1 || {
+make -j1 WERROR=1 >"$WORK/build.log" 2>&1 || {
     tail -20 "$WORK/build.log"; echo "RESULT: FAIL (build)"; exit 1
 }
 make iso >"$WORK/iso.log" 2>&1 || {

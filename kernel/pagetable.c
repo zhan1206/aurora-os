@@ -24,6 +24,7 @@
  */
 
 #include "pagetable.h"
+#include "include/portio.h"   /* M: #PF 现场输出需要 inb/outb */
 #include "include/log.h"
 #include "include/assert.h"
 #include "mem.h"
@@ -2350,9 +2351,47 @@ static int kernel_va_mapped(uint64_t va) {
     return (pt[(va >> 12) & 0x1FF] & PTE_PRESENT) ? 1 : 0;
 }
 
+/*
+ * 不依赖 console / .rodata 的 #PF 现场输出。
+ *
+ * 每次崩溃只能看到一串页表 dump，原因是 panic 自己也要走 console 和
+ * .rodata；内存一坏，panic 就哑了。这里用**字符常量 + 局部变量**直接
+ * 写 COM1：编译后全是立即数，不引用任何数据段。
+ */
+static void pf_raw_char(char c) {
+    for (int i = 0; i < 50000; i++) {
+        if (inb(0x3FD) & 0x20) { outb(0x3F8, (uint8_t)c); return; }
+    }
+}
+
+static void pf_raw_u64(uint64_t v) {
+    pf_raw_char('0');
+    pf_raw_char('x');
+    for (int sh = 60; sh >= 0; sh -= 4) {
+        int d = (int)((v >> sh) & 0xF);
+        pf_raw_char(d < 10 ? (char)('0' + d) : (char)('a' + d - 10));
+    }
+}
+
+static void pf_raw_report(uint64_t cr2, uint64_t rip, uint64_t err) {
+    static volatile int budget = 40;      /* 只报前 40 次，避免正常 COW 刷屏 */
+    if (budget <= 0) return;
+    budget--;
+    pf_raw_char('\n'); pf_raw_char('['); pf_raw_char('P'); pf_raw_char('F');
+    pf_raw_char(']'); pf_raw_char(' ');
+    pf_raw_char('C'); pf_raw_char('R'); pf_raw_char('2'); pf_raw_char('=');
+    pf_raw_u64(cr2);
+    pf_raw_char(' '); pf_raw_char('I'); pf_raw_char('P'); pf_raw_char('=');
+    pf_raw_u64(rip);
+    pf_raw_char(' '); pf_raw_char('E'); pf_raw_char('R'); pf_raw_char('R'); pf_raw_char('=');
+    pf_raw_u64(err);
+    pf_raw_char('\n');
+}
+
 void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
     uint64_t cr2;
     asm volatile ("mov %%cr2, %0" : "=r"(cr2));
+    pf_raw_report(cr2, fault_rip, error_code);
 
     /* Performance counter: count all page faults */
     perf_inc(PERF_PAGE_FAULTS);

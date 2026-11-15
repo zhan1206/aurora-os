@@ -883,8 +883,20 @@ void panic_raw_banner(const char *tag, uint64_t a, uint64_t b,
     uint64_t vals[4];
     vals[0] = a; vals[1] = b; vals[2] = c; vals[3] = d;
 
+    /*
+     * 串口忙等必须有界。
+     *
+     * 旧代码是 `while ((inb(0x3FD) & 0x20) == 0) { }` —— 没有任何超时。
+     * 一旦 UART 不响应（或被前面的内存破坏波及），panic 的第一行输出就
+     * 永久卡住：串口上一个字节都看不到，只剩后续的页表 dump，
+     * 现场完全丢失。这里每个字符最多等 200000 次轮询，超时就放弃。
+     */
     for (const char *p = tag; p && *p; p++) {
-        while ((inb(0x3FD) & 0x20) == 0) { }
+        int ready = 0;
+        for (int spin = 0; spin < 200000; spin++) {
+            if (inb(0x3FD) & 0x20) { ready = 1; break; }
+        }
+        if (!ready) return;          /* UART 不响应：放弃，别把 panic 变成死锁 */
         outb(0x3F8, (uint8_t)*p);
     }
     for (int i = 0; i < 4; i++) {
@@ -897,7 +909,11 @@ void panic_raw_banner(const char *tag, uint64_t a, uint64_t b,
         }
         buf[19] = '\n';
         for (int k = 0; k < 20; k++) {
-            while ((inb(0x3FD) & 0x20) == 0) { }
+            int ready = 0;
+            for (int spin = 0; spin < 200000; spin++) {
+                if (inb(0x3FD) & 0x20) { ready = 1; break; }
+            }
+            if (!ready) return;
             outb(0x3F8, (uint8_t)buf[k]);
         }
     }

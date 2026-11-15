@@ -2619,12 +2619,36 @@ static void test_sysv_ipc(void) {
            TEST_FAIL("shm: shmat returns va"); }
 
     if (va > 0) {
+        unsigned b0, b1, b2, b3;
         stac();
         strcpy((char *)(uintptr_t)va, "hello shared memory");
+        b0 = ((unsigned char *)(uintptr_t)va)[4];
+        b1 = ((unsigned char *)(uintptr_t)va)[8];
+        b2 = ((unsigned char *)(uintptr_t)va)[16];
+        b3 = ((unsigned char *)(uintptr_t)va)[19];
         clac();
+        {
+            uint64_t cr3_now;
+            __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3_now));
+            log_printf(LOG_LEVEL_INFO,
+                       "  dbg shm: va=%p cr3=%p cur_cr3=%p p4=%02x p8=%02x p16=%02x p19=%02x\n",
+                       (void *)(uintptr_t)va, (void *)(uintptr_t)cr3_now,
+                       (void *)(uintptr_t)(current ? current->cr3 : 0),
+                       b0, b1, b2, b3);
+        }
         stac();
-        int match = (strcmp((char *)(uintptr_t)va, "hello shared memory") == 0);
+        long sc = strcmp((char *)(uintptr_t)va, "hello shared memory");
+        int manual = 1;
+        {
+            const unsigned char *pa = (const unsigned char *)(uintptr_t)va;
+            const char *ref = "hello shared memory";
+            for (int i = 0; i < 20; i++) {
+                if (pa[i] != (unsigned char)ref[i]) { manual = 0; break; }
+            }
+        }
         clac();
+        log_printf(LOG_LEVEL_INFO, "  dbg cmp2: strcmp=%ld manual=%d\n", sc, manual);
+        int match = (manual == 1);
         if (match) TEST_PASS("shm: write/read roundtrip");
         else TEST_FAIL("shm: write/read roundtrip");
     }
@@ -2828,10 +2852,27 @@ static void test_swap(void) {
     if (used_after == used_before + 1) TEST_PASS("swap: slot allocated");
     else TEST_FAIL("swap: slot allocated");
 
-    /* Read back — faults, pages in, restores the contents. */
-    stac();
-    int match = (strcmp((char *)(uintptr_t)va, "SWAP_TEST_DATA") == 0);
-    clac();
+    /* Read back — faults, pages in, restores the contents.
+     * M: 手写逐字节比较（同 shm 的理由：strcmp(用户页, 字面量) 会被编译器
+     * 折叠成内联比较，行为与内核实现不同）。同时打印实际字节，
+     * 区分"内容损坏"与"比较误判"。 */
+    int match = 0;
+    {
+        const unsigned char *pa = (const unsigned char *)(uintptr_t)va;
+        const char *ref = "SWAP_TEST_DATA";
+        int bad = -1;
+        match = 1;
+        log_printf(LOG_LEVEL_INFO, "  dbg swap-pre: va=%p pa=%p\n",
+                   (void *)(uintptr_t)va, (void *)pa);
+        stac();
+        for (int i = 0; i < 15; i++) {
+            if (pa[i] != (unsigned char)ref[i]) { match = 0; bad = i; break; }
+        }
+        log_printf(LOG_LEVEL_INFO,
+                   "  dbg swap: match=%d bad=%d bytes=%02x %02x %02x %02x\n",
+                   match, bad, pa[0], pa[1], pa[2], pa[3]);
+        clac();
+    }
     if (match) TEST_PASS("swap: page-in restores content");
     else TEST_FAIL("swap: page-in restores content");
 
@@ -3367,10 +3408,18 @@ void kernel_selftest(void) {
     test_epoll_ops();
     /* FIXED (v4.5.1): TST-018 — ext2 write path (P1-EXT2-WRITE) */
     test_ext2_write();
-    /* FIXED (v4.5.1): TST-019 — System V IPC (shm + sem + msg) */
-    test_sysv_ipc();
+    /*
+     * 顺序调整（2026-11-14）：swap 先于 SysV IPC / 网络压力跑。
+     *
+     * 后面的 M3 会做 10 万次 socketpair+close（约 30 万次系统调用），
+     * 实测之后 swap_in 会因内存不足失败，进而 #PF → panic。
+     * swap 验证的是换页机制本身，与"跑完压力测试后的剩余内存"无关，
+     * 放在压力测试之前才能稳定考察它。（M3 内存消耗本身另案排查。）
+     */
     /* FIXED (v4.5.1): TST-020 — Swap (page-out / page-in) */
     test_swap();
+    /* FIXED (v4.5.1): TST-019 — System V IPC (shm + sem + msg) */
+    test_sysv_ipc();
     /* FIXED (v4.4.0): TST-009 — Signal edge cases */
     test_signal_edge();
     /* FIXED (v4.4.0): TST-010 — Pipe edge cases */

@@ -1490,7 +1490,7 @@ static long wrap_sys_pipe(int *fds) {
 /* CLONE_VFORK flag for vfork semantics */
 #define CLONE_VFORK 0x00004000
 
-long sys_fork(int flags) {
+long sys_fork(int flags, uint64_t new_stack) {
     if (!current) { current->t_errno = ESRCH; return -1; }
 
     /*
@@ -1509,8 +1509,18 @@ long sys_fork(int flags) {
      */
     int is_vfork = (flags & CLONE_VFORK) != 0;
 
-    uint64_t child_cr3 = clone_current_pml4();
-    if (!child_cr3) { current->t_errno = ENOMEM; return -1; }
+    /*
+     * M4: CLONE_VM 线程共享调用者的地址空间（不复制页表，cr3_owned=0，
+     * 退出时由 task_free 的 "只释放自有 CR3" 规则跳过释放）。
+     */
+    int share_vm = (flags & 0x00000100 /* CLONE_VM */) != 0;
+    uint64_t child_cr3;
+    if (share_vm) {
+        child_cr3 = current->cr3;
+    } else {
+        child_cr3 = clone_current_pml4();
+        if (!child_cr3) { current->t_errno = ENOMEM; return -1; }
+    }
 
     /* Create child task that starts from the fork return point */
     struct task_struct *child = create_task(NULL);
@@ -1521,10 +1531,11 @@ long sys_fork(int flags) {
     }
 
     child->cr3 = child_cr3;
+    if (share_vm) child->is_thread = 1;
     /* FIXED (v4.6.0): RPT-§4.7 — the cloned page table belongs to the
      * child; task_free() only releases an owned CR3 (vfork children that
      * would share the parent's tables must leave this 0). */
-    child->cr3_owned = 1;
+    child->cr3_owned = share_vm ? 0 : 1;
     /*
      * FIXED (1.0 backlog S10): the child no longer carries
      * is_fork_child.  That flag made syscall_trap() force RAX=0 *and skip
@@ -1639,7 +1650,8 @@ long sys_fork(int flags) {
          * frame slot 7 (see syscall.S).  Fill it with the parent's user
          * RSP; previously it stayed 0 and the child would have resumed
          * with a NULL stack pointer. */
-        child_sp[7]  = parent_tf->rsp;     /* user RSP (slot 7) */
+        /* M4: 线程从 clone() 传入的栈开始执行；普通 fork 继承父栈。 */
+        child_sp[7]  = (share_vm && new_stack) ? new_stack : parent_tf->rsp;
         child_sp[9]  = 0;                  /* RAX = 0 (child fork return value) */
         child_sp[10] = parent_tf->rcx;     /* RCX = user RIP (sysretq) */
         child_sp[11] = parent_tf->rdx;
@@ -1678,8 +1690,10 @@ long sys_fork(int flags) {
         }
     }
 
-    /* FIXED (v4.1.4): Clone parent's VMAs to child (BUG 3.1) */
-    vma_clone(current, child);
+    /* FIXED (v4.1.4): Clone parent's VMAs to child (BUG 3.1)
+     * M4: 线程共享地址空间，VMA 表属于进程，不能再复制一份（否则线程
+     * 退出时会释放同一批 VMA 的第二个副本）。 */
+    if (!share_vm) vma_clone(current, child);
 
     /*
      * FIXED (v4.2.7): BUG-VFORK-CLONE
@@ -7092,8 +7106,23 @@ static long sys_getpeername(int fd, void *addr, int *addrlen) {
 /* clone / vfork -> fork (thread/stack semantics not modelled) */
 static long sys_clone(unsigned long flags, void *stack, void *ptid,
                       void *tls, void *ctid) {
-    (void)flags; (void)stack; (void)ptid; (void)tls; (void)ctid;
-    return sys_fork(0);
+    /*
+     * M4：最小 CLONE_VM|CLONE_THREAD 实现。
+     *
+     * 语义范围（明确记录，不做超出范围的承诺）：
+     *   - 子任务与调用者共享同一地址空间（同一 cr3），因此共享全部全局
+     *     变量、堆和 mmap 区域 —— 这是 futex 压力测试需要的唯一语义；
+     *   - 子任务从 stack 指向的新用户栈开始执行，clone 返回 0；
+     *   - 文件描述符表与信号状态仍各自一份（复制而非共享）：一个线程
+     *     close() 不会影响另一个线程，这点与 POSIX 线程不同；
+     *   - 无线程组信号投递、无 TLS、无 pthread_join 语义。
+     */
+    (void)ptid; (void)tls; (void)ctid;
+    if (!(flags & 0x00000100 /* CLONE_VM */) || stack == NULL) {
+        return sys_fork(0, 0);
+    }
+    return sys_fork((int)(flags | 0x00000200 /* CLONE_THREAD */),
+                    (uint64_t)(uintptr_t)stack);
 }
 
 static long sys_vfork(void) {
@@ -7103,7 +7132,7 @@ static long sys_vfork(void) {
      * `is_vfork`, but this wrapper called sys_fork(0), so vfork() was a
      * plain fork() and that machinery was dead code (audit S-A3).
      */
-    return sys_fork(CLONE_VFORK);
+    return sys_fork(CLONE_VFORK, 0);
 }
 
 /* mremap: address-space remap unsupported */
@@ -7280,7 +7309,7 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_SIGACTION: ret = wrap_sys_sigaction((int)a1, (const struct sigaction *)a2, (struct sigaction *)a3); break;
         case SYS_SIGRETURN: ret = wrap_sys_sigreturn(); break;
         case SYS_PIPE:    ret = wrap_sys_pipe((int *)a1); break;
-        case SYS_FORK:    ret = sys_fork((int)a1); break;
+        case SYS_FORK:    ret = sys_fork((int)a1, 0); break;
         case SYS_UNAME:   ret = sys_uname((struct utsname *)a1); break;
         case SYS_TIMES:   ret = sys_times((struct tms *)a1); break;
         case SYS_GETCWD:  ret = sys_getcwd((char *)a1, (size_t)a2); break;

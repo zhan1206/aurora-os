@@ -379,7 +379,7 @@ int sys_pipe(int *fds);
 int pipe_create_internal(int *kfds);
 
 /* System call implementations (from syscall.c) */
-long sys_fork(int flags);  /* FIXED (v4.4.2): BUILD-10 — signature matches implementation */
+long sys_fork(int flags, uint64_t new_stack);  /* FIXED (v4.4.2): BUILD-10 — signature matches implementation */
 
 /* FIXED (v4.2.3): New POSIX syscall implementations */
 long sys_sigprocmask(int how, const uint64_t *set, uint64_t *oldset);

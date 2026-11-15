@@ -520,11 +520,27 @@ static int pipe_close(struct inode *inode, struct file *filp) {
     return 0;
 }
 
+/*
+ * M5-FIX: pipe inodes are plain kmalloc() allocations owned by the VFS
+ * (they have no filesystem container and no dentry binding), but
+ * pipe_create_internal() left inode->heap_allocated at 0.  inode_release()
+ * therefore took the "embedded inode without a release callback" branch and
+ * neither freed the inode nor reported anything above debug level: every
+ * pipe leaked two struct inode for the lifetime of the boot.  A container
+ * that owns the allocation must provide release_inode, which is exactly the
+ * hook the VFS calls first (and after which it does nothing else), so the
+ * inode's literal ->name is never handed to kfree().
+ */
+static void pipe_inode_release(struct inode *inode) {
+    kfree(inode);
+}
+
 static struct file_ops pipe_read_ops = {
     .open  = pipe_open,
     .read  = pipe_read,
     .write = NULL,       /* read end doesn't support write */
     .close = pipe_close,
+    .release_inode = pipe_inode_release,
 };
 
 static struct file_ops pipe_write_ops = {
@@ -532,6 +548,7 @@ static struct file_ops pipe_write_ops = {
     .read  = NULL,       /* write end doesn't support read */
     .write = pipe_write,
     .close = pipe_close,
+    .release_inode = pipe_inode_release,
 };
 
 /* ================================================================
@@ -571,6 +588,8 @@ int pipe_create_internal(int *kfds) {
     rinode->ops  = &pipe_read_ops;
     rinode->priv = ring;
     rinode->nlink = 1;   /* P1-NLINK: pipes report one link (POSIX) */
+    /* M5-FIX: inode reference protocol rule 1 — creation reference. */
+    rinode->refcount = 1;
     ring->read_inode = rinode;  /* FIXED (v4.2.0): back-pointer for cleanup */
 
     /* Create write-end inode */
@@ -581,6 +600,7 @@ int pipe_create_internal(int *kfds) {
     winode->ops  = &pipe_write_ops;
     winode->priv = ring;
     winode->nlink = 1;   /* P1-NLINK */
+    winode->refcount = 1;
     ring->write_inode = winode;  /* FIXED (v4.2.0): back-pointer for cleanup */
 
     /* Create file objects */

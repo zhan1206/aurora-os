@@ -1153,7 +1153,34 @@ void unix_link_pair(struct unix_sock *a, struct unix_sock *b) {
  * proves the object is actually released (kmalloc would fail otherwise).
  * ================================================================ */
 int unix_close_stress(int iterations) {
+    /*
+     * M3 拆分诊断（2026-11-14）：`stress_mode` 选择压测形态，用来区分
+     * "单个对象创建/销毁"与"成对 link + 双关闭"哪一段在高频下失衡。
+     *   0 = 成对（默认，原行为）
+     *   1 = 单对象 create+close
+     *   2 = 成对创建后只关 a（b 故意泄漏，仅用于定位，不要长期保留）
+     */
+    int mode = 0;
+    {
+        extern int cmdline_get_value(const char *key, char *out, unsigned long cap);
+        char v[8];
+        if (cmdline_get_value("stress_mode", v, sizeof(v)) == 0) {
+            mode = (v[0] == '1') ? 1 : (v[0] == '2') ? 2 : 0;
+        }
+        if (mode) log_printf(LOG_LEVEL_INFO, "  m3: stress_mode=%d\n", mode);
+    }
     for (int i = 0; i < iterations; i++) {
+        if (mode == 1) {
+            struct unix_sock *s1 = unix_socket_create(SOCK_STREAM);
+            if (!s1) return 0;
+            unix_close(s1);
+        } else if (mode == 2) {
+            struct unix_sock *p = unix_socket_create(SOCK_STREAM);
+            struct unix_sock *q = unix_socket_create(SOCK_STREAM);
+            if (!p || !q) return 0;
+            unix_link_pair(p, q);
+            unix_close(p);
+        } else {
         struct unix_sock *a = unix_socket_create(SOCK_STREAM);
         if (!a) return 0;
         struct unix_sock *b = unix_socket_create(SOCK_STREAM);
@@ -1161,6 +1188,11 @@ int unix_close_stress(int iterations) {
         unix_link_pair(a, b);
         unix_close(a);
         unix_close(b);
+        }
+        /* 进度打点：崩溃时能知道停在第几轮（每 5000 轮一条）。 */
+        if ((i % 5000) == 4999) {
+            log_printf(LOG_LEVEL_INFO, "  m3: %d/%d\n", i + 1, iterations);
+        }
     }
     return 1;
 }

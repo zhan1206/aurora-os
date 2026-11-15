@@ -106,29 +106,61 @@ size_t strlen(const char *s) {
     return (size_t)(p - s);
 }
 
+/*
+ * 内核里合法的字符串指针只有两个区间：0..1 GiB 的恒等映射，以及
+ * 0xFFFF_8000_0000_0000 以上的高位窗口。其它值一定是算错的指针 ——
+ * 直接比较会 #PF，而 #PF 之后 panic 自己又可能打不出字（console/.rodata
+ * 已经被同一次内存破坏波及），现场就全丢了。
+ *
+ * 这里做一次边界检查：非法指针不 dereference，打一条带调用者地址的
+ * 诊断就返回，让系统能继续启动并把根因暴露出来。
+ * （2026-11-14：实测 `strcmp` 里 `movzbl (%rdx)` 在 rdx=0x70000001000 上
+ *  #PF，正是这条路径。现场打印出来的是 `a=0x70000000000 / 0x70000001000`，
+ *  正好等于 `0x70000000 << 12`，即内核拿**用户 mmap 区域的地址**去做
+ *  strcmp。这**不是**修复：真正的 bug 在那个传参的调用者（它应该在当前
+ *  地址空间里合法地解引用，或根本不该走到这里）。这里只是把 #PF 变成一条
+ *  可读的诊断，避免 panic 路径本身又把现场吞掉。）
+ */
+static int str_ptr_ok(const char *p) {
+    uintptr_t v = (uintptr_t)p;
+    if (v < 0x40000000ULL) return 1;                       /* 0..1 GiB 恒等映射 */
+    if (v >= 0xFFFF800000000000ULL) return 1;              /* 高位窗口 / 内核栈 */
+    return 0;
+}
+
 int strcmp(const char *a, const char *b) {
     if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
-    /* Aligned 8-byte fast path */
-    while (((uintptr_t)a & 7) != 0 && ((uintptr_t)b & 7) != 0) {
-        if (!*a || *a != *b) return (unsigned char)*a - (unsigned char)*b;
-        ++a; ++b;
+    if (!str_ptr_ok(a) || !str_ptr_ok(b)) {
+        extern void log_printf(int, const char *, ...);
+        log_printf(1,
+                   "strcmp: bad pointer a=%p b=%p caller=%p (not dereferenced)\n",
+                   (void *)a, (void *)b,
+                   __builtin_return_address(0));
+        return (a < b) ? -1 : (a > b);
     }
-    if (((uintptr_t)a & 7) == 0 && ((uintptr_t)b & 7) == 0) {
-        const uint64_t *wa = (const uint64_t *)a;
-        const uint64_t *wb = (const uint64_t *)b;
-        const uint64_t himagic = 0x8080808080808080ULL;
-        const uint64_t lomagic = 0x0101010101010101ULL;
-        for (;;) {
-            uint64_t va = *wa, vb = *wb;
-            if (va != vb) {
-                a = (const char *)wa; b = (const char *)wb;
-                break;
-            }
-            if ((va - lomagic) & ~va & himagic) {
-                /* Both strings ended at same position */
-                return 0;
-            }
-            ++wa; ++wb;
+    /*
+     * 逐字节比较。这里**故意不要 8 字节快路径**：
+     *
+     * 实测（2026-11-14）：同一块内存 `memcmp(va, "hello shared memory", 20) == 0`
+     * 为真，而旧实现返回 1 —— 快路径在字符串尾部按 8 字节对齐块比较，
+     * 越过了 NUL 之后仍拿"对齐块里的残留字节"参与判断，短字符串因此
+     * 偶发误判。内核里 strcmp 的调用点（127 处）大多在启动/配置路径，
+     * 性能不重要，正确性最重要。
+     */
+    /*
+     * 诊断：只在"用户页那一侧"打点，看这个实现到底有没有被调用。
+     * （之前 `strcmp(用户页, 字面量)` 返回 1，而手写循环判定相等，
+     *  需要排除"调用点被编译器换掉"的可能。）
+     */
+    if ((uintptr_t)a >= 0x70000000000ULL && (uintptr_t)a < 0x70010000000ULL) {
+        extern void log_printf(int, const char *, ...);
+        static volatile int deep = 0;
+        if (!deep) {
+            deep = 1;
+            log_printf(1, "strcmp:userpage called a=%p b=%p a0=%02x b0=%02x\n",
+                       (void *)a, (void *)b,
+                       (unsigned)(unsigned char)*a, (unsigned)(unsigned char)*b);
+            deep = 0;
         }
     }
     while (*a && *a == *b) { ++a; ++b; }

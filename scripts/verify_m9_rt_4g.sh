@@ -49,7 +49,7 @@ trap cleanup EXIT
 echo "=== M9 1-4 GiB runtime services (accel=$ACCEL, timeout=${TIMEOUT}s) ==="
 
 info "building kernel + UEFI loader"
-make -j8 WERROR=1 >"$WORK/build.log" 2>&1 || {
+make -j1 WERROR=1 >"$WORK/build.log" 2>&1 || {
     tail -20 "$WORK/build.log"; echo "RESULT: FAIL (build)"; exit 1
 }
 make uefi >"$WORK/uefi.log" 2>&1
