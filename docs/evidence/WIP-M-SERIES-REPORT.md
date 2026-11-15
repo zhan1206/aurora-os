@@ -328,3 +328,52 @@ MTEST=bench: MSTRESS: bench getpid: 406 cycles/op          —— 修复前 32,0
 才是上面那条真实的 M1 TCP 缺陷。也就是说：**先排掉工具链假失败，剩下的失败
 才是真失败**。
 
+
+### 6.7 最终重建后的复验（含 §6.4b 的 `yield()` 修复）
+
+§6.4b 改动了 `kernel/sched.c`，所以整个验收在**最后一次重建**上又跑了一遍：
+
+```
+make clean && make -j1 WERROR=1 && make iso      # BUILD OK
+md5sum os.iso  -> 39b02c6dc6c64db43459b67aa5182a11
+5x: timeout 300 qemu-system-x86_64 -m 256M -cdrom os.iso -nographic \
+        -no-reboot -accel kvm -cpu max -serial file:accN.log -display none
+-> 5/5 "All Tests Passed (300 executed, 300 recorded, 0 failed)"
+```
+
+同一份 ISO（`39b02c6…`）连跑 5 次全部通过，每次都有
+`[PASS] M3: 100000 …`、`[PASS] M5: 100000 …` 与
+`phys_mem: kernel image pfn …  fully reserved`，`[FAIL]/PANIC/Selftest FAILED` 为 0。
+
+用户态与性能（`MTEST=<mode>` 各自构建，均在 `yield()` 修复之后）：
+
+```
+MTEST=unix : MSTRESS: unix OK (100000/100000 socketpair+close cycles, dgram)
+MTEST=futex: MSTRESS: futex-threads OK (20000 round-trips, 0 timeout fallbacks,
+             eagain=0, peer_done=1, turn=40000)    —— 空闲机器 5/5、修复前 12/12
+MTEST=bench: MSTRESS: bench getpid: 240 cycles/op   —— 修复前 32,045,016
+```
+
+---
+
+## 7. 后续待办（2026-11-15 收尾时仍未完成的部分）
+
+1. **`scripts/verify_m1_m5.sh` 的用户态 TCP 段** —— 6 条回归脚本里唯一未绿的
+   那一条。现状：3/3 TCP 连接能建立，`write()` 立刻返回 `ECONNRESET`
+   （errno=104），`MSTRESS: epoll` 因此判失败。这一条在 `docs/evidence/M-SERIES.md`
+   与 `LIMITATIONS.md` 里**早已记为未修**（"M1 guest 内 TCP 回环写"），本轮未改
+   TCP，属未完成项而不是本轮引入的回归。下一步建议：在 `tcp_output()` 里打印
+   每段的 SEQ/FLAGS/校验和，与宿主 SLIRP 回 RST 的时间点对齐，先判断是"握手后
+   第一段数据被拒"还是"包内容/校验和坏了"。
+2. **`make doc-check` 未跑** —— 本轮改了 `CHANGELOG.md` 与 `M-SERIES.md` 的正文
+   （含数字），建议在干净树上跑一次
+   `make doc-check && bash scripts/audit_changelog.sh`。
+3. **v4.9.0 只是"未发布（目标 v4.9.0）"条目** —— 没有打 tag，也没动
+   `kernel/include/version.h`（仍是 4.8.0）。若要正式发布，需同时改
+   `version.h`、README 版本徽章与 CHANGELOG 标题，再跑 `audit_changelog.sh`。
+4. **`futex-threads` 的偶发超时**：空闲机器 17/18 次为 0 timeout；唯一一次
+   `3/20000` 出现在刚跑完 16 路构建之后，最可能是宿主调度延迟超过 200 ms 的
+   deadline，而不是丢唤醒（那一次 `eagain=0`，说明不是良性的值竞态）。若要彻底
+   排除，可把等待改成"超时后先重读值再计数"，或把 200 ms 放宽。
+5. 按交接要求**保持未做**：M8 的 16bpp 端到端、L8 的完整 pthread 语义
+   （TLS / 取消 / join / CLONE_FILES 真共享）。
