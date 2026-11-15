@@ -312,7 +312,7 @@ struct task_struct {
     /* M4: CLONE_VM 线程标志。与进程的区别：地址空间是借来的
      * （cr3_owned == 0，退出时不释放）、没有自己的 VMA 副本。
      *
-     * ⚠️ 必须留在结构体**最后**：arch/x86_64/*.S 里有硬编码的
+     * ⚠️ 必须留在结构体**最后**：arch/x86_64/ 下的汇编文件里有硬编码的
      * task_struct 字段偏移（current_tf / preempt_count / cr3 等），
      * 在中间插入字段会移动所有后续字段，导致汇编读到错误位置 ——
      * 实测表现为启动 logo 之后 kernel panic（panic 输出又依赖被破坏的

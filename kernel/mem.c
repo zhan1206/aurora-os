@@ -411,6 +411,35 @@ static struct page *buddy_merge(struct page *p) {
     return buddy_merge(merged);
 }
 
+/*
+ * Verify that no page of the (possibly KASLR-relocated) kernel image ended
+ * up on a free list.  This is the exact failure mode of the
+ * buddy_mark_reserved() unit bug fixed in phys_mem_init(): the reservation
+ * is security critical, so it is checked instead of assumed.
+ */
+static void buddy_verify_kernel_reserved(void) {
+    extern uint8_t __kernel_start[];
+    extern uint8_t __kernel_end[];
+    uint64_t s = (uint64_t)(uintptr_t)__kernel_start;
+    uint64_t e = (uint64_t)(uintptr_t)__kernel_end;
+    uint64_t unreserved = 0;
+    for (uint64_t p = phys_to_pfn(s); p < phys_to_pfn(e); ++p)
+        if (!(page_array[p].flags & PAGE_FLAG_RESERVED)) unreserved++;
+    if (unreserved) {
+        log_printf(LOG_LEVEL_ERR,
+                   "phys_mem: BUG — %lu page(s) of the kernel image are allocatable "
+                   "(pfn %lu..%lu)\n",
+                   (unsigned long)unreserved,
+                   (unsigned long)phys_to_pfn(s),
+                   (unsigned long)phys_to_pfn(e));
+    } else {
+        log_printf(LOG_LEVEL_INFO,
+                   "phys_mem: kernel image pfn %lu..%lu fully reserved\n",
+                   (unsigned long)phys_to_pfn(s),
+                   (unsigned long)phys_to_pfn(e));
+    }
+}
+
 /* ================================================================
  * Public API: Physical Memory
  * ================================================================ */
@@ -649,8 +678,20 @@ void phys_mem_init(void *mb_info) {
                    "phys_mem: reserving relocated kernel 0x%llx-0x%llx (slide 0x%llx)\n",
                    (unsigned long long)rt_start, (unsigned long long)rt_end,
                    (unsigned long long)kaslr_offset);
-        buddy_mark_reserved(rt_start / PAGE_SIZE,
-                            (rt_end + PAGE_SIZE - 1) / PAGE_SIZE);
+        /*
+         * L1-BUGFIX: buddy_mark_reserved() takes PFNs, and PFN 0 is
+         * phys_mem_base (1 MiB), not physical address 0.  Passing the
+         * addresses divided by PAGE_SIZE shifted the whole reservation
+         * *up* by exactly phys_mem_base, so physical
+         * [rt_start, rt_start + 1 MiB) — the lowest megabyte of the
+         * relocated image — stayed in the free lists and was handed out by
+         * the page allocator.  That window holds the .bootstub early page
+         * tables (pml4/pdpt/pd from entry.S), so one zeroing allocation
+         * landing inside it destroyed the live page tables and the CPU
+         * triple-faulted with no output at all.
+         */
+        buddy_mark_reserved(phys_to_pfn(rt_start),
+                            phys_to_pfn(rt_end) + 1);
     }
 
     uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
@@ -689,6 +730,7 @@ void phys_mem_init(void *mb_info) {
     }
 
     buddy_coalesce_all();
+    buddy_verify_kernel_reserved();
 
     log_printf(LOG_LEVEL_INFO, "phys_mem: buddy system initialized, free pages = %d\n",
                (int)stat_total_pages);
@@ -803,8 +845,19 @@ void phys_mem_init_uefi(void *bi_raw) {
                    "phys_mem: reserving relocated kernel 0x%llx-0x%llx (slide 0x%llx)\n",
                    (unsigned long long)rt_start, (unsigned long long)rt_end,
                    (unsigned long long)kaslr_offset);
-        buddy_mark_reserved(rt_start / PAGE_SIZE,
-                            (rt_end + PAGE_SIZE - 1) / PAGE_SIZE);
+        /*
+         * L1-BUGFIX: buddy_mark_reserved() takes PFNs, and PFN 0 is
+         * phys_mem_base (1 MiB), not physical address 0.  Passing the
+         * addresses divided by PAGE_SIZE shifted the whole reservation
+         * *up* by exactly phys_mem_base, so physical
+         * [rt_start, rt_start + 1 MiB) — the lowest megabyte of the
+         * relocated image — stayed in the free lists.  That window holds
+         * the .bootstub early page tables (pml4/pdpt/pd from entry.S), so
+         * one zeroing allocation landing inside it destroyed the live page
+         * tables and the CPU triple-faulted with no output at all.
+         */
+        buddy_mark_reserved(phys_to_pfn(rt_start),
+                            phys_to_pfn(rt_end) + 1);
     }
 
     uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
@@ -812,7 +865,8 @@ void phys_mem_init_uefi(void *bi_raw) {
     if (heap_end_pfn > total_phys_pages) heap_end_pfn = total_phys_pages;
     buddy_mark_reserved(heap_start_pfn, heap_end_pfn);
 
-    /* Mark conventional memory regions as available based on the
+    /*
+     * Mark conventional memory regions as available based on the
      * UEFI memory map. We do NOT do a blanket mark_available first,
      * because that would incorrectly add non-Conventional pages
      * (ACPI, MMIO, reserved) to the free lists, causing double-counting
@@ -841,6 +895,7 @@ void phys_mem_init_uefi(void *bi_raw) {
     }
 
     buddy_coalesce_all();
+    buddy_verify_kernel_reserved();
 
     log_printf(LOG_LEVEL_INFO, "phys_mem_uefi: buddy system initialized, free pages = %d\n",
                (int)stat_total_pages);
@@ -946,6 +1001,34 @@ void *alloc_pages(uint32_t order) {
     }
 
     buddy_unlock();
+
+    /*
+     * Invariant guard: never hand out memory that belongs to the kernel
+     * image.  alloc_pages() is a zeroing allocator, so a block overlapping
+     * .text/.rodata/.data/.bss (or the .bootstub page tables) is destroyed
+     * silently and the machine triple-faults with no diagnostic at all.
+     * Failing the allocation loudly is strictly better than corrupting the
+     * kernel, and the check costs two comparisons per allocation.
+     */
+    {
+        extern uint8_t __kernel_start[];
+        extern uint8_t __kernel_end[];
+        uint64_t ks = (uint64_t)(uintptr_t)__kernel_start;
+        uint64_t ke = (uint64_t)(uintptr_t)__kernel_end;
+        uint64_t blk_end = (uint64_t)(uintptr_t)pa +
+                           ((uint64_t)PAGE_SIZE << order);
+        if ((uint64_t)(uintptr_t)pa < ke && blk_end > ks) {
+            log_printf(LOG_LEVEL_ERR,
+                       "alloc_pages: refusing image overlap order=%d pa=0x%llx..0x%llx "
+                       "kernel=0x%llx..0x%llx\n",
+                       (int)order,
+                       (unsigned long long)(uint64_t)(uintptr_t)pa,
+                       (unsigned long long)blk_end,
+                       (unsigned long long)ks, (unsigned long long)ke);
+            free_pages((void *)(uintptr_t)pa, order);
+            return NULL;
+        }
+    }
 
     /*
      * Identity-mapping cast: physical addresses within the first 1GB

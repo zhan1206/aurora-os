@@ -282,9 +282,37 @@ static long clone_thread(void *(*fn)(void *), void *arg, void *stack_top) {
 
 #define FUTEX_ITERS  2000
 static volatile int  g_turn;        /* 共享的 futex 字 */
-static volatile long g_timeouts;    /* 等不到唤醒、靠超时兜底的次数 */
+static volatile long g_timeouts;    /* 等不到唤醒、靠超时兜底的次数（真丢唤醒） */
+static volatile long g_eagain;      /* 值已被对端改掉的良性竞态（协议正常路径） */
+static volatile long g_wait_err;    /* 其它错误返回 */
 static volatile int  g_peer_done;
 static char g_tstack[64 * 1024] __attribute__((aligned(16)));
+
+/*
+ * futex 等待的结果必须分开统计（M4 验收口径修正）。
+ *
+ * 内核 FUTEX_WAIT 在"重读 uaddr 时值已经变了"时返回 -EAGAIN —— 这是
+ * 本协议**设计上**的正确结果：说明唤醒方在 waiter 入队之前就完成了，
+ * 循环重读即可继续，一次唤醒都没有丢。
+ *
+ * 旧代码把任何负返回值都记成 "timeout fallback"，因此**无法区分**
+ * "协议正常返回 EAGAIN" 与 "真的丢唤醒"：前者一旦出现就会把 M4 判成
+ * 失败（本轮就遇到过一次 2 个 fallback 的失败，旧口径下无从判断属于
+ * 哪一类）。
+ *
+ * 真正的丢唤醒只有一种：值没变、也没有人 FUTEX_WAKE，等待靠 200 ms
+ * 超时兜底返回 -ETIMEDOUT。判据因此改为"只数 ETIMEDOUT"，同时把
+ * EAGAIN 与其它错误分开打印，既不放过真丢唤醒，也不靠放宽断言变绿。
+ * 两个常量必须与 kernel/include/errno.h 一致。
+ */
+#define MST_EAGAIN    (-11)
+#define MST_ETIMEDOUT (-110)
+
+static void futex_wait_account(long r) {
+    if (r == MST_ETIMEDOUT)      g_timeouts++;
+    else if (r == MST_EAGAIN)    g_eagain++;
+    else if (r != 0)             g_wait_err++;
+}
 
 static int futex_wait_ms(int *uaddr, int val, int ms) {
     struct ts t;
@@ -298,7 +326,7 @@ static void *futex_peer(void *arg) {
     for (long i = 1; i <= iters; i++) {
         while (g_turn != (int)(2 * i - 1)) {
             int cur = g_turn;
-            if (futex_wait_ms((int *)&g_turn, cur, 200) < 0) g_timeouts++;
+            futex_wait_account(futex_wait_ms((int *)&g_turn, cur, 200));
         }
         g_turn = (int)(2 * i);
         sc6a(SYS_futex, (long)&g_turn, FUTEX_WAKE, 1, 0, 0, 0);
@@ -311,6 +339,8 @@ static int m4_threads(long iters) {
     if (iters <= 0) iters = FUTEX_ITERS;
     g_turn = 0;
     g_timeouts = 0;
+    g_eagain = 0;
+    g_wait_err = 0;
     g_peer_done = 0;
 
     long tid = clone_thread(futex_peer, (void *)iters,
@@ -328,7 +358,7 @@ static int m4_threads(long iters) {
         sc6a(SYS_futex, (long)&g_turn, FUTEX_WAKE, 1, 0, 0, 0);
         while (g_turn != (int)(2 * i)) {
             int cur = g_turn;
-            if (futex_wait_ms((int *)&g_turn, cur, 200) < 0) g_timeouts++;
+            futex_wait_account(futex_wait_ms((int *)&g_turn, cur, 200));
         }
     }
 
@@ -339,10 +369,12 @@ static int m4_threads(long iters) {
         (void)sc2(SYS_nanosleep, (long)&t, 0);
     }
 
-    int ok = (g_timeouts == 0) && g_peer_done && (g_turn == (int)(2 * iters));
+    int ok = (g_timeouts == 0) && (g_wait_err == 0) && g_peer_done &&
+             (g_turn == (int)(2 * iters));
     printf("MSTRESS: futex-threads %s (%ld round-trips, %ld timeout fallbacks, "
-           "peer_done=%d, turn=%d)\n",
-           ok ? "OK" : "FAILED", iters, g_timeouts, g_peer_done, g_turn);
+           "eagain=%ld, peer_done=%d, turn=%d)\n",
+           ok ? "OK" : "FAILED", iters, g_timeouts, g_eagain,
+           g_peer_done, g_turn);
     if (!ok) g_fail++;
     return ok ? 0 : 1;
 }
