@@ -116,7 +116,7 @@ MSTRESS: ALL OK
 ```
 mtest: launching /mstress (futex)
 mstress: M4 thread started, tid=7, stack=0x400160c0
-MSTRESS: futex-threads OK (20000 round-trips, 0 timeout fallbacks, peer_done=1, turn=40000)
+MSTRESS: futex-threads OK (20000 round-trips, 0 timeout fallbacks, eagain=0, peer_done=1, turn=40000)
 ```
 
 `0 timeout fallbacks` = 两万个往返里没有丢过一次唤醒。

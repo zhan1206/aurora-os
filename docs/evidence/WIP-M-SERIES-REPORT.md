@@ -235,6 +235,34 @@ inode 引用协议置 1。
   并把 `eagain=` 单独打印，判据仍是"没有丢唤醒"，但不再依赖返回的是哪一种。
   连续 12 次运行：`0 timeout fallbacks, eagain=0, peer_done=1, turn=40000`。
 
+### 6.4b 根因 3（本分支引入的回归）：调度修复让 `yield()` 变成空操作
+
+`ee0a889` 的单核优化在 `schedule()` 里加了一个捷径：如果就绪树里最小的是
+current 自己（`next == NULL`），就不再让出 CPU，而是给 current 记 vruntime 后直接
+返回。问题是这条捷径对**从 `yield()` 进来的** `schedule()` 也生效。
+
+单核、其它任务都阻塞时，`yield()` 唯一能让出的对象就是 idle；捷径一跳过，
+`yield()` 就变成空操作。而 **idle 循环是唯一调用 `console_poll_serial()`、
+`net_poll()`、`hid_poll()/xhci_poll()`、`drm_input_poll()()` 的地方**（
+`kernel/main.c` 末尾那个 `while (1)`）：任务只要在一个 `yield()` 循环里等东西
+（登录提示就是这么等的），idle 再也跑不到，**串口键盘输入从此没人读**。
+
+现象与证据：系统正常启动、串口打出 `Username: `，然后**一个字节都不再有反应**
+（不回显、不报错）。`scripts/interactive_shell_test.py` 打不进去 "guest"，
+于是 `scripts/verify_m1_m5.sh` 的用户态那半段与 `scripts/verify_m6_fat32.sh`
+的 `bigwrite /BIG.BIN 200` 全部报 "no prompt after …"、0 字节返回。
+
+**修复**：用 per-CPU 的 `sched_yield_pending` 标记"这次 `schedule()` 来自
+`yield()`"，捷径在这种情况下跳过，走原来的路径（可以选 `local_idle`）。
+抢占检查点（`check_resched()`）仍然享受这条捷径，所以 10 ms → 70 ns 的收益不受影响。
+
+**验证**：同一条命令修复前超时等不到提示符；修复后
+
+```
+python3 scripts/interactive_shell_test.py --accel kvm --cmd "ls /"
+-> guest 登录成功、ls / 列出 ramfs、提示符 "guest@aurora:/$" 回来、rc=0
+```
+
 ### 6.5 最终验证（2026-11-15，合并后主线）
 
 构建（与 §5 完全一致，另加 `WERROR=1` 因为回归脚本就是这么构建的）：
@@ -281,5 +309,22 @@ MTEST=bench: MSTRESS: bench getpid: 406 cycles/op          —— 修复前 32,0
 
 ### 6.6 回归脚本结果
 
-（本节由最终验证填写，见下方表格。）
+| 脚本 | 结果 | 说明 |
+|---|---|---|
+| `verify_m1_m5.sh` | 内核层 **PASS（13/13 断言 + 300 项自检）**；用户态段 **FAIL** | `mstress all 500 10.0.2.2:5555` 能建立 3/3 TCP 连接，但 `write()` 立刻返回 `ECONNRESET`（`MSTRESS: FAIL write (0, -1) errno=104`），`MSTRESS: epoll` 判失败。这就是 `docs/evidence/M-SERIES.md` 与 `LIMITATIONS.md` 里早已记为**未修**的 M1 TCP 写路径缺陷，本轮不在 M3/M4 收尾范围，未改动 TCP。 |
+| `verify_m6_fat32.sh` | **PASS** | 200 MiB 写入 → 断电 → 宿主 fsck → 重启后 guest 全量读回一致。注意：这一段在 §6.4b 的 `yield()` 修复之前是**不可能**通过的（卡在 shell 收不到输入）。 |
+| `verify_m7_block.sh` | **PASS** | virtio-blk 与 NVMe 写/读回，两者重启后数据仍在 |
+| `verify_m8_fb24.sh` | **PASS** | 24bpp 真实扫描输出 + 截图 `docs/evidence/M8-24bpp-console.png` |
+| `verify_m9_rt_4g.sh` | **PASS** | `-m 4G` 下运行时服务可用，自检全过 |
+| `verify_m10_ci.sh` | **PASS** | 连跑 10 次全绿 |
+
+结论：**6 条里 5 条全绿**；`verify_m1_m5.sh` 的失败点在它自己的用户态 TCP 段，
+与 M3/M4/内存/pipe 的任何断言无关 —— 同一条脚本里 13 条内核断言全部 PASS，
+包括 `[PASS] M3: 100000 AF_UNIX socketpair create/close cycles` 与
+`[PASS] M5: 100000 pipe create/destroy cycles`。
+
+补充说明：这条脚本的用户态段依赖交互串口通道。§6.4b 的 `yield()` 修复之前它
+连登录都收不到按键，失败形态是"0 字节返回"；修复之后通道正常，剩下的失败
+才是上面那条真实的 M1 TCP 缺陷。也就是说：**先排掉工具链假失败，剩下的失败
+才是真失败**。
 

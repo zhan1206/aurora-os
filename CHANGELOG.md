@@ -110,7 +110,7 @@ loader 用 `窗口+物理地址` 调 `SetVirtualAddressMap()` 并换算 `rt_tabl
 
 分支 `wip-m-series` 的 10 个提交加 1 个稳定性修复已 `--no-ff` 合并进主线
 （合并提交见 `git log --merges -1`）。此前"同一份源码重新构建后约 2/3 的产物会在
-自检中途崩"的阻塞问题已定位并修复，验收 5/5 与全部回归脚本在新主线上通过；
+自检中途崩"的阻塞问题已定位并修复：验收 5/5 通过，6 条回归脚本 5 条全绿（`verify_m1_m5.sh` 的用户态 TCP 段仍卡在已记录的 M1 限制）；
 完整复盘见 **`docs/evidence/WIP-M-SERIES-REPORT.md`**。
 
 **调度：每次系统调用损耗一个 tick（10 ms → 70 ns）**：`schedule()` 的兜底分支
@@ -119,6 +119,13 @@ tick 才切回。修复后单核不再让出 CPU（判据接受 `TASK_READY`、�
 重键回就绪树三件事缺一不可）。实测 `getpid` 32,045,016 → **186 cycles**
 （`MTEST=bench` 复核 406 cycles/op），`pipe()+close()×2` 96,165,914 → 3,832，
 `socketpair` dgram 2,623 / stream 20,283。
+
+**调度修正：`yield()` 不能被上面那条捷径跳过**：单核"不让出 CPU 给 idle"的优化
+原本对 `yield()` 也生效，于是 `yield()` 变成空操作；而 idle 循环是唯一调用
+`console_poll_serial()` / `net_poll()` / USB HID / 合成器输入轮询的地方 ——
+任何在 `yield()` 循环里等待的内核任务（登录提示就是）都会让串口键盘永久失联。
+现在用 per-CPU 标记区分"这次 `schedule()` 来自 `yield()`"，只在那种情况下走原来
+的路径；抢占检查点仍享受捷径，延迟收益不受影响。
 
 **M3 AF_UNIX 关闭路径**：`fd_unix_install()` 的无标签指针让 `fd_close()` 只清槽位、
 不释放 socket（每轮泄漏两个 socket + 128 KiB 缓冲）的问题已修；用户态 10 万次
