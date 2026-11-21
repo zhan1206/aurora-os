@@ -96,6 +96,7 @@ extern int gui_selftest(void)            __attribute__((weak));  /* L3 */
  * the subsystem it exercises. */
 extern int m_abi_selftest(void)          __attribute__((weak));  /* M1/M4 */
 extern int tcp_rst_selftest(void)        __attribute__((weak));  /* M2 */
+extern int tcp_loopback_selftest(void)   __attribute__((weak));  /* P2-1 */
 extern int unix_m3_selftest(void)        __attribute__((weak));  /* M3 */
 extern int pipe_lifetime_selftest(void)  __attribute__((weak));  /* M5 */
 
@@ -117,6 +118,8 @@ static void selftest_run_1_0_hooks(void) {
         tcp_rst_selftest,
         unix_m3_selftest,
         pipe_lifetime_selftest,
+        /* 1.0 acceptance follow-up */
+        tcp_loopback_selftest,
     };
     for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         if (hooks[i]) (void)hooks[i]();

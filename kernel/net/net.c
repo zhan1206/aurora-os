@@ -1908,9 +1908,22 @@ static struct tcp_socket *tcp_find_by_addr(const uint8_t src_ip[4],
                                             const uint8_t dst_ip[4],
                                             uint16_t dst_port) {
     struct tcp_socket *s;
+    /* P2-1 (1.0): exact local address first, wildcard (0.0.0.0) second, so a
+     * connection created by a wildcard listener before its local address was
+     * known still receives the peer's segments. */
     for (s = tcp_sockets_head; s; s = s->next) {
         if (s->in_use &&
             memcmp(s->local_ip, dst_ip, 4) == 0 &&
+            s->local_port == dst_port &&
+            memcmp(s->remote_ip, src_ip, 4) == 0 &&
+            s->remote_port == src_port) {
+            return s;
+        }
+    }
+    for (s = tcp_sockets_head; s; s = s->next) {
+        if (s->in_use &&
+            s->local_ip[0] == 0 && s->local_ip[1] == 0 &&
+            s->local_ip[2] == 0 && s->local_ip[3] == 0 &&
             s->local_port == dst_port &&
             memcmp(s->remote_ip, src_ip, 4) == 0 &&
             s->remote_port == src_port) {
@@ -2088,19 +2101,28 @@ int tcp_bind(int sock, uint16_t port) {
 
     s->local_port = port;
 
-    /* FIXED (v4.5.2): P2-TCP-BIND-IFACE — use the first non-loopback
-     * UP interface's IP.  The old loop grabbed net_ifs[0] which is
-     * loopback (127.0.0.1), so accepted sockets got local_ip 127.0.0.1
-     * and never matched the real dest 10.0.2.15 in tcp_find_by_addr(),
-     * stalling the passive-open handshake. */
-    int i;
-    for (i = 0; i < net_if_count; i++) {
-        if ((net_ifs[i].flags & NETIF_FLAG_UP) && net_ifs[i].netdev &&
-            strcmp(net_ifs[i].name, "lo") != 0) {
-            memcpy(s->local_ip, net_ifs[i].ip, 4);
-            break;
-        }
-    }
+    /*
+     * P2-1 (1.0): bind(port) is INADDR_ANY, not "the first non-loopback
+     * address".
+     *
+     * v4.5.2 pinned a bound socket to the first non-loopback UP interface so
+     * that accepted sockets would match the destination address of the real
+     * NIC (10.0.2.15).  That made a listener unreachable through any *other*
+     * local address — most visibly through 127.0.0.1: a guest client that
+     * connected to 127.0.0.1:7 completed the handshake and then had its final
+     * ACK answered with a RST, because the accepted socket claimed to be
+     * listening on 10.0.2.15 and the ACK (dst 127.0.0.1) matched no socket.
+     * connect() reported ECONNREFUSED (-111) while the very same server was
+     * reachable from the host through hostfwd.
+     *
+     * A bound socket now carries the wildcard address; the accepted socket
+     * takes the destination address of the SYN it was created for (see
+     * tcp_rx), which is exactly how a wildcard listener learns which local
+     * address the peer reached.  tcp_find_by_addr() also matches wildcard
+     * sockets so a connection created before the address was known still
+     * receives its segments.
+     */
+    memset(s->local_ip, 0, 4);
 
     spin_unlock(&tcp_lock);
     return 0;
@@ -2395,6 +2417,126 @@ int tcp_socket_state(int id) {
     int st = s ? s->state : -1;
     spin_unlock(&tcp_lock);
     return st;
+}
+
+/* ================================================================
+ * P2-1 (1.0): real guest-local TCP round trip over 127.0.0.1.
+ *
+ * The 1.0 acceptance report recorded that connect(127.0.0.1:7) failed with
+ * -111 while the host reached the same server through hostfwd.  The cause
+ * was not the loopback device (it existed and carried the SYN): the accepted
+ * socket copied the listener's pinned 10.0.2.15 address, so the client's
+ * final ACK matched no socket and was answered with a RST.
+ *
+ * This self-test is the regression: it opens a real listening socket, a real
+ * client socket, connects to 127.0.0.1, completes the three-way handshake
+ * through the loopback netdev (net_poll() drives the receive path), and
+ * echoes a byte string back through the same path.  No synthetic injection
+ * and no test-only hooks: every packet goes through ip_send()/ipv4_input()/
+ * tcp_rx() exactly as an application's would.
+ * ================================================================ */
+#define LOOPBACK_TEST_PORT   47200
+#define LOOPBACK_MSG         "aurora-loopback"
+#define LOOPBACK_ROUNDS      64
+
+int tcp_loopback_selftest(void) {
+    const uint8_t lo[4] = { 127, 0, 0, 1 };
+    const char *msg = LOOPBACK_MSG;
+    int msglen = (int)strlen(msg);
+
+    int ls = tcp_socket_create();
+    if (ls < 0) {
+        selftest_check("P2-1: create the loopback listener socket", 0);
+        return 0;
+    }
+    if (tcp_bind(ls, LOOPBACK_TEST_PORT) != 0 || tcp_listen(ls, 4) != 0) {
+        tcp_close(ls);
+        selftest_check("P2-1: bind+listen on 127.0.0.1 port", 0);
+        return 0;
+    }
+    selftest_check("P2-1: bind+listen accepts any local address (INADDR_ANY)",
+                   1);
+
+    int cs = tcp_socket_create();
+    if (cs < 0) {
+        tcp_close(ls);
+        selftest_check("P2-1: create the loopback client socket", 0);
+        return 0;
+    }
+
+    /* connect() only queues the SYN; drive the loopback receive path until
+     * the handshake finishes (bounded, never a busy hang). */
+    if (tcp_connect(cs, lo, LOOPBACK_TEST_PORT) != 0) {
+        tcp_close(cs);
+        tcp_close(ls);
+        selftest_check("P2-1: connect(127.0.0.1) queues the SYN", 0);
+        return 0;
+    }
+
+    int srv = -1;
+    uint8_t peer_ip[4];
+    uint16_t peer_port = 0;
+    for (int i = 0; i < LOOPBACK_ROUNDS; i++) {
+        net_poll();
+        if (srv < 0) srv = tcp_accept(ls, peer_ip, &peer_port);
+        if (srv >= 0 && tcp_socket_state(cs) == TCP_ESTABLISHED) break;
+    }
+    int established = (srv >= 0 && tcp_socket_state(cs) == TCP_ESTABLISHED);
+    selftest_check("P2-1: guest TCP loopback handshake to 127.0.0.1",
+                   established);
+    if (!established) {
+        tcp_close(cs);
+        tcp_close(ls);
+        return 0;
+    }
+    {
+        uint8_t local_ip[4] = { 0, 0, 0, 0 };
+        uint16_t local_port = 0;
+        int named = (tcp_getsockname(srv, local_ip, &local_port) == 0);
+        selftest_check("P2-1: accepted socket is bound to the reached "
+                       "address (127.0.0.1:port)",
+                       named && local_ip[0] == 127 && local_ip[1] == 0 &&
+                       local_ip[2] == 0 && local_ip[3] == 1 &&
+                       local_port == LOOPBACK_TEST_PORT);
+    }
+    selftest_check("P2-1: server sees the loopback peer (127.0.0.1:ephemeral)",
+                   peer_ip[0] == 127 && peer_ip[1] == 0 && peer_ip[2] == 0 &&
+                   peer_ip[3] == 1 && peer_port != 0);
+
+    /* Client -> server bytes really traverse the loopback path. */
+    int sent = tcp_send(cs, msg, msglen);
+    char buf[64];
+    int got = -1;
+    for (int i = 0; i < LOOPBACK_ROUNDS; i++) {
+        net_poll();
+        got = tcp_recv(srv, buf, (int)sizeof(buf) - 1);
+        if (got > 0) break;
+    }
+    int inbound_ok = (sent == msglen && got == msglen &&
+                      memcmp(buf, msg, (size_t)msglen) == 0);
+    selftest_check("P2-1: client bytes arrive intact at the loopback server",
+                   inbound_ok);
+
+    /* Server -> client echo (the shape every same-machine client uses). */
+    int echoed = -1;
+    if (inbound_ok) {
+        if (tcp_send(srv, buf, got) == got) {
+            for (int i = 0; i < LOOPBACK_ROUNDS; i++) {
+                net_poll();
+                echoed = tcp_recv(cs, buf, (int)sizeof(buf) - 1);
+                if (echoed > 0) break;
+            }
+        }
+        if (echoed == msglen) buf[echoed] = '\0';
+    }
+    selftest_check("P2-1: loopback echo returns to the client intact",
+                   inbound_ok && echoed == msglen &&
+                   memcmp(buf, msg, (size_t)msglen) == 0);
+
+    tcp_close(cs);
+    tcp_close(srv);
+    tcp_close(ls);
+    return 0;
 }
 
 /* ================================================================
@@ -3317,7 +3459,15 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
             }
 
             new_sock->id = new_id;
-            memcpy(new_sock->local_ip, listener->local_ip, 4);
+            /*
+             * P2-1 (1.0): the accepted socket is bound to the address the
+             * peer actually reached (the SYN's destination), not to whatever
+             * address the listener happened to have recorded.  Copying
+             * listener->local_ip made a 127.0.0.1 connection claim
+             * 10.0.2.15, so the client's final ACK matched no socket and the
+             * stack answered it with a RST (connect() = ECONNREFUSED).
+             */
+            memcpy(new_sock->local_ip, dst_ip, 4);
             new_sock->local_port = dst_port;
             memcpy(new_sock->remote_ip, src_ip, 4);
             new_sock->remote_port = src_port;
