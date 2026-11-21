@@ -77,7 +77,8 @@ MSTRESS: epoll OK        (echoed=3/3, epoll_wait calls ≤ 8, timeouts=0)
 **验收（2026-11-14，用户态 10 万次已达成）**
 
 修复"每次系统调用损耗一个 tick"的调度缺陷后（详见 `docs/evidence/PERF-syscall-latency.md`，
-单核 `getpid` 从 10 ms 降到 130 ns），用户态压力测试直接跑满 10 万轮：
+单核 `getpid` 从 32,045,016 cycles（≈10 ms）降到 186 cycles（≈70 ns @2.6 GHz；
+本文件一律以 cycles 为准，避免 TSC 频率假设带来的歧义）），用户态压力测试直接跑满 10 万轮：
 
 ```
 MSTRESS: unix OK (100000/100000 socketpair+close cycles, dgram)
