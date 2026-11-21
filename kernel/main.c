@@ -736,6 +736,16 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
     BOOT_STEP();
 
     /*
+     * P0-2 (1.0): terminal input used to depend on the idle task running.
+     * Route IRQ4 and enable the 16550 receive interrupt now that the I/O
+     * APIC exists (smp_init() programs it) and the IDT gate is installed
+     * (irq_init()).  console_poll_serial() stays as the pre-IRQ fallback.
+     */
+    console_serial_irq_init();
+    console_status_ok("Console RX interrupt (COM1/IRQ4)");
+    BOOT_STEP();
+
+    /*
      * rodata_protect must be called AFTER irq_init() so that the IDT
      * is set up to handle any page faults that may occur during page
      * table modification (e.g., TLB shootdown, split_huge_page).
@@ -1014,13 +1024,32 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
      * after bootstrap so it doesn't race boot-time lock nesting. */
     create_task(echo_server_task);
 
-    /* Idle loop: call schedule() to yield to
-     * runnable tasks, then HLT with interrupts enabled.  When the timer
-     * interrupt fires, schedule_tick() sets need_resched, and the
-     * syscall return path (syscall_trap) calls check_resched() —
-     * see syscall.c syscall_trap() for the preemption checkpoint. */
+    /*
+     * Idle loop: this task doubles as the device poller.
+     *
+     * P0-2 (1.0): the pollers run BEFORE schedule(), not after it.
+     *
+     * With the old order (schedule() first, pollers second) a CPU that was
+     * handed to the idle task while another task was runnable went straight
+     * back to that task from schedule() and never reached the pollers: the
+     * "idle" round was wasted.  On a busy single-CPU machine the pollers
+     * therefore ran only when nothing at all was runnable, and a task that
+     * kept the CPU busy (the echo server's net_poll() loop) froze terminal
+     * input, network receive and USB HID input for good — that was the S10
+     * `-smp 1` failure.
+     *
+     * With the pollers first, every handover to the idle task services the
+     * devices at least once, and schedule() at the end of the round either
+     * hlt's (nothing runnable) or re-picks the task that yielded the CPU.
+     * schedule() itself enforces the handover for a task that would
+     * otherwise short-circuit back to itself (SCHED_SHORTCUT_BUDGET).
+     *
+     * The timer interrupt fires about every 10 ms; schedule_tick() sets
+     * need_resched and the syscall return path (syscall_trap) calls
+     * check_resched() — see syscall.c syscall_trap() for the preemption
+     * checkpoint.
+     */
     while (1) {
-        schedule();
         /* FIXED (v4.5.0): P1-DEADLINKS — hid_poll() had no caller, so
          * USB HID input was never collected.  Poll the (non-blocking,
          * cheap) xHCI event ring whenever the CPU is otherwise idle —
@@ -1040,13 +1069,19 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
          * dhcp_poll()) so the OFFER/ACK completes on a real network. */
         net_poll();
         /* FIXED (v4.5.1): P0-USHELL — feed serial terminal input into
-         * the console line editor (QEMU -nographic / a COM1 terminal). */
+         * the console line editor (QEMU -nographic / a COM1 terminal).
+         * The COM1 RX interrupt feeds the same editor, so this is the
+         * fallback for the window before IRQ4 is routed. */
         console_poll_serial();
         /* S2 (v4.8.0): service the GDB RSP debug UART (COM2) when the
          * `kgdb` boot option armed the stub; a no-op otherwise.  This is
          * what makes a late `target remote` / Ctrl-C break-in work while
          * the kernel idles. */
         kgdb_poll();
+        /* P0-2: the pollers have run — refresh this CPU's shortcut budget
+         * so a busy task may short-circuit again. */
+        sched_note_poll_run(current_cpu_id());
+        schedule();
         asm volatile ("sti; hlt" ::: "memory");
     }
 }

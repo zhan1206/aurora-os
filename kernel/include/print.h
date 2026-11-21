@@ -18,4 +18,9 @@ void printk_console_ready(void);
 /* FIXED (v4.5.1): P0-USHELL — non-blocking serial input byte (-1 = empty). */
 int serial_getc(void);
 
+/* P0-2 (1.0): route IRQ4 and enable the COM1 receive interrupt so console
+ * input is accepted even while a task keeps the CPU busy.  Call once, after
+ * irq_init() and smp_init(). */
+void console_serial_irq_init(void);
+
 #endif /* PRINT_H */

@@ -574,6 +574,14 @@ static inline int sched_take_resched(void) {
     return __sync_lock_test_and_set(&cpu_data[cpu].resched_pending, 0);
 }
 
+/*
+ * P0-2 (1.0): the idle loop calls this after servicing the device pollers.
+ * It refreshes the per-CPU budget that bounds the single-core "keep current
+ * running" shortcut in schedule(), so a task that never blocks cannot starve
+ * the poller indefinitely.
+ */
+void sched_note_poll_run(int cpu);
+
 #define current sched_current()
 extern struct run_queue per_cpu_rq[MAX_CPUS];
 extern uint64_t min_vruntime;  /* minimum virtual runtime across all tasks */

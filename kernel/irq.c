@@ -241,6 +241,19 @@ void irq_init(void) {
      */
     idt_set_gate(35, (uint64_t)(uintptr_t)kgdb_serial_irq, 0x08, 0, 0x8E);
 
+    /*
+     * P0-2 (1.0): COM1 receive interrupt at IRQ4 -> vector 0x24 (the 8259
+     * remap puts IRQ<n> at 0x20+n).  Installed after the default-handler
+     * sweep for the same reason as the KGDB gate above.  The UART only
+     * asserts the line once console_serial_irq_init() enables IER bit0, so
+     * early boot (before the I/O APIC exists) does not take it; the handler
+     * drains the FIFO into the console line editor.
+     */
+    {
+        extern void com1_serial_irq(void *frame);
+        idt_set_gate(36, (uint64_t)(uintptr_t)com1_serial_irq, 0x08, 0, 0x8E);
+    }
+
     load_idt();
     pic_remap();
     keyboard_init();

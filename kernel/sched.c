@@ -1011,6 +1011,38 @@ struct task_struct *create_task(void (*fn)(void)) {
  */
 static volatile int sched_yield_pending[MAX_CPUS];
 
+/*
+ * P0-2 (1.0): poll-liveness budget for the single-core "keep current
+ * running" shortcut (see the M3 block in schedule()).
+ *
+ * The shortcut exists so that a task which calls schedule() without
+ * blocking does not pay a pointless double context switch (to idle and
+ * straight back) on a single CPU.  Its precondition, "nothing else is
+ * runnable", was mistaken for "nothing else has work to do": the idle
+ * task is this kernel's device poller (console RX, net_poll, USB HID and
+ * the compositor are all driven from the idle loop).  A kernel task that
+ * keeps the CPU busy — the in-guest echo server's net_poll() loop is the
+ * reproducer — therefore kept the shortcut forever and the idle task
+ * never ran again.  Terminal input then stopped dead: S10 failed on
+ * `-smp 1` and passed on `-smp 2` only because the second CPU's idle
+ * task did the polling.
+ *
+ * The budget bounds how many shortcuts a CPU may take back-to-back.  When
+ * it is exhausted the CPU hands itself to the idle task for one round,
+ * which (after the idle loop reorder in main.c) services every poller and
+ * then re-picks the busy task.  The counter is reset by that round
+ * (sched_note_poll_run()), so the cost is one switch pair per
+ * SCHED_SHORTCUT_BUDGET schedule() calls — negligible for a syscall loop
+ * (tens of microseconds) while input/network polling keeps running.
+ */
+#define SCHED_SHORTCUT_BUDGET 64
+static int sched_shortcut_run[MAX_CPUS];
+
+/* Called by the idle loop once it has serviced the device pollers. */
+void sched_note_poll_run(int cpu) {
+    if (cpu >= 0 && cpu < MAX_CPUS) sched_shortcut_run[cpu] = 0;
+}
+
 void schedule(void) {
     if (!current) return;
 
@@ -1178,6 +1210,20 @@ retry_pick:
                 current != local_idle &&
                 (current->state == TASK_RUNNING ||
                  current->state == TASK_READY)) {
+                /*
+                 * P0-2 (1.0): the shortcut may not be taken forever.  Once
+                 * the per-CPU budget is exhausted this CPU is handed to the
+                 * idle task for one round so the device pollers run; that
+                 * round resets the budget (sched_note_poll_run()).  Without
+                 * this a busy kernel task starved the only poller and S10
+                 * (userspace shell on -smp 1) never saw a keystroke.
+                 */
+                if (sched_shortcut_run[cpu_id] < SCHED_SHORTCUT_BUDGET) {
+                    sched_shortcut_run[cpu_id]++;
+                } else if (local_idle && local_idle != current) {
+                    next = local_idle;
+                    goto switch_to_next;
+                }
                 uint64_t full = (uint64_t)(BASE_SLICE *
                                            (256 - current->priority) / 256);
                 if (full < 1) full = 1;
@@ -1266,6 +1312,8 @@ retry_pick:
         return;
     }
 
+switch_to_next:
+    ;
     struct task_struct *prev = current;
 
     /*

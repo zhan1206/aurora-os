@@ -4,6 +4,8 @@
 #include "include/print.h"
 #include "include/portio.h"
 #include "console.h"
+#include "apic.h"
+#include "log.h"
 #include <stdint.h>
 
 void serial_init(void) {
@@ -139,4 +141,73 @@ int serial_getc(void) {
         return (int)inb(0x3F8);
     }
     return -1;
+}
+
+/* ================================================================
+ * Console RX interrupt (P0-2, 1.0)
+ *
+ * The console line editor is fed from two places: the PS/2 keyboard IRQ
+ * (IRQ1) and the COM1 receive path.  Until 1.0 the COM1 path was *only*
+ * polled from the idle loop (console_poll_serial()), i.e. terminal input
+ * was serviced only while no task was runnable.  Any task that keeps the
+ * CPU busy (in-guest echo server busy loop, a CPU-bound program) therefore
+ * froze terminal input completely: the userspace shell blocked in
+ * read(0), the line it waited for was never read out of the UART, and on a
+ * single-CPU machine there was no second idle task to poll it (the S10
+ * acceptance failure: `-smp 1` accepted no input, `-smp 2` worked because
+ * the AP's idle loop did the polling).
+ *
+ * Fixing this in the scheduler alone would only make the symptom rarer —
+ * input must not depend on scheduling at all.  The 16550 can raise an
+ * interrupt when a byte arrives (IER bit 0); the handler drains the FIFO
+ * straight into the same line editor the keyboard uses, so a keystroke is
+ * accepted while any task is running.  Polling stays as a fallback (see
+ * console_poll_serial()) for the window before the IRQ is routed and for
+ * machines whose IRQ4 line is unavailable.
+ *
+ * IRQ4 -> vector 0x24 (the 8259 remap in irq.c puts IRQ4 at 0x24); the gate
+ * is installed by irq_init() and the delivery path (I/O APIC pin or 8259
+ * mask) is programmed here once the APIC is up.
+ * ================================================================ */
+#define COM1_IRQ_VECTOR  0x24
+
+__attribute__((interrupt))
+void com1_serial_irq(void *frame) {
+    (void)frame;
+    /* Drain every received byte into the line editor.  console_poll_serial()
+     * reads until the FIFO is empty, translates '\r' to '\n' (a terminal's
+     * Return key) and takes the input lock with interrupts disabled, so it
+     * is safe from IRQ context. */
+    console_poll_serial();
+    lapic_eoi();
+    outb(0x20, 0x20);        /* master-PIC EOI (harmless while masked) */
+}
+
+/*
+ * Route IRQ4 and enable the UART's receive interrupt.
+ *
+ * Called from kernel_main() after smp_init() so the I/O APIC (when one
+ * exists) is already programmed: afterwards the legacy 8259 lines are
+ * masked and an unmask here alone would deliver nothing.
+ */
+void console_serial_irq_init(void) {
+    int lapic_id = lapic_get_cached_id();
+
+    if (lapic_id >= 0) {
+        ioapic_route(4, COM1_IRQ_VECTOR, lapic_id);
+        log_printf(LOG_LEVEL_INFO,
+                   "console: COM1 RX interrupt IRQ4 routed via I/O APIC "
+                   "(vector 0x%x)\n", COM1_IRQ_VECTOR);
+    } else {
+        outb(0xA1, (uint8_t)(inb(0xA1) & ~0x10));
+        outb(0x21, (uint8_t)(inb(0x21) & ~0x10));
+        log_printf(LOG_LEVEL_INFO,
+                   "console: COM1 RX interrupt IRQ4 enabled on the 8259 PIC "
+                   "(vector 0x%x)\n", COM1_IRQ_VECTOR);
+    }
+
+    /* Discard anything already buffered so it is delivered in order by the
+     * next poll instead of raising the line as soon as IER is written. */
+    while (inb(0x3F8 + 5) & 0x01) (void)inb(0x3F8);
+    outb(0x3F8 + 1, 0x01);       /* IER bit0: received data available */
 }
