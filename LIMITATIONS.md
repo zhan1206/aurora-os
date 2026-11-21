@@ -1,4 +1,14 @@
-# AuroraOS 已知限制 (v4.8.0)
+# AuroraOS 已知限制 (v4.9.0)
+
+## v4.9.0 已知限制（2026-11-21）
+
+| # | 限制 | 现状 | 影响 / 复现 |
+|---|---|---|---|
+| V49-1 | **单核调度捷径** | `schedule()` 的"不再把 CPU 让给 idle"捷径只在没有第二颗 idle 任务时启用（`idle_tasks[1] == NULL`）。**多核仍走原路径**。 | 单核 `getpid` ≈ 190–240 cycles；4 核每个系统调用仍损耗约一个 tick（10 ms）。多核路径与跨核窃取的交互尚未验证，不要在发布说明里宣称"多核同样低延迟"。 |
+| V49-2 | **futex 压力测试偶发超时** | `MTEST=futex` 的 3/20000 轮在**宿主高负载**下会触发 200 ms deadline 兜底（此时 `eagain=0`，说明不是良性值竞态）。空闲机器 18 次里 17 次为 0。 | 复现：先并行跑满宿主 CPU（例如 `make -j8` 结束后立刻执行），再 `make iso MTEST=futex`。判读标准是 `timeout fallbacks` 为 0；单次非 0 不代表内核缺陷，连续非 0 才需排查。 |
+| V49-3 | **16bpp 端到端未达成** | 仅像素层 32 项断言覆盖；GRUB 2.12 在 QEMU stdvga/cirrus/vmware 上无论请求 16bpp 都回落 24bpp，自研 real-mode VBE thunk 会撞上 KASLR 重定位 stub 的寻址模型。 | 详见本文件 M8 行与 `docs/evidence/M-SERIES.md`。真实 16bpp 扫描输出未验证，不要在发布说明里写"支持 16bpp 显示"。 |
+| V49-4 | **L8 pthread 为部分完成** | 有 `create/join/detach/exit/self`、futex 互斥量、`getspecific/setspecific`、延迟取消；**无** `__thread`/`%fs` 编译期 TLS、无 `CLONE_FILES` 真共享、无线程组信号投递、无异步取消。 | 详见 `docs/evidence/L8-pthread.md`（逐条写明原因与改造路径）。对外表述应为"自研最小线程层"，不能写"支持 pthread"。 |
+| V49-5 | **1 MiB 镜像预留缺陷的因果强度** | 机制已确证（修复前该窗口有 256 页可被分配，修复后为 0），但 15 次启动中**未抓到**一次实际的重叠分配。 | 文档据此写"最可能的主因"而非"已抓到的现场"。修复本身正确（预留窗口不再进入空闲链表），但不要把"5/5 通过"单独归因于它 —— 同期还有重键降频与测试顺序修正。 |
 
 ## L 系列进度（2026-11-11，未打 tag，工作分支）
 
