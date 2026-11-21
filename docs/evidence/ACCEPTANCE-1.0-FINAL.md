@@ -234,4 +234,4 @@ AURORA_ACCEL=kvm bash scripts/verify_l8_pthread.sh        # PASS
 | `04eb867` | `fix(console)`: COM1 RX 中断 + 单核轮询预算（P0-2 / S10） |
 | `d1eccb4` | `fix(net)`: INADDR_ANY bind + accept 绑定到达地址 + 回环自检（P2-1） |
 | `331ac85` | `feat(fb)`: Bochs VBE DISPI 16bpp + MB2 掩码修复 + `verify_m8_fb16.sh`（M8） |
-| 本文档提交 | 文档口径（README/LIMITATIONS/CHANGELOG/backlog/S10 证据）、L2 加速器修复、`/proc/interrupts` 计数 |
+| `fa91c21` | 文档口径（README/LIMITATIONS/CHANGELOG/backlog/S10 证据/本文档）、L2 加速器修复、`/proc/interrupts` 串口计数 |
