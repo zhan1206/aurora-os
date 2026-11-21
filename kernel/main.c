@@ -47,6 +47,7 @@
 #include "usb/xhci.h"
 #include "usb/hid.h"
 #include "fb_format.h"
+#include "vbe.h"          /* M8: Bochs VBE DISPI 16bpp mode switch */
 #include "efi_runtime.h"
 #include "../boot/boot_info.h"
 
@@ -417,7 +418,19 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
         } else {
             fb_w = mb2fb.width;   fb_h = mb2fb.height;
             fb_pitch = mb2fb.pitch; fb_bpp = mb2fb.bpp;
-            fb_pf = 1;            /* MB2 type 1 == RGB */
+            /*
+             * M8 FIX (1.0): MB2's framebuffer tag type 1 means "RGB with
+             * explicit channel masks" — it is NOT the GOP pixel-format enum.
+             * Passing 1 here made fb_format_init() replace the real masks
+             * with the fixed 8:8:8 "BGR reserved" layout.  That is harmless
+             * at 24bpp (the VBE layout happens to be identical) but impossible
+             * at 16bpp: 8-bit channels at bit 16/8/0 do not fit in 16 bits, so
+             * fb_format_valid() rejected the descriptor and console_init_fb()
+             * silently fell back to the VGA text console (black scanout in the
+             * 16bpp DISPI mode).  The masks the firmware published are real,
+             * so describe them as such.
+             */
+            fb_pf = FB_PIXEL_BITMASK;
             fb_rs = mb2fb.red_size;   fb_rp = mb2fb.red_pos;
             fb_gs = mb2fb.green_size; fb_gp = mb2fb.green_pos;
             fb_bs = mb2fb.blue_size;  fb_bp = mb2fb.blue_pos;
@@ -425,6 +438,44 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
     }
 
     int have_fb = (fb_addr != NULL);
+
+    /*
+     * M8 (1.0): opt-in real 16bpp scanout.
+     *
+     * GRUB's VBE mode request refuses 16bpp on QEMU (`set
+     * gfxpayload=...x16` comes back 24bpp), so the kernel's RGB565 pixel path
+     * had no real scanout to prove itself on — the acceptance report listed
+     * that as M8 "partial".  The pixel format belongs to the display
+     * controller, and QEMU's stdvga exposes the Bochs VBE DISPI registers:
+     * with `vbe16` on the kernel command line the kernel programs a real
+     * 1024x768 RGB565 mode itself and renders into it.  The DISPI LFB window
+     * is the same PCI BAR GRUB already reported, so the existing mapping in
+     * the 4 GiB kernel window stays valid.
+     *
+     * Opt-in on purpose: the default boot keeps whatever mode GRUB set, so
+     * the GUI/screenshot acceptance tests (fixed pixel coordinates) do not
+     * depend on this switch.
+     */
+    if (!is_uefi && mb2_fb_ok && have_fb && cmdline_has_flag("vbe16")) {
+        uint32_t vbe_pitch = 0;
+        if (vbe_bochs_set_mode(1024, 768, 16, &vbe_pitch) == 0) {
+            fb_w = 1024;
+            fb_h = 768;
+            fb_bpp = 16;
+            fb_pitch = vbe_pitch;
+            fb_rs = 5; fb_rp = 11;    /* RGB565 */
+            fb_gs = 6; fb_gp = 5;
+            fb_bs = 5; fb_bp = 0;
+            log_printf(LOG_LEVEL_INFO,
+                       "vbe: DISPI mode 1024x768x16 programmed (pitch=%u, RGB565 "
+                       "R5@11 G6@5 B5@0)\n", vbe_pitch);
+        } else {
+            log_printf(LOG_LEVEL_WARN,
+                       "vbe: 16bpp DISPI switch unavailable; keeping GRUB's "
+                       "%ux%u %ubpp mode\n", fb_w, fb_h, fb_bpp);
+        }
+    }
+
     if (have_fb) {
         log_printf(LOG_LEVEL_INFO,
                    "fb: console on %ux%u %ubpp (pitch=%u, %s)\n",
