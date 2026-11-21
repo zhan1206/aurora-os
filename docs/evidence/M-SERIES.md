@@ -125,6 +125,12 @@ MSTRESS: futex-threads OK (20000 round-trips, 0 timeout fallbacks, eagain=0, pee
 无线程组信号投递、无 TLS、无 `pthread_join`。完整 pthread 语义（TLS / 线程取消 / join /
 CLONE_FILES 真共享）已记为 **L8**（`docs/RELEASE-1.0-BACKLOG.md`）。
 
+**L8 进展（2026-11-21）**：自研 pthread 层已补上 `pthread_create/join/detach/exit/self`、
+futex 互斥量、线程私有数据与延迟取消（`userspace/pthread.c`），内核补齐了 `clone` 的
+`CLONE_*_SETTID` / `CLONE_CHILD_CLEARTID` 与线程退出语义；`scripts/verify_l8_pthread.sh` 全绿。
+仍未完成：`__thread`/`%fs` 编译期 TLS、`CLONE_FILES` 真共享、线程组信号投递、异步取消 ——
+原因与改造路径见 `docs/evidence/L8-pthread.md`。
+
 ---
 
 ## M5 pipe 生命周期引用计数

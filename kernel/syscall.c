@@ -7160,25 +7160,73 @@ static long sys_getpeername(int fd, void *addr, int *addrlen) {
 }
 
 /* clone / vfork -> fork (thread/stack semantics not modelled) */
+/*
+ * L8 (v4.9.0): clone() 的 tid/tls 参数与线程生命周期支持。
+ *
+ * 之前 `(void)ptid; (void)tls; (void)ctid;` —— 三个参数全被丢弃，于是
+ * pthread_join 无法实现：用户态拿不到子线程的 tid，也不知道线程何时退出。
+ * 现在按 Linux 语义补齐四个标志：
+ *
+ *   CLONE_PARENT_SETTID   把子 tid 写进**父任务**的 ptid
+ *   CLONE_CHILD_SETTID    把子 tid 写进 ctid（在 clone 返回父任务之前写完，
+ *                         因此 join 侧不存在"tid 还没写/已被清零"的竞争）
+ *   CLONE_CHILD_CLEARTID  记进 child->clear_child_tid，线程退出时由
+ *                         sys_clear_child_tid() 清零并 futex 唤醒 join 者
+ *   CLONE_SETTLS          把 tls 记进子任务的 fs_base（本轮只记录；用户态
+ *                         `%fs` 仍归内核栈金丝雀，见 arch_prctl 的注释）
+ *
+ * 语义边界：CLONE_FILES 仍是"复制"而不是共享（fd 表是 task_struct 内嵌数组，
+ * 真共享需要把它指针化，属后续工作，文档里已如实记录）。
+ */
+#define CLONE_SETTLS           0x00080000UL
+#define CLONE_PARENT_SETTID    0x00100000UL
+#define CLONE_CHILD_CLEARTID   0x00200000UL
+#define CLONE_CHILD_SETTID     0x01000000UL
+
 static long sys_clone(unsigned long flags, void *stack, void *ptid,
                       void *tls, void *ctid) {
-    /*
-     * M4：最小 CLONE_VM|CLONE_THREAD 实现。
-     *
-     * 语义范围（明确记录，不做超出范围的承诺）：
-     *   - 子任务与调用者共享同一地址空间（同一 cr3），因此共享全部全局
-     *     变量、堆和 mmap 区域 —— 这是 futex 压力测试需要的唯一语义；
-     *   - 子任务从 stack 指向的新用户栈开始执行，clone 返回 0；
-     *   - 文件描述符表与信号状态仍各自一份（复制而非共享）：一个线程
-     *     close() 不会影响另一个线程，这点与 POSIX 线程不同；
-     *   - 无线程组信号投递、无 TLS、无 pthread_join 语义。
-     */
-    (void)ptid; (void)tls; (void)ctid;
     if (!(flags & 0x00000100 /* CLONE_VM */) || stack == NULL) {
-        return sys_fork(0, 0);
+        /* 普通 fork 路径：只回填父侧的 ptid。 */
+        long pid = sys_fork(0, 0);
+        if (pid > 0 && (flags & CLONE_PARENT_SETTID) && ptid &&
+            user_addr_range_ok(ptid, sizeof(int))) {
+            int cpid = (int)pid;
+            (void)safe_copy_to_user(ptid, &cpid, sizeof(int));
+        }
+        return pid;
     }
-    return sys_fork((int)(flags | 0x00000200 /* CLONE_THREAD */),
-                    (uint64_t)(uintptr_t)stack);
+
+    long pid = sys_fork((int)(flags | 0x00000200 /* CLONE_THREAD */),
+                        (uint64_t)(uintptr_t)stack);
+    if (pid <= 0) return pid;
+
+    int cpid = (int)pid;
+
+    /* cleartid / tls 属于**子任务**，用 pid 查回来（带一次引用）。 */
+    struct task_struct *child = task_get_by_pid(cpid);
+    if (child) {
+        if ((flags & CLONE_CHILD_CLEARTID) && ctid &&
+            user_addr_range_ok(ctid, sizeof(int)))
+            child->clear_child_tid = (uintptr_t)ctid;
+        if ((flags & CLONE_SETTLS) && tls)
+            child->fs_base = (uint64_t)(uintptr_t)tls;
+        task_put(child);
+    }
+
+    if ((flags & CLONE_PARENT_SETTID) && ptid &&
+        user_addr_range_ok(ptid, sizeof(int)))
+        (void)safe_copy_to_user(ptid, &cpid, sizeof(int));
+
+    /*
+     * 父任务拿到返回值的**同时** ctid 必须已经写好：join 侧只在
+     * "ctid != 0" 时等待，先写后返回就不会出现"线程秒退 → 清零 →
+     * 父任务又把 tid 写回去"的永久等待。
+     */
+    if ((flags & CLONE_CHILD_SETTID) && ctid &&
+        user_addr_range_ok(ctid, sizeof(int)))
+        (void)safe_copy_to_user(ctid, &cpid, sizeof(int));
+
+    return pid;
 }
 
 static long sys_vfork(void) {

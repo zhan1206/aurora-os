@@ -1801,33 +1801,50 @@ void do_exit_current(int code) {
         gui_release_pid(current->pid);
     }
 
-    /* Close all fds */
-    fd_close_all(current);
-
-    /* System V IPC cleanup: drop shared-memory attaches (v4.5.1).
-     * Must run before vma_free_all/free_pagetable so the shared pages'
-     * PTEs are cleared and not double-freed. */
-    extern void sysv_ipc_exit(struct task_struct *t);
-    sysv_ipc_exit(current);
-
     /*
-     * FIXED (v4.7.7): honour set_tid_address() before the address space goes
-     * away: clear the word the parent may be waiting on and futex-wake it.
+     * L8 (v4.9.0): join 契约 —— 在地址空间可能消失之前把 set_tid_address() /
+     * clone(CLONE_CHILD_CLEARTID) 记下的 tid 字清零并 futex 唤醒等待者。
+     * 对**线程**同样必须执行（pthread_join 就是等这个字变成 0）。
      */
     {
         extern void sys_clear_child_tid(struct task_struct *t);
         sys_clear_child_tid(current);
     }
 
-    /* FIXED (v4.1.4): Free all VMAs on exit (BUG 3.1) */
-    vma_free_all(current);
+    /*
+     * L8 (v4.9.0)：线程退出**不得**拆除进程级资源。
+     *
+     * 旧代码对所有任务都执行 fd_close_all() / sysv_ipc_exit() /
+     * vma_free_all() / reparent_children_to_init() / signal_child_event()。
+     * 对一个 CLONE_VM 线程来说这几项都是"进程的东西"，语义上不该由线程拆。
+     *
+     * 诚实说明：**今天**它们对线程恰好是空操作 —— 本内核的 clone 不复制 VMA
+     * 表，子任务的 fd 表也是空的（sys_fork 根本没有复制 fd 表），所以既没有
+     * 地址空间可拆、也没有 fd 可关。也就是说这一条**不是**在修一个已经观察到的
+     * 崩溃（把旧行为还原后 pthread_test 仍然全过），而是把语义写对：
+     *   - 线程不拥有子进程，POSIX 也不会为线程向父进程发 SIGCHLD；
+     *   - 一旦后续补上 fd 继承 / CLONE_FILES 真共享，旧代码立刻会变成真 bug。
+     */
+    if (!current->is_thread) {
+        /* Close all fds */
+        fd_close_all(current);
 
-    /* Reparent children to init */
-    reparent_children_to_init(current);
+        /* System V IPC cleanup: drop shared-memory attaches (v4.5.1).
+         * Must run before vma_free_all/free_pagetable so the shared pages'
+         * PTEs are cleared and not double-freed. */
+        extern void sysv_ipc_exit(struct task_struct *t);
+        sysv_ipc_exit(current);
 
-    /* Notify parent via SIGCHLD */
-    extern void signal_child_event(struct task_struct *child, int event);
-    signal_child_event(current, 0);
+        /* FIXED (v4.1.4): Free all VMAs on exit (BUG 3.1) */
+        vma_free_all(current);
+
+        /* Reparent children to init */
+        reparent_children_to_init(current);
+
+        /* Notify parent via SIGCHLD */
+        extern void signal_child_event(struct task_struct *child, int event);
+        signal_child_event(current, 0);
+    }
 
     /* REFCOUNT (v4.2.6): Protect state transition with state_lock */
     spin_lock((spinlock_t*)&current->state_lock);

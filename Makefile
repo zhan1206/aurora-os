@@ -160,7 +160,7 @@ USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-Ttext-segment=0x40000000
 USER_BINS    := userspace/hello userspace/shell userspace/syscall_test \
                 userspace/cat userspace/echo userspace/ls userspace/edit \
                 userspace/fault_test userspace/stub_test \
-                userspace/mstress \
+                userspace/mstress userspace/pthread_test \
                 userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so
 EMBED_SRC    := $(SRCDIR)/embedded_files.c
 
@@ -254,6 +254,10 @@ userspace/fault_test: userspace/fault_test.c userspace/libc.c
 
 # M1/M3/M4/M5: user-space stress/acceptance program (see mstress.c).
 userspace/mstress: userspace/mstress.c userspace/libc.c
+	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
+
+# L8: self-developed pthread (create/join/TLS/mutex/cancel) acceptance program.
+userspace/pthread_test: userspace/pthread_test.c userspace/pthread.c userspace/libc.c
 	$(USER_CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(USER_BIN_SRCS)
 
 # FIXED (v4.6.0): RPT-§14.3 — the user/{cat,echo,ls} sources were dead code

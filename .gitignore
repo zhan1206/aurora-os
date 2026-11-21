@@ -85,3 +85,4 @@ tools/__pycache__/
 
 # M-series user-space acceptance program
 userspace/mstress
+userspace/pthread_test
