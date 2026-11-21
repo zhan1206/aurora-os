@@ -382,7 +382,21 @@ long sys_write(int fd, const void *buf, size_t count) {
         }
         int ret = tcp_send(id, kbuf, (int)count);
         kfree(kbuf);
-        if (ret < 0) { current->t_errno = ECONNRESET; return -1; }
+        /*
+         * FIXED (v4.9.0): report the sender's actual failure instead of
+         * pretending every failure is ECONNRESET.  tcp_send() returns
+         * -EAGAIN when the socket is not ESTABLISHED yet, the peer window
+         * or the congestion window has no room, or the send buffer is
+         * full — none of which is a reset, and all of which a client is
+         * supposed to retry.  Collapsing them into ECONNRESET made a
+         * retryable "not yet" look like a dead connection (mstress's M1
+         * epoll client reported write() -> ECONNRESET although not a
+         * single byte had gone on the wire and no RST had arrived).
+         */
+        if (ret < 0) {
+            current->t_errno = (ret < -1) ? -ret : EIO;
+            return -1;
+        }
         return ret;
     }
 
@@ -2049,7 +2063,49 @@ static long sys_connect(int sockfd, const void *addr, int addrlen) {
     if (id < 0) { current->t_errno = EBADF; return -1; }
     int ret = tcp_connect(id, sa.sin_addr, sys_ntohs(sa.sin_port));
     if (ret < 0) { current->t_errno = ECONNREFUSED; return -1; }
-    return 0;
+
+    /*
+     * FIXED (v4.9.0): a blocking connect() must not report success before
+     * the three-way handshake has completed.
+     *
+     * tcp_connect() only queues the SYN, so returning 0 there told the
+     * caller the connection was usable while the socket was still in
+     * SYN_SENT.  A client that connects and then immediately writes — the
+     * completely ordinary pattern, and exactly what mstress's M1 epoll
+     * client does — got EAGAIN/-1 from every write() although not a single
+     * byte had gone on the wire and no RST had arrived.  Captured with
+     * QEMU's filter-dump: SYN, SYN-ACK and the final ACK are all on the
+     * wire, but the writes all happen *before* the SYN-ACK is processed.
+     *
+     * This stack has no asynchronous connect (there is no O_NONBLOCK
+     * connect state machine), so connect() simply waits here: it pumps the
+     * receive path and yields until the socket is ESTABLISHED, refused, or
+     * the bounded deadline expires.  The iteration cap keeps a stalled
+     * timer from turning the wait into a hang (same guard as the DHCP
+     * boot wait).
+     */
+    {
+        const uint64_t connect_timeout_ticks = 500;   /* ~5 s at 100 Hz */
+        uint64_t deadline = perf.uptime_ticks + connect_timeout_ticks;
+        uint64_t spins = 0;
+        const uint64_t spin_cap = 2000000ULL;
+        for (;;) {
+            int st = tcp_socket_state(id);
+            if (st == TCP_ESTABLISHED) return 0;
+            if (st == TCP_CLOSED || st < 0) {
+                current->t_errno = ECONNREFUSED;
+                return -1;
+            }
+            if (perf.uptime_ticks >= deadline || ++spins > spin_cap) {
+                current->t_errno = ETIMEDOUT;
+                return -1;
+            }
+            /* Drive RX even if the NIC IRQ path is quiet, then let the
+             * idle loop (and with it the rest of the system) run. */
+            net_poll();
+            yield();
+        }
+    }
 }
 
 /* ================================================================
