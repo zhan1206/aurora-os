@@ -5,7 +5,8 @@
  * file is the *client* side: it publishes a small, honest ABI that lets an
  * ordinary ELF program own a window and behave like an application:
  *
- *   GUI_CREATE  allocate a window (title copied from user memory)
+ *   GUI_CREATE  allocate a window (the title string is read out of the
+ *               caller's memory)
  *   GUI_MAP     map the window's 32bpp buffer into the caller's address
  *               space and return its user address (drawing needs no syscall)
  *   GUI_TEXT    blit a string with the kernel's 8x16 font
