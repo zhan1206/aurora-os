@@ -791,7 +791,11 @@ def cmd_revoke(args):
     entry = {"serial": "%x" % cert.serial_number,
              "sha256": hashlib.sha256(cert.public_bytes(
                  serialization.Encoding.DER)).hexdigest()}
-    info.setdefault("revoked", []).append(entry)
+    # FIXED (v4.9.1): keep the revocation list idempotent.  Every run of
+    # verify_l5_secureboot.sh used to append another copy of the same entry to
+    # this tracked file, so the repo grew a duplicate dbx record per test run.
+    if entry not in info.setdefault("revoked", []):
+        info["revoked"].append(entry)
     with open(os.path.join(d, "platform.json"), "w", encoding="utf-8") as f:
         json.dump(info, f, indent=2, sort_keys=True)
         f.write("\n")

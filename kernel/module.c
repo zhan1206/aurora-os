@@ -13,6 +13,7 @@
 #include "vfs.h"
 #include "include/errno.h"  /* FIXED (v4.4.2): BUILD-03 — for EBUSY */
 #include "mem.h"
+#include "pagetable.h"    /* FIXED (v4.9.1): mark module text executable */
 #include "include/log.h"
 #include "include/kstdio.h"
 #include "include/print.h"
@@ -1146,6 +1147,29 @@ int module_load(const char *path) {
     kfree(meta_author);
     kfree(meta_desc);
     kfree(meta_license);
+
+    /*
+     * FIXED (v4.9.1): module text must be executable.
+     *
+     * The kernel image is mapped W^X (data pages carry PTE_NX) and module
+     * sections are kmalloc'd from that same identity-mapped heap, so calling
+     * into the module faulted on instruction fetch:
+     *
+     *   [PF] CR2=0x29f40c0 IP=0x29f40c0 ERR=0x11 (I/D)
+     *   PTE=0x80000000029f4063            (bit 63 = NX)
+     *
+     * The fault only showed up after KASLR/W^X landed: `mod load` used to
+     * reach init() because the whole image was RWX.  Re-map the module's
+     * pages with execute permission before calling into them.
+     */
+    {
+        uint64_t start = (uint64_t)(uintptr_t)mod_base & ~0xFFFULL;
+        uint64_t end   = ((uint64_t)(uintptr_t)mod_base + total_size + 0xFFFULL)
+                         & ~0xFFFULL;
+        for (uint64_t a = start; a < end; a += 0x1000ULL) {
+            (void)map_page(get_kernel_cr3(), a, a, PTE_PRESENT | PTE_RW);
+        }
+    }
 
     /* Call the init function */
     if (mod->init) {

@@ -161,12 +161,34 @@ stop_qemu() {
 }
 
 # make_gdb_driver <port> <outfile> : phase-1 driver
+# kaslr_slide_from_log: read the applied slide from the guest console log.
+# Prints a decimal number (0 when the log has no KASLR line).
+kaslr_slide_from_log() {
+    local log="$1"
+    local hex
+    hex="$(sed -n 's/.*KASLR: applied.*slide=0x\([0-9a-fA-F]*\).*/\1/p' "$log" | tail -1)"
+    [ -z "$hex" ] && { echo 0; return; }
+    printf '%d\n' "0x$hex"
+}
+
+# kaslr_link_from_log: link-time base of the image (the "link 0x..." field).
+kaslr_link_from_log() {
+    local log="$1"
+    local hex
+    hex="$(sed -n 's/.*KASLR: applied.*link 0x\([0-9a-fA-F]*\).*/\1/p' "$log" | tail -1)"
+    [ -z "$hex" ] && { echo 33554432; return; }   # 0x2000000
+    printf '%d\n' "0x$hex"
+}
+
 make_gdb_driver() {
-    local port="$1" out="$2"
+    local port="$1" out="$2" slide="${3:-0}" link="${4:-33554432}"
     cat >"$out" <<'PYEOF'
 import gdb
 
 PORT = @PORT@
+SLIDE = @SLIDE@
+TEXT_RUNTIME = @TEXT_RUNTIME@
+KERNEL = "@KERNEL@"
 
 def run(cmd):
     print("(gdb) " + cmd, flush=True)
@@ -179,6 +201,18 @@ gdb.execute("set pagination off")
 gdb.execute("set confirm off")
 gdb.execute("set debug remote 1")       # wire-level protocol evidence
 run("target remote 127.0.0.1:%d" % PORT)
+# FIXED (v4.9.1): the kernel is PIE and relocated by KASLR.  Loading the ELF
+# as the main executable leaves its symbols at the LINK addresses, so
+# `break pit_irq_c_handler` never fired (gdb's continue ran the boot to the
+# end) and `bt` could not symbolize the stop frame.  Re-add the symbol file
+# at the runtime text address instead, so symbolic breakpoints and
+# backtraces both work with KASLR enabled.
+# Installing a second symbol table on top of the executable gives gdb two
+# locations for every symbol (1.1 link / 1.2 runtime), and its stop lines read
+# "Breakpoint 1.2, ...".  Drop the executable's table first, then add the file
+# at the runtime text address: exactly one location, correct backtraces.
+run("symbol-file")
+run("add-symbol-file %s 0x%x" % (KERNEL, TEXT_RUNTIME))
 run("break pit_irq_c_handler")
 sym = int(gdb.parse_and_eval("(unsigned long)pit_irq_c_handler"))
 run("continue")
@@ -201,16 +235,21 @@ print("PY: continue_hit=%d" % (1 if cont_rip == sym else 0))
 ok = (bp_rip == sym) and (step_rip != bp_rip) and (cont_rip == sym)
 print("PY: SCRIPT_%s" % ("PASS" if ok else "FAIL"))
 PYEOF
-    sed -i "s/@PORT@/$port/" "$out"
+    local text_runtime=$(( link + slide ))
+    sed -i -e "s/@PORT@/$port/" -e "s/@SLIDE@/$slide/" \
+           -e "s#@KERNEL@#$KERNEL#" -e "s/@TEXT_RUNTIME@/$text_runtime/" "$out"
 }
 
-# make_gdb_driver_late <port> <outfile> : phase-2 late-attach driver
+# make_gdb_driver_late <port> <outfile> <slide> : phase-2 late-attach driver
 make_gdb_driver_late() {
-    local port="$1" out="$2"
+    local port="$1" out="$2" slide="${3:-0}" link="${4:-33554432}"
     cat >"$out" <<'PYEOF'
 import gdb
 
 PORT = @PORT@
+SLIDE = @SLIDE@
+TEXT_RUNTIME = @TEXT_RUNTIME@
+KERNEL = "@KERNEL@"
 
 def run(cmd):
     print("(gdb) " + cmd, flush=True)
@@ -222,6 +261,12 @@ def run(cmd):
 gdb.execute("set pagination off")
 gdb.execute("set confirm off")
 run("target remote 127.0.0.1:%d" % PORT)
+# Installing a second symbol table on top of the executable gives gdb two
+# locations for every symbol (1.1 link / 1.2 runtime), and its stop lines read
+# "Breakpoint 1.2, ...".  Drop the executable's table first, then add the file
+# at the runtime text address: exactly one location, correct backtraces.
+run("symbol-file")
+run("add-symbol-file %s 0x%x" % (KERNEL, TEXT_RUNTIME))
 run("break pit_irq_c_handler")
 sym = int(gdb.parse_and_eval("(unsigned long)pit_irq_c_handler"))
 run("continue")
@@ -231,7 +276,9 @@ run("detach")
 print("PY: late_attach_sym=0x%x hit_rip=0x%x" % (sym, hit_rip))
 print("PY: SCRIPT_%s" % ("PASS" if hit_rip == sym else "FAIL"))
 PYEOF
-    sed -i "s/@PORT@/$port/" "$out"
+    local text_runtime=$(( link + slide ))
+    sed -i -e "s/@PORT@/$port/" -e "s/@SLIDE@/$slide/" \
+           -e "s#@KERNEL@#$KERNEL#" -e "s/@TEXT_RUNTIME@/$text_runtime/" "$out"
 }
 
 # =============================================================================
@@ -252,7 +299,10 @@ fi
 say "   guest: $(grep -am1 'stub ready' "$LOG")"
 
 say "-- stage C: real gdb 15 batch session (break/continue/stepi/continue/detach)"
-make_gdb_driver "$PORT" "$GDBPY"
+SLIDE1="$(kaslr_slide_from_log "$LOG")"
+LINK1="$(kaslr_link_from_log "$LOG")"
+say "   KASLR slide=$SLIDE1 (symbol breakpoints are placed at link+KASLR slide)"
+make_gdb_driver "$PORT" "$GDBPY" "$SLIDE1" "$LINK1"
 timeout 120 "$GDB_BIN" -q -batch -x "$GDBPY" "$KERNEL" >"$GLOG1" 2>&1
 GDB_RC=$?
 say "   gdb phase-1 rc=$GDB_RC"
@@ -284,7 +334,9 @@ if ! wait_log "$LOG" 'All Tests Passed' 300; then
     fail "kernel did not finish booting before the late gdb attach"
 fi
 say "   boot complete; connecting gdb to the already-running kernel"
-make_gdb_driver_late "$PORT2" "$GDBPY"
+SLIDE2="$(kaslr_slide_from_log "$LOG")"
+LINK2="$(kaslr_link_from_log "$LOG")"
+make_gdb_driver_late "$PORT2" "$GDBPY" "$SLIDE2" "$LINK2"
 timeout 120 "$GDB_BIN" -q -batch -x "$GDBPY" "$KERNEL" >"$GLOG2" 2>&1
 GDB_RC2=$?
 say "   gdb phase-2 rc=$GDB_RC2"

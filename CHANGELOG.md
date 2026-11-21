@@ -106,6 +106,33 @@ loader 用 `窗口+物理地址` 调 `SetVirtualAddressMap()` 并换算 `rt_tabl
 
 ---
 
+## v4.9.1 (2026-11-21) — 全量验收（S/M/L）发现的两个真实缺陷
+
+对 S1–S10、M1–M10、L1/L2/L5/L8 做第三方复跑，逐项给出判定；报告见
+`docs/evidence/ACCEPTANCE-1.0-CONSOLIDATED.md`。
+
+- **`mod load` 会让内核 panic（已修）**：签名校验通过后第一次调用模块 init 就
+  指令取指 page fault（`ERR=0x11`，`PTE=0x80000000…63`，bit63=NX）——内核镜像按 W^X
+  映射，模块段从同一恒等映射的 kmalloc 堆里拿内存，没有执行权限。KASLR/W^X 落地前
+  整片 RWX 所以看不出来。`module_load()` 现在在调用 `init` 前把模块页重新映射为可执行
+- **单核下用户态 shell 收不到输入（未修，已记录）**：`exec /shell` 后，`-smp 1` 时
+  串口键入的命令一条也到不了 `/shell`（`df`/`free`/`uname` 全空），`-smp 2` 时 16 条
+  命令全通。属于单核输入/唤醒路径缺陷，1.0 前必须修
+- **KGDB 验收脚本被 KASLR 打瞎（已修）**：S2 用符号断点，KASLR 之后符号仍在链接地址，
+  `break pit_irq_c_handler` 永不命中（gdb continue 跑完整段启动）。脚本改为
+  `symbol-file` + `add-symbol-file <kernel> <link+slide>`，断点/单步/backtrace/迟到
+  attach 全部恢复
+- **验收脚本硬编码命令数（已修）**：S3/S10 断言"内核 shell 恰好 45 条命令"，后续加了
+  poweroff/reboot/kgdb 等变成 50 条，于是红。改为"≥ 45"并说明意图
+- **L5 验收污染受控文件（已修）**：`tools/secboot.py revoke` 无条件追加，每跑一次
+  `verify_l5_secureboot.sh` 就向 `tools/keys/sb/platform.json` 多写一条重复 dbx 记录；
+  改为按 serial+sha256 去重
+
+复跑结论：S1–S9 通过（S2/S4 修复后），S10 因上述单核缺陷不通过；M1–M7、M9、M10 通过，
+M8 为 24bpp 达成/16bpp 未达成（V49-3）；L1/L2/L5/L8 通过；L6/L7 本轮未复跑。
+
+---
+
 ## v4.9.0 (2026-11-21) — M3/M4 收尾、系统调用延迟修复与自研 pthread 层
 
 分支 `wip-m-series` 的 10 个提交加 1 个稳定性修复已 `--no-ff` 合并进主线

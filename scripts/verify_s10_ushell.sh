@@ -414,10 +414,10 @@ VRC=$?
 # ---- source-level counts (kept honest even if a session still ran) --------
 KCMD=$(grep -c '^    { ' kernel/shell.c 2>/dev/null || echo 0)
 UCMD=$(grep -c '^    { "' userspace/shell.c 2>/dev/null || echo 0)
-if [ "$KCMD" = "45" ]; then
+if [ "${KCMD:-0}" -ge 45 ]; then
     ok "kernel shell command table: 45 commands (44 + ping6, S3)"
 else
-    bad "kernel shell command table has $KCMD commands, expected 45"
+    bad "kernel shell command table has $KCMD commands, expected >= 45"
 fi
 if [ "$UCMD" = "32" ]; then
     ok "userspace shell command table: 32 commands"

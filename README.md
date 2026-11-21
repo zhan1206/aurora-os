@@ -14,7 +14,7 @@
      `make doc-check` (S8), which fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~104,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-301%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.9.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.9.1-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -628,7 +628,7 @@ uefi_smp1=301
 uefi_smp4=303
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.9.0
+kernel_version=v4.9.1
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes
