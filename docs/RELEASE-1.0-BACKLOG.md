@@ -140,6 +140,23 @@ QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自
 
 ---
 
+## 7. v4.9.2 追加：第三方 1.0 验收报告遗留项（2026-11-22）
+
+第三方复跑报告（`docs/evidence/ACCEPTANCE-1.0-CONSOLIDATED.md`）留下 1 个 P0、
+1 个已知限制、1 个部分项。三项都已按机制修掉并由脚本复跑取证，证据汇总见
+`docs/evidence/ACCEPTANCE-1.0-FINAL.md`：
+
+| 项 | 报告判定 | 现状（v4.9.2） |
+|---|---|---|
+| S10 单核用户态 shell | **未通过**（`-smp 1` 收不到输入，1.0 唯一 P0 阻塞） | **通过**：COM1 RX 中断（IRQ4→0x24，I/O APIC 路由）+ 单核调度捷径的轮询预算（idle 循环改为先轮询再 `schedule()`）。`verify_s10_ushell.sh` 维持 `-smp 1`，25/25 PASS |
+| P2-1 guest 内 TCP 回环 | 已知限制（`connect(127.0.0.1:7)` 返回 -111，`write()` ECONNRESET） | **修复**：`bind()` 回到 `INADDR_ANY`，accept 绑定 SYN 目的地址，`tcp_find_by_addr()` 通配回退；新增 `tcp_loopback_selftest()` 6 项真实回环往返 |
+| M8 16bpp 端到端 | 部分（仅像素层断言） | **达成**：`kernel/vbe.c` 用 Bochs VBE DISPI 由内核编程 1024x768 RGB565（`vbe16` 选项），`scripts/verify_m8_fb16.sh` 以 QMP 截图证明 5-6-5 量化与字形网格；顺带修掉 Multiboot2 帧缓冲掩码被误当 GOP 枚举的缺陷 |
+| L6 网络压测 | 本轮未复跑 | **已复跑 PASS**：吞吐/时延/并发/丢包四段全过，基线 `docs/evidence/L6-network-baseline.json` 已更新（吞吐 0.097 MiB/s、RTT p95 171 ms、4 连接、UDP 400/400） |
+
+第 5 节"发布说明里不要写的东西"相应更新：第 1 条（24/16bpp）现在成立，其余仍成立。
+
+---
+
 ## 附：本清单的来源
 
 - `docs/VERIFY-v4.7.9.md`（运行期服务/像素格式/签名/多 ESP 的实测与遗留）

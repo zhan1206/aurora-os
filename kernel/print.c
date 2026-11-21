@@ -6,6 +6,7 @@
 #include "console.h"
 #include "apic.h"
 #include "log.h"
+#include "perf.h"
 #include <stdint.h>
 
 void serial_init(void) {
@@ -174,6 +175,9 @@ int serial_getc(void) {
 __attribute__((interrupt))
 void com1_serial_irq(void *frame) {
     (void)frame;
+    /* P0-2 evidence: count real deliveries so /proc/interrupts shows whether
+     * terminal input is interrupt-driven or still only polled. */
+    perf_irq_inc(COM1_IRQ_VECTOR, "serial");
     /* Drain every received byte into the line editor.  console_poll_serial()
      * reads until the FIFO is empty, translates '\r' to '\n' (a terminal's
      * Return key) and takes the input lock with interrupts disabled, so it

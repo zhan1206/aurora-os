@@ -6,7 +6,7 @@
 |---|---|---|---|
 | V49-1 | **单核调度捷径** | `schedule()` 的"不再把 CPU 让给 idle"捷径只在没有第二颗 idle 任务时启用（`idle_tasks[1] == NULL`）。**多核仍走原路径**。 | 单核 `getpid` ≈ 190–240 cycles；4 核每个系统调用仍损耗约一个 tick（10 ms）。多核路径与跨核窃取的交互尚未验证，不要在发布说明里宣称"多核同样低延迟"。 |
 | V49-2 | **futex 压力测试偶发超时** | `MTEST=futex` 的 3/20000 轮在**宿主高负载**下会触发 200 ms deadline 兜底（此时 `eagain=0`，说明不是良性值竞态）。空闲机器 18 次里 17 次为 0。 | 复现：先并行跑满宿主 CPU（例如 `make -j8` 结束后立刻执行），再 `make iso MTEST=futex`。判读标准是 `timeout fallbacks` 为 0；单次非 0 不代表内核缺陷，连续非 0 才需排查。 |
-| V49-3 | **16bpp 端到端未达成** | 仅像素层 32 项断言覆盖；GRUB 2.12 在 QEMU stdvga/cirrus/vmware 上无论请求 16bpp 都回落 24bpp，自研 real-mode VBE thunk 会撞上 KASLR 重定位 stub 的寻址模型。 | 详见本文件 M8 行与 `docs/evidence/M-SERIES.md`。真实 16bpp 扫描输出未验证，不要在发布说明里写"支持 16bpp 显示"。 |
+| V49-3 | **16bpp 端到端（v4.9.2 已达成）** | GRUB 2.12 在 QEMU stdvga/cirrus/vmware 上无论请求 16bpp 都回落 24bpp，所以不靠 GRUB：内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项，`kernel/vbe.c`），QMP 截图证明真实 5-6-5 量化与 16 像素字形网格。 | 见 `scripts/verify_m8_fb16.sh` 与 `docs/evidence/ACCEPTANCE-1.0-FINAL.md`。限制：仅 BIOS/VBE 路径（UEFI GOP 由固件决定，OVMF 只给 32bpp）；仅在 QEMU stdvga 的 DISPI 上验证，实体 VBE 显卡未验证。 |
 | V49-4 | **L8 pthread 为部分完成** | 有 `create/join/detach/exit/self`、futex 互斥量、`getspecific/setspecific`、延迟取消；**无** `__thread`/`%fs` 编译期 TLS、无 `CLONE_FILES` 真共享、无线程组信号投递、无异步取消。 | 详见 `docs/evidence/L8-pthread.md`（逐条写明原因与改造路径）。对外表述应为"自研最小线程层"，不能写"支持 pthread"。 |
 | V49-5 | **1 MiB 镜像预留缺陷的因果强度** | 机制已确证（修复前该窗口有 256 页可被分配，修复后为 0），但 15 次启动中**未抓到**一次实际的重叠分配。 | 文档据此写"最可能的主因"而非"已抓到的现场"。修复本身正确（预留窗口不再进入空闲链表），但不要把"5/5 通过"单独归因于它 —— 同期还有重键降频与测试顺序修正。 |
 
@@ -32,11 +32,11 @@
 
 | 项 | 仍存在的限制 |
 |---|---|
-| M1 | guest 内 127.0.0.1 的 TCP 回环连接能建立，但 `write()` 立即 `ECONNRESET`（SYN-ACK 源地址走了物理网卡地址）。验收改用 QEMU user-net 的真实远端对端 |
+| M1 | v4.9.2 已修：`bind()` 回到 POSIX `INADDR_ANY`，accept 出的连接绑定 SYN 的目的地址（此前照抄 listener 的物理网卡地址，导致 127.0.0.1 连接被 RST）。`tcp_loopback_selftest()` 6 项真实回环往返为回归。**仍成立**：验证仍以 QEMU user-net 的远端对端为主 |
 | M3 | 用户态每轮 `socketpair+close` 约 10 ms（一次系统调用周转≈一个 tick），10 万次改在内核态完成；用户态做 850 轮（含 50 轮两进程并发关闭同一对） |
 | M4 | 无 `CLONE_VM`；SysV `shmget/shmat` 的段是创建者专属（fork 子进程 `shmat` 返回 `EINVAL`），两进程无法共享 futex 字 → **pthread 级双进程压力测试未完成** |
 | M6 | 容器内无 dosfstools、mtools 的 `mcheck` 是 `mdir` 软链 → fsck 用自写 `tools/fat32_check.py`（不复用外部工具） |
-| M8 | OVMF 的 GOP 只给 32bpp → **24bpp GOP 环境未找到**，改用 GRUB/VBE 真实 24bpp 扫描输出 + 截图；**16bpp 端到端未达成**（GRUB 2.12 无论请求 16bpp 都回落 24bpp），仅像素层 32 项断言覆盖 |
+| M8 | v4.9.2 已补齐：OVMF 的 GOP 只给 32bpp，24bpp 改用 GRUB/VBE 真实扫描输出 + 截图；16bpp 不再依赖 GRUB（其请求总回落 24bpp），改由内核经 Bochs VBE DISPI 编程 RGB565，`scripts/verify_m8_fb16.sh` 截图取证。**仍成立**：UEFI 路径无 VBE，只有固件给的 32bpp |
 | M9 | 高位窗口固定镜像 0..4 GiB；运行时区若被固件放在 4 GiB 以上仍会如实禁用 |
 | M10 | 默认超时已翻倍并保持"见 verdict 即退出"；TCG 下 291 项自检约 60–90 s，仍建议 CI 用 KVM |
 
@@ -300,7 +300,7 @@ The following items were reported as limitations but have been verified as fixed
 - UEFI 启动: 自研 EFI loader 已在 OVMF（OVMF_CODE_4M）+ FAT ESP 下实测启动到内核登录界面（v4.7.1；v4.8.0 实测 279/279 项自检）；修复了 SFS GUID 笔误、内核链接基址与固件保留内存冲突（改为 32 MiB）、GetMemoryMap 状态码比较、内核入口 ms_abi 调用约定。未在实体主板固件上验证 /* FIXED (v4.7.1) */
 - UEFI 运行期服务（v4.7.9）: loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 runtime 表（boot_info v3）；内核 `kernel/efi_runtime.c` 以 ms_abi 调用层实现 `GetTime`（RTC 时间源）、`GetVariable`、`ResetSystem`（关机/重启）。OVMF 实测虚拟模式生效（`set-virtual status 0x0`）；runtime 区段必须落在 0–1 GiB 内核恒等子树内，越界时 loader 如实在日志里降级为不可用。实体固件未验证
 - UEFI 签名内核（v4.7.9）: loader 用自写 SHA-256 + RSA-2048 PKCS#1 v1.5 校验 312 字节 `AURSIG1` 分离签名（`make sign-kernel`）；固件 `SecureBoot=1` 或 `make uefi SB_FORCE=1` 时强制，失败打印 `SECURITY VIOLATION` 并拒绝交接。**签名密钥是仓库里的开发测试密钥（私钥公开，没有安全性），loader 自身未由固件平台密钥签名**，不构成真实 Secure Boot 链
-- UEFI GOP 像素格式（v4.7.9）: 内核 `kernel/fb_format.c` 支持 32bpp BGRX/RGBX、24bpp BitMask（两种字节序）、16bpp RGB565、15bpp XRGB1555、10:10:10:2 与 padded pitch；console 与 DRM 屏幕路径全部改走它。24bpp 等非 32bpp 模式的证明来自内核逐字节自检（QEMU/OVMF 不提供真实 24bpp 模式），未在真实 24bpp 硬件上验证。loader 另把 framebuffer 映射进内核半区 PML4[256] 并交接虚拟地址（修掉 exec() 地址空间只共享 0–1 GiB 恒等子树导致的用户任务缺页）
+- UEFI GOP 像素格式（v4.7.9）: 内核 `kernel/fb_format.c` 支持 32bpp BGRX/RGBX、24bpp BitMask（两种字节序）、16bpp RGB565、15bpp XRGB1555、10:10:10:2 与 padded pitch；console 与 DRM 屏幕路径全部改走它。v4.9.2 起 24bpp 与 16bpp 都有真实扫描输出证据（GRUB/VBE 24bpp；内核 DISPI 编程的 RGB565 16bpp，见 `scripts/verify_m8_fb16.sh`），仍未在实体显卡上验证。loader 另把 framebuffer 映射进内核半区 PML4[256] 并交接虚拟地址（修掉 exec() 地址空间只共享 0–1 GiB 恒等子树导致的用户任务缺页）
 - 多 ESP / 多路径（v4.7.9）: loader 枚举所有 SimpleFileSystem 卷并尝试 loader 同目录、`\boot\kernel.elf`、`\kernel.elf`、`\EFI\AURORA\...`、`\EFI\BOOT\...`、`\aurora\...` 及大写变体；全部失败时明确报 `kernel image not found on any SimpleFileSystem volume` 并拒绝交接。没有 `LocateHandleBuffer` 的固件回退到只用 loader 自身卷
 - GOP framebuffer: drm_init_gop 走通，BIOS 引导不会用上；v4.7.9 起固件非 32bpp 模式也走 `fb_format` 打包，不再假设 32bpp BGRA
 - HPET: acpi.c 能解析，未实际做定时器
@@ -351,8 +351,8 @@ L5 不再依赖任何外部签名工具（sbsign 仅作为可选的交叉验证�
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
 <!-- DOC-NUMBERS: subset checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=300
-uefi_smp1=301
+bios_smp1=306
+uefi_smp1=307
 <!-- /DOC-NUMBERS -->
 
 完整机器可读块在 README.md；本文件只声明与限制说明直接相关的子集。

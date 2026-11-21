@@ -27,6 +27,16 @@ LOG="$WORK/session.log"
 TIMEOUT="${AURORA_L2_TIMEOUT:-900}"
 ACCEL="${AURORA_ACCEL:-tcg}"
 
+# FIXED (v4.9.2): the accelerator string used to be "$ACCEL,thread=multi"
+# unconditionally, which QEMU rejects for KVM ("Property 'kvm-accel.thread'
+# not found"), so AURORA_ACCEL=kvm made this script fail at launch with 11
+# bogus check failures instead of testing anything.  thread=multi is a TCG
+# option; KVM needs the bare name.
+case "$ACCEL" in
+    tcg) ACCEL_ARG="tcg,thread=multi" ;;
+    *)   ACCEL_ARG="$ACCEL" ;;
+esac
+
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -60,7 +70,7 @@ python3 scripts/serial_expect.py --log "$LOG" --timeout "$TIMEOUT" \
   --cmd "ls /dev" --cmd "ls /mnt/usb" --cmd "cat /mnt/usb/HELLO.TXT" \
   --cmd "ls /mnt/usb/SUB" --cmd "cat /mnt/usb/SUB/NESTED.TXT" \
   --qemu-arg=-m --qemu-arg=512M --qemu-arg=-no-reboot \
-  --qemu-arg=-accel --qemu-arg="$ACCEL,thread=multi" \
+  --qemu-arg=-accel --qemu-arg="$ACCEL_ARG" \
   --qemu-arg=-smp --qemu-arg=1 --qemu-arg=-boot --qemu-arg=order=d \
   --qemu-arg=-device --qemu-arg=qemu-xhci \
   --qemu-arg=-drive --qemu-arg="if=none,id=stick,file=$IMG,format=raw" \

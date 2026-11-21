@@ -153,3 +153,23 @@ bash scripts/verify_l5_secureboot.sh       # PASS
 
 > 判定原则：只认我亲手复现过的结果。脚本 PASS 但证据过期（S2/S4）按"未通过"处理，
 > 直到修复并重新实测为止。
+
+---
+
+## 5. 后续（v4.9.2，2026-11-22）——本报告遗留项已全部修复并复跑
+
+本节由维护方追加，**不改动上面第三方报告的原始判定**；逐项修复机制与逐像素/逐行证据见
+`docs/evidence/ACCEPTANCE-1.0-FINAL.md`。
+
+| 本报告项 | v4.9.2 状态 | 修复要点 |
+|---|---|---|
+| §2 P0-2 单核用户态 shell 收不到输入 | **已修复**，S10 在 `-smp 1` 下 25/25 PASS | 报告建议的"单核捷径 × 阻塞读者"方向正确，但根因更具体：终端输入只由 idle 循环轮询，而 echo server 的 `net_poll()+schedule()` 忙循环在单核下被捷径永远留在 CPU 上。修复=COM1 RX 中断（IRQ4，`/proc/interrupts` 可见计数）+ 单核捷径轮询预算 + idle 循环改为先轮询再 `schedule()` |
+| §2 P2-1 guest 内 TCP 回环 | **已修复** | `bind()` 回到 `INADDR_ANY`；accept 绑定 SYN 的目的地址（原先照抄 listener 的 10.0.2.15，导致最后一个 ACK 被 RST）；`tcp_find_by_addr()` 通配回退。新增 6 项真实回环自检 |
+| §1 M8 16bpp 端到端 | **已达成** | 顺带发现：Multiboot2 帧缓冲标签 `type 1` 被误当 GOP `pixel_format` 枚举，导致 16bpp 描述符永远无效（24bpp 恰好同构所以没暴露）。修掩码语义 + 内核经 Bochs VBE DISPI 自行编程 1024x768 RGB565（`vbe16`），`scripts/verify_m8_fb16.sh` 以 5-6-5 量化截图取证 |
+| §1 L6/L7 本轮未复跑 | **已复跑，均 PASS** | L6 四段基线全过（吞吐 0.097 MiB/s / RTT p95 171 ms / 4 连接 / UDP 400/400）；L7 A/B/C 三段全过（ext2 断电+fsck、FAT32 断电+fsck、注入孤儿簇+交叉链接被检测并修复） |
+
+自检规模（`make doc-check` 反查）：BIOS 单核 300 → **306**、BIOS 4 核 302 → **308**、
+UEFI 单核 301 → **307**、UEFI 4 核 303 → **309**（+6 为 P2-1 回环自检）。
+
+> 仍成立：实体机未验证；UEFI 的显示模式由固件决定（16bpp 只在 BIOS/VBE 路径证明）；
+> L6 吞吐水平是现有轮询式网络栈的特性，未优化。

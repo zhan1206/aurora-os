@@ -9,6 +9,60 @@
 
 ---
 
+## v4.9.2 (2026-11-22) — 1.0 验收报告遗留项全部修复（P0-2 / P2-1 / M8 16bpp）
+
+第三方 1.0 验收报告（`docs/evidence/ACCEPTANCE-1.0-CONSOLIDATED.md`）判定
+**S10 不通过**（单核用户态 shell 收不到输入，1.0 的唯一 P0 阻塞项）、
+**M8 部分**（16bpp 端到端未达成）、并把 **P2-1**（guest 内 TCP 回环不可用）记为已知限制。
+本轮把三项全部按机制修掉并重跑全量验收，另修掉一个只有 16bpp 才能暴露的帧缓冲描述符缺陷。
+
+**P0-2 单核用户态 shell 无输入（S10：失败 → 通过）**。实测定位（不是按报告的猜测改）：
+控制台输入只由 idle 循环里的 `console_poll_serial()` 读取，因此输入依赖 idle 任务被调度。
+guest 内 echo server 是 `net_poll()+schedule()` 忙循环；单核下 `schedule()` 的 M3
+「保持当前任务」捷径（`idle_tasks[1] == NULL` 且无其它可运行任务）让它永不交还 CPU，
+`exec /shell` 之后 idle 再没运行过——QMP 采样 40 次 RIP 全在 net.c/sched.c，
+控制台读者 BLOCKED、`ready_count` 永远是 0。`-smp 2` 能通过只是因为 AP 的 idle 在轮询。
+两处独立缺陷都修：
+- **输入不再依赖调度**：COM1 16550 的接收中断（IRQ4 → 向量 0x24）由 `irq.c` 装门，
+  `console_serial_irq_init()` 经 I/O APIC 路由（无 APIC 时走 8259 解除屏蔽）并打开
+  `IER bit0`；中断处理把 FIFO 直接灌进和 PS/2 键盘同一条行编辑缓冲。
+  `console_poll_serial()` 保留为中断启用前的兜底。
+- **忙任务不能饿死轮询器**：单核捷径加每 CPU 预算 `SCHED_SHORTCUT_BUDGET`（64 次），
+  用尽即把 CPU 交给 idle 一轮；idle 循环改成**先轮询再 `schedule()`**（原先反了，
+  有其它可运行任务时交还 CPU 会立刻被抢回、轮询器永远跑不到），
+  `sched_note_poll_run()` 归还预算。
+验收：`scripts/verify_s10_ushell.sh`（脚本固定 `-smp 1`，不掩盖问题）25/25 全 PASS。
+
+**P2-1 guest 内 TCP 回环（限制 → 修复）**。`tcp_bind()` 自 v4.5.2 起把监听套接字钉在
+第一个非回环接口地址上，accept 时新连接又照抄 listener 的 `local_ip`，于是
+`connect(127.0.0.1:7)` 的握手能完成、但客户端最后一个 ACK 的目的地址是 127.0.0.1，
+匹配不到任何套接字，协议栈回 RST → `connect()` 返回 -111（宿主经 hostfwd 访问同一服务却正常，
+所以看起来像回环设备坏了）。修法：`bind()` 回到 POSIX `INADDR_ANY`（0.0.0.0）；
+accept 出的连接绑定**SYN 的目的地址**（通配监听器由此得知对端访问的是哪个本机地址）；
+`tcp_find_by_addr()` 增加通配回退。新增自检 `tcp_loopback_selftest()` 6 项：
+真实监听 + 真实客户端 + `connect(127.0.0.1)` + 三向握手 + 双向回显，全走
+`ip_send()`/`ipv4_input()`/`tcp_rx()`，不是注入测试。
+
+**M8 16bpp 端到端（部分 → 达成）**。两个真实缺陷：
+- `kernel/main.c` 把 Multiboot2 帧缓冲标签的 `type 1`（"RGB，带真实掩码"）当成 GOP 的
+  `pixel_format` 枚举传给 `fb_format_init()`，后者按"BGR reserved"强行改写为固定 8:8:8
+  布局。24bpp 下两种布局恰好一致（所以 24bpp 一直正常），16bpp 下 8 位通道放不进 16 位，
+  `fb_format_valid()` 拒绝描述符、`console_init_fb()` 静默退回 VGA 文本控制台
+  （16bpp 图形模式下截图全黑）。现在按 `FB_PIXEL_BITMASK` 使用固件给的真实掩码。
+- 像素格式属于显示控制器而不是 loader：新增 `kernel/vbe.c`，通过 Bochs VBE DISPI
+  寄存器（0x1CE/0x1CF）由内核自己编程 1024x768 RGB565 并回读校验；
+  `vbe16` 内核命令行选项启用（默认仍用 GRUB 给的模式，GUI/截图类验收的固定像素坐标不受影响）。
+验收：新增 `scripts/verify_m8_fb16.sh`，QMP 截图证明 1024x768 真实 RGB565 扫描：
+`0xAAAAAA → #adaaad`（R5=B5=0xAD、G6=0xAA）、`0x555555 → #525552`、
+`0xFFFF55 → #ffff52`、`0xAA5500 → #ad5500`，且**不存在**未量化的 0xAAAAAA/0xFFFF55
+和通道对调的 0x00A5AA——这几个值只可能来自真实 16bpp 表面；另校验 40 条文本带严格
+16 像素一格（pitch 错会剪切字形）。
+
+**自检规模**：BIOS 单核 300 → **306**（+6 回环），4 核 302 → **308**，
+UEFI 单核 301 → **307**，UEFI 4 核 303 → **309**（数字由 `make doc-check` 从构建产物反查）。
+
+---
+
 ## 未发布（L 系列收官，2026-11-14）— L1–L7 全部完成（全链自研）
 
 七项差距逐项闭环，每项都有可复跑的验收脚本与证据。自检规模从
