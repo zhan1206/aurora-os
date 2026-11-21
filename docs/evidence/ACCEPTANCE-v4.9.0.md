@@ -83,6 +83,31 @@ python3 scripts/doc_check.py
 `Summary: 21 OK, 0 FAIL, 10 WARN, 1 PENDING` → `RESULT: PASS`。
 10 条 WARN 均为**历史行**（明写 `v4.7.11` / `v4.8.0` 的引用），不要求与当前产物一致。
 
+### 6b. UEFI 构建与六个审计脚本（补验）
+
+```bash
+make uefi                                              # rc=0
+bash scripts/audit_changelog.sh                        # PASS
+bash scripts/check_nested_comments.sh                  # PASS
+bash scripts/check_header_includes.sh                  # PASS
+bash scripts/check_static_vs_header.sh                 # PASS
+bash scripts/audit_self_developed.sh                   # PASS
+bash scripts/check_eol.sh                              # PASS
+```
+
+七项全绿，与交接汇报中"BUILD OK / audit_self_developed PASS (6/6)"一致。
+
+### 6c. 发布状态（风险项）
+
+```
+git log --oneline origin/main..main | wc -l   ->  102
+git tag --list v4.9.0                         ->  v4.9.0（本地存在）
+git ls-remote --tags origin | grep v4.9.0     ->  无（tag 未推送）
+```
+
+**全部成果只存在本地仓库**：102 个提交与 `v4.9.0` tag 均未推送。硬件故障会丢失全部内容，
+建议在对外发布前先 `git push origin main && git push origin v4.9.0`（属对外操作，需操作者确认）。
+
 ### 7. 未完成项的记录核实
 
 | 项 | 记录位置 | 核实 |
