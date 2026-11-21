@@ -11,7 +11,7 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      8
+#define AURORAOS_MINOR      9
 #define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
@@ -50,8 +50,14 @@
  * /mod_hello.ko in the image), ext2 disk root (root=ext2 + disk.img),
  * squashfs delivery as a Multiboot2 module, timezone-aware date (+ /etc/
  * localtime), /proc/efi runtime-service status, userspace-shell command
- * parity (32 commands), and the artifact-driven `make doc-check` gate. */
-#define AURORAOS_VERSION    "AuroraOS v4.8.0"
+ * parity (32 commands), and the artifact-driven `make doc-check` gate.
+ * v4.9.0 finishes the M-series branch: the 10 ms system-call latency
+ * (schedule() no longer hands the CPU to idle on every syscall), M3's
+ * user-space 100000 socketpair+close, M4 CLONE_VM threads, the KASLR
+ * image-reservation and pipe inode-leak fixes that made the 100k stress test
+ * stable, a blocking connect() that really waits for the handshake, and a
+ * self-developed pthread layer (create/join/TLS/mutex/deferred cancel). */
+#define AURORAOS_VERSION    "AuroraOS v4.9.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

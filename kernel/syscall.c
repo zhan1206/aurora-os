@@ -7159,7 +7159,6 @@ static long sys_getpeername(int fd, void *addr, int *addrlen) {
     return 0;
 }
 
-/* clone / vfork -> fork (thread/stack semantics not modelled) */
 /*
  * L8 (v4.9.0): clone() 的 tid/tls 参数与线程生命周期支持。
  *

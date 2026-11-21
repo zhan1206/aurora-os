@@ -358,13 +358,10 @@ MTEST=bench: MSTRESS: bench getpid: 240 cycles/op   —— 修复前 32,045,016
 
 ## 7. 后续待办（2026-11-15 收尾时仍未完成的部分）
 
-1. **`scripts/verify_m1_m5.sh` 的用户态 TCP 段** —— 6 条回归脚本里唯一未绿的
-   那一条。现状：3/3 TCP 连接能建立，`write()` 立刻返回 `ECONNRESET`
-   （errno=104），`MSTRESS: epoll` 因此判失败。这一条在 `docs/evidence/M-SERIES.md`
-   与 `LIMITATIONS.md` 里**早已记为未修**（"M1 guest 内 TCP 回环写"），本轮未改
-   TCP，属未完成项而不是本轮引入的回归。下一步建议：在 `tcp_output()` 里打印
-   每段的 SEQ/FLAGS/校验和，与宿主 SLIRP 回 RST 的时间点对齐，先判断是"握手后
-   第一段数据被拒"还是"包内容/校验和坏了"。
+1. ~~**`scripts/verify_m1_m5.sh` 的用户态 TCP 段**~~ —— **已修复（2026-11-21）**。
+   根因不是 TCP 发不出去，而是 `connect()` 在 SYN 排队后就返回成功（详见
+   `docs/evidence/WIP-M-SERIES-REPORT.md` 的 §8 与 CHANGELOG 的对应条目）。
+   现在该脚本 **RESULT: PASS（kernel + user space）**。
 2. **`make doc-check` 未跑** —— 本轮改了 `CHANGELOG.md` 与 `M-SERIES.md` 的正文
    （含数字），建议在干净树上跑一次
    `make doc-check && bash scripts/audit_changelog.sh`。
@@ -375,5 +372,52 @@ MTEST=bench: MSTRESS: bench getpid: 240 cycles/op   —— 修复前 32,045,016
    `3/20000` 出现在刚跑完 16 路构建之后，最可能是宿主调度延迟超过 200 ms 的
    deadline，而不是丢唤醒（那一次 `eagain=0`，说明不是良性的值竞态）。若要彻底
    排除，可把等待改成"超时后先重读值再计数"，或把 200 ms 放宽。
-5. 按交接要求**保持未做**：M8 的 16bpp 端到端、L8 的完整 pthread 语义
-   （TLS / 取消 / join / CLONE_FILES 真共享）。
+5. **L8 完整 pthread 语义**：已做到"自研 pthread 层 + join/TLS 接口/取消/互斥量"
+   （`scripts/verify_l8_pthread.sh` 全绿），仍未完成 `__thread`/`%fs` 编译期 TLS、
+   `CLONE_FILES` 真共享、线程组信号投递、异步取消 —— 见 `docs/evidence/L8-pthread.md`。
+6. 按交接要求**保持未做**：M8 的 16bpp 端到端（GRUB/QEMU 始终回落 24bpp）。
+
+---
+
+## 8. 续作（2026-11-21）：M1 TCP 写失败与 L8 线程层
+
+### 8.1 `verify_m1_m5.sh` 用户态段：`connect()` 在手握完成前就返回成功
+
+§7 里那条"唯一未绿的回归脚本"已经修掉了。定位过程（三步，全部有证据）：
+
+1. **抓包**：用 QEMU 自己的 `-object filter-dump,id=f1,netdev=net0,file=tcp.pcap`
+   记录 guest 的全部报文（容器里没有 tcpdump/tshark，也不需要 root）。
+   解析后看到：SYN、SYN-ACK、最终 ACK **都在线上**，但**没有任何数据段**，
+   也没有任何 RST —— 也就是说 `ECONNRESET` 不是对端发来的。
+2. **内核打点**：在 `tcp_send()` 入口打印 `state / peer_window / seq / snd_una`，
+   得到 `id=6 st=2 (SYN_SENT) pw=0`；而同一次启动里 HTTP 测试的 socket 是
+   `st=4 (ESTABLISHED) pw=65535`。再在 `tcp_input()` 的 SYN-ACK 分支打点，日志
+   顺序说明一切：**三次 `write()` 全部发生在 SYN-ACK 被处理之前**。
+3. **结论**：`tcp_connect()` 只把 SYN 排进队列就返回，`sys_connect()` 随即返回 0。
+   "连上就写"的客户端必然在 SYN_SENT 上撞到 `-EAGAIN`；而 `sys_write` 又把
+   `tcp_send()` 的**所有**失败都改写成 `ECONNRESET`，于是"可重试"看起来像
+   "连接被重置"。
+
+**修复**（`kernel/syscall.c`）：
+- `sys_write` 对 TCP 如实返回 `tcp_send()` 的错误（EAGAIN 就是 EAGAIN）；
+- `sys_connect` 等握手完成：有界 deadline（约 5 s）+ 迭代上限，等待期间
+  `net_poll()` 驱动收包、`yield()` 让出 CPU；被拒 → `ECONNREFUSED`，超时 →
+  `ETIMEDOUT`。本栈没有异步 connect，阻塞语义就是它应该实现的契约。
+
+**验证**：
+```
+mstress epoll 0 10.0.2.2 5555
+  mstress: M1 echo on fd 3: 'm1-0' (以及 4、5)
+  MSTRESS: epoll OK (echoed=3/3, epoll_wait calls=1, timeouts=0)
+  MSTRESS: ALL OK
+scripts/verify_m1_m5.sh -> RESULT: PASS (M1..M5, kernel + user space)
+```
+
+### 8.2 L8：自研 pthread 层
+
+新增 `userspace/pthread.c` + `pthread.h`（create/join/detach/exit/self、
+futex 互斥量、线程私有数据、延迟取消）、`userspace/pthread_test.c` 与
+`scripts/verify_l8_pthread.sh`；内核补齐 `clone` 的
+`CLONE_PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/SETTLS`，并把进程级拆除限定在
+非线程任务上。**仍未完成** `__thread`/`%fs` 编译期 TLS、`CLONE_FILES` 真共享、
+线程组信号投递、异步取消 —— 原因与改造路径见 `docs/evidence/L8-pthread.md`。

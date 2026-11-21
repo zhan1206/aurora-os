@@ -106,7 +106,7 @@ loader 用 `窗口+物理地址` 调 `SetVirtualAddressMap()` 并换算 `rt_tabl
 
 ---
 
-## 未发布（目标 v4.9.0，2026-11-15）— M3/M4 收尾与系统调用延迟修复（已合并）
+## v4.9.0 (2026-11-21) — M3/M4 收尾、系统调用延迟修复与自研 pthread 层
 
 分支 `wip-m-series` 的 10 个提交加 1 个稳定性修复已 `--no-ff` 合并进主线
 （合并提交见 `git log --merges -1`）。此前"同一份源码重新构建后约 2/3 的产物会在
@@ -136,6 +136,25 @@ cycles, dgram)`，内核态 10 万次同样通过。
 clone 传入新用户栈、不复制 VMA），用户态 pthread 形态封装跑双线程 futex 往返
 20000 轮 **0 次丢失唤醒**（`0 timeout fallbacks, eagain=0, turn=40000`）。
 范围仍是"最小"：fd 表与信号状态是复制而非共享，无 TLS/取消/join（L8 保留）。
+
+**TCP：`connect()` 必须等握手完成**：`tcp_connect()` 只是把 SYN 排进发送队列，
+旧代码随即返回 0，于是"连上就写"的客户端（M1 的 epoll 客户端正是如此）在
+SYN_SENT 状态下拿到 `write()` 失败。用 QEMU `-object filter-dump` 抓包确认：
+SYN / SYN-ACK / 最终 ACK 都在线上，但三次 `write()` 全部发生在 SYN-ACK 被处理
+**之前**。同时 `sys_write` 原本把所有 `tcp_send()` 失败都强行记成 `ECONNRESET`
+（把可重试的 EAGAIN 伪装成连接重置），现在如实返回。修复后
+`MSTRESS: epoll OK (echoed=3/3, epoll_wait calls=1, timeouts=0)`，
+`scripts/verify_m1_m5.sh` 用户态段首次全绿。
+
+**L8 部分完成：自研 pthread 层**：`userspace/pthread.c` 提供
+`pthread_create/join/detach/exit/self`、futex 互斥量、`pthread_getspecific/
+setspecific` 形式的线程私有数据、延迟取消；内核补齐 `clone` 的
+`CLONE_PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/SETTLS`，并把进程级拆除
+（fd/VMA/子进程/SIGCHLD）限定在非线程任务上。`scripts/verify_l8_pthread.sh`
+10 项断言全绿（4 线程 join、计数精确 8000、TLS 不串线、线程退出后
+mmap/heap/管道完好、取消在取消点生效、detach 可回收）。仍未完成：
+`__thread`/`%fs` 编译期 TLS、`CLONE_FILES` 真共享、线程组信号投递、异步取消，
+原因与改造路径见 `docs/evidence/L8-pthread.md`。
 
 **内存：内核镜像曾被页分配器交出（静默三重故障的根因）**：
 `phys_mem_init()` 把 relocated image 的**字节地址**直接当 **PFN** 传给
