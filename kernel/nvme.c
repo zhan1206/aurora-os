@@ -189,7 +189,15 @@ static inline uint64_t nvme_rdtsc(void) {
 }
 
 static uint32_t nvme_timeout_ms(struct nvme_controller *ctrl) {
-    uint32_t ms = ctrl ? (ctrl->cap_to * 500U) : 0U;
+    /* FIXED (v4.9.3): NVME-CAP-TO — CAP.TO is an 8-bit count of 500 ms
+     * units.  Compute in 64 bits so the multiply can never overflow even if
+     * cap_to is ever widened/bogus; values above the project cap still fall
+     * back to the default as before. */
+    uint32_t ms = 0U;
+    if (ctrl) {
+        uint64_t ms64 = (uint64_t)ctrl->cap_to * 500U;
+        ms = (ms64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)ms64;
+    }
     if (ms == 0U || ms > NVME_MAX_TIMEOUT_MS) ms = NVME_DEFAULT_TIMEOUT_MS;
     return ms;
 }
@@ -530,8 +538,11 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
     uint32_t dstrd = (uint32_t)((cap & NVME_CAP_DSTRD_MASK) >> NVME_CAP_DSTRD_SHIFT);
     ctrl->doorbell_stride = (4U << dstrd);
     ctrl->mqes = mqes;
-    /* CAP.TO is in 500 ms units (bits 31:24). */
-    ctrl->cap_to = (uint32_t)((cap & NVME_CAP_TO) >> 16);
+    /* CAP.TO is in 500 ms units (bits 31:24).
+     * FIXED (v4.9.3): NVME-CAP-TO — the mask/shift were 0x00FF0000/16
+     * (bits 23:16), so cap_to contained unrelated CAP bits and a real
+     * controller was declared "enable timeout". */
+    ctrl->cap_to = (uint32_t)((cap & NVME_CAP_TO) >> 24);
 
     log_printf(LOG_LEVEL_INFO, "nvme: MQES=%u, doorbell_stride=%u, timeout=%u ms\n",
                (unsigned)mqes, (unsigned)ctrl->doorbell_stride,
@@ -802,8 +813,27 @@ static int nvme_create_io_queues(struct nvme_controller *ctrl) {
     cmd.opcode = NVME_ADMIN_CREATE_IOCQ;
     cmd.prp1 = ctrl->io_cq.cq_phys;
     cmd.cdw10 = ((uint32_t)(io_qsize - 1) << 16) | (uint32_t)io_qid;
-    /* Interrupt Vector (0 = no interrupt, or use pin-based) */
-    cmd.cdw11 = (uint32_t)(ctrl->msix_enabled ? 1 : 0);
+    /* FIXED (v4.9.3): NVME-CREATE-CQ — for Create I/O Completion Queue the
+     * cdw11 layout is bit 0 = PC (physically contiguous), bits 31:16 = IV
+     * (interrupt vector).  The old code put the vector in the low bits and
+     * clobbered PC.  The queues come from alloc_pages(), so PC is 1. */
+    uint32_t pc = 1U;
+    /*
+     * FIXED (v4.9.3): NVME-CQ-IV — do not program IV while IEN stays 0.
+     *
+     * NVMe 2.0 §5.3.1 (Create I/O Completion Queue): "If Interrupts Enabled
+     * (IEN) is cleared to 0, then Interrupt Vector (IV) shall be cleared to 0."
+     * The v4.9.3 split into PC/IV set IV=1 (MSI-X is present) without setting
+     * IEN, so the controller rejected the command:
+     *
+     *   nvme: create I/O CQ failed (status=0x8211)
+     *   nvme: 1 controller(s) found, none initialized
+     *   blkverify nvme0 -> no such block device      (M7 regression)
+     *
+     * This driver polls the phase bit, so interrupts stay disabled and IV
+     * must be 0; the queue is physically contiguous, so PC = 1.
+     */
+    cmd.cdw11 = pc ? 1U : 0U;
 
     struct nvme_cqe result;
     int ret = nvme_admin_cmd(ctrl, &cmd, &result);
@@ -829,8 +859,12 @@ static int nvme_create_io_queues(struct nvme_controller *ctrl) {
     cmd.opcode = NVME_ADMIN_CREATE_IOSQ;
     cmd.prp1 = ctrl->io_sq.sq_phys;
     cmd.cdw10 = ((uint32_t)(io_qsize - 1) << 16) | (uint32_t)io_qid;
-    /* SQID of associated CQ in bits 16-31 */
-    cmd.cdw11 = ((uint32_t)io_qid << 16) | 1;  /* CQID=io_qid, QPRIO=urgent(1) */
+    /* FIXED (v4.9.3): NVME-CREATE-SQ — Create I/O Submission Queue cdw11
+     * has bit 0 = PC (physically contiguous) and bits 31:16 = CQID of the
+     * associated completion queue; QPRIO is bits 2:1 (0 = urgent).  The old
+     * "| 1" happened to set PC but the comment claimed it was QPRIO, and the
+     * CQ side above disagreed about the vector field. */
+    cmd.cdw11 = ((uint32_t)io_qid << 16) | (pc ? 1U : 0U);
 
     ret = nvme_admin_cmd(ctrl, &cmd, &result);
     if (ret < 0 || (result.status & NVME_STATUS_SC_MASK) != NVME_STATUS_SC_SUCCESS) {

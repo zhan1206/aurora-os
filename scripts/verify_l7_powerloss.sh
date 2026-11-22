@@ -37,7 +37,23 @@ trap cleanup EXIT
 
 echo "=== L7 filesystem write + power-loss + fsck acceptance ==="
 
-[ -f "$ISO_EXT2" ] || { echo "RESULT: FAIL (missing $ISO_EXT2: see the header of this script)"; exit 2; }
+# FIXED (v4.9.3): build the two root-filesystem ISOs when they are missing.
+# Nothing in the tree produced build/os-ext2.iso or build/os-fat.iso, so on a
+# clean checkout this script aborted before running a single stage even though
+# the acceptance record lists it as PASS.
+if [ ! -f "$ISO_EXT2" ] || [ ! -f "$ISO_FAT" ]; then
+    echo "  ....  building the ext2/fat32 root ISOs (make iso KCMDLINE=...)"
+    if [ ! -f "$ISO_EXT2" ]; then
+        make iso KCMDLINE="root=ext2" >"$WORK/iso-ext2.log" 2>&1 \
+            && cp os.iso "$ISO_EXT2" \
+            || { tail -10 "$WORK/iso-ext2.log"; echo "RESULT: FAIL (cannot build $ISO_EXT2)"; exit 2; }
+    fi
+    if [ ! -f "$ISO_FAT" ]; then
+        make iso KCMDLINE="root=fat32" >"$WORK/iso-fat.log" 2>&1 \
+            && cp os.iso "$ISO_FAT" \
+            || { tail -10 "$WORK/iso-fat.log"; echo "RESULT: FAIL (cannot build $ISO_FAT)"; exit 2; }
+    fi
+fi
 [ -f "$ISO_FAT" ] || { echo "RESULT: FAIL (missing $ISO_FAT)"; exit 2; }
 [ -f build/disk.img ] || { echo "RESULT: FAIL (missing build/disk.img: run make disk)"; exit 2; }
 
