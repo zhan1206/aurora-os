@@ -55,6 +55,6 @@ assignees: ""
 
 <!-- 列出相关的文档、教程或参考资料： -->
 
-- [AuroraOS 架构文档](../docs/architecture.md)
-- [贡献指南](../CONTRIBUTING.md)
+- [AuroraOS 架构文档](../../docs/architecture.md)
+- [贡献指南](../../CONTRIBUTING.md)
 -

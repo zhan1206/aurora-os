@@ -6,7 +6,7 @@
 |---|---|---|---|
 | V49-1 | **单核调度捷径** | `schedule()` 的"不再把 CPU 让给 idle"捷径只在没有第二颗 idle 任务时启用（`idle_tasks[1] == NULL`）。**多核仍走原路径**。 | 单核 `getpid` ≈ 190–240 cycles；4 核每个系统调用仍损耗约一个 tick（10 ms）。多核路径与跨核窃取的交互尚未验证，不要在发布说明里宣称"多核同样低延迟"。 |
 | V49-2 | **futex 压力测试偶发超时** | `MTEST=futex` 的 3/20000 轮在**宿主高负载**下会触发 200 ms deadline 兜底（此时 `eagain=0`，说明不是良性值竞态）。空闲机器 18 次里 17 次为 0。 | 复现：先并行跑满宿主 CPU（例如 `make -j8` 结束后立刻执行），再 `make iso MTEST=futex`。判读标准是 `timeout fallbacks` 为 0；单次非 0 不代表内核缺陷，连续非 0 才需排查。 |
-| V49-3 | **16bpp 端到端（v4.9.2 已达成）** | GRUB 2.12 在 QEMU stdvga/cirrus/vmware 上无论请求 16bpp 都回落 24bpp，所以不靠 GRUB：内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项，`kernel/vbe.c`），QMP 截图证明真实 5-6-5 量化与 16 像素字形网格。 | 见 `scripts/verify_m8_fb16.sh` 与 `docs/evidence/ACCEPTANCE-1.0-FINAL.md`。限制：仅 BIOS/VBE 路径（UEFI GOP 由固件决定，OVMF 只给 32bpp）；仅在 QEMU stdvga 的 DISPI 上验证，实体 VBE 显卡未验证。 |
+| V49-3 | **16bpp 端到端（v4.9.2 已达成）** | GRUB 2.12 在 QEMU stdvga/cirrus/vmware 上无论请求 16bpp 都回落 24bpp，所以不靠 GRUB：内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项，`kernel/vbe.c`），QMP 截图证明真实 5-6-5 量化与 16 像素字形网格。 | 见 `scripts/verify_m8_fb16.sh` 与 `docs/evidence/ACCEPTANCE-LOG.md`。限制：仅 BIOS/VBE 路径（UEFI GOP 由固件决定，OVMF 只给 32bpp）；仅在 QEMU stdvga 的 DISPI 上验证，实体 VBE 显卡未验证。 |
 | V49-4 | **L8 pthread 为部分完成** | 有 `create/join/detach/exit/self`、futex 互斥量、`getspecific/setspecific`、延迟取消；**无** `__thread`/`%fs` 编译期 TLS、无 `CLONE_FILES` 真共享、无线程组信号投递、无异步取消。 | 详见 `docs/evidence/L8-pthread.md`（逐条写明原因与改造路径）。对外表述应为"自研最小线程层"，不能写"支持 pthread"。 |
 | V49-5 | **1 MiB 镜像预留缺陷的因果强度** | 机制已确证（修复前该窗口有 256 页可被分配，修复后为 0），但 15 次启动中**未抓到**一次实际的重叠分配。 | 文档据此写"最可能的主因"而非"已抓到的现场"。修复本身正确（预留窗口不再进入空闲链表），但不要把"5/5 通过"单独归因于它 —— 同期还有重键降频与测试顺序修正。 |
 
@@ -34,11 +34,28 @@
 |---|---|
 | M1 | v4.9.2 已修：`bind()` 回到 POSIX `INADDR_ANY`，accept 出的连接绑定 SYN 的目的地址（此前照抄 listener 的物理网卡地址，导致 127.0.0.1 连接被 RST）。`tcp_loopback_selftest()` 6 项真实回环往返为回归。**仍成立**：验证仍以 QEMU user-net 的远端对端为主 |
 | M3 | 用户态每轮 `socketpair+close` 约 10 ms（一次系统调用周转≈一个 tick），10 万次改在内核态完成；用户态做 850 轮（含 50 轮两进程并发关闭同一对） |
-| M4 | 无 `CLONE_VM`；SysV `shmget/shmat` 的段是创建者专属（fork 子进程 `shmat` 返回 `EINVAL`），两进程无法共享 futex 字 → **pthread 级双进程压力测试未完成** |
+| M4 | **已修**：`CLONE_VM` 已实现——`kernel/syscall.c` 的 `sys_fork()` 在 `flags & 0x100` 时让子任务共享调用者的地址空间（`child->cr3 = current->cr3`、`is_thread = 1`、`cr3_owned = 0`，退出时由 `task_free()` 的"只释放自有 CR3"规则跳过释放；`kernel/sched.h` 有对应线程标志）。SysV `shmget/shmat` 的段**不再**是创建者专属：`sys_shmat()` 按 `ipc_check_perm()` 校验读/写权限后把段映射进调用者地址空间，代码里没有 creator 判断。**仍成立**：fork 与 shm 区域的 COW 交互细节仍待修复（以 `kernel/syscall.c` 的 CLONE_VM 实现与 `kernel/sysv_ipc.c` 的 `sys_shmat()` 为准，本表不重复断言）；**pthread 级双进程压力测试仍未完成** |
 | M6 | 容器内无 dosfstools、mtools 的 `mcheck` 是 `mdir` 软链 → fsck 用自写 `tools/fat32_check.py`（不复用外部工具） |
 | M8 | v4.9.2 已补齐：OVMF 的 GOP 只给 32bpp，24bpp 改用 GRUB/VBE 真实扫描输出 + 截图；16bpp 不再依赖 GRUB（其请求总回落 24bpp），改由内核经 Bochs VBE DISPI 编程 RGB565，`scripts/verify_m8_fb16.sh` 截图取证。**仍成立**：UEFI 路径无 VBE，只有固件给的 32bpp |
 | M9 | 高位窗口固定镜像 0..4 GiB；运行时区若被固件放在 4 GiB 以上仍会如实禁用 |
-| M10 | 默认超时已翻倍并保持"见 verdict 即退出"；TCG 下 291 项自检约 60–90 s，仍建议 CI 用 KVM |
+| M10 | 默认超时已翻倍并保持"见 verdict 即退出"；TCG 下 300+ 项自检约 60–90 s，仍建议 CI 用 KVM |
+
+## v4.9.3 修订说明（外部审计确认缺陷修复批次）
+
+本版修复了外部静态审查报告中的确认缺陷（清单与逐条证据见 `CHANGELOG.md` 的
+`## v4.9.3` 一节）。与本文其余部分一样，下面只记录**修复后仍然成立**的限制，
+不把"已修"写成"没有"：
+
+| 项 | 仍存在的限制 |
+|---|---|
+| exec × 线程组 | `execve()` 现在**不会**在还有 `CLONE_VM` 兄弟线程时释放旧地址空间（改为保留并告警，见 `kernel/elfloader.c` 的 `sched_vm_users()` 判定）——即 POSIX 要求的"exec 终止同组其他线程"仍未实现，代价是该地址空间被**有界泄漏**而不是被释放造成 UAF。彻底修好需要跨 CPU 的线程拆除握手（`sched.h` 里没有对应原语），属未完成项 |
+| futex 语义 | `was_woken`/`WAIT_BITSET`/`WAKE_BITSET` 已能正确区分唤醒与超时；**仍不**支持 `FUTEX_*_REQUEUE_PI`、优先级继承、`FUTEX_FD`，未知 op 仍返回 `ENOSYS` |
+| ext2 目录 | 目录枚举（`ext2_readdir` 接入 `dir_ops.read`）与 12 KiB 之后（间接块）的查找/删除/非空判断已修；**仍不**支持 ext2 符号链接、`rename()` 仍为 `ENOSYS`（`mv` 由 `sys_rename` 降级为 `EXDEV` 提示）、超级块 `s_state` 不置脏 |
+| ftruncate | 放大文件不再越界读（ramfs 用 `capacity` 记账，洞读为零）；**仍**不为放大预先分配块，ext2 上是稀疏文件 |
+| AF_UNIX | dup/fork 后的引用计数与 `shutdown(2)` 半关闭已实现并接到 `sys_shutdown()`；**仍**不支持 `SO_PEERCRED`/SCM_RIGHTS 以外的 ancillary data 语义 |
+| KGDB | 用户态 `int3`/`#DB` 不再能劫持内核（改为投递 SIGTRAP）；**仍**不支持 vCont、硬件观察点、non-stop，gdb 必须接 COM2 |
+| 网络驱动 | IPv4 发送分片、RX 大帧、xHCI 速度表/DMA bounce、NVMe CAP.TO/cdw11、virtio-blk modern 探测已修；**仍**未经真实硬件验证（全部结论来自 QEMU），TCP 零窗口探测与 `CLOSING` 状态仍缺 |
+| swap | 仍是 RAM-backed 256 KiB 占位（OOM 减压阀），不是磁盘交换 |
 
 
 
@@ -49,7 +66,7 @@ v4.8.0 完成了 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 S 级差距，本文�
 （S3）、模块签名与镜像内模块投递（S4）、ext2 磁盘根（S5）、squashfs 实测（S6）、
 时区（S7）、`/proc/efi`（S9）、两套 shell 命令对齐（S10）；文档口径新增
 `make doc-check` 门禁（S8），本文与 README 的数字由构建产物反查校验。
-逐项证据见 `docs/evidence/S1..S10.md`。历史条目（v4.6.0 及更早）保留原貌。
+逐项证据见 `docs/evidence/S-SERIES.md`。历史条目（v4.6.0 及更早）保留原貌。
 
 ## v4.6.0 审计修订说明
 
@@ -73,7 +90,7 @@ The following items were reported as limitations but have been verified as fixed
 | brk O(n) VMA re-register | 每次 brk 都重新注册 VMA | v4.5.1 | PERF-BRK：vma_register_brk 原地扩展/幂等，O(1) |
 | Kernel build warnings | 21 条 warning | v4.5.1 | WARN-CLEAN：acpi pkg_len 真实跳过、kaslr 死代码删除、compositor 位图 [20][2]、widget 参数标注 |
 | ld-so not integrated | "未集成到 exec" | v4.5.1 | elfloader.c: PT_INTERP + exec_elf_interp；QEMU `exec /dynhello` 实测动态链接 OK |
-| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 内核 Shell `cmd_table` 45 个条目（含 la/ll 别名，唯一命令 43 个；v4.8.0 计数）；用户态 Shell 32 条表驱动分派（v4.8.0，help 同表） |
+| Shell only 8 commands | "仅 8 命令" | v4.5.1 | 内核 Shell `cmd_table` 50 个条目（含 la/ll 别名，唯一命令 48 个；v4.9.3 按 `kernel/shell.c` 重新核对）；用户态 Shell 32 条表驱动分派（v4.8.0，help 同表） |
 | USB nested comments | "编译失败" | v4.4.0 | 6 files fixed |
 | seccomp "always passes" | "始终通过" | v4.3.2 | seccomp_check() in syscall entry |
 | Capability "not enforced" | "未接入" | v4.3.2 + v4.5.1 | cap_check() in setuid/setgid/chown；fd 能力全链路（v4.5.1） |
@@ -134,7 +151,7 @@ The following items were reported as limitations but have been verified as fixed
 - 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）；ext2 磁盘根
   （`root=ext2` + `build/disk.img`）与 squashfs 只读镜像（MB2 module → `/squashfs`）
   自 v4.8.0 起实测可用
-- 内核Shell (必须在恢复路径运行；45 个命令条目；v4.8.0 起 `ping6` 可用)
+- 内核Shell (必须在恢复路径运行；50 个命令条目；v4.8.0 起 `ping6` 可用)
 - PIT + APIC 基础中断
 - ACPI 关机 (SLP_TYP 回退)
 - GUI 合成器与鼠标输入（v4.8.0）：UEFI/GOP 路径下光标跟随、点击提升/聚焦窗口
@@ -168,8 +185,8 @@ The following items were reported as limitations but have been verified as fixed
 - 无任何 GUI 应用（L3 项，仍在 1.0 backlog 的 L 级清单里）
 - compositor 于 v4.5.1 起为真实合成器（back buffer + 窗口树 + render/swap + 演示窗口），
   v4.8.0 起鼠标/点击可交互，仍无上层应用生态
-- 内核 Shell 支持 45 个命令条目（含 la/ll 别名；v4.7.11 新增 poweroff/reboot，
-  v4.8.0 新增 ping6）；用户态 Shell 32 条表驱动命令（v4.8.0 S10）
+- 内核 Shell 支持 50 个命令条目（含 la/ll 别名；v4.7.11 新增 poweroff/reboot，
+  v4.8.0 新增 ping6；v4.9.3 按 `kernel/shell.c` 重新核对）；用户态 Shell 32 条表驱动命令（v4.8.0 S10）
 
 ### 多架构
 - aarch64 / RISC-V64 / LoongArch64：**占位骨架**（仅有少量启动/上下文/页表头文件），
@@ -242,7 +259,7 @@ The following items were reported as limitations but have been verified as fixed
   IPv6 端到端只在环回验证（真实链路未验证）
 - DHCP: 有 REBIND，不完整
 - DNS: 有 LRU cache/TTL，解析流程不完整
-- AF_UNIX: ~800行，STREAM/DGRAM/close 有，引用计数有已知问题
+- AF_UNIX: 1226 行（`wc -l kernel/net/unix.c`，v4.9.3 核对；旧文档写 ~800 行），STREAM/DGRAM/close 有，引用计数有已知问题
 - virtio_net: virtio-net-pci 驱动；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主
   客户端端到端实测（KVM/TCG），真实物理网卡未验证；收包自 v4.6.0 起为 O(1) 自由链表（v4.7.6 更正旧表述）
 
@@ -351,8 +368,8 @@ L5 不再依赖任何外部签名工具（sbsign 仅作为可选的交叉验证�
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
 <!-- DOC-NUMBERS: subset checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=306
-uefi_smp1=307
+bios_smp1=307
+uefi_smp1=308
 <!-- /DOC-NUMBERS -->
 
 完整机器可读块在 README.md；本文件只声明与限制说明直接相关的子集。

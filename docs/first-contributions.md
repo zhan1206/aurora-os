@@ -144,7 +144,8 @@ AuroraOS/
 sudo apt update
 
 # 第二步：安装构建依赖
-sudo apt install -y build-essential xorriso grub-pc-bin mtools qemu-system-x86 python3
+# （squashfs-tools 提供 mksquashfs，make iso / make sqfs 打包 S6 演示镜像时必需）
+sudo apt install -y build-essential xorriso grub-pc-bin mtools squashfs-tools qemu-system-x86 python3
 
 # 第三步：安装交叉编译器
 sudo apt install -y gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
@@ -299,7 +300,7 @@ make run
 - 先运行 `git grep -n "xxx" -- "*.md"` 搜索可能的错误模式
 - 重点关注 `README.md`（项目门面）和 `docs/user_manual.md`（用户手册）
 - 注意不要改变代码块中的内容（那是命令示例，需要保持原样）
-- 参考 `CONTRIBUTING.md` 中的[提交规范](CONTRIBUTING.md#提交规范)
+- 参考 `CONTRIBUTING.md` 中的[提交规范](../CONTRIBUTING.md#提交规范)
 
 ---
 
@@ -874,7 +875,7 @@ git checkout -b docs/improve-formatting
 #### 第四步：编写代码
 
 1. 阅读相关源文件，理解现有代码风格
-2. 遵循 `CONTRIBUTING.md` 中的[代码风格规范](CONTRIBUTING.md#代码风格规范)
+2. 遵循 `CONTRIBUTING.md` 中的[代码风格规范](../CONTRIBUTING.md#代码风格规范)
 3. 关键规范速查：
    - 缩进：4 空格，不使用 Tab
    - 函数命名：`snake_case`（如 `cmd_head`, `sys_uptime`）

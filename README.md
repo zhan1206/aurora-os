@@ -13,8 +13,8 @@
      These claims are cross-checked from the build artifacts by
      `make doc-check` (S8), which fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~104,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-307%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.9.2-blue)](CHANGELOG.md)
+[![Self Tests](https://img.shields.io/badge/tests-308%20baseline-brightgreen)](kernel/selftest.c)
+[![Version](https://img.shields.io/badge/version-v4.9.3-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -73,7 +73,9 @@
 
 ```bash
 # 1. 安装依赖
-sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools qemu-system-x86 python3
+#    squashfs-tools 提供 mksquashfs：make iso / make sqfs 打包 S6 演示镜像
+#    build/aurora.sqfs 时必需（缺失时 ISO 目标直接失败）。
+sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools squashfs-tools qemu-system-x86 python3
 
 # 2. 构建并运行
 git clone https://github.com/zhan1206/aurora-os.git
@@ -108,6 +110,7 @@ make run
 | `x86_64-elf-ld` 或 `ld` | 2.38+ | 链接器 |
 | **GNU Make** | 4.0+ | 构建系统 |
 | `python3` | 3.8+ | 生成 embedded_files.c / elf2efi.py（必需） |
+| `mksquashfs`（`squashfs-tools`） | — | 打包 squashfs 演示镜像 `build/aurora.sqfs`（`make sqfs`/`make iso` 必需） |
 
 ### 运行依赖
 
@@ -133,7 +136,7 @@ make run
 ```bash
 # 安装依赖
 sudo apt update
-sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools qemu-system-x86 python3
+sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools squashfs-tools qemu-system-x86 python3
 
 # 安装交叉编译器（推荐）
 # 方法 1: 从 apt 安装
@@ -608,7 +611,7 @@ gdb transcript** 证据（`docs/evidence/S*.md`），不是只改文档声称：
 | S7 | 时区：`date`/`date -u` 区分、`/etc/localtime`、TZ 标识 | `scripts/verify_s7_timezone.sh` | PASS（CMOS 与 EFI GetTime 两条路径；本地/UTC 差 08:00；自检 +5） |
 | S8 | 文档口径：`make doc-check` 从构建产物反查比对 | `make doc-check` | PASS（4 种启动配置真实横幅 + TAB 枚举命令表 + `embedded_files.c` + `/proc/efi`/`ping6`/root=ext2/squashfs 实时探测） |
 | S9 | `/proc/efi`：运行期服务状态用户态可查 | `scripts/verify_s9_proc_efi.sh` | PASS（BIOS `mode=off`；UEFI `mode=virtual regions=4 set_virtual=0x0`；用户态 cat 可读；自检 +5） |
-| S10 | 两套 shell 命令对齐 | `scripts/verify_s10_ushell.sh` | PASS（用户态 shell 32 命令、11/11 必需命令真实往返；内核 shell 45 命令）。v4.9.2 修掉 `-smp 1` 下收不到输入的 P0 缺陷：COM1 接收中断（IRQ4）把终端输入从"只有 idle 任务轮询"中解放出来，单核调度捷径加轮询预算，脚本维持 `-smp 1` 不复掩盖问题 |
+| S10 | 两套 shell 命令对齐 | `scripts/verify_s10_ushell.sh` | PASS（用户态 shell 32 命令、11/11 必需命令真实往返；内核 shell 50 命令）。v4.9.2 修掉 `-smp 1` 下收不到输入的 P0 缺陷：COM1 接收中断（IRQ4）把终端输入从"只有 idle 任务轮询"中解放出来，单核调度捷径加轮询预算，脚本维持 `-smp 1` 不复掩盖问题 |
 
 批量复跑（在 WSL 构建环境内，`AURORA_ACCEL=kvm` 可加速；默认 TCG）：
 
@@ -622,13 +625,13 @@ README 中会被 `make doc-check` 反查的机器可读数字（**改代码/加�
 否则门禁失败；这是 S8 的目的）：
 
 <!-- DOC-NUMBERS: checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=306
-bios_smp4=308
-uefi_smp1=307
-uefi_smp4=309
+bios_smp1=307
+bios_smp4=309
+uefi_smp1=308
+uefi_smp4=310
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.9.2
+kernel_version=v4.9.3
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes
@@ -640,8 +643,11 @@ ext2_root=yes
 
 ## Shell 命令参考
 
-> **注意**: 内核 Shell（`kernel/shell.c`）的 `cmd_table` 内置 **45 个命令条目**
-> （含 `la`/`ll` 两个 `ls` 别名，实际唯一命令 43 个；v4.7.11 新增 `poweroff`/`reboot`，
+<!-- FIXED (v4.9.3): DOC-CMDCOUNT — 本节与 S10 行原本写 "45 个命令条目 / 唯一 43 个"，
+     而 kernel/shell.c 的 cmd_table 实际是 50 条（含 la/ll 两个别名，唯一命令 48 条）；
+     README 上方的 DOC-NUMBERS 机器块（kernel_shell_cmds=50）本来就是对的。 -->
+> **注意**: 内核 Shell（`kernel/shell.c`）的 `cmd_table` 内置 **50 个命令条目**
+> （含 `la`/`ll` 两个 `ls` 别名，实际唯一命令 48 个；v4.7.11 新增 `poweroff`/`reboot`，
 > v4.8.0 S3 新增 `ping6`）。用户空间 Shell（`userspace/shell.c`，v4.8.0 重写为
 > 表驱动）是独立的用户态程序（内核 shell 里 `exec /shell` 启动，`exit` 返回），
 > `help` 与命令分派同表驱动、共 **32 条命令**，全部基于 libc 包装的系统调用实现：
@@ -852,7 +858,7 @@ AuroraOS/
 ```bash
 # 每项一个脚本，打印 "RESULT: PASS (...)" 并只在真实通过时退出 0
 ls scripts/verify_s*.sh
-docs/evidence/S1.md ... S10.md   # 实现说明 + 命令 + 证据摘录
+docs/evidence/S-SERIES.md   # 实现说明 + 命令 + 证据摘录
 ```
 
 这些脚本会自己构建所需产物并在私有临时目录里生成 ISO/ESP，不会污染仓库里的

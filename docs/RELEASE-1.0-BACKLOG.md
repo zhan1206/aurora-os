@@ -142,9 +142,9 @@ QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自
 
 ## 7. v4.9.2 追加：第三方 1.0 验收报告遗留项（2026-11-22）
 
-第三方复跑报告（`docs/evidence/ACCEPTANCE-1.0-CONSOLIDATED.md`）留下 1 个 P0、
+第三方复跑报告（`docs/evidence/ACCEPTANCE-LOG.md`）留下 1 个 P0、
 1 个已知限制、1 个部分项。三项都已按机制修掉并由脚本复跑取证，证据汇总见
-`docs/evidence/ACCEPTANCE-1.0-FINAL.md`：
+`docs/evidence/ACCEPTANCE-LOG.md`：
 
 | 项 | 报告判定 | 现状（v4.9.2） |
 |---|---|---|
@@ -159,7 +159,7 @@ QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自
 
 ## 附：本清单的来源
 
-- `docs/VERIFY-v4.7.9.md`（运行期服务/像素格式/签名/多 ESP 的实测与遗留）
+- `docs/evidence/ACCEPTANCE-LOG.md`（运行期服务/像素格式/签名/多 ESP 的实测与遗留）
 - `LIMITATIONS.md`（架构限制、模块签名、KASLR、USB、网络、文件系统）
 - `docs/completion_status.md`（8 个模块标记为"部分"）
 - 本轮 grep 复核：`drm_input_handle_mouse_*`、`kgdb_handle_remote`、`ipv6_recv` 三个
