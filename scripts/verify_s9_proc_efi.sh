@@ -2,7 +2,7 @@
 # verify_s9_proc_efi.sh — S9 acceptance: /proc/efi exposes the UEFI Runtime
 # Services handoff state to user space.
 #
-# Acceptance (docs/RELEASE-1.0-BACKLOG.md S9):
+# Acceptance (docs/ROADMAP.md（1.0 差距清单） S9):
 #   - /proc/efi prints mode=virtual|physical|off, the runtime region count and
 #     the SetVirtualAddressMap status (plus table address/revision);
 #   - a user-space program can read it (`exec cat /proc/efi`);

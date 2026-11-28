@@ -10,7 +10,9 @@
 ## 1. 环境（WSL / Ubuntu）
 
 ```bash
+# squashfs-tools 提供 mksquashfs：make iso / make sqfs 打包 S6 演示镜像时必需。
 sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools \
+    squashfs-tools \
     qemu-system-x86 qemu-utils python3 gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
 ```
 
@@ -133,7 +135,7 @@ auroraos console=tty0 root=/dev/ram0 quiet [loglevel=0..3]
 **自研规范**
 
 - [ ] 无外部代码复制；灵感用 `Inspired by`、规范引用注明标准名；
-      详见 `docs/self_development_audit.md`（2026-07 历史快照，新增文件需另行审计）。
+      详见 `docs/archive/self_development_audit.md`（2026-07 历史快照，新增文件需另行审计）。
 - [ ] 无占位符：不允许 `TODO stub`、`return 0; /* fake */`、
       硬编码假数据。新增失败关闭路径必须显式 `log_printf(WARN)`。
 - [ ] 新日志选对级别：per-tick 路径只能用 DEBUG。

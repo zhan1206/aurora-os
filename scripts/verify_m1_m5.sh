@@ -1,6 +1,6 @@
 #!/bin/bash
 # ================================================================
-# verify_m1_m5.sh - acceptance for M1..M5 (docs/RELEASE-1.0-BACKLOG.md)
+# verify_m1_m5.sh - acceptance for M1..M5 (docs/ROADMAP.md（1.0 差距清单）)
 #
 #   M1 epoll socket readiness : single-threaded epoll client, 3 TCP conns
 #   M2 RFC 5961 RST check     : forged out-of-window RST ignored, in-window resets

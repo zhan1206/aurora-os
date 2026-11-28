@@ -2,7 +2,7 @@
 # ================================================================
 # verify_l2_usb_storage.sh - acceptance test for L2 "USB storage class"
 #
-# Acceptance criteria (docs/RELEASE-1.0-BACKLOG.md L2):
+# Acceptance criteria (docs/ROADMAP.md（1.0 差距清单） L2):
 #   1. a USB mass-storage device attached to a qemu-xhci controller is
 #      enumerated by the kernel's own xHCI + BOT/SCSI driver;
 #   2. the medium shows up as /dev/sdX and the block layer reports its

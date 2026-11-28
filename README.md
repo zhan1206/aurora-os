@@ -46,7 +46,7 @@
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
 **自研声明**：
-本项目内核代码（引导、内存管理、进程调度、文件系统、驱动程序、libc、Shell、动态链接器）均为独立编写，未直接复制 Linux/FreeBSD/Minix/xv6 等开源操作系统的源代码实现。血统审计见 [docs/self_development_audit.md](docs/self_development_audit.md)：该审计是 **2026-07 的历史快照**，覆盖审计时存在约 120+ 个源文件；此后加入的网络栈、UEFI loader、xHCI 等文件的审计日期与范围以该文档开头的声明为准，不能当作"当前全部源文件已审计"的证明。硬件初始化参考了 Intel SDM / AMD64 APM 等公开规范；构建使用外部工具链（GCC/LD/GRUB2/QEMU），工具链不属于项目代码。
+本项目内核代码（引导、内存管理、进程调度、文件系统、驱动程序、libc、Shell、动态链接器）均为独立编写，未直接复制 Linux/FreeBSD/Minix/xv6 等开源操作系统的源代码实现。血统审计见 [docs/archive/self_development_audit.md](docs/archive/self_development_audit.md)：该审计是 **2026-07 的历史快照**，覆盖审计时存在约 120+ 个源文件；此后加入的网络栈、UEFI loader、xHCI 等文件的审计日期与范围以该文档开头的声明为准，不能当作"当前全部源文件已审计"的证明。硬件初始化参考了 Intel SDM / AMD64 APM 等公开规范；构建使用外部工具链（GCC/LD/GRUB2/QEMU），工具链不属于项目代码。
 
 ---
 
@@ -60,7 +60,7 @@
 - [核心特性](#核心特性)
 - [Shell 命令参考](#shell-命令参考)
 - [配置手册](docs/configuration.md)  <!-- FIXED (v4.5.1): DOC-CONFIG -->
-- [按模块完成度表](docs/completion_status.md)  <!-- FIXED (v4.5.1): DOC-COMPLETION → 第四阶段交付物 -->
+- [历史模块完成度表（v4.6 快照）](docs/archive/completion_status.md)  <!-- FIXED (v4.5.1): DOC-COMPLETION → 第四阶段交付物 -->
 - [常见问题 (FAQ)](#常见问题-faq)
 - [项目结构](#项目结构)
 - [测试](#测试)
@@ -447,7 +447,7 @@ AuroraOS
 - **进程树**: 父子进程链表 + init 收养孤儿
 - **阻塞 waitpid**: 真正阻塞等待，子进程退出时唤醒父进程
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
-- **SMP 支持**: 多核启动与 AP 上线（2/8 核实测）；v4.7.5 起为**真实 per-CPU 调度**：每个在线 CPU 拥有自己的运行队列（vruntime 红黑树）、idle 任务、内核栈/TSS.RSP0 与调度循环；`create_task` 按在线 CPU 分散放置，`task_wakeup` 用 IPI_RESCHED 唤醒属主 CPU，CPU 即将空闲时 pull 式窃取（只窃未在执行的 READY 任务、保留源 CPU 至少一个任务），`current` 为 GS 相对 per-CPU 变量。局限：运行中任务无 stop-the-world 迁移、无 NUMA、无 RT 类（见 docs/completion_status.md #6）
+- **SMP 支持**: 多核启动与 AP 上线（2/8 核实测）；v4.7.5 起为**真实 per-CPU 调度**：每个在线 CPU 拥有自己的运行队列（vruntime 红黑树）、idle 任务、内核栈/TSS.RSP0 与调度循环；`create_task` 按在线 CPU 分散放置，`task_wakeup` 用 IPI_RESCHED 唤醒属主 CPU，CPU 即将空闲时 pull 式窃取（只窃未在执行的 READY 任务、保留源 CPU 至少一个任务），`current` 为 GS 相对 per-CPU 变量。局限：运行中任务无 stop-the-world 迁移、无 NUMA、无 RT 类（见 docs/archive/completion_status.md #6）
 
 ### 系统调用（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md））
 
@@ -596,7 +596,7 @@ AuroraOS
 
 ## 1.0 差距清单（S1–S10）完成情况
 
-`docs/RELEASE-1.0-BACKLOG.md` 的 10 项 S 级差距（"实现了但没接线/文档口径漂移"）
+`docs/ROADMAP.md` 的 10 项 S 级差距（"实现了但没接线/文档口径漂移"）
 已在 v4.8.0 全部落地。每项都有**可复跑的验收脚本** + **真实 QEMU 启动日志/截图/
 gdb transcript** 证据（`docs/evidence/S*.md`），不是只改文档声称：
 
@@ -768,24 +768,16 @@ AuroraOS/
 ├── build/                 # 构建产物（debug 在 build/debug）
 ├── iso/                   # ISO 暂存（make clean 清理）
 ├── docs/                 # 文档
-│   ├── architecture.md   # 系统架构设计文档
+│   ├── architecture.md   # 架构设计 + 图示 + 关键设计决策（附录 A/B）
 │   ├── api.md            # 系统调用 API 文档
 │   ├── configuration.md  # 构建/模块/测试配置手册
 │   ├── developer_guide.md # 开发者指南
 │   ├── modules.md        # 模块功能说明
 │   ├── user_manual.md    # 用户手册
-│   ├── demo-guide.md     # 演示指南（历史快照，v3.9 时代）
-│   ├── first-contributions.md # 新手贡献指南
-│   ├── architecture-visual.md  # 架构可视化（历史快照）
-│   ├── DESIGN.md         # 设计决策说明
-│   ├── compliance_report.md    # 合规报告（历史快照）
-│   ├── self_development_audit.md # 自研审计报告（2026-07 历史快照）
-│   ├── tech_research.md  # 技术调研（历史快照）
-│   ├── test_report.md    # 测试报告
-│   ├── debug_report.md   # 调试报告（历史快照）
-│   ├── ROADMAP.md        # 后续路线图
-│   ├── FIX_REPORT-v4.6.0.md # v4.6.0 深度审查修复记录
-│   └── release-notes/    # 历史版本说明
+│   ├── ROADMAP.md        # 路线图 + 1.0 差距清单（附录）
+│   ├── evidence/         # 验收证据（ACCEPTANCE-LOG / S-SERIES / M-SERIES / 性能与基线）
+│   ├── release-notes/    # 各版本说明（v4.1.6 / v4.1.7 / v4.8.0 / v4.9.3）
+│   └── archive/          # 历史快照（v2.5–v4.6 的审查/调研/调试记录）+ 修复报告索引
 ├── scripts/              # 构建辅助脚本
 │   ├── wsl-setup.sh      # WSL 环境安装
 │   ├── embed_binary.py   # 二进制文件嵌入
@@ -879,7 +871,7 @@ GitHub Actions 在每次 push 和 PR 时执行**真实门禁**（不是表演式
   README/LIMITATIONS 的断言数/命令数/特性声明/版本号，漂移即失败）与
   `scripts/audit_self_developed.sh`（自研来源审计，排除 build/.wt/.git 等非源码目录）
 - 安全公告：CI 已修复为真实门禁，但**不宣称当前全绿**；最近一次本地验证的构建与
-  自检结果见 [docs/test_report.md](docs/test_report.md)，以该文档与启动横幅为准
+  自检结果见 [docs/archive/test_report.md](docs/archive/test_report.md)，以该文档与启动横幅为准
 
 ---
 
@@ -896,13 +888,13 @@ GitHub Actions 在每次 push 和 PR 时执行**真实门禁**（不是表演式
 ## 版本历史
 
 详见 [CHANGELOG.md](CHANGELOG.md)。v4.6.0 的逐条修复记录见
-[docs/FIX_REPORT-v4.6.0.md](docs/FIX_REPORT-v4.6.0.md)。
+[docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 ---
 
 ## 设计原则
 
-1. **独立编写**: 代码从零编写，不包含 Linux/BSD/xv6 等任何第三方内核代码；设计理念参考公开教材与规范。血统审计是 [docs/self_development_audit.md](docs/self_development_audit.md) 的 **2026-07 历史快照**，覆盖范围以该文档开头的审计日期/文件清单为准，不代表其后新增文件（网络栈/UEFI/xHCI）也被该次审计覆盖
+1. **独立编写**: 代码从零编写，不包含 Linux/BSD/xv6 等任何第三方内核代码；设计理念参考公开教材与规范。血统审计是 [docs/archive/self_development_audit.md](docs/archive/self_development_audit.md) 的 **2026-07 历史快照**，覆盖范围以该文档开头的审计日期/文件清单为准，不代表其后新增文件（网络栈/UEFI/xHCI）也被该次审计覆盖
 2. **无外部依赖**: 仅依赖 GCC/LD 交叉编译器 + GRUB2 引导器（行业标准）
 3. **模块化**: 清晰的模块边界，头文件接口明确
 4. **可测试**: 内置自测试框架，CI 会真实执行构建、自检与 QEMU 启动判定（失败即失败）

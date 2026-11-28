@@ -27,7 +27,7 @@
 
 ## M 系列修订说明（2026-11-07，未打 tag）
 
-`docs/RELEASE-1.0-BACKLOG.md` 的 M1–M10 已逐项实现并实测，证据见
+`docs/ROADMAP.md` 的 M1–M10 已逐项实现并实测，证据见
 `docs/evidence/M-SERIES.md`。本节只记录**仍然成立**的限制，避免旧文与新实现冲突。
 
 | 项 | 仍存在的限制 |
@@ -61,7 +61,7 @@
 
 ## v4.8.0 修订说明（1.0 S 级差距全清）
 
-v4.8.0 完成了 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 S 级差距，本文件相应更正了
+v4.8.0 完成了 `docs/ROADMAP.md` 的 10 项 S 级差距，本文件相应更正了
 原先"未接线/未实测"的限制项：GUI 鼠标输入（S1）、KGDB 远程调试（S2）、IPv6 收包
 （S3）、模块签名与镜像内模块投递（S4）、ext2 磁盘根（S5）、squashfs 实测（S6）、
 时区（S7）、`/proc/efi`（S9）、两套 shell 命令对齐（S10）；文档口径新增
@@ -73,7 +73,7 @@ v4.8.0 完成了 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 S 级差距，本文�
 本版按 2026-10 深度审查报告逐条复核了本文档与代码事实，删除了四处被审查报告点名的
 不实声明（KASLR 文本/数据随机化、AP 参与调度 + 任务窃取、模块签名默认可用、
 多架构可构建），并把安全机制的生效范围写成可核对的口径。v4.6.0 的逐条修复记录见
-`docs/FIX_REPORT-v4.6.0.md`。
+`docs/archive/FIX-REPORTS-INDEX.md`。
 
 ## Audit Trail (v4.5.1，历史记录)
 
@@ -380,5 +380,5 @@ uefi_smp1=308
 |------|------|------|
 | CRITICAL (不可用) | 2 | GUI 应用生态（输入/窗口已可用，无应用）、三 RISC 完整移植 |
 | PARTIAL (简化/未压测) | 7 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 存储、大文件 EXT2 写入压测、AF_UNIX 引用计数、DHCP/DNS 完整流程；UEFI 运行期服务(仅 OVMF 实测)与签名内核(开发测试密钥)随 v4.8.0 文档口径调整移入下文——它们仍是"简化/未生产化"而非"不可用" |
-| 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/FIX_REPORT-v4.6.0.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准，并经 `make doc-check` 反查 |
-| 1.0 S 级差距（v4.8.0 完成） | S1–S10 全清 | 每项有 `scripts/verify_s*.sh` 验收脚本与 `docs/evidence/S*.md` 证据；清单见 docs/RELEASE-1.0-BACKLOG.md |
+| 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/archive/FIX-REPORTS-INDEX.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准，并经 `make doc-check` 反查 |
+| 1.0 S 级差距（v4.8.0 完成） | S1–S10 全清 | 每项有 `scripts/verify_s*.sh` 验收脚本与 `docs/evidence/S*.md` 证据；清单见 docs/ROADMAP.md |

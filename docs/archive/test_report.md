@@ -200,7 +200,7 @@ Status:   ALL PASSED (record complete: 196/196)
 - 12 项代码审查验证通过
 - 5 个已知限制（已记录，非阻塞）
 - 本次修复处理了审查报告列出的 24 Critical 及大部分 High 缺陷；修复后未再发现同类未处理的高危缺陷，
-  逐条记录见 `docs/FIX_REPORT-v4.6.0.md`
+  逐条记录见 `docs/archive/FIX-REPORTS-INDEX.md`
 
 若某次启动日志打印的是 `Selftest record INCOMPLETE: ...` 或 `Selftest FAILED: ...`，
 则本次"通过"结论不成立；`/proc/selftest` 的 `Status` 字段同理（只有记录完整且无失败

@@ -1151,4 +1151,4 @@ theme light && help && theme hc && help && theme dark && help
 ---
 
 > **文档版本**: v3.0.0 | **最后更新**: 2026-06-19
-> 配套文档: [architecture.md](architecture.md) | [architecture-visual.md](architecture-visual.md) | [user_manual.md](user_manual.md)
+> 配套文档: [architecture.md](../architecture.md) | [user_manual.md](../user_manual.md)

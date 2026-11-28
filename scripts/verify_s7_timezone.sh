@@ -2,7 +2,7 @@
 # verify_s7_timezone.sh — S7 acceptance: local time vs UTC, /etc/localtime,
 # TZ marker in the output.
 #
-# Acceptance (docs/RELEASE-1.0-BACKLOG.md S7):
+# Acceptance (docs/ROADMAP.md（1.0 差距清单） S7):
 #   - `date` and `date -u` differ correctly (local vs UTC);
 #   - the timezone comes from a real /etc/localtime file in the image;
 #   - the output carries a TZ marker ("CST (UTC+08:00)" / "UTC");

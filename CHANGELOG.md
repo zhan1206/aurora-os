@@ -67,7 +67,7 @@ sigreturn 寄存器恢复、IPv4 分片、xHCI/NVMe、KGDB 加固、模块依赖
 - `README.md` / `LIMITATIONS.md`：内核 shell 命令数由 "45 个条目 / 唯一 43 个" 更正为
   **50 个条目 / 48 个唯一命令**（`kernel/shell.c` 的 `cmd_table` 实测），与
   `DOC-NUMBERS` 的 `kernel_shell_cmds=50` 一致。
-- `docs/completion_status.md` #24：L1 已落地 KASLR（PIE 内核 + `kernel/entry.S` 自搬移
+- `docs/archive/completion_status.md` #24：L1 已落地 KASLR（PIE 内核 + `kernel/entry.S` 自搬移
   stub + `.rela.dyn` + slide 记录与应用），该行由"部分 / KASLR 未实现"更正为"完成"
   并交叉引用 `LIMITATIONS.md` 的 L1 行。
 - `kernel/aslr.c` 文件头（v4.6.0 残留）不再声称"非 PIE、无重定位、`kaslr_init()` 不
@@ -217,7 +217,7 @@ loader 首启注册与 dbx 一次性撤销。`scripts/verify_l5_secureboot.sh`�
 
 ## 未发布（目标 v4.9.0，2026-11-07）— 1.0 差距清单 M1–M10
 
-本轮清 `docs/RELEASE-1.0-BACKLOG.md` 的 10 项 M 级差距。每项都有可复跑的验收脚本
+本轮清 `docs/ROADMAP.md` 的 10 项 M 级差距。每项都有可复跑的验收脚本
 （`scripts/verify_m*.sh`）与证据文档 `docs/evidence/M-SERIES.md`；自检从 278 涨到
 **BIOS 单核 291 / BIOS 4 核 293 / UEFI 单核 292 / UEFI 4 核 294**（数字由
 `make doc-check` 从构建产物反查）。**未打 tag**：M4 的双进程 futex 压力与 M8 的
@@ -381,7 +381,7 @@ reserved`，此前实测 **256 页 = 1 MiB** 可分配），并让 `alloc_pages(
 
 ## v4.8.0 (2026-11-07) — 1.0 差距清单 S1–S10 全清
 
-本轮把 `docs/RELEASE-1.0-BACKLOG.md` 里 10 项 S 级差距（"实现了但没接线"或
+本轮把 `docs/ROADMAP.md` 里 10 项 S 级差距（"实现了但没接线"或
 "文档口径漂移"）逐项落地：每一项都有可复跑的验收脚本、真实 QEMU 启动日志与
 证据文档（`docs/evidence/S*.md`），没有一项靠改文档宣称。
 主线回归：BIOS/GRUB 单核 **278/278**、BIOS 4 核 **280/280**、UEFI loader
@@ -534,7 +534,7 @@ v4.7.9 验证时发现的问题（`ResetSystem` 无用户可达路径、签名�
 
 v4.7.8 报告的「仍未做」表里还剩四项 UEFI 工作，本轮把它们全部做完；打开 GOP 控制台
 的过程中又暴露并修掉一个既有 P0。逐条证据、验证矩阵与仍存在的限制见
-[docs/FIX_REPORT-v4.7.9.md](docs/FIX_REPORT-v4.7.9.md)。
+[docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **新增·UEFI Runtime Services 交接**：loader 在 Boot Services 存活时收集
   `EfiRuntimeServicesCode/Data` 区段并发布 runtime 表；`ExitBootServices` 之后以
@@ -571,7 +571,7 @@ v4.7.8 报告的「仍未做」表里还剩四项 UEFI 工作，本轮把它们�
 - **改进·构建**：EFI loader 改为多翻译单元编译（`boot/*.c` → `build/efi_*.o`），并加
   `build/efi_flags.stamp` 记录 `SB_FORCE` 值——只改 CFLAGS 的开关 make 看不见，旧行为
   会在切换 `SB_FORCE` 后链接陈旧的非强制 loader（强制策略测试会假通过）；新增
-  `make sign-kernel` 目标（详见 [docs/FIX_REPORT-v4.7.9.md](docs/FIX_REPORT-v4.7.9.md) §2）
+  `make sign-kernel` 目标（详见 [docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md) §2）
 - **改进·自检**：结果缓存 256 → 384 项；新增 30 项 `fb:` 断言 + `efi-rt` 记账
   （BIOS/multiboot 路径 1 项 "not applicable"，UEFI 路径 4 项真调用断言），
   **实测 BIOS 单核 237 项、UEFI 单核 240 项**（按平台分别为 206+31 / 206+34），
@@ -614,7 +614,7 @@ v4.7.8 报告的「仍未做」表里还剩四项 UEFI 工作，本轮把它们�
 
 v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观测验证**的
 15 个改成真实现，并新增 `userspace/stub_test`（43 项断言）作为回归门禁。
-逐条证据与仍然保留的限制见 [docs/FIX_REPORT-v4.7.7.md](docs/FIX_REPORT-v4.7.7.md)。
+逐条证据与仍然保留的限制见 [docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **sendfile**：原实现用 `sys_read/sys_write` 传内核缓冲，被用户指针校验一律拒绝 →
   恒 EFAULT。改为内核内 `vfs_read/vfs_write` 循环（64 KiB 分块），支持 `offset`
@@ -658,7 +658,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
 ## v4.7.6 (2026-10-31) — v4.7.5 审查报告修复批次（P0×1 / P1×8 / P2×4）
 
 针对 `AuroraOS_v4.7.5_全面审查与真实验证报告.md`。逐条证据与未修项见
-[docs/FIX_REPORT-v4.7.6.md](docs/FIX_REPORT-v4.7.6.md)。
+[docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **P0·UEFI 双路径 panic**：`smp_init()` 的三个单核回退分支在持有 `smp_init_lock`
   时执行 `cpu_data[0].current_task = NULL`。v4.7.5 把 `current` 改成 per-CPU 之后，
@@ -757,7 +757,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
     彻底消除需要惰性/批量失效协议，已写入 LIMITATIONS
   - `scripts/audit_self_developed.sh`：修正 3 处把普通英文（reported/taken/derived
     from）误判为代码来源短语的假阳性，并把 `github.com/actions`、`.review/`、
-    `docs/compliance_report.md` 标注为文档/工具引用（非代码出处）；**标准与 --strict
+    `docs/archive/compliance_report.md` 标注为文档/工具引用（非代码出处）；**标准与 --strict
     模式均通过**
   - 行尾：7 个被本轮编辑过的文件恢复为 LF（`make normalize-eol` + `check_eol` 通过）
 - **验证（QEMU，全部以启动日志为准）**：`-smp 1` → `All Tests Passed (206 …)`；
@@ -773,7 +773,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
 ## v4.7.3 (2026-10-31) — 验证报告修复批次（2×P0 / 6×P1 / 5×P2）
 
 针对 `AuroraOS_v4.7.2_全面真实验证报告`（QEMU 10 + OVMF，全流程实测）与随附
-`nvme_panic日志.txt`。逐条证据与未修项见 [docs/FIX_REPORT-v4.7.3.md](docs/FIX_REPORT-v4.7.3.md)。
+`nvme_panic日志.txt`。逐条证据与未修项见 [docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **P0·调度饥饿（S-01）**：`min_vruntime` 只增不减——被选中任务的 vruntime ≤ 全局下限时
   每次调度都 +1，下限以 ~300/s 膨胀到 18420，而树内真实最小值只有 9467；新 exec 的任务
@@ -812,7 +812,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
 ## v4.7.2 (2026-10-30) — 深度审计报告修复批次（2×P0 / 17×P1 / 30×P2 中的可落地项）
 
 针对 `AuroraOS_深度审计报告_v4.7.1.md`（QEMU 10 + OVMF + 4 路并行静态审查）。
-逐条根因与实测证据见 [docs/FIX_REPORT-v4.7.2.md](docs/FIX_REPORT-v4.7.2.md)。
+逐条根因与实测证据见 [docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **P0·waitpid(-1) 挂死控制台（D-2/S-A7）**：无子进程时不再永久阻塞，返回 ECHILD；
   阻塞路径增加 `signal_would_deliver → EINTR`，Ctrl+C 可中断
@@ -855,7 +855,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
 ## v4.7.1 (2026-10-25) — 第三方验证报告修复批次（6×P0 / 11×P1）
 
 针对 `AuroraOS_v4.7.0_全面真实验证报告`（QEMU 10 + OVMF + 6 路静态深审）。逐条根因、
-代码位置与实测证据见 [docs/FIX_REPORT-v4.7.1.md](docs/FIX_REPORT-v4.7.1.md)。
+代码位置与实测证据见 [docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **P0·用户态可崩内核**：`mmap(MAP_FIXED)` 改为先校验后 unmap（且只拆 4KB 用户页）；
   用户态 NULL 读/野取指统一投递 SIGSEGV，不再 panic；OOM 改 SIGKILL 防活锁
@@ -885,7 +885,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
 
 针对 2026-10-24 第三方全真实验证报告（QEMU 实机、27+ 次引导、中断级跟踪）暴露的
 四个一票否决缺陷与全部 High/Medium/Low 项。逐条根因、代码位置与本地实测数据见
-[docs/FIX_REPORT-v4.7.0.md](docs/FIX_REPORT-v4.7.0.md)。
+[docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **修复（C-1·引导 #DF）**：MCS 槽位从"深度栈"改为每 CPU 位图分配，解锁即释放，
   跨任务抢占不再无限抬高深度；`mcs_lock_panic` 改为纯串口无锁报告器并转储全部
@@ -920,7 +920,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
 
 按 2026-10 深度审查报告（514 项：24 Critical / 111 High / 198 Medium / 181 Low）修复
 安全、并发、文件系统、网络、构建与文档问题。逐条修复记录、验证方式与未修项见
-[docs/FIX_REPORT-v4.6.0.md](docs/FIX_REPORT-v4.6.0.md)。
+[docs/archive/FIX-REPORTS-INDEX.md](docs/archive/FIX-REPORTS-INDEX.md)。
 
 - **安全**：用户指针校验补 PTE_USER 与恒等映射区排除；能力位仅 init 满权、fork/exec
   不继承；seccomp 边界改 64 位比较；信号投递补 `tf->rcx`（恢复用户态 handler）；
@@ -934,7 +934,7 @@ v4.7.5 审查报告列出的 40+ "假实现" 中，本轮把**能从 ring 3 观�
   多架构可构建等不实宣称；`test_report` / `architecture` / `DESIGN` / `configuration`
   等按代码事实修订
 - **说明**：本版本不宣称"CI 全绿"；CI 已改为真实门禁（失败即失败），最近一次本地
-  验证见 [docs/test_report.md](docs/test_report.md)，运行期数字以启动横幅为准
+  验证见 [docs/archive/test_report.md](docs/archive/test_report.md)，运行期数字以启动横幅为准
 
 ---
 

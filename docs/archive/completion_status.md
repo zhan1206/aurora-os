@@ -24,7 +24,12 @@
 > KASLR（未实现，非"部分完成"）、SMP 多核自检的 executed 数字（删除无法复现的
 > "198"）、示例模块名（`modules/mod_hello.c`，非 `mod_sample`）；自检函数由 45 更新为
 > 54（`grep -c 'static void test_' kernel/selftest.c`）。逐条修复见
-> `docs/FIX_REPORT-v4.6.0.md`。
+> `docs/archive/FIX-REPORTS-INDEX.md`。
+>
+> **v4.9.3 修订**：L1 已落地 KASLR，本表 #24（ASLR/KASLR）由“部分 / KASLR 未实现”
+> 更正为“完成”，并交叉引用 LIMITATIONS.md 的 L1 行。上一条 v4.6.0 修订记录保留为
+> 历史快照——当时内核确实是非 PIE 固定地址镜像，该描述已被 `kernel/entry.S` 的
+> 自搬移 stub 推翻。
 
 ## 一、按模块完成度总表
 
@@ -53,7 +58,7 @@
 | 21 | 模块系统 | module.c/h, module_sign.c | 完成 | ELF 可重定位加载、符号解析/导出、5 类重定位、ECDSA P-256 签名验证（RFC 6979 向量命中）、引用计数卸载、`make modules` 构建示例 `mod_hello` | 模块与内核同特权级（无隔离语义）；默认构建嵌入**未开通的开发公钥**，`mod load` fail-closed，需注入真实公钥 | 密钥开通属部署步骤，不是代码缺陷 | 文档给出 `tools/module_sign.py` 完整签发流程 |
 | 22 | seccomp | seccomp.c/h | 完成 | 经典 BPF 解释器（执行上限 + 跳转语义修正）、PR_SET_SECCOMP 安装、位图 384 位 + BPF 两级强制、单向门 + 免锁快路径（v4.5.1） | 无 TSYNC/多线程过滤继承模型 | 无线程模型驱动 | — |
 | 23 | SMAP/SMEP | userspace.h, vfs_safe_copy.h | 完成 | CR4 按 CPUID 启用、stac/clac 集中管理（user_access.h）、读/写/字符串三路径 + user_pages_mapped 双重校验 | QEMU 需 `-cpu max` 才暴露 SMEP/SMAP（按能力降级） | 虚拟化环境限制 | 真实硬件验证脚本 |
-| 24 | ASLR/KASLR | aslr.c/h | 部分 | ChaCha20 CSPRNG：用户态栈顶/mmap 基址/PIE 装载基址随机化（exec/mmap 路径真实消费） | **KASLR 未实现**：内核为非 PIE 固定地址镜像，无重定位处理，`kaslr_offset` 恒为 0（启动日志打印 not applied）；旧版"`._text/data` 已随机化"为不实声明，v4.6.0 删除 | 需 PIE 内核 + 随机物理装载 + `.rela.dyn` 处理 | 作为独立技术债推进，不在文档中宣称已实现 |
+| 24 | ASLR/KASLR | aslr.c/h, entry.S | 完成 | ChaCha20 CSPRNG：用户态栈顶/mmap 基址/PIE 装载基址随机化（exec/mmap 路径真实消费）；**KASLR 已实现**（L1，v4.9.3 更正本行）：内核以 `-pie` 链接，`kernel/entry.S` 的 32 位自搬移 stub 在开分页前把镜像搬到随机 2 MiB 对齐物理基址、遍历 `.rela.dyn` 应用 `R_X86_64_RELATIVE`、重建恒等页表，再把真实 slide 交给 C 代码；`kernel/aslr.c` 的 `kaslr_set_slide()` 记录该 slide，`kaslr_apply_slide()` 供需要把链接期常量换算成运行期地址的代码使用，启动日志打印 slide / runtime base / 已应用与跳过的重定位条数，`kaslr_selftest()` 5 项校验（对齐、`.rela.dyn` 确实被处理、无跳过项、数据指针指向搬移后的镜像、镜像仍在 0..1 GiB 窗口内） | 无 KASLR 缺口；`kaslr_randomize_stack/heap/module()` 仍是未被调用的辅助 API（已接线路径不依赖它们）。实测 slide 与重定位条数见 LIMITATIONS.md 的 L1 行 | — | 见 LIMITATIONS.md L1（已完成） |
 | 25 | 中断/定时器 | irq.c, pit_handler.c, apic.c | 完成 | IDT + PIC/APIC 双路径、EOI 顺序修正、专用中断栈、sleep 扫描 guard（v4.5.1）、per-CPU IRQ 计数 | 无软中断/下半部机制（softirq 延后：现有可推迟工作已被 guard 覆盖，完整机制需调度模型重构） | 无运行时验证条件不冒险 | 待网络/驱动负载驱动 |
 | 26 | 性能监控 | perf.c/h, sysctl.c | 完成 | 9 类计数器 per-CPU 槽位（普通自增零锁竞争，读取聚合，v4.5.1）、IRQ 256 向量追踪、TSC 校准（HPET/PIT/2GHz 回退）、sysctl 全部接入 | syscall 延迟为 1/64 采样（牺牲精度换热路径） | 热路径成本取舍 | 采样率可配置化 |
 | 34 | 并发同步 | mcs_lock.h, smp.h | 完成 | MCS 排队锁（MCS-001：FIFO、per-CPU 64B 节点本地自旋、单交接、锁字 32 位兼容 int 别名）；原 TTAS 与 console/vfs/ext2 三处手写锁统一消灭；ticket_lock 保留为文档化替代 | IRQ 不变式依赖调用方 irqsave 纪律；嵌套深度上限 32（超出即停）；真机多核未压测 | 无物理多核验证环境 | 真机压测 + 需要时软中断后移锁压强 |
@@ -64,7 +69,7 @@
 | 30 | KGDB | kgdb.c/h | 完成 | INT3 断点、TF 单步、RSP 协议、寄存器转储、栈回溯 | 与串口输出共用（日志量大时交互慢） | 协议取舍 | 增加网口 KGDB |
 | 31 | GUI/合成器 | compositor.c, drm.c, widget.c | 部分 | 真实合成器（back buffer + 窗口树 + render/swap + 演示窗口）、GOP 驱动 | 无上位 GUI 应用；鼠标应用联动有限 | 应用生态未建设 | GUI 应用路线图 |
 | 32 | 自检框架 | selftest.c | 完成 | 54 个测试函数（TST-001..020 分组，含身份/信号/管道/网络/环境/调度/并发/故障注入/内存/边界/SMP/System V IPC/swap），参考运行（BIOS, smp=1）206 项断言全部 PASS；多核运行（smp=2/8）自检同样全量执行，executed 以该次启动横幅为准（不虚构固定数字）；内核收尾行打印真实计数 `All Tests Passed (E executed, R recorded, 0 failed)`（R-01：executed 与 recorded 分开计数，结果缓存容量 256）；/proc/selftest 同时报告 Executed/Recorded，仅在记录完整时才输出 ALL PASSED，逐条列表被 4096B 输出缓冲截断时显式标注 | 无用户态端到端覆盖（另有 syscall_test 38 项 + fault_test 互补）；多核运行 executed 数（208）与单核（206）不同，以当次启动日志为准 | 双层覆盖已互为补充 | — |
-| 33 | 文档一致性 | README/CHANGELOG/LIMITATIONS/docs/本表 | 完成 | 代码同步的版本号/数量/状态（183 syscall、79c/77h、206 自检断言基线/54 函数），v4.6.0 已修正 README 徽章/安全节、LIMITATIONS 的 KASLR/SMP、test_report 的日期/SMAP/VirtIO/调度器描述；docs/test_report.md 的自检数量引用内核打印的 executed/recorded（R-01） | 遗留文档（architecture-visual/demo-guide 等）以"历史快照"标注，未逐行同步 | 视觉文档更新成本高 | 每版本差异清单复查 |
+| 33 | 文档一致性 | README/CHANGELOG/LIMITATIONS/docs/本表 | 完成 | 代码同步的版本号/数量/状态（183 syscall、79c/77h、206 自检断言基线/54 函数），v4.6.0 已修正 README 徽章/安全节、LIMITATIONS 的 KASLR/SMP、test_report 的日期/SMAP/VirtIO/调度器描述；docs/archive/test_report.md 的自检数量引用内核打印的 executed/recorded（R-01） | 遗留文档（architecture-visual/demo-guide 等）以"历史快照"标注，未逐行同步 | 视觉文档更新成本高 | 每版本差异清单复查 |
 
 ## 二、v4.5.1 新完成的模块条目
 
@@ -93,4 +98,4 @@
    sys_link EPERM、mknod 设备节点 EPERM、futex CLOCK_REALTIME 简化均有注释与文档条目）。
 2. **部分** = 真实实现但受规模限制（EXT2 无三间接块、TCP 端到端未实测等），或驱动/硬件
    未经实测（virtio_net、NVMe、UEFI 固件、USB 实体）。
-3. 本表不替代 [LIMITATIONS.md](../LIMITATIONS.md) 的逐条审计，两者口径一致。
+3. 本表不替代 [LIMITATIONS.md](../../LIMITATIONS.md) 的逐条审计，两者口径一致。
