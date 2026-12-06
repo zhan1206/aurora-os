@@ -78,10 +78,25 @@ check_m "PTHREAD: tls isolated across 4 threads"
 check_m "PTHREAD: process state intact after thread exit (mmap+heap+pipe)"
 check_m "PTHREAD: cancel delivered at cancellation point"
 check_m "PTHREAD: detached worker completed"
+
+# FIXED (1.0): the 1.0 pthread layer added cond/rwlock/once/barrier/shared-fd/
+# cleanup/pthread_kill, and pthread_test.c exercises all of them -- but this
+# script only asserted the pre-1.0 lines, and its negative check greps
+# "PTHREAD: FAIL", which does not match the new lines' "FAILED" suffix.  A
+# broken condition variable would therefore still have printed RESULT: PASS.
+check_m "PTHREAD: cond wait/signal delivered"
+check_m "PTHREAD: rwlock consistent (torn=0)"
+check_m "PTHREAD: once ran 1 time(s) across 4 threads"
+check_m "PTHREAD: barrier released 4/4"
+check_m "PTHREAD: shared fd across threads works"
+check_m "PTHREAD: cleanup handler ran on cancel"
+check_m "PTHREAD: pthread_kill rc=0"
+check_m "PTHREAD: join self -> EDEADLK"
+check_m "PTHREAD: equal ok"
 check_m "PTHREAD: ALL OK"
 
-# 负向检查：不允许出现任何 PTHREAD: FAIL 行
-if grep -aqF "PTHREAD: FAIL" "$M"; then
+# 负向检查：不允许出现任何 PTHREAD: FAIL 行（含新接口的 "FAILED" 形式）
+if grep -aqE "PTHREAD: .*FAIL" "$M"; then
     fail "PTHREAD: FAIL line present"
     grep -aF "PTHREAD: FAIL" "$M" | head -5 | sed 's/^/       /'
 else
