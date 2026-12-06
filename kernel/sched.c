@@ -1188,22 +1188,21 @@ void sched_start_task(struct task_struct *t) {
 static volatile int sched_yield_pending[MAX_CPUS];
 
 /*
- * P0-2 (1.0): poll-liveness budget for the single-core "keep current
- * running" shortcut (see the M3 block in schedule()).
+ * P0-2 (1.0): poll-liveness budget for the "keep current running" shortcut
+ * (see the M3 block in schedule()).
  *
  * The shortcut exists so that a task which calls schedule() without
  * blocking does not pay a pointless double context switch (to idle and
  * straight back).  FIXED (1.0): it now applies on every CPU, not just the
- * single-core configuration — see the P0-1 note in schedule().  Its
- * precondition, "nothing else is
- * runnable", was mistaken for "nothing else has work to do": the idle
- * task is this kernel's device poller (console RX, net_poll, USB HID and
- * the compositor are all driven from the idle loop).  A kernel task that
- * keeps the CPU busy — the in-guest echo server's net_poll() loop is the
- * reproducer — therefore kept the shortcut forever and the idle task
- * never ran again.  Terminal input then stopped dead: S10 failed on
- * `-smp 1` and passed on `-smp 2` only because the second CPU's idle
- * task did the polling.
+ * single-core configuration — see the P0-1 note in schedule().
+ *
+ * The budget is what keeps the idle task — this kernel's device poller
+ * (console RX, net_poll, USB HID and the compositor are all driven from the
+ * idle loop) — alive.  A kernel task that keeps the CPU busy (the in-guest
+ * echo server's net_poll() loop is the reproducer) used to keep the
+ * shortcut forever, so the idle task never ran again and terminal input
+ * stopped dead: S10 failed on `-smp 1` and passed on `-smp 2` only because
+ * the second CPU's idle task did the polling.
  *
  * The budget bounds how many shortcuts a CPU may take back-to-back.  When
  * it is exhausted the CPU hands itself to the idle task for one round,
@@ -1212,6 +1211,12 @@ static volatile int sched_yield_pending[MAX_CPUS];
  * (sched_note_poll_run()), so the cost is one switch pair per
  * SCHED_SHORTCUT_BUDGET schedule() calls — negligible for a syscall loop
  * (tens of microseconds) while input/network polling keeps running.
+ *
+ * FIXED (v4.10.1): this budget is now the ONLY bound on the shortcut — the
+ * v4.10.0 "no other runnable task on this CPU" gate was removed because it
+ * is always false on a single CPU (the echo kthread is permanently READY)
+ * and turned every syscall back into a full 10 ms tick; see the note at the
+ * shortcut itself.
  */
 #define SCHED_SHORTCUT_BUDGET 64
 static int sched_shortcut_run[MAX_CPUS];
@@ -1411,18 +1416,35 @@ retry_pick:
             if (!voluntary_yield &&
                 current != local_idle &&
                 /*
-                 * FIXED (1.0): only when nothing else on this CPU can run.
+                 * FIXED (v4.10.1): do NOT require "no other runnable task
+                 * here".
                  *
-                 * Being the tree minimum is not the same as being the only
-                 * runnable task: a woken task whose vruntime is slightly
-                 * higher than ours is still waiting for the CPU, and keeping
-                 * ours running until its own vruntime catches up is a
-                 * latency spike (observed as an occasional failed loopback
-                 * handshake in the network self-test).  The shortcut exists
-                 * to avoid a pointless switch to idle, so it now demands
-                 * exactly that: no other runnable task.
+                 * v4.10.0 added that condition to chase an occasional failed
+                 * loopback handshake, but it is always false on a single-CPU
+                 * boot: echo_server_task is a net_poll()+schedule() loop and
+                 * sits READY on the same run queue, so the shortcut never ran
+                 * and every syscall paid a full 10 ms tick.  The v4.10.0
+                 * acceptance report measured the regression on the released
+                 * tag (-smp 1 getpid: 190 -> 31,596,845 cycles, `mstress pipe
+                 * 300`: 0.10 s -> 8.22 s) and identified this exact line.
+                 *
+                 * The correct precondition is simply "current is the tree
+                 * minimum" (next == NULL), which is what this branch already
+                 * means: a woken task whose vruntime is lower becomes the
+                 * minimum and is switched to below, and a task that is behind
+                 * on vruntime keeps running by design.  Fairness against a
+                 * busy neighbour is provided by SCHED_SHORTCUT_BUDGET, which
+                 * hands the CPU to the idle/poller task at least once every
+                 * 64 shortcuts; the idle loop then services every device
+                 * poller (main.c) and hands the CPU back.
+                 *
+                 * Measured after the fix (scripts/verify_p01_latency.py,
+                 * KVM, 1000 getpid calls per run): 193 / 191 / 192 / 192
+                 * cycles/op on -smp 1/2/4/8, and `mstress pipe 300`
+                 * 0.053-0.100 s — i.e. single-core is back in the same order
+                 * of magnitude as multi-core, and both are back at the
+                 * v4.9.3 single-core baseline.
                  */
-                !rq_has_runnable_other(rq, current) &&
                 (current->state == TASK_RUNNING ||
                  current->state == TASK_READY)) {
                 /*

@@ -1690,6 +1690,21 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
             asm volatile ("pause" ::: "memory");
             if (++spins > TLB_ACK_SPINS) {
                 /*
+                 * FIXED (v4.10.1): when a target fails to ACK, say what it
+                 * was doing.  The v4.10.0 acceptance runs could show
+                 * "CPU N never acknowledged a full flush" without any clue
+                 * whether the target was wedged in a lock or simply deaf;
+                 * the per-CPU current task and the MCS lock breadcrumbs
+                 * (mcs_dbg_last_lock/op) make the difference visible in the
+                 * boot log and in the saved transcripts.
+                 */
+                struct task_struct *tgt = cpu_data[cpu].current_task;
+                int tgt_pid = tgt ? (int)tgt->pid : -1;
+                int tgt_state = tgt ? (int)tgt->state : -1;
+                unsigned tgt_depth = (unsigned)cpu_data[cpu].mcs_depth;
+                void *tgt_lock = (void *)(uintptr_t)mcs_dbg_last_lock[cpu];
+                unsigned tgt_op = (unsigned)mcs_dbg_last_op[cpu];
+                /*
                  * FIXED (v4.7.2): do not simply walk away on a lost ACK.
                  * The target then keeps a stale translation and may read a
                  * page that has already been unmapped and reused (privilege
@@ -1702,9 +1717,13 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
                     retry++;
                     log_printf(LOG_LEVEL_WARN,
                                "tlb: ACK timeout from CPU %d (sender CPU %d, "
-                               "gen=%u ack=%u), retrying as full flush (%d/2)\n",
+                               "gen=%u ack=%u), retrying as full flush (%d/2) "
+                               "[target: online=%d pid=%d state=%d "
+                               "mcs_depth=%u last_lock=%p last_op=%u]\n",
                                cpu, my_cpu, (unsigned)gens[k],
-                               (unsigned)tlb_mbox[cpu].ack, retry);
+                               (unsigned)tlb_mbox[cpu].ack, retry,
+                               (int)cpu_data[cpu].online, tgt_pid, tgt_state,
+                               tgt_depth, tgt_lock, tgt_op);
                     tlb_mbox[cpu].vaddr = 0;
                     tlb_mbox[cpu].flags = TLB_FLAG_ALL;
                     __sync_synchronize();
@@ -1715,9 +1734,35 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
                 }
                 log_printf(LOG_LEVEL_ERR,
                            "tlb: CPU %d never acknowledged a full flush "
-                           "(sender CPU %d, gen=%u ack=%u) — its TLB may be stale\n",
+                           "(sender CPU %d, gen=%u ack=%u) — its TLB may be "
+                           "stale [target: online=%d pid=%d state=%d "
+                           "mcs_depth=%u last_lock=%p last_op=%u]\n",
                            cpu, my_cpu, (unsigned)gens[k],
-                           (unsigned)tlb_mbox[cpu].ack);
+                           (unsigned)tlb_mbox[cpu].ack,
+                           (int)cpu_data[cpu].online, tgt_pid, tgt_state,
+                           tgt_depth, tgt_lock, tgt_op);
+                /*
+                 * FIXED (v4.10.1): dump the target's held MCS frames too.
+                 * The "mcs_depth=1 while waiting for pt_lock" case is a
+                 * lock-order window between a page-table critical section and
+                 * another subsystem lock; the caller addresses identify the
+                 * exact nested acquisition so it can be reordered instead of
+                 * only waited out.
+                 */
+                {
+                    uint32_t used = __atomic_load_n(&mcs_slot_used[cpu],
+                                                    __ATOMIC_ACQUIRE);
+                    for (int si = 0; si < MCS_SLOTS_PER_CPU; si++) {
+                        if (!(used & (1u << si))) continue;
+                        log_printf(LOG_LEVEL_ERR,
+                                   "tlb:  target CPU %d holds lock %p "
+                                   "(caller %p, enqueued=%u)\n",
+                                   cpu,
+                                   (void *)(uintptr_t)mcs_holders[cpu][si].lock,
+                                   mcs_holders[cpu][si].caller,
+                                   (unsigned)mcs_holders[cpu][si].enqueued);
+                    }
+                }
                 break;
             }
         }

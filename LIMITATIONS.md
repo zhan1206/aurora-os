@@ -1,10 +1,23 @@
-# AuroraOS 已知限制 (v4.9.0)
+# AuroraOS 已知限制 (v4.10.1)
+
+## v4.10.1 修订说明（2026-12-06，验收回归修复）
+
+第三方 2026-12-06 验收（`docs/evidence/ACCEPTANCE-v4.10.0.md`）指出 v4.10.0 的 P0-1
+只修好多核一半、并给单核引入了 10 ms 回归。本版按该报告逐条修复，复跑证据见
+`docs/evidence/ACCEPTANCE-v4.10.1.md`。与本文其余部分一样，下面只列**修复后仍成立**
+的限制，不把"已修"写成"没有"：
+
+| 项 | 仍存在的限制 |
+|---|---|
+| P0-2 实体机 | **仍未验证**：本环境只有 QEMU（BIOS + OVMF），没有可用的物理机。因此"通用 OS 1.0"档位里"零实机"这一条仍不成立；发布说明必须写明"仅 QEMU 验证"，不能宣称实机可用 |
+| TLB shootdown 抖动 | 协议仍是"逐核 ACK + 超时降级整刷"，目标核处于长关中断临界区时仍可能打印一次 `ACK timeout`（随后整刷重试恢复）。v4.10.1 定位并修复了它**最常见的严重形态**：exec 首帧竞态把目标 CPU 永久卡在 `user_trampoline` 的 `hlt`（IF=0）循环里——`-smp 4` 约 1/4 启动会丢一颗 CPU，日志刷 `never acknowledged`，并把启动拖到 150 s 以上。修复后连续 6 次 `-smp 4` 启动无该签名（QEMU monitor 现场与复跑见验收证据）。惰性/批量 TLB 失效协议仍未实现，属后续项 |
+| 真实网卡 / Secure Boot 实机链路 | 全部结论来自 QEMU virtio-net / OVMF；实体 NIC、实体主板 Secure Boot 未验证（同 v4.10.0） |
 
 ## v4.9.0 已知限制（2026-11-21）
 
 | # | 限制 | 现状 | 影响 / 复现 |
 |---|---|---|---|
-| V49-1 | **单核调度捷径** | `schedule()` 的"不再把 CPU 让给 idle"捷径只在没有第二颗 idle 任务时启用（`idle_tasks[1] == NULL`）。**多核仍走原路径**。 | 单核 `getpid` ≈ 190–240 cycles；4 核每个系统调用仍损耗约一个 tick（10 ms）。多核路径与跨核窃取的交互尚未验证，不要在发布说明里宣称"多核同样低延迟"。 |
+| V49-1 | **调度捷径（v4.10.0 回归，v4.10.1 已修）** | v4.10.0 把"不把 CPU 让给 idle"的捷径推广到所有 CPU，但加了 `!rq_has_runnable_other()` 门限——单核上 echo 服务常驻 READY，门限恒假，每个 syscall 又等一个 10 ms tick（第三方验收实测 `-smp 1` getpid 31,596,845 cycles、`pipe 300` 8.22 s）。v4.10.1 去掉该门限，改由每 CPU 预算（64 次）+ 每 16 次重键保证公平与设备轮询；实测 `-smp 1/2/4/8` getpid ≈190–200 cycles、`pipe 300` 0.05–0.10 s。 | 回归门禁：`scripts/verify_p01_latency.py`（KVM，4 个配置各启动一次真实 QEMU，断言 getpid ≤1000 cycles、pipe 300 <1 s、自检 verdict、无 panic、无 `[PF]` 噪音）。 |
 | V49-2 | **futex 压力测试偶发超时** | `MTEST=futex` 的 3/20000 轮在**宿主高负载**下会触发 200 ms deadline 兜底（此时 `eagain=0`，说明不是良性值竞态）。空闲机器 18 次里 17 次为 0。 | 复现：先并行跑满宿主 CPU（例如 `make -j8` 结束后立刻执行），再 `make iso MTEST=futex`。判读标准是 `timeout fallbacks` 为 0；单次非 0 不代表内核缺陷，连续非 0 才需排查。 |
 | V49-3 | **16bpp 端到端（v4.9.2 已达成）** | GRUB 2.12 在 QEMU stdvga/cirrus/vmware 上无论请求 16bpp 都回落 24bpp，所以不靠 GRUB：内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项，`kernel/vbe.c`），QMP 截图证明真实 5-6-5 量化与 16 像素字形网格。 | 见 `scripts/verify_m8_fb16.sh` 与 `docs/evidence/ACCEPTANCE-LOG.md`。限制：仅 BIOS/VBE 路径（UEFI GOP 由固件决定，OVMF 只给 32bpp）；仅在 QEMU stdvga 的 DISPI 上验证，实体 VBE 显卡未验证。 |
 | V49-4 | **L8 pthread（v4.10.0 更新）** | 有 `create/join/detach/exit/self/equal/kill`、futex 互斥量、**条件变量**、读写锁、自旋锁、once、barrier、`getspecific/setspecific`、清理栈（`cleanup_push/pop`）、`cancelstate/type`、延迟取消、`attr_setstacksize`；内核侧 **CLONE_FILES 真共享 fd 表**与**线程组信号**（kill 按 tgid 投递、tgkill 单线程）已实现。**仍无** `__thread`/`%fs` 编译期 TLS（内核栈金丝雀占用 FS 基址）、异步取消（明确返回 EINVAL）。 | 详见 `docs/evidence/L8-pthread.md`。对外可写"自研 pthread 子集：create/join/mutex/cond/rwlock/once/barrier/TLS(key)/取消"，**不能**写"完整支持 pthread"（`__thread` 与异步取消缺位）。 |
@@ -33,7 +46,7 @@
 | 项 | 仍存在的限制 |
 |---|---|
 | M1 | v4.9.2 已修：`bind()` 回到 POSIX `INADDR_ANY`，accept 出的连接绑定 SYN 的目的地址（此前照抄 listener 的物理网卡地址，导致 127.0.0.1 连接被 RST）。`tcp_loopback_selftest()` 6 项真实回环往返为回归。**仍成立**：验证仍以 QEMU user-net 的远端对端为主 |
-| M3 | 用户态每轮 `socketpair+close` 约 10 ms（一次系统调用周转≈一个 tick），10 万次改在内核态完成；用户态做 850 轮（含 50 轮两进程并发关闭同一对） |
+| M3 | v4.10.1 起用户态 `socketpair+close` 已是亚毫秒级（getpid ≈190 cycles、bench 的 pipe+close ≈4–5k cycles/轮），"10 万次改在内核态"的旧限制不再必要；`verify_m1_m5.sh` 的用户态规模仍保持 500 轮（含 50 轮两进程并发关闭同一对），10 万次回归在内核自检里完成 |
 | M4 | **已修**：`CLONE_VM` 已实现——`kernel/syscall.c` 的 `sys_fork()` 在 `flags & 0x100` 时让子任务共享调用者的地址空间（`child->cr3 = current->cr3`、`is_thread = 1`、`cr3_owned = 0`，退出时由 `task_free()` 的"只释放自有 CR3"规则跳过释放；`kernel/sched.h` 有对应线程标志）。SysV `shmget/shmat` 的段**不再**是创建者专属：`sys_shmat()` 按 `ipc_check_perm()` 校验读/写权限后把段映射进调用者地址空间，代码里没有 creator 判断。**仍成立**：fork 与 shm 区域的 COW 交互细节仍待修复（以 `kernel/syscall.c` 的 CLONE_VM 实现与 `kernel/sysv_ipc.c` 的 `sys_shmat()` 为准，本表不重复断言）；**pthread 级双进程压力测试仍未完成** |
 | M6 | 容器内无 dosfstools、mtools 的 `mcheck` 是 `mdir` 软链 → fsck 用自写 `tools/fat32_check.py`（不复用外部工具） |
 | M8 | v4.9.2 已补齐：OVMF 的 GOP 只给 32bpp，24bpp 改用 GRUB/VBE 真实扫描输出 + 截图；16bpp 不再依赖 GRUB（其请求总回落 24bpp），改由内核经 Bochs VBE DISPI 编程 RGB565，`scripts/verify_m8_fb16.sh` 截图取证。**仍成立**：UEFI 路径无 VBE，只有固件给的 32bpp |
@@ -144,9 +157,10 @@ The following items were reported as limitations but have been verified as fixed
 ## 可以正常工作的功能
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
-- 内核自检（v4.8.0 参考：BIOS 单核 300 项、BIOS 4 核 302 项、UEFI 单核 301 项、
-  UEFI 4 核 303 项；实际数字以启动横幅为准，`make doc-check` 从构建产物反查的是
-  稳定路径 BIOS 300/302 与 UEFI 301，UEFI 4 核因下述 TLB 抖动不作门禁）
+- 内核自检（1.0 基线：BIOS 单核 307 项、BIOS 2/4 核 309 项、UEFI 308 项（自研 loader + FAT ESP）、
+  UEFI 4 核 310 项；v4.8.0 历史参考：BIOS 单核 300 项、BIOS 4 核 302 项、UEFI 单核 301 项、
+  UEFI 4 核 303 项。实际数字以启动横幅为准，`make doc-check` 从构建产物反查 DOC-NUMBERS 声称的
+  BIOS 单核/四核与 UEFI 单核路径，UEFI 四核因下述 TLB 抖动不作门禁）
 - 内存管理 (Buddy + SLAB)
 - 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）；ext2 磁盘根
   （`root=ext2` + `build/disk.img`）与 squashfs 只读镜像（MB2 module → `/squashfs`）
@@ -248,11 +262,23 @@ The following items were reported as limitations but have been verified as fixed
   `tlb: ACK timeout ... retrying as full flush`。v4.7.5 已把克隆期逐页广播改为本地
   `invlpg`、把 2MB 拆分/回收/COW 的 512 次逐页 shootdown 合并为一次整刷、让 `pt_lock`
   等待方在开中断状态下排队，并在 ACK 等待期间强制开中断；自检在多核下仍可能看到一次
-  超时告警（随后整刷+重试成功）。v4.8.0 验收中观测到 UEFI loader `-smp 4` 偶发更严重
-  的形态：boot 停在 "CPU N never acknowledged a full flush" 重试环，240 s 内到不了
-  自检收尾行（BIOS `-smp 4` 与两种 smp1 路径在同一台机器上稳定通过）。彻底消除需要
-  惰性/批量 TLB 失效协议（目标核在安全点自行刷新），列为后续项；发布门禁因此把
-  UEFI `-smp 4` 排除在文档数字之外
+  超时告警（随后整刷+重试成功）。
+- **v4.10.1 定位并修复了上述抖动最常见的严重形态**：`create_user_task_from_entry()` 先
+  `create_task(user_trampoline)` 就把任务挂进目标 CPU 的就绪队列并 IPI，然后才改写
+  `frame[6..8]`/cr3/VMA；多核下目标 CPU 可能在这段窗口里用占位帧执行子任务，`ret` 到
+  `user_trampoline` 的 `hlt` 循环（继承 IF=0），该 CPU 从此不再响应任何 IPI/tick。后果：
+  `-smp 4` 约 1/4 启动丢一颗 CPU，日志反复出现 "CPU N never acknowledged a full flush"，
+  启动墙钟拖到 150 s 以上（QEMU monitor 现场：RIP=user_trampoline+9、RFLAGS.IF=0、
+  HLT=1）。修复方式与 v4.10.0 给 fork 的契约一致：`create_task(NULL)` 创建为
+  TASK_BLOCKED、不入队，帧/cr3/VMA 全部完成后再 `sched_start_task()` 发布。修复后连续
+  6 次 `-smp 4` 启动无该风暴（见 `docs/evidence/ACCEPTANCE-v4.10.1.md`）。
+- **仍存在单次、可恢复的形态**：修复后的 `-smp 4` 启动仍会稳定看到约 1 次
+  "CPU N never acknowledged a full flush"（发生在自检的页表用例附近，gen≈279）：目标 CPU
+  正在 `map_page()` 里等 `pt_lock`，而它进入等待时 IF=0，发送方 CPU 的 TLB 请求因此
+  等满一次重试预算（~2-4 s 启动墙钟）后降级整刷并继续，自检与延迟均不受影响。v4.10.1
+  顺带修掉了页错误处理路径上同类窗口（`#PF` 是中断门，handler 先 `irq_enable()` 再按
+  `spin_lock → irq_save` 顺序拿 `pt_lock`），但上面这个 `map_page()` 调用方仍是
+  IF=0——彻底消除需要惰性/批量 TLB 失效协议（目标核在安全点自行刷新），列为后续项。
 
 ### 网络栈
 - ARP: 有10分钟超时老化机制 (v4.3.2) /* FIXED (v4.3.6) */
@@ -297,7 +323,7 @@ The following items were reported as limitations but have been verified as fixed
   返回 ENOTSUP，`ARCH_GET_*` 返回真实基址 0。要做真正的线程局部存储，需要先把内核
   金丝雀改到 GS 段或关闭 `-fstack-protector`。
 - 内核 Shell: 50 个命令条目（含 la/ll 别名；v4.8.0 新增 ping6，L7 新增 fsck）；
-  用户态 Shell（v4.8.0 重写为表驱动）32 条命令、help 与分派同一张表（ls/cat/cp/mv/
+  用户态 Shell（v4.8.0 重写为表驱动）约 32 条分派、help 与分派同一张表（ls/cat/cp/mv/
   rm/mkdir/rmdir/touch/ps/kill/df/free/uname/bg/exec/... 全部基于真实系统调用，
   验收见 scripts/verify_s10_ushell.sh）
 - KGDB 远程调试（v4.8.0）: RSP 走**第二个串口 COM2(0x2F8)**（QEMU 第二个 `-serial`），

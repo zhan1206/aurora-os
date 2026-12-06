@@ -162,6 +162,22 @@ static inline void irq_restore(uint64_t flags) {
     );
 }
 
+/*
+ * FIXED (v4.10.1): explicit interrupt enable, used by handlers that are
+ * entered through an interrupt gate (IF=0) but may have to wait on a lock
+ * whose holder is itself waiting for this CPU to acknowledge a TLB
+ * shootdown.  The #PF handler is the case in point: waiting for pt_lock
+ * with IF=0 while the current pt_lock holder spins on a TLB ACK from this
+ * CPU deadlocks both sides for the sender's full retry budget.  This
+ * removes the page-fault class of that window (a separate one remains in
+ * map_page, tracked in LIMITATIONS); page-fault handling is safe with
+ * interrupts enabled because the pt_lock critical sections still disable
+ * them, and Linux handles faults the same way.
+ */
+static inline void irq_enable(void) {
+    asm volatile ("sti" ::: "memory");
+}
+
 /* ================================================================
  * Ticket spinlock (fair, scalable alternative)
  * ================================================================ */

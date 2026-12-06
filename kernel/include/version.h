@@ -12,7 +12,7 @@
 
 #define AURORAOS_MAJOR      4
 #define AURORAOS_MINOR      10
-#define AURORAOS_PATCH      0
+#define AURORAOS_PATCH      1
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -79,8 +79,16 @@
  * Makefile never performed (SOURCE_DATE_EPOCH honoured), the ld.so flag
  * drift, the kernel-shell command count, the stale KASLR / ENOSYS /
  * CLONE_VM / AF_UNIX documentation, and the user-space libc sprintf %s,
- * stdio buffering and getenv/setenv defects. */
-#define AURORAOS_VERSION    "AuroraOS v4.10.0"
+ * stdio buffering and getenv/setenv defects.
+ * v4.10.1 repairs the 2026-12-06 third-party acceptance regression: the
+ * single-core syscall latency regression (the v4.10.0 "no other runnable
+ * task" gate was always false on one CPU because the echo service is
+ * permanently READY), the raw #PF COM1 diagnostic that printed on every
+ * handled COW fault (now behind PF_RAW_DIAG), the doc-check WARN residue,
+ * and the v4.6 SMP exec-frame race that could permanently lose a CPU
+ * (user_trampoline hlt loop with IF=0) on roughly one in four -smp 4 boots.
+ * Source annotations for this batch read "FIXED (v4.10.1)". */
+#define AURORAOS_VERSION    "AuroraOS v4.10.1"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

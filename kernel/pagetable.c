@@ -2468,6 +2468,25 @@ static void pf_raw_u64(uint64_t v) {
     }
 }
 
+/*
+ * FIXED (v4.10.1): PF-RAW-NOISE (v4.10.0 acceptance report §3.2) — the raw
+ * COM1 dump is meant for a crash where the normal logging path may be
+ * unusable, but it ran for EVERY page fault (the first 40 of them), so
+ * ordinary COW faults printed
+ *   [PF] CR2=0x00007ffff746edf8 IP=0x00000000400015bd ERR=0x0000000000000007
+ * on the console while the kernel was working correctly.  A user reading the
+ * console sees what looks like a page-fault storm during a normal fork (the
+ * acceptance report observed five such lines during `mstress all 1000` on
+ * -smp 4).
+ *
+ * It is now (a) compiled out by default (opt in with -DPF_RAW_DIAG=1 when
+ * debugging exactly this path) and (b) still emitted unconditionally right
+ * before every panic(), so a fatal fault loses no information.
+ */
+#ifndef PF_RAW_DIAG
+#define PF_RAW_DIAG 0
+#endif
+
 static void pf_raw_report(uint64_t cr2, uint64_t rip, uint64_t err) {
     static volatile int budget = 40;      /* 只报前 40 次，避免正常 COW 刷屏 */
     if (budget <= 0) return;
@@ -2486,12 +2505,35 @@ static void pf_raw_report(uint64_t cr2, uint64_t rip, uint64_t err) {
 void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
     uint64_t cr2;
     asm volatile ("mov %%cr2, %0" : "=r"(cr2));
-    pf_raw_report(cr2, fault_rip, error_code);
+    if (PF_RAW_DIAG) pf_raw_report(cr2, fault_rip, error_code);
 
     /* Performance counter: count all page faults */
     perf_inc(PERF_PAGE_FAULTS);
     /* Per-process page fault counter */
     if (current) current->page_fault_count++;
+
+    /*
+     * FIXED (v4.10.1): the #PF gate is an interrupt gate, so the CPU enters
+     * this handler with IF=0.  Any pt_lock acquisition attempted from here
+     * then waits with interrupts disabled, and a pt_lock holder that is
+     * itself waiting for a TLB ACK from THIS CPU deadlocks until its full
+     * retry budget expires (three 20M-spin attempts).  The v4.7.5 lock
+     * discipline — "wait for pt_lock with interrupts enabled, disable them
+     * only inside the critical section" — cannot hold inside an interrupt
+     * gate unless the handler turns IF on first, so do that here.  Page-
+     * fault handling is safe with interrupts enabled: the pt_lock critical
+     * sections re-disable them via irq_save(), and this kernel does not
+     * context-switch from an IRQ (only from syscall/blocking return points).
+     * The final iretq restores the interrupted RFLAGS.
+     *
+     * Note: the one boot-time TLB ACK timeout still observed at gen≈279 on
+     * -smp 4 (LIMITATIONS, TLB shootdown) is NOT this path — the monitor
+     * capture showed the target CPU inside spin_lock(pt_lock) called from
+     * map_page with IF=0, i.e. a caller that entered with interrupts already
+     * off.  This fix removes the page-fault class of that window; the
+     * remaining one is tracked honestly in LIMITATIONS.
+     */
+    irq_enable();
 
     int present = (error_code & 1) != 0;
     int write   = (error_code & 2) != 0;
@@ -2558,6 +2600,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 log_printf(LOG_LEVEL_ERR, "Page fault: caller RA unavailable (RSP=%p not mapped)\n",
                            (void *)fault_rsp);
             }
+            pf_raw_report(cr2, fault_rip, error_code);
             panic("Kernel page fault: not-present at CR2=%p\n", (void *)cr2);
             return;
         }
@@ -2813,9 +2856,16 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
          * (same discipline as map_page/unmap_page).  The old bare
          * spin_lock() left interrupts enabled: a page fault raised in an
          * IRQ context (or an IRQ arriving while this handler held the lock)
-         * could re-enter this path on the same CPU and self-deadlock. */
-        uint64_t pf_irq = irq_save();
+         * could re-enter this path on the same CPU and self-deadlock.
+         *
+         * FIXED (v4.10.1): but the WAIT must be with interrupts enabled
+         * (spin_lock first, then irq_save — the v4.7.5 discipline used by
+         * every other pt_lock site).  The old order here disabled interrupts
+         * before spin_lock(), so the wait happened with IF=0 and deadlocked
+         * against a pt_lock holder that was waiting for this CPU's TLB ACK;
+         * see the note at the top of pf_handler_c. */
         spin_lock(&pt_lock);
+        uint64_t pf_irq = irq_save();
 
         int is_user_page = 0;
         uint64_t pml4_idx = (cr2 >> 39) & 0x1FF;
@@ -2860,6 +2910,7 @@ smap_violation:
             do_sys_kill(current->pid, SIGSEGV);
             return;
         }
+        pf_raw_report(cr2, fault_rip, error_code);
         panic("SMAP violation in kernel context at CR2=%p\n", (void *)cr2);
     }
 
@@ -2915,6 +2966,7 @@ unhandled:
         return;
     }
 
+    pf_raw_report(cr2, fault_rip, error_code);
     panic("Unhandled page fault at CR2=%p\n", (void *)cr2);
 }
 

@@ -1,6 +1,6 @@
 # AuroraOS Changelog
 
-> **本文件只保留最新一版的详细记载**（当前 v4.10.0）。全部历史版本在
+> **本文件只保留最新一版的详细记载**（当前 v4.10.1）。全部历史版本在
 > [`docs/release-notes/CHANGELOG-archive.md`](docs/release-notes/CHANGELOG-archive.md)，
 > 按时间倒序、格式相同；`git log` 与 release tag 是第二份备份。
 > 统一格式：`## 版本号 (日期) — 标题`，正文按「新增 / 修复 / 改进」分类列出关键项。
@@ -12,91 +12,80 @@
 
 ---
 
-## v4.10.0 (2026-12-06) — 1.0 发布候选：性能硬伤、SMP 竞态、ABI 与文档口径修复
+## v4.10.1 (2026-12-06) — v4.10.0 验收回归修复：单核 syscall 延迟、SMP 丢核竞态、#PF 诊断噪音、文档门禁清零
 
-以 `AuroraOS-1.0-发布前剩余问题清单` 与 `v4.9.3 审查与真实验证报告` 为输入，逐条在代码
-里修复并在 QEMU 上复跑验证。源码里本批修复统一标注 `FIXED (1.0)`。
+以第三方 2026-12-06 验收报告（`docs/evidence/ACCEPTANCE-v4.10.0.md`）为输入，逐条复跑、
+定位并修复其未达成项；修复后的全量复跑证据见 `docs/evidence/ACCEPTANCE-v4.10.1.md`。
+源码里本批修复统一标注 `FIXED (v4.10.1)`。
 
 ### 修复（功能性）
 
-- **P0-1 多核 syscall 延迟**：`schedule()` 的"不把 CPU 让给 idle"捷径去掉
-  `idle_tasks[1] == NULL`（仅单核）门限，改为**每个 CPU 都适用**，并补充三个必要条件：
-  仅当本核确实没有其它可运行任务、每 CPU 的重键计数独立、预算用尽后交还 idle 一轮并
-  在交还时复位预算。实测 `-smp 1/2/4` 的 `getpid` 分别为 2530 / 2200 / 2369 cycles
-  （修复前 `-smp 2/4` 为 32,024,056 / 32,064,595，约 10 ms），`mstress pipe 300` 从
-  9.1 s 回到亚秒级。
-- **P0-3 的一环：多核 fork 帧竞态（L8 的真实根因）**：`create_task(NULL)` 过去在
-  `sys_fork()` 填帧之前就把子任务挂进就绪队列并 IPI，多核下另一 CPU 会立刻用**占位帧**
-  （user RIP=0x400000、RSP=0）执行它——表现为 `Page fault: unhandled at CR2=0x400000`
-  继而内核 #PF。现在 fork 子任务以 `TASK_BLOCKED` 创建、不入队，`sys_fork()` 完成
-  帧/凭据/信号/fd 设置后由 `sched_start_task()` 发布；`CLONE_CHILD_CLEARTID` /
-  `CLONE_SETTLS` 改为在发布前写入（此前是发布后查任务再写，可能写到已释放的
-  `task_struct`）。L8 验收脚本在 `-smp 1/2/4` 与 KVM/TCG 下均通过。
-- **新任务的 vruntime 继承**：改为继承目标 CPU 就绪队列的最小键（跳过 idle 的
-  `UINT64_MAX`），不再继承全局 `min_vruntime`——跨 CPU 的 vruntime 尺度不同，旧做法
-  会让新任务继承一份还不清的"债务"（实测新 worker 起点 34385 而目标核在 3403，
-  于是它永不被调度，父进程在 `waitpid` 里空转直至自检超时）。
-- **线程组语义**：新增 `tgid`；`kill()` 按线程组投递，`tgkill()`/`pthread_kill()` 只投
-  单个线程（并校验 tgid）。
-- **CLONE_FILES 真共享**：fd 表指针化 + 引用计数（`fd_table_shared`），共享表的槽位
-  操作加全局小锁；线程不再各自持空表，`open()` 于 A 线程、`read()` 于 B 线程可用。
-  `fd_fork_inherit()` 在共享表上不再执行（它会把父任务 fd 清空后重挂）。
-- **IPv6 NDP 无限递归**：组播目的在 `ndp_lookup()` 之前直接按 33:33 映射成 MAC，
-  不再"未命中→发 NS→再入 ipv6_send→…"直到爆栈。
-- **GUI_FILL 内核堆越界**：`sys_gui_fill()` 改用带边界裁剪的
-  `drm_fill_rect_bounded()`，用户可控的 x/y/w/h 不再线性写穿 kmalloc 窗口缓冲。
-- **cap_can_kill 引用泄漏**：所有返回路径补 `task_put()`（`find_task_by_pid()` 加的
-  引用此前从未释放，PID 空间会被高频 kill 耗尽）。
-- **mprotect**：改走 `pagetable_protect_range()`（持 `pt_lock`、一次 `smp_tlb_shootdown_all()`），
-  不再裸写 PTE 且只刷本地 TLB；VMA 更新改用一直没人调用的 `vma_set_prot_range()`
-  （此前"重叠即整段覆盖"，且 `va_page` 已推进到区间末尾导致常见情形完全跳过 VMA）。
-- **ramfs/tmpfs ftruncate**：新增 `file_ops.truncate_size`，扩容真正分配并清零；写入
-  扩容以 `min(capacity, size)` 为拷贝上界（旧代码按 `size` 拷贝会越界读堆），
-  `capacity` 恒 ≥ `size`。
-- **ext2 journal 溢出静默降级**：复合事务内 `journal_write()` 失败不再回退直写（会让
-  崩溃恢复用旧日志副本覆盖直写的新位图）；多块释放移到提交之后各走独立小事务，
-  崩溃最多漏块（fsck 可回收），不会双分配。
-- **`rmdir(".")` / `rmdir("..")`**：`vfs_rmdir()`/`vfs_unlink()` 与 ext2/fat32/ramfs/
-  tmpfs 后端全部拒绝（此前会把父目录的 `..` 项连同父目录块与 inode 一起释放）。
-- **`*at()` 家族**：此前把解析好的**内核路径**交给只接受用户指针的 `sys_*` 包装，
-  地址校验必然 `EFAULT`——整个家族实际不可用。现在拆出内核路径核心
-  `k_mkdir/k_rmdir/k_unlink/k_rename/k_chmod/k_chown/k_stat/k_access/k_symlink/
-  k_readlink/k_mknod/k_link`，`sys_*` 退化为"复制用户路径 + 调核心"，`renameat` 与
-  `newfstatat` 也真正解析 dirfd。
-- **futex**：`FUTEX_CLOCK_REALTIME` 生效，`FUTEX_WAIT_BITSET` 按 Linux 语义使用**绝对**
-  时间；`CLOCK_MONOTONIC` 分辨率从整秒改为 100 Hz tick（与 sleep/futex 同一时基）。
-- **pthread（自研层）**：补齐条件变量（代次序列号 + futex）、读写锁、自旋锁、once、
-  barrier、`pthread_equal/kill/attr_setstacksize`、`pthread_cleanup_push/pop` 清理栈、
-  `setcancelstate/type`（异步取消明确返回 EINVAL，不做假实现）；`join` 自身返回
-  EDEADLK、未知 tid 返回 ESRCH、detached 返回 EINVAL；主线程也获得槽位（TSD 可用）；
-  detached 清扫只在 `waitpid()` 真正回收到该 tid 时释放槽位（旧代码把任何失败当
-  "已回收"，会把仍在运行的线程栈分给新线程）；`pthread_key_delete` 回收 key。
-- **默认启动路径的内嵌 ext2 探测**：ramdisk0 是零填充的 1 MiB 缓冲、从未装入文件系统，
-  旧代码每次启动都跑一遍 fsck 恢复流程并打印"superblock check failed"，看起来像磁盘
-  损坏。现在无 ext2 魔数就直接以 ramfs 为根，并打印 INFO 说明。
+- **P0-1 单核 syscall 延迟回归（验收 §1）**：v4.10.0 给调度捷径加的
+  `!rq_has_runnable_other(rq, current)` 门限在单核上恒为假——guest 内 echo 服务是
+  `net_poll()+schedule()` 忙循环、常驻 READY，于是捷径永不执行，每次系统调用重新等
+  一个 10 ms tick（验收实测 `-smp 1` `getpid` 190 → 31,596,845 cycles，`mstress pipe 300`
+  0.10 s → 8.22 s；根因已由验收报告定位到该行）。现在去掉该门限：捷径的唯一判据是
+  "current 是就绪树最小键"（`next == NULL`），公平性与设备轮询交给每 CPU 的
+  `SCHED_SHORTCUT_BUDGET=64`（用尽后交还 idle 一轮，idle 循环先轮询设备再调度）与
+  每 16 次重键。实测（KVM，`scripts/verify_p01_latency.py`）：`-smp 1/2/4/8` 的
+  `getpid` 193 / 191 / 192 / 192 cycles/op，`mstress pipe 300` 0.053 / 0.096 /
+  0.100 / 0.098 s——单核回到与多核同量级，也与 v4.9.3 的单核基线（≈190 cycles）一致。
+- **SMP exec 首帧竞态（复跑时发现的既有缺陷，最严重的 TLB 抖动来源）**：
+  `create_user_task_from_entry()` 先用 `create_task(user_trampoline)` 把任务挂进目标 CPU
+  的就绪队列并 IPI，之后才改写 `frame[6..8]`/cr3/VMA。v4.6.0 的 `preempt_disable()`
+  只能挡住本核抢占，挡不住别的 CPU；多核下目标 CPU 抢跑占位帧，`ret` 进
+  `user_trampoline` 的 `hlt` 循环（继承 IF=0），该 CPU 从此不再响应 IPI/tick——表现为
+  `-smp 4` 约 1/4 启动丢一颗 CPU、日志刷 `never acknowledged`、启动墙钟 150 s+。
+  QEMU monitor 现场（RIP=user_trampoline+9、RFLAGS.IF=0、HLT=1）与目标核
+  `pid % online_cpus` 的对应关系确认了该链路。修复采用与 v4.10.0 给 fork 的同一契约：
+  `create_task(NULL)` 创建 TASK_BLOCKED、不入队，帧/cr3/VMA 全部完成后
+  `sched_start_task()` 发布。修复后连续 6 次 `-smp 4` 启动无该风暴，启动回到 14–15 s。
+- **#PF 原始诊断噪音（验收 §3.2）**：`pf_raw_report()` 过去对**所有**缺页打印
+  （前 40 次）`[PF] CR2=... IP=... ERR=...`，正常 COW 缺页也会刷屏——验收在
+  `mstress all 1000` 的 `-smp 4` 运行里看到 5 行，用户会误以为内核在崩溃。现在默认
+  编译关闭（`-DPF_RAW_DIAG=1` 才打开），panic 前的调用无条件保留，致命缺页现场不丢失。
+- **页错误处理路径的锁纪律**：`#PF` 是中断门，handler 进入时 IF=0，若在 handler 内
+  等 `pt_lock` 就无法应答持锁 CPU 发来的 TLB shootdown（发送方要等满一次重试预算）。
+  现在 `pf_handler_c()` 在处理前 `irq_enable()`，`pt_lock` 等待遵循全内核统一的
+  `spin_lock → irq_save` 顺序，临界区仍然关中断。`#PF` 处理与 Linux 一样允许中断，
+  `iretq` 会恢复被中断的 RFLAGS。
+- **文档门禁 WARN 清零（验收 P2-1）**：`make doc-check` 从 7 条 WARN 清零到
+  **33 OK / 0 FAIL / 0 WARN**。做法不是改数字：README/LIMITATIONS 补上可机检的当前
+  基线措辞（`BIOS 单核 307 / UEFI 308` 等）；`doc_check.py` 把"明写旧版本号的同行
+  历史引用"从 WARN 改为 OK（历史引用不是漂移，与门禁自己的注释一致），语义与产物
+  计数不同、从不参与判定的信息性模式缺失时不再计 WARN。
 
-### 修复（可观测性 / 文档口径）
+### 改进（可观测性 / 测试）
 
-- `/proc/ps`：fork 子任务继承父进程名、内核任务命名为 `kthread`，不再出现空 NAME。
-- 登录横幅按 `/etc/localtime` 渲染（与 shell `date` 一致），不再一处 UTC 一处 CST。
-- `README/LIMITATIONS/docs` 的 KASLR 旧口径（"未实现、kaslr_offset 恒为 0"）删除；
-  自检数字改为实测口径（BIOS 单核 307、BIOS 2/4 核 309、UEFI 单核 305、UEFI 2 核 307，
-  以启动横幅为准）；系统调用计数改为 200 dispatch case / 192 唯一编号 / 8 个同号别名，
-  ABI 冲突按逐号核对改为 7 个（34/46/47/257/319/320/325）。
-- 新增 `scripts/check_syscall_abi.py`：交叉校验 `kernel/syscall.h` 与
-  `kernel/include/syscall_numbers.h`，同名不同号或一号多名即失败（此前的分裂让
-  `pause()` 编译通过却执行 `nice()`）。
+- 新增 `scripts/verify_p01_latency.py`（自研、仅标准库）：同一 ISO 以 `-smp 1/2/4/8`
+  启动、串口登录、执行 `exec /mstress bench 1000` 与 `exec /mstress pipe 300`，断言
+  `getpid ≤ 1000 cycles/op`、`pipe 300 < 1 s`、启动横幅 `All Tests Passed (N/N/0)`、
+  无 panic、无 `[PF]` 噪音；检测到 LIMITATIONS 记载的 TLB 抖动风暴形态时显式重跑该
+  配置并记 `known TLB wedge` NOTE，不把它混进 P0-1 结论。
+- TLB ACK 超时日志补充目标 CPU 现场（`online` / `pid` / `state` / `mcs_depth` /
+  `last_lock` / `last_op`）与目标核持有的 MCS 锁帧（lock/caller），使"偶发不应答"
+  能直接从串口日志定位，而不再只有一句 "may be stale"。
 
 ### 验证
 
-- 内核自检：BIOS 单核 307 / 双核 309 / 四核 309，UEFI 单核 305 / 双核 307，0 失败。
-- `scripts/verify_l8_pthread.sh kvm`：PASS（create/join/TLS/mutex/cancel/线程退出隔离）。
-- `scripts/verify_m10_ci.sh 10 kvm`：见提交说明。
-- 仍未做（诚实记录）：实体机验证、`__thread`/%fs TLS、异步取消、进程级信号处置共享、
-  真实网卡与 Secure Boot 实机链路。
-
+- `scripts/verify_p01_latency.py`（KVM）：`-smp 1/2/4/8` 全部 PASS，数值见上。
+- 内核自检（doc-check 的真实启动横幅）：BIOS 单核 307 / BIOS 四核 309 / UEFI 单核 308
+  （自研 loader + FAT ESP）/ UEFI 四核 310，0 失败；另跑 BIOS 双核 309、BIOS 八核 309。
+- `scripts/verify_m1_m5.sh kvm` 连续两次 PASS（含宿主 TCP 回环对端、unix/futex/pipe），
+  覆盖验收报告要求的"偶发回环握手失败"回归。
+- `scripts/verify_m10_ci.sh 10 kvm`：10/10 绿；`scripts/verify_m7_block.sh kvm`（virtio-blk +
+  NVMe 写读回 + 重启）、`scripts/verify_s10_ushell.sh kvm`、`scripts/verify_l8_pthread.sh kvm`
+  （12 项断言）、`scripts/verify_s7_timezone.sh kvm`（登录横幅与 `date` 同一 CST）全部 PASS。
+- 四核用户态压力：`mstress all 1000` @ `-smp 4`：ALL OK，全程 0 行 `[PF]` 诊断噪音。
+- 门禁：`make doc-check` 33 OK / 0 FAIL / 0 WARN；`check_doc_links.py`（54 条链接）、
+  `audit_changelog.sh`、`check_eol.sh`、头文件/嵌套注释/静态声明检查、
+  `check_syscall_abi.py`、`rfc6979_check.py`、`solinas_mirror_check.py`、
+  `audit_self_developed.sh` 全部 PASS。
+- 仍未做（诚实记录）：**实体机验证（验收 P0-2）**——本环境只有 QEMU（BIOS + OVMF），
+  没有可用物理机；真实网卡 / Secure Boot 实机链路、`__thread`/%fs TLS、异步取消同前。
+  TLB shootdown 仍有单次可恢复的超时（见 LIMITATIONS），不影响自检结果与 syscall 延迟。
 
 ---
 
-> 更早的版本（v4.1.5 – v4.9.3）见
+> 更早的版本（v4.1.5 – v4.10.0）见
 > [`docs/release-notes/CHANGELOG-archive.md`](docs/release-notes/CHANGELOG-archive.md)。

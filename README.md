@@ -14,7 +14,7 @@
      `make doc-check` (S8), which fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~104,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-307%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.10.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.10.1-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -29,7 +29,7 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md；`scripts/check_syscall_abi.py` 由两个头文件交叉校验），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（BIOS 单核 307 / UEFI 单核 308 是两条单核基线；1.0 实测：BIOS 单核 307 项、BIOS 2/4 核 309 项、UEFI 单核 308 项、UEFI 四核 310 项——UEFI 走**自研 loader + FAT ESP**（`make uefi`）；同一 ISO 走 OVMF+GRUB 时实测为 305/307，差别来自按启动路径条件执行的用例数；**最终以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准**）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md；`scripts/check_syscall_abi.py` 由两个头文件交叉校验），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（BIOS 单核 307 / UEFI 308 是两条单核基线；1.0 实测：BIOS 单核 307 项、BIOS 2/4 核 309 项、UEFI 单核 308 项、UEFI 四核 310 项——UEFI 走**自研 loader + FAT ESP**（`make uefi`）；同一 ISO 走 OVMF+GRUB 时实测为 305/307，差别来自按启动路径条件执行的用例数；**最终以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准**）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
 - [ ] 待完善：GUI 上层应用生态（窗口/鼠标输入/合成器已真实接线，尚无应用）；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
 - [x] 自研 EFI loader 启动链（v4.7.1，v4.7.9 增强）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载内核（多 ESP/多路径回退，实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [x] UEFI 运行期服务（v4.7.9）：loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 `EFI_RUNTIME_SERVICES`，内核 `kernel/efi_runtime.c` 用 ms_abi 调用层接管——`GetTime` 作 RTC 时间源、`GetVariable` 读固件变量、`ResetSystem` 接关机/重启；OVMF 实测虚拟模式生效（`set-virtual status 0x0`）
@@ -40,7 +40,7 @@
 - 仅 x86_64 可用，QEMU 实测；aarch64/riscv64/loongarch64 为**占位骨架**（有少量启动/上下文/页表头文件，但没有可构建、可运行的移植，`ARCH=` 也不是受支持的构建入口）<!-- TODO(Lead): boot-arch 模块将给出多架构最终口径，若与本行不同请以 boot-arch 结论覆盖 -->
 - 根文件系统默认为 RamFS（内存文件系统，重启后数据不持久）；v4.8.0 起支持 ext2 磁盘根：`make disk` 生成 `build/disk.img`，`make iso KCMDLINE="root=ext2"` 后带 `-drive if=virtio` 启动即以 ext2 挂 `/`（日志 `fs: ext2 mounted from vda`）；squashfs 只读镜像作为 Multiboot2 module 挂到 `/squashfs`
 - TCP 栈为动态连接池、固定缓冲的简化实现；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM 与 TCG 均通过），真实物理网卡未验证
-- SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行；v4.7.5 起为真实 per-CPU 调度——每个在线 CPU 独立运行队列与调度循环，任务跨核放置、IPI 唤醒、空闲时 pull 式窃取，`sched_setaffinity` 对就绪任务真实迁移（运行中任务推迟到下次唤醒）
+- SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行；v4.7.5 起为真实 per-CPU 调度——每个在线 CPU 独立运行队列与调度循环，任务跨核放置、IPI 唤醒、空闲时 pull 式窃取，`sched_setaffinity` 对就绪任务真实迁移（运行中任务推迟到下次唤醒）；v4.10.1 修掉 **exec 首帧竞态**（新任务在帧/cr3/VMA 改写完成前就被发布到目标 CPU，多核下约 1/4 的 `-smp 4` 启动会永久损失一颗 CPU——日志表现为 TLB `never acknowledged` 刷屏），QEMU monitor 现场取证与修复见 `docs/evidence/ACCEPTANCE-v4.10.1.md`
 - UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.8.0：UEFI 301/301 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 已在 GRUB/VBE 的真实 24bpp 扫描输出上验证（800x600、pitch=2400，截图 `docs/evidence/M8-24bpp-console.png`）；16bpp 端到端已达成（v4.9.2）：GRUB 请求 16bpp 仍会回落 24bpp，因此改由内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项），`scripts/verify_m8_fb16.sh` 用 QMP 截图证明真实的 5-6-5 量化（`0xAAAAAA → #adaaad`、`0xAA5500 → #ad5500`）与 16 像素字形网格；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
@@ -447,7 +447,8 @@ AuroraOS
 - **进程树**: 父子进程链表 + init 收养孤儿
 - **阻塞 waitpid**: 真正阻塞等待，子进程退出时唤醒父进程
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
-- **SMP 支持**: 多核启动与 AP 上线（2/8 核实测）；v4.7.5 起为**真实 per-CPU 调度**：每个在线 CPU 拥有自己的运行队列（vruntime 红黑树）、idle 任务、内核栈/TSS.RSP0 与调度循环；`create_task` 按在线 CPU 分散放置，`task_wakeup` 用 IPI_RESCHED 唤醒属主 CPU，CPU 即将空闲时 pull 式窃取（只窃未在执行的 READY 任务、保留源 CPU 至少一个任务），`current` 为 GS 相对 per-CPU 变量。局限：运行中任务无 stop-the-world 迁移、无 NUMA、无 RT 类（见 docs/archive/completion_status.md #6）
+- **SMP 支持**: 多核启动与 AP 上线（2/8 核实测）；v4.7.5 起为**真实 per-CPU 调度**：每个在线 CPU 拥有自己的运行队列（vruntime 红黑树）、idle 任务、内核栈/TSS.RSP0 与调度循环；`create_task` 按在线 CPU 分散放置，`task_wakeup` 用 IPI_RESCHED 唤醒属主 CPU，CPU 即将空闲时 pull 式窃取（只窃未在执行的 READY 任务、保留源 CPU 至少一个任务），`current` 为 GS 相对 per-CPU 变量。v4.10.1 修掉 exec 首帧竞态（新任务在帧改写完成前被发布，多核下可能把目标 CPU 永久卡在 `user_trampoline` 的 `hlt` 循环里）。局限：运行中任务无 stop-the-world 迁移、无 NUMA、无 RT 类（见 docs/archive/completion_status.md #6）
+- **系统调用延迟**: `schedule()` 的"不把 CPU 让给 idle"捷径在 `-smp 1/2/4/8` 上都生效（v4.10.1 修掉 v4.10.0 引入的单核回归）；实测 `getpid` ≈190 cycles/次、`mstress pipe 300` < 0.15 s，回归门禁 `scripts/verify_p01_latency.py`（KVM，四个核数各启动一次真实 QEMU）
 
 ### 系统调用（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md））
 
@@ -618,6 +619,7 @@ gdb transcript** 证据（`docs/evidence/S*.md`），不是只改文档声称：
 ```bash
 make -j8 WERROR=1 && make uefi && make sqfs && make disk && make iso
 for s in scripts/verify_s*.sh; do bash "$s" || echo "FAILED: $s"; done
+python3 scripts/verify_p01_latency.py   # P0-1 延迟门禁（-smp 1/2/4/8，需 KVM）
 make doc-check
 ```
 
@@ -631,7 +633,7 @@ uefi_smp1=308
 uefi_smp4=310
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.10.0
+kernel_version=v4.10.1
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes

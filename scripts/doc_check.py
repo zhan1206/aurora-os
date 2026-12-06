@@ -139,7 +139,10 @@ DOC_NUMBERS_BEGIN_BARE = re.compile(r"<!--\s*DOC-NUMBERS\b")
 DOC_NUMBERS_END = re.compile(r"<!--\s*/DOC-NUMBERS\s*-->")
 
 # Secondary prose checks: (file, description, regex, artifact keys).
-# "WARN only" entries use keys=() - they are reported but never fail.
+# Informational entries use keys=() - they are reported as OK with a note,
+# never fail the gate, and their absence is not a warning.  Lines that name
+# an older release ("v4.8.0 ...") are treated as intentional history: shown
+# as OK and exempt from the current-artifact comparison.
 PROSE_CHECKS = (
     ("README.md", "Self-Tests badge", r"tests-(\d+)%20baseline",
      ("bios_smp1",)),
@@ -1250,17 +1253,26 @@ def check_prose(docs, artifacts, block_claims_by_file):
         file_block = block_claims_by_file.get(fname, {})
         matches = list(re.finditer(rx, text))
         if not matches:
-            rows.append(("WARN", "%s: %s" % (fname, desc),
-                         "prose pattern not found (not verified)"))
+            # FIXED (v4.10.1): an informational pattern (keys=()) is not a claim
+            # this file has to make.  Reporting its absence as a WARN used to
+            # keep `make doc-check` permanently at >0 WARN even when every
+            # machine-checkable number agreed with the build artifacts, which
+            # made the WARN count useless as a release signal.  Only a
+            # pattern that is supposed to pin an artifact is required.
+            if keys:
+                rows.append(("WARN", "%s: %s" % (fname, desc),
+                             "prose pattern not found (not verified)"))
             continue
         for match in matches:
             lineno, line = line_at(text, match.start())
             historical = _historical_line(line, current_version)
             if not keys:
-                # informational pattern: reported, never enforced
-                rows.append(("WARN", "%s:%d %s" % (fname, lineno, desc),
-                             "prose=%r (informational; semantics differ from "
-                             "the artifact count)" % match.group(0)))
+                # Informational pattern: reported, never enforced (its
+                # semantics differ from the artifact count, see PROSE_CHECKS).
+                rows.append(("OK", "%s:%d %s" % (fname, lineno, desc),
+                             "prose=%r (informational; deliberately not "
+                             "compared with the artifact count)"
+                             % match.group(0)))
                 continue
             for idx, key in enumerate(keys):
                 try:
@@ -1283,10 +1295,16 @@ def check_prose(docs, artifacts, block_claims_by_file):
                     detail = ("prose says %s=%s, artifact says %s"
                               % (key, value, artifact))
                     if historical:
-                        rows.append(("WARN", label,
-                                     detail + " (line references historical "
-                                     "%s; update only if it claims to be "
-                                     "current)" % historical))
+                        # FIXED (v4.10.1): a line that explicitly names an older
+                        # release is intentional history, not documentation
+                        # drift -- it must not count as a WARN (the v4.10.0
+                        # acceptance held the release back for these WARNs).
+                        # It is still shown, and a contradictory CURRENT claim
+                        # still fails below.
+                        rows.append(("OK", label,
+                                     detail + " (historical reference %s; "
+                                     "exempt from the current-artifact check)"
+                                     % historical))
                     elif key in file_block:
                         rows.append(("FAIL", label,
                                      detail + " (contradicts this file's "

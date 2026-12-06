@@ -9,14 +9,13 @@
 #include "aslr.h"
 #include <string.h>
 
-/* Safety-net trampoline: create_user_task_from_entry() rewrites the
- * task's context frame (frame[6..8]) to ret into start_user before this
- * body ever executes, so the halt loop below is unreachable while the
- * frame rewrite is correct (v4.5.0 P0-3). It exists only so the task
- * entry pointer is never NULL. */
-static void user_trampoline(void) {
-    for (;;) asm volatile ("hlt");
-}
+/* FIXED (v4.10.1): EXEC-FRAME-RACE — this file no longer passes a
+ * placeholder entry to create_task().  The task is created TASK_BLOCKED
+ * (create_task(NULL)) and published only after its user frame, cr3 and VMAs
+ * are complete, so the old user_trampoline() safety net (an endless hlt loop
+ * a child could ret into if it ran too early) is not needed at all.  The
+ * race that net was hiding used to lose a whole CPU on SMP; see the long
+ * comment in create_user_task_from_entry(). */
 
 extern void enter_user(void *entry, void *stack_top);
 
@@ -70,17 +69,31 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
     }
 
     /*
-     * FIXED (v4.6.0): RPT-§6.3 — create_task() publishes the new task on a
-     * run queue immediately, so on SMP (or from a timer tick) the child
-     * could start running with its default context frame before the lines
-     * below rewrite frame[6..8], its cr3 and its VMAs: the child would ret
-     * into user_trampoline (an endless hlt loop) or run in the old address
-     * space.  Disable preemption across the hand-off window; the child is
-     * only runnable once everything is consistent.
+     * FIXED (v4.10.1): EXEC-FRAME-RACE — the exec path must not publish the
+     * child before its context frame is rewritten.
+     *
+     * create_task() with a non-NULL entry enqueues the task on its target
+     * CPU's run queue and sends a reschedule IPI from inside the call.  On
+     * SMP that CPU can switch to the child before the lines below rewrite
+     * frame[6..8], its cr3 and its VMAs: the child then `ret`s into the
+     * placeholder entry (the old user_trampoline(), now removed) and spins
+     * in an hlt loop with interrupts still disabled.  That CPU never
+     * services another IPI or timer tick again — it is lost for the rest of
+     * the boot.  Observed exactly this way on -smp 4: roughly 1 in 4 boots
+     * lost the CPU that pid 2 (the boot-time /hello exec) was placed on;
+     * the symptom was the TLB shootdown message "CPU N never acknowledged a
+     * full flush" repeating forever (the LIMITATIONS.md TLB-flush jitter),
+     * and a QEMU monitor dump showed RIP=user_trampoline+9, RFLAGS.IF=0,
+     * HLT=1.
+     *
+     * The v4.6.0 preempt_disable() below only stops preemption on *this*
+     * CPU; it cannot stop another CPU from picking the task up.  The fix is
+     * the same contract v4.10.0 gave fork(): create_task(NULL) returns a
+     * TASK_BLOCKED task that is on no run queue, the frame is completed
+     * here, and sched_start_task() publishes it as the last step.
      */
     preempt_disable();
-
-    struct task_struct *t = create_task(user_trampoline);
+    struct task_struct *t = create_task(NULL);
     if (!t) {
         preempt_enable();
         /* FIXED (v4.6.0): RPT-§4.5/§6.3 — the user stack pages (if we
@@ -105,7 +118,10 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
      * FIXED (v4.5.0): P0-3 — The task's kernel stack already contains
      * create_task()'s context_switch frame at t->rsp:
      *   [0..5] = 0 (r15, r14, r13, r12, rbx, rbp)
-     *   [6]    = fn  (ret address for context_switch's ret)
+     *   [6]    = ret address for context_switch's ret.  For a fork child
+     *            (create_task(NULL), which is what this path uses since
+     *            v4.10.1) it holds &syscall_return_point; for a kernel
+     *            task it holds the task entry.  It is overwritten here.
      *
      * Previously this function pushed entry / USER_STACK_TOP / start_user
      * BELOW that frame, so context_switch popped them into r15/r14/r13
@@ -166,8 +182,13 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
 
     log_printf(LOG_LEVEL_INFO, "Created user task pid=%d entry=%p cr3=%p\n",
                t->pid, entry, (void *)(uintptr_t)pml4_phys);
-    /* FIXED (v4.6.0): RPT-§6.3 — the hand-off is complete; the child may
-     * now be scheduled. */
+    /*
+     * FIXED (v4.10.1): the hand-off is complete — NOW publish the task.
+     * create_task(NULL) left it TASK_BLOCKED and off every run queue, so
+     * this is the only point at which the child can start running; by here
+     * its frame entry/cr3/VMAs/stack pages are all final.
+     */
+    sched_start_task(t);
     preempt_enable();
     return t->pid;
 }

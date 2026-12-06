@@ -13,8 +13,9 @@
 > 直接后果：**M3 的用户态 10 万次 `socketpair+close` 从"50 分钟"降到秒级**
 > （`MSTRESS: unix OK (100000/100000 ...)`），整套 300 项自检仍然全过。
 >
-> **多核未启用优化**：记账/重键与跨核偷任务的交互尚未验证（4 核实测 panic），
-> 多核保持原路径（每个系统调用仍慢一个 tick，但稳定）。
+> **多核未启用优化（历史状态，v4.10.0 已改变）**：记账/重键与跨核偷任务的交互
+> 尚未验证（4 核实测 panic），多核保持原路径（每个系统调用仍慢一个 tick，但稳定）。
+> 多核推广与随后发现/修复的单核回归见文末「v4.10.1 更新」。
 
 ## 修复（kernel/sched.c，单核路径）
 
@@ -183,4 +184,40 @@ CR2 = 0x70000001000        ← 第一次缺页就发生在这个地址
    console / .rodata：用立即数字符串常量，编译器会把它们放进 .text 内联）；
 3. 已知的安全回退点：`1d851cd`（`make clean && make -j1` 后 300 项全过），
    但它没有本轮的调度修复。
+
+---
+
+## v4.10.1 更新（2026-12-06）：多核已修、单核回归已修复、延迟门禁固化
+
+v4.10.0 把上面的单核捷径推广到所有 CPU，多核 10 ms 问题确实解决；但同一处改动加了
+`!rq_has_runnable_other()` 门限，而它在单核上恒假（guest 内 echo 服务是
+`net_poll()+schedule()` 忙循环、常驻 READY），于是单核从 ≈190 cycles 退回
+31,596,845 cycles（10 ms），`mstress pipe 300` 从 0.10 s 变成 8.22 s——第三方
+2026-12-06 验收报告 §1 精确指出了这一行。
+
+v4.10.1 去掉该门限：捷径的唯一判据恢复为"current 是就绪树最小键"（`next == NULL`），
+公平性与设备轮询由每 CPU 的 `SCHED_SHORTCUT_BUDGET=64`（用尽后交还 idle 一轮，
+idle 循环先轮询设备再调度）与每 16 次重键保证。
+
+实测（KVM，同一 ISO，只改 `-smp`；`scripts/verify_p01_latency.py`，每配置 1000 次
+`getpid` 与 `mstress pipe 300`）：
+
+| 指标 | `-smp 1` | `-smp 2` | `-smp 4` | `-smp 8` |
+|---|---|---|---|---|
+| `getpid`（v4.10.0 tag，验收实测） | 31,596,845 | 188 | 189 | 未测 |
+| `getpid`（v4.10.1） | **192** | **191** | **196** | **187** |
+| `mstress pipe 300`（v4.10.1） | 0.05 s | 0.09 s | 0.10 s | 0.05 s |
+
+复跑方式（脚本自带断言：`getpid ≤ 1000 cycles/op`、`pipe 300 < 1 s`、启动横幅
+`All Tests Passed (N/N/0)`、无 panic、无 `[PF]` 原始诊断噪音）：
+
+```bash
+make -j1 WERROR=1 && make iso
+python3 scripts/verify_p01_latency.py          # 默认 -smp 1,2,4,8
+```
+
+关于 LIMITATIONS 记载的 TLB shootdown 抖动：脚本会统计 `never acknowledged` 次数，
+风暴形态（该抖动会让 boot 墙钟混入数秒的整刷重试）会重跑该配置并显式记一条
+`known TLB wedge` NOTE，而不是把它混进 P0-1 的结论；v4.10.1 另外修掉了该抖动最常见
+的严重形态（exec 首帧竞态，见 `docs/evidence/ACCEPTANCE-v4.10.1.md`）。
 

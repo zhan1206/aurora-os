@@ -214,7 +214,7 @@ QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自
 | L5 | **Secure Boot 完整链** | 只闭合"内核镜像"一环：loader 自身未签名，测试私钥公开 | loader 被平台密钥签名、`db` 注册、密钥轮换与撤销流程 |
 | L6 | **网络压测框架** | TCP/UDP echo、长连接、RST 重连有夹具；无吞吐/丢包/并发压测 | 可重复的吞吐与时延基线（LIM-005），真实网卡一轮 |
 | L7 | **ext2/fat32 完整写 + fsck** | ext2 有写路径与 journal/fsck 自检；FAT32 写未压测 | 两文件系统各跑断电注入 + fsck 修复 |
-| L8 | **完整 pthread 语义** | **部分完成（2026-11-21）**：新增自研 pthread 层 `userspace/pthread.c`（create/join/detach/exit/self、futex 互斥量、`pthread_getspecific/setspecific` 形式的线程私有数据、延迟取消），内核补齐 `clone` 的 `CLONE_PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/SETTLS` 与线程退出语义，`scripts/verify_l8_pthread.sh` 全绿。**仍未完成**：`__thread`/`%fs` 编译期 TLS（内核栈金丝雀占用 `%fs:0x28`）、`CLONE_FILES` 真共享（fd 表是内嵌数组且子任务不继承 fd）、线程组信号投递（`kill()` 仍按任务 id 投递）、异步取消。详见 `docs/evidence/L8-pthread.md` | 能直接跑真实 pthread 程序：`pthread_create/join/cancel`、`__thread` TLS（`fs_base` 每线程独立）、`CLONE_FILES` 真共享、线程组信号投递；用一份现成的 pthread 测试程序验收 |
+| L8 | **完整 pthread 语义** | **大部分完成（v4.10.1）**：自研 pthread 层（create/join/detach/exit/self/equal/kill、futex 互斥量、条件变量、读写锁、自旋锁、once、barrier、`pthread_getspecific/setspecific` 形式的线程私有数据、清理栈、取消与 `setcancelstate/type`），内核补齐 `clone` 的 `CLONE_PARENT_SETTID/CHILD_SETTID/CHILD_CLEARTID/SETTLS`、线程组信号（`kill` 按 tgid、`tgkill` 单线程）与 `CLONE_FILES` 真共享 fd 表，`scripts/verify_l8_pthread.sh` 12 项断言全绿。**仍未完成**：`__thread`/`%fs` 编译期 TLS（内核栈金丝雀占用 `%fs:0x28`）、异步取消（明确返回 EINVAL）。详见 `docs/evidence/L8-pthread.md` | 能直接跑真实 pthread 程序：`pthread_create/join/cancel`、cond/rwlock/once/barrier、线程组信号；`__thread` TLS（`fs_base` 每线程独立）仍未做 |
 
 ---
 
@@ -268,6 +268,22 @@ QMP 截图、gdb transcript），主线回归 BIOS 278/280、UEFI 279/281 项自
 | L6 网络压测 | 本轮未复跑 | **已复跑 PASS**：吞吐/时延/并发/丢包四段全过，基线 `docs/evidence/L6-network-baseline.json` 已更新（吞吐 0.097 MiB/s、RTT p95 171 ms、4 连接、UDP 400/400） |
 
 第 5 节"发布说明里不要写的东西"相应更新：第 1 条（24/16bpp）现在成立，其余仍成立。
+
+---
+
+## 8. v4.10.1：v4.10.0 第三方验收遗留项（2026-12-06）
+
+第三方对 v4.10.0 的验收（`docs/evidence/ACCEPTANCE-v4.10.0.md`）判定 P0-1 只修好
+多核一半并引入单核 10 ms 回归；本版逐条修复并在同一环境复跑
+（`docs/evidence/ACCEPTANCE-v4.10.1.md`）：
+
+| 项 | 报告判定 | 现状（v4.10.1） |
+|---|---|---|
+| P0-1 单核 syscall 延迟 | ⚠️ 回归（31,596,845 cycles） | **达成**：去掉 `!rq_has_runnable_other()` 门限；`-smp 1/2/4/8` 的 getpid 193/191/192/192 cycles、pipe 300 0.053–0.100 s；门禁 `scripts/verify_p01_latency.py` |
+| §3.2 `[PF]` 诊断噪音 | ⚠️ 正常 COW 缺页也刷屏 | **修复**：默认编译关闭（`-DPF_RAW_DIAG=1` 可开），panic 前保留；门禁断言 0 行 |
+| P2-1 doc-check WARN | ⚠️ 7 条 | **清零**：33 OK / 0 FAIL / 0 WARN |
+| P0-2 实体机 | ❌ | **仍未做**（本环境没有物理机，如实记录，不宣称实机可用） |
+| 复跑新发现 | — | `-smp 4` 约 1/4 启动永久丢核（exec 首帧竞态）**已修**；修复后 6/6 启动无风暴 |
 
 ---
 

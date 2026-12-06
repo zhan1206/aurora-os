@@ -8,9 +8,11 @@
 | 文件 | 内容 | 什么时候读 |
 |---|---|---|
 | [ACCEPTANCE-LOG.md](ACCEPTANCE-LOG.md) | **全部六份验收记录**（v4.8.0 → v4.9.2），按时间倒序，含第三方与实现方两方结论 | 想知道"某一版到底验过什么、谁验的、结论是什么" |
+| [ACCEPTANCE-v4.10.0.md](ACCEPTANCE-v4.10.0.md) | 第三方 2026-12-06 对 v4.10.0 的验收报告（P0-1 单核回归、#PF 噪音、L8 脚本缺口、CHANGELOG 双当前版） | 看 v4.10.1 到底在修什么 |
+| [ACCEPTANCE-v4.10.1.md](ACCEPTANCE-v4.10.1.md) | 实现方对上述报告的逐条修复与复跑（P0-1 1/2/4/8 核、#PF 门控、doc-check WARN 清零、全量回归） | 核验 v4.10.1 每一句声明 |
+| [PERF-syscall-latency.md](PERF-syscall-latency.md) | 系统调用 10 ms 的根因、单核修复、多核推广与 v4.10.1 单核回归修复；复跑门禁 `scripts/verify_p01_latency.py` | 关心单核/多核延迟差异 |
 | [S-SERIES.md](S-SERIES.md) | S1–S10 十项差距的逐项证据（完成标准、实测输出、复现命令） | 核对某个 S 项是不是真做了 |
 | [M-SERIES.md](M-SERIES.md) | M1–M10 的结论、逐项细节、过程档案（含失败尝试与二分记录） | 核对性能/并发项；怀疑"结论被包装"时读 §3 |
-| [PERF-syscall-latency.md](PERF-syscall-latency.md) | 系统调用 10 ms 的根因、修复与四个陷阱 | 关心单核/多核延迟差异 |
 | [L8-pthread.md](L8-pthread.md) | 线程层能力边界：做到什么、四条缺口为什么做不到 | 判断"能不能跑真实 pthread 程序" |
 | [L6-notes.md](L6-notes.md) | 网络基线的方法与解读；`L6-network-baseline.{md,json}` 是实测数据 | 看吞吐/RTT 数字时 |
 | `*.png` | 视觉证据：`M8-24bpp-console.png`（24bpp 真实扫描）、`L3-edit-window.png`、`S1-gui-2windows-*.png` | 需要"亲眼看到"时 |
