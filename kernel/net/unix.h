@@ -169,6 +169,11 @@ int  unix_getpeername(struct unix_sock *sk, struct sockaddr_un *addr,
 int  unix_getsockname(struct unix_sock *sk, struct sockaddr_un *addr,
                       int *addrlen);
 
+/* FIXED (v4.9.3): UNIX-SHUTDOWN — half-close one or both directions without
+ * releasing the descriptor (shutdown(2), how = SHUT_RD/SHUT_WR/SHUT_RDWR).
+ * Returns 0, -EINVAL for a bad `how`/socket, -ENOTCONN when not connected. */
+int  unix_shutdown(struct unix_sock *sk, int how);
+
 /* FIXED (v4.6.0): RPT-§11.6 — scheduler task-exit hook: unlink and free
  * any blocked-queue nodes owned by an exiting task before its
  * task_struct/stack is released.  Needed so a task killed while blocked in

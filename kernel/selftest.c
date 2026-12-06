@@ -325,9 +325,17 @@ static void selftest_timer_start(void) {
      * 200+ assertion run under TCG can exceed (the 2026-10-30 audit saw a
      * hard TIMEOUT on the EFI path).  This deadline is a hang detector, not
      * a performance gate: give it ~100 s so a slow but healthy boot passes
-     * while a真 hang still aborts.
+     * while a real hang still aborts.
+     *
+     * FIXED (1.0): SELFTEST-BUDGET — 100 s is measured in TSC cycles, so it
+     * scales with the HOST clock: under KVM the counter runs at the host
+     * rate and a 4-core boot on a machine that is also building/running
+     * QEMU elsewhere took ~137 s of wall time, aborting the suite at
+     * assertion 175 with "TIMEOUT" while the system was perfectly healthy.
+     * The budget is now ~300 s: still a bound on a real hang, no longer a
+     * performance gate that fails under load.
      */
-    g_selftest_timeout_ticks = g_selftest_start_ticks + (uint64_t)300000000000ULL;
+    g_selftest_timeout_ticks = g_selftest_start_ticks + (uint64_t)900000000000ULL;
 }
 
 static int selftest_timer_check(void) {
@@ -3207,9 +3215,103 @@ static void test_signal_rcx_contract(void) {
         TEST_FAIL("signal delivery: rcx not set to handler (audit 4.17)");
 }
 
+/*
+ * FIXED (v4.9.3): C-SIG-REGS regression test.
+ *
+ * A signal handler is allowed to clobber every caller-saved register, and the
+ * sigreturn path must put the interrupted code's registers back.  rbx and rbp
+ * are callee-saved and were never part of the frame at all, so a handler that
+ * used them made the interrupted code resume with the handler's values.  This
+ * test drives the real machinery: check_signals() builds the sigframe on the
+ * user stack and do_sys_sigreturn() reads it back into the trapframe.
+ */
+static void test_sigreturn_restores_rbx_rbp(void) {
+    const uint64_t uva = 0x70700000ULL;
+    void *phys = alloc_page();
+    if (!phys) {
+        TEST_FAIL("sigreturn rbx/rbp: alloc_page failed");
+        return;
+    }
+    int mapped = 0;
+    if (map_user_page(get_kernel_cr3(), uva, (uint64_t)(uintptr_t)phys,
+                      PTE_RW | PTE_USER) == 0)
+        mapped = 1;
+
+    int have_vma = 0;
+    if (mapped)
+        have_vma = (vma_register(current, uva, uva + PAGE_SIZE,
+                                 VM_READ | VM_WRITE) == 0);
+
+    int page_ok = mapped && user_page_present(uva);
+
+    struct signal_state *sig = current->sig;
+    if (!sig) {
+        sig = signal_alloc();
+        if (sig) current->sig = sig;
+    }
+
+    const uint64_t handler  = 0x401000ULL;
+    const uint64_t want_rbx = 0x1122334455667788ULL;
+    const uint64_t want_rbp = 0x8877665544332211ULL;
+    int ok = 0;
+
+    if (page_ok && have_vma && sig) {
+        struct sigaction saved_action = sig->actions[SIGUSR1];
+        uint64_t saved_pending = sig->pending;
+        uint64_t saved_blocked = sig->blocked;
+        uint64_t saved_blocked_mask = sig->saved_blocked;
+        uint64_t saved_srip = sig->saved_rip;
+        uint64_t saved_srsp = sig->saved_rsp;
+        struct trapframe *saved_tf = current->current_tf;
+
+        struct trapframe tf;
+        memset(&tf, 0, sizeof(tf));
+        tf.rsp = uva + PAGE_SIZE - 0x40;   /* room for sigframe + trampoline */
+        tf.rip = 0x401234ULL;
+        tf.r11 = 0x202ULL;                 /* user RFLAGS: IF=1 */
+        tf.rbx = want_rbx;
+        tf.rbp = want_rbp;
+
+        sig->actions[SIGUSR1].sa_handler = (sighandler_t)(uintptr_t)handler;
+        sig->actions[SIGUSR1].sa_flags = 0;
+        sig->actions[SIGUSR1].sa_mask = 0;
+        sig->saved_rip = 0;
+        sig->saved_rsp = 0;
+        sig->blocked = 0;
+        current->current_tf = &tf;
+        sig->pending = (1ULL << SIGUSR1);
+
+        check_signals();                   /* builds the sigframe + redirects */
+
+        /* The handler runs and changes both registers; sigreturn must undo
+         * exactly that from the frame it saved before redirecting. */
+        tf.rbx = 0xDEADBEEFDEADBEEFULL;
+        tf.rbp = 0xCAFEBABECAFEBABEULL;
+        do_sys_sigreturn();
+
+        ok = (tf.rbx == want_rbx) && (tf.rbp == want_rbp);
+
+        sig->actions[SIGUSR1] = saved_action;
+        sig->pending = saved_pending;
+        sig->blocked = saved_blocked;
+        sig->saved_blocked = saved_blocked_mask;
+        sig->saved_rip = saved_srip;
+        sig->saved_rsp = saved_srsp;
+        current->current_tf = saved_tf;
+    }
+
+    if (have_vma) vma_free_all(current);
+    if (mapped) unmap_page(get_kernel_cr3(), uva);
+    if (phys) free_page(phys);
+
+    if (ok)
+        TEST_PASS("sigreturn: rbx/rbp restored from the sigframe");
+    else
+        TEST_FAIL("sigreturn: rbx/rbp lost (handler values leaked back)");
+}
+
 /* --- §4.5: physical page reference counting --- */
-static void test_page_refcount(void) {
-    void *p = alloc_page();
+static void test_page_refcount(void) {    void *p = alloc_page();
     if (!p) {
         TEST_FAIL("page_ref: alloc_page failed");
     }
@@ -3442,6 +3544,7 @@ void kernel_selftest(void) {
     test_user_page_validation();
     test_task_capabilities();
     test_signal_rcx_contract();
+    test_sigreturn_restores_rbx_rbp();
     test_page_refcount();
     test_seccomp_bounds();
     test_task_block_wakeup();

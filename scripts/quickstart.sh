@@ -92,6 +92,15 @@ check_environment() {
         log_warn "grub-mkrescue NOT found (needed for 'make iso')"
     fi
 
+    # FIXED (v4.9.3): SQFS-DEP — `make iso`/`make sqfs` build the S6 demo
+    # squashfs image with mksquashfs; without squashfs-tools the ISO target
+    # fails in scripts/build_squashfs_image.sh.
+    if command -v mksquashfs &>/dev/null; then
+        log_ok "mksquashfs found"
+    else
+        log_warn "mksquashfs NOT found (needed for 'make iso'; install: squashfs-tools)"
+    fi
+
     if command -v x86_64-elf-gcc &>/dev/null; then
         log_ok "x86_64-elf-gcc found (cross-compiler)"
     else
@@ -124,18 +133,19 @@ install_dependencies() {
                 xorriso \
                 qemu-system-x86 \
                 mtools \
+                squashfs-tools \
                 2>/dev/null || log_warn "Some packages may not have installed"
             ;;
         fedora)
             sudo dnf install -y \
                 gcc gcc-c++ binutils make git \
-                grub2-tools xorriso qemu-system-x86 mtools \
+                grub2-tools xorriso qemu-system-x86 mtools squashfs-tools \
                 2>/dev/null || log_warn "Some packages may not have installed"
             ;;
         arch)
             sudo pacman -S --noconfirm \
                 base-devel gcc binutils make git \
-                grub xorriso qemu-desktop mtools \
+                grub xorriso qemu-desktop mtools squashfs-tools \
                 2>/dev/null || log_warn "Some packages may not have installed"
             ;;
         macos)

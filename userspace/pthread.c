@@ -1,17 +1,26 @@
 /*
- * pthread.c - AuroraOS 自研 POSIX 线程实现（见 pthread.h 的范围声明）
+ * pthread.c - AuroraOS 自研 POSIX 线程实现（范围见 pthread.h）
  *
  * 全部通过原始 syscall 实现，不依赖任何外部库：
- *   SYS_clone(56)          线程创建（CLONE_VM|CLONE_THREAD + SETTID/CLEARTID）
- *   SYS_futex(202)         互斥量与 join 的等待/唤醒
+ *   SYS_clone(56)          线程创建（CLONE_VM|CLONE_FILES|CLONE_SIGHAND|
+ *                          CLONE_THREAD + SETTID/CLEARTID）
+ *   SYS_futex(202)         互斥量 / 条件变量 / 读写锁 / once / barrier
  *   SYS_exit(60)           线程退出（内核把 tid 字清零并唤醒 join 者）
- *   SYS_getpid(39)         线程自身标识（本内核 getpid 返回的是**任务** id）
+ *   SYS_getpid(39)         线程自身标识（本内核 getpid 返回**任务** id）
+ *   SYS_tgkill(234)        pthread_kill（只投递给指定线程）
  *
- * 为什么 join 能工作：clone 时把 `&slot->tid` 作为 ctid 传下去，内核在
- * 系统调用返回父任务之前把子任务的 pid 写进去（CLONE_CHILD_SETTID），
- * 在线程退出时写 0 并 futex 唤醒等待者（CLONE_CHILD_CLEARTID，见
- * kernel/syscall.c 的 sys_clear_child_tid()）。pthread_join 只是在
- * `&slot->tid` 上等它变成 0。
+ * 1.0 补齐的部分（相对 v4.9.3）：
+ *   - 条件变量：绝大多数真实多线程程序第一句就是 cond，缺了它在**链接阶段**
+ *     就失败；这里用"代次序列号 + futex"实现，signal/broadcast 只递增序列号，
+ *     等待者以自己的代次 futex_wait，因此无丢失唤醒；
+ *   - timedwait 走 FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME（绝对时钟）；
+ *   - rwlock / spin / once / barrier / equal / kill / attr_setstacksize；
+ *   - 取消：cleanup 清理栈、cancelstate/type、退出时按 POSIX 顺序执行；
+ *   - CLONE_FILES 现在由内核真共享 fd 表（本层的 clone 标志一直带着它）；
+ *   - detached 回收：只在 waitpid 真的回收到该 tid 时才释放槽位
+ *     （原实现把 waitpid 的任何失败都当成"已回收"，会把仍在运行的线程栈
+ *      立刻分配给新线程）；
+ *   - join 自身返回 EDEADLK，未知 tid 返回 ESRCH，detached 返回 EINVAL。
  */
 #include "libc.h"
 #include "pthread.h"
@@ -35,14 +44,16 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f) {
 #define SYS_exit            60
 #define SYS_futex          202
 #define SYS_set_tid_address 218
+#define SYS_tgkill         234
 
-#define FUTEX_WAIT           0
-#define FUTEX_WAKE           1
+#define FUTEX_WAIT              0
+#define FUTEX_WAKE              1
+#define FUTEX_WAIT_BITSET       9
+#define FUTEX_CLOCK_REALTIME  256
 
 /*
- * clone 标志：与 userspace/mstress.c 的 M4 双线程封装保持一致
- * （0x1D00 = VM|FILES|SIGHAND|0x1000，内核 sys_fork 在这一组下置
- *  child->is_thread 并共享 cr3），另外加上本层需要的两个：
+ * clone 标志：0x1D00 = VM|FILES|SIGHAND|0x1000，内核 sys_fork 在这一组下置
+ * child->is_thread 并共享 cr3；CLONE_FILES 现在由内核真共享 fd 表。
  *   CLONE_CHILD_SETTID   0x01000000  内核把子 tid 写进 ctid
  *   CLONE_CHILD_CLEARTID 0x00200000  线程退出时清零并 futex 唤醒
  * 合起来就是 pth_spawn 内联汇编里的立即数 0x01211D00。
@@ -63,6 +74,16 @@ static long futex_wake(int *uaddr, int n) {
     return sys6(SYS_futex, (long)uaddr, FUTEX_WAKE, (long)n, 0, 0, 0);
 }
 
+/* 绝对实时时钟上的等待（FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME）。 */
+static long futex_wait_abs(int *uaddr, int val, const struct timespec *abs) {
+    return sys6(SYS_futex, (long)uaddr,
+                FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME,
+                (long)val, (long)abs, 0, ~0);
+}
+
+/* struct pth_cleanup 与两个 impl 原型现在在 pthread.h 里声明（宏需要完整的
+ * 类型，才能把清理节点放在调用者的栈帧上）。 */
+
 /* ---- 线程槽位表（静态，避免多线程竞争 libc 的 malloc） ------------------ */
 struct pth_slot {
     volatile int tid;        /* 内核维护：CLONE_CHILD_SETTID 写入，退出时清零 */
@@ -70,7 +91,11 @@ struct pth_slot {
     volatile int detached;
     volatile int cancel;     /* 延迟取消标志 */
     volatile int self_tid;   /* 稳定标识（tid 字退出后会被清零，不能当身份） */
+    volatile int reapable;   /* 1 = 该槽位对应一个任务，需要 waitpid 回收 */
     int  reap_tid;           /* detached 线程：待 waitpid 回收的任务 id */
+    int  cancel_state;       /* PTHREAD_CANCEL_ENABLE / DISABLE */
+    int  cancel_type;        /* 只支持 PTHREAD_CANCEL_DEFERRED */
+    struct pth_cleanup *cleanup;  /* 清理栈顶 */
     void *(*start)(void *);
     void *arg;
     void *retval;
@@ -104,7 +129,11 @@ static struct pth_slot *slot_alloc(void) {
         s->detached = 0;
         s->cancel = 0;
         s->self_tid = 0;
+        s->reapable = 1;
         s->reap_tid = 0;
+        s->cancel_state = PTHREAD_CANCEL_ENABLE;
+        s->cancel_type  = PTHREAD_CANCEL_DEFERRED;
+        s->cleanup = 0;
         s->start = 0;
         s->arg = 0;
         s->retval = 0;
@@ -119,6 +148,9 @@ static void slot_free(struct pth_slot *s) {
     s->used = 0;
     s->tid = 0;
     s->self_tid = 0;
+    s->reapable = 0;
+    s->reap_tid = 0;
+    s->cleanup = 0;
     s->start = 0;
     s->arg = 0;
     s->retval = 0;
@@ -132,6 +164,27 @@ static struct pth_slot *slot_by_tid(int tid) {
             return &g_slots[i];
     }
     return 0;
+}
+
+/*
+ * self_slot — 调用线程自己的槽位，必要时为"主线程"懒分配一个。
+ *
+ * FIXED (1.0): 主线程此前没有槽位，于是 pthread_setspecific /
+ * pthread_getspecific / pthread_testcancel 在主线程上直接失败 —— 而 POSIX
+ * 要求主线程同样是一个（隐式的）线程。为它分配的槽位不参与 waitpid 回收
+ * （reapable = 0），也永远不会被 join。
+ */
+static struct pth_slot *self_slot(void) {
+    int me = (int)sys6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    struct pth_slot *s = slot_by_tid(me);
+    if (s) return s;
+
+    s = slot_alloc();
+    if (!s) return 0;
+    s->self_tid = me;
+    s->detached = 1;
+    s->reapable = 0;
+    return s;
 }
 
 /* ---- 线程入口 ---------------------------------------------------------- */
@@ -155,6 +208,33 @@ static void pth_run_dtors(struct pth_slot *s) {
     }
 }
 
+/* 执行并清空清理栈（取消 / pthread_exit 都要走）。 */
+static void pth_run_cleanups(struct pth_slot *s) {
+    if (!s) return;
+    while (s->cleanup) {
+        struct pth_cleanup *c = s->cleanup;
+        s->cleanup = c->prev;
+        if (c->routine) c->routine(c->arg);
+    }
+}
+
+void pth_cleanup_push_impl(struct pth_cleanup *c,
+                           void (*routine)(void *), void *arg) {
+    if (!c) return;
+    c->routine = routine;
+    c->arg = arg;
+    struct pth_slot *s = self_slot();
+    c->prev = s ? s->cleanup : 0;
+    if (s) s->cleanup = c;
+}
+
+void pth_cleanup_pop_impl(struct pth_cleanup *c, int execute) {
+    if (!c) return;
+    struct pth_slot *s = slot_by_tid((int)sys6(SYS_getpid, 0, 0, 0, 0, 0, 0));
+    if (s && s->cleanup == c) s->cleanup = c->prev;
+    if (execute && c->routine) c->routine(c->arg);
+}
+
 /*
  * 子任务从 clone 返回后直接跳到这里（见 pth_spawn 的内联汇编）。
  * noinline+used：汇编里的 `call pth_trampoline` 必须有一个稳定的符号。
@@ -176,12 +256,15 @@ static void *pth_trampoline(void *p) {
     if (s && s->start) ret = s->start(s->arg);
     if (s) {
         s->retval = ret;
+        pth_run_cleanups(s);
         pth_run_dtors(s);
     }
     sys6(SYS_exit, 0, 0, 0, 0, 0, 0);
     for (;;) { sys6(SYS_exit, 0, 0, 0, 0, 0, 0); }   /* 不会到达 */
+    return 0;
 }
 
+/* 栈顶放在 @stack_base + @stack_size，16 字节对齐。 */
 static long pth_spawn(void *stack_top, void *ctid, void *slot) {
     long ret;
     register void *stk    __asm__("r14") = stack_top;
@@ -211,29 +294,52 @@ static long pth_spawn(void *stack_top, void *ctid, void *slot) {
 
 /* ---- 属性 -------------------------------------------------------------- */
 int pthread_attr_init(pthread_attr_t *attr) {
-    if (!attr) return -1;
+    if (!attr) return PTHREAD_EINVAL;
     attr->detach_state = PTHREAD_CREATE_JOINABLE;
+    attr->stack_size   = PTHREAD_STACK_SIZE;
     return 0;
 }
 int pthread_attr_destroy(pthread_attr_t *attr) { (void)attr; return 0; }
 int pthread_attr_setdetachstate(pthread_attr_t *attr, int state) {
-    if (!attr) return -1;
+    if (!attr) return PTHREAD_EINVAL;
+    if (state != PTHREAD_CREATE_JOINABLE && state != PTHREAD_CREATE_DETACHED)
+        return PTHREAD_EINVAL;
     attr->detach_state = state;
+    return 0;
+}
+int pthread_attr_setstacksize(pthread_attr_t *attr, size_t stacksize) {
+    if (!attr) return PTHREAD_EINVAL;
+    /* 本层的栈来自静态池，超过上限无法满足 —— 明确失败，而不是静默截断。 */
+    if (stacksize < 16 * 1024 || stacksize > PTHREAD_STACK_SIZE)
+        return PTHREAD_EINVAL;
+    attr->stack_size = stacksize;
+    return 0;
+}
+int pthread_attr_getstacksize(const pthread_attr_t *attr, size_t *stacksize) {
+    if (!attr || !stacksize) return PTHREAD_EINVAL;
+    *stacksize = attr->stack_size ? attr->stack_size : PTHREAD_STACK_SIZE;
     return 0;
 }
 
 /* ---- 线程生命周期 ------------------------------------------------------ */
 /*
  * detached 线程没有人 join，它的 task_struct / 内核栈靠 waitpid 回收；
- * 这里在每次库调用时顺带扫一遍已经结束的 detached 槽位（WNOHANG，不阻塞）。
+ * 这里在每次库调用时顺带扫一遍。
+ *
+ * FIXED (1.0): 原实现把 `waitpid(...) < 0` 也当成"已回收"并立刻
+ * slot_free —— waitpid 出错（例如被信号打断、或 tid 根本不在本进程名下）
+ * 时线程可能还在跑，槽位被复用就等于把**正在运行的栈**交给新线程覆写。
+ * 现在只有 waitpid 真的返回该 tid 才释放；否则保留槽位（宁可晚一点回收，
+ * 也不能把活线程的栈分出去）。判断退出用的是 tid 字（CLONE_CHILD_CLEARTID），
+ * 它先于 waitpid 成功，因此"tid 已清零但回收失败"表现为推迟一轮。
  */
 static void pth_sweep_detached(void) {
     for (int i = 0; i < PTHREAD_MAX; i++) {
         struct pth_slot *s = &g_slots[i];
-        if (!s->used || !s->detached || s->reap_tid <= 0) continue;
+        if (!s->used || !s->detached || !s->reapable || s->reap_tid <= 0) continue;
         int st = 0;
         int r = waitpid(s->reap_tid, &st, 1 /* WNOHANG */);
-        if (r == s->reap_tid || r < 0) {
+        if (r == s->reap_tid) {
             s->reap_tid = 0;
             slot_free(s);
         }
@@ -242,20 +348,28 @@ static void pth_sweep_detached(void) {
 
 int pthread_create(pthread_t *tid, const pthread_attr_t *attr,
                    void *(*start_routine)(void *), void *arg) {
-    if (!start_routine) return -1;
+    if (!start_routine) return PTHREAD_EINVAL;
     pth_sweep_detached();
     struct pth_slot *s = slot_alloc();
-    if (!s) return -1;                      /* 槽位用尽（相当于 EAGAIN） */
+    if (!s) return PTHREAD_EAGAIN;           /* 槽位用尽（相当于 EAGAIN） */
 
     s->start = start_routine;
     s->arg   = arg;
     if (attr && attr->detach_state == PTHREAD_CREATE_DETACHED) s->detached = 1;
 
-    void *top = (void *)((((unsigned long)s->stack) + PTHREAD_STACK_SIZE) & ~0xFUL);
+    /*
+     * FIXED (1.0): attr->stack_size 参与栈顶计算。栈本体仍来自静态池
+     * （超过 PTHREAD_STACK_SIZE 会在 pthread_attr_setstacksize 处被拒绝），
+     * 小请求则真的只使用前 stack_size 字节，而不是被无声忽略。
+     */
+    size_t want = (attr && attr->stack_size) ? attr->stack_size : PTHREAD_STACK_SIZE;
+    if (want > PTHREAD_STACK_SIZE) want = PTHREAD_STACK_SIZE;
+    void *top = (void *)((((unsigned long)s->stack) + want) & ~0xFUL);
+
     long pid = pth_spawn(top, (void *)&s->tid, s);
     if (pid <= 0) {                         /* clone 失败：归还槽位 */
         slot_free(s);
-        return -1;
+        return PTHREAD_EAGAIN;
     }
     /*
      * s->self_tid 是"这个线程是谁"的稳定标识（tid 字会被内核在退出时清零，
@@ -272,10 +386,13 @@ pthread_t pthread_self(void) {
     return (pthread_t)sys6(SYS_getpid, 0, 0, 0, 0, 0, 0);
 }
 
+int pthread_equal(pthread_t a, pthread_t b) { return a == b; }
+
 void pthread_exit(void *retval) {
     struct pth_slot *s = slot_by_tid((int)pthread_self());
     if (s) {
         s->retval = retval;
+        pth_run_cleanups(s);
         pth_run_dtors(s);
     }
     sys6(SYS_exit, 0, 0, 0, 0, 0, 0);
@@ -283,11 +400,12 @@ void pthread_exit(void *retval) {
 }
 
 int pthread_join(pthread_t tid, void **retval) {
+    if (tid == pthread_self()) return PTHREAD_EDEADLK;
+
     struct pth_slot *s = slot_by_tid((int)tid);
-    if (!s) {                       /* 已经 join 过 / detach 且已结束 */
-        if (retval) *retval = 0;
-        return 0;
-    }
+    if (!s) return PTHREAD_ESRCH;
+    if (s->detached) return PTHREAD_EINVAL;
+
     /* 等内核把 tid 字清零（线程退出的 CLONE_CHILD_CLEARTID 契约） */
     while (__atomic_load_n(&s->tid, __ATOMIC_ACQUIRE) != 0) {
         int v = __atomic_load_n(&s->tid, __ATOMIC_ACQUIRE);
@@ -295,7 +413,7 @@ int pthread_join(pthread_t tid, void **retval) {
         futex_wait((int *)&s->tid, v, -1);
     }
     if (retval) *retval = s->retval;
-    /* 线程已经是 ZOMBIE：用 waitpid 回收它的 task_struct 与 32 KiB 内核栈
+    /* 线程已经是 ZOMBIE：用 waitpid 回收它的 task_struct 与内核栈
      * （join 者就是创建者，也就是它的父任务）。 */
     {
         int st = 0;
@@ -307,13 +425,13 @@ int pthread_join(pthread_t tid, void **retval) {
 
 int pthread_detach(pthread_t tid) {
     struct pth_slot *s = slot_by_tid((int)tid);
-    if (!s) return 0;
+    if (!s) return PTHREAD_ESRCH;
     s->detached = 1;
     if (__atomic_load_n(&s->tid, __ATOMIC_ACQUIRE) == 0) {
         /* 已经退出：立刻回收任务与槽位 */
         int st = 0;
-        (void)waitpid((int)tid, &st, 0);
-        slot_free(s);
+        if (waitpid((int)tid, &st, 0) == (int)tid) slot_free(s);
+        else s->reap_tid = (int)tid;      /* 推迟到下次扫描 */
     } else {
         /* 还没退出：记下 id，后续库调用用 WNOHANG 扫掉 */
         s->reap_tid = (int)tid;
@@ -321,36 +439,75 @@ int pthread_detach(pthread_t tid) {
     return 0;
 }
 
-/* ---- 取消（延迟取消，需线程自己在取消点检查） -------------------------- */
+/* ---- 取消 -------------------------------------------------------------- */
+int pthread_kill(pthread_t tid, int sig) {
+    long r = sys6(SYS_tgkill, (long)sys6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                  (long)tid, (long)sig, 0, 0, 0);
+    return r == 0 ? 0 : PTHREAD_ESRCH;
+}
+
 int pthread_cancel(pthread_t tid) {
     struct pth_slot *s = slot_by_tid((int)tid);
-    if (!s) return -1;
+    if (!s) return PTHREAD_ESRCH;
     __atomic_store_n(&s->cancel, 1, __ATOMIC_RELEASE);
-    /* 把可能正阻塞在 pthread_testcancel 之外的等待者叫醒一次，让它自己
-     * 走到取消点；本层不做异步打断（见 pthread.h 的范围声明）。 */
+    /* 叫醒可能正阻塞的等待者一次，让它自己走到取消点；本层不做异步打断
+     * （PTHREAD_CANCEL_ASYNCHRONOUS 在 setcanceltype 处被明确拒绝）。 */
     futex_wake((int *)&s->cancel, 1);
     return 0;
 }
 
-void pthread_testcancel(void) {
-    struct pth_slot *s = slot_by_tid((int)pthread_self());
-    if (s && __atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE)) {
-        s->retval = PTHREAD_CANCELED;
-        sys6(SYS_exit, 0, 0, 0, 0, 0, 0);
+int pthread_setcancelstate(int state, int *oldstate) {
+    if (state != PTHREAD_CANCEL_ENABLE && state != PTHREAD_CANCEL_DISABLE)
+        return PTHREAD_EINVAL;
+    struct pth_slot *s = self_slot();
+    if (!s) return PTHREAD_EAGAIN;
+    if (oldstate) *oldstate = s->cancel_state;
+    s->cancel_state = state;
+    /* 从 DISABLE 切到 ENABLE 时，挂起的取消必须在一个取消点生效。 */
+    if (state == PTHREAD_CANCEL_ENABLE &&
+        __atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE)) {
+        pthread_testcancel();
     }
+    return 0;
+}
+
+int pthread_setcanceltype(int type, int *oldtype) {
+    struct pth_slot *s = self_slot();
+    if (!s) return PTHREAD_EAGAIN;
+    if (oldtype) *oldtype = s->cancel_type;
+    /* 异步取消需要在任意指令处打断线程，本内核做不到；宁可返回 EINVAL
+     * 也不假装支持（见 pthread.h 的范围声明）。 */
+    if (type == PTHREAD_CANCEL_ASYNCHRONOUS) return PTHREAD_EINVAL;
+    if (type != PTHREAD_CANCEL_DEFERRED) return PTHREAD_EINVAL;
+    s->cancel_type = type;
+    return 0;
+}
+
+void pthread_testcancel(void) {
+    struct pth_slot *s = self_slot();
+    if (!s) return;
+    if (s->cancel_state != PTHREAD_CANCEL_ENABLE) return;
+    if (!__atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE)) return;
+
+    /* 取消：先跑清理栈，再跑 TSD 析构，最后以 PTHREAD_CANCELED 退出。 */
+    s->retval = PTHREAD_CANCELED;
+    pth_run_cleanups(s);
+    pth_run_dtors(s);
+    sys6(SYS_exit, 0, 0, 0, 0, 0, 0);
+    for (;;) { sys6(SYS_exit, 0, 0, 0, 0, 0, 0); }
 }
 
 /* ---- 互斥量：三态 futex 锁（0 空闲 / 1 锁定无等待者 / 2 锁定有等待者） -- */
 int pthread_mutex_init(pthread_mutex_t *m, const void *attr) {
     (void)attr;
-    if (!m) return -1;
+    if (!m) return PTHREAD_EINVAL;
     m->lock = 0;
     return 0;
 }
 int pthread_mutex_destroy(pthread_mutex_t *m) { (void)m; return 0; }
 
 int pthread_mutex_lock(pthread_mutex_t *m) {
-    if (!m) return -1;
+    if (!m) return PTHREAD_EINVAL;
     int c = 0;
     if (__atomic_compare_exchange_n(&m->lock, &c, 1, 0,
                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
@@ -362,27 +519,238 @@ int pthread_mutex_lock(pthread_mutex_t *m) {
 }
 
 int pthread_mutex_trylock(pthread_mutex_t *m) {
-    if (!m) return -1;
+    if (!m) return PTHREAD_EINVAL;
     int c = 0;
     if (__atomic_compare_exchange_n(&m->lock, &c, 1, 0,
                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return 0;
-    return -1;                              /* EBUSY */
+    return PTHREAD_EBUSY;
 }
 
 int pthread_mutex_unlock(pthread_mutex_t *m) {
-    if (!m) return -1;
+    if (!m) return PTHREAD_EINVAL;
     if (__atomic_exchange_n(&m->lock, 0, __ATOMIC_RELEASE) == 2)
         futex_wake((int *)&m->lock, 1);
     return 0;
 }
 
+/* ---- 条件变量 ---------------------------------------------------------- */
+int pthread_cond_init(pthread_cond_t *c, const void *attr) {
+    (void)attr;
+    if (!c) return PTHREAD_EINVAL;
+    c->seq = 0;
+    return 0;
+}
+int pthread_cond_destroy(pthread_cond_t *c) { (void)c; return 0; }
+
+int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
+    if (!c || !m) return PTHREAD_EINVAL;
+    int seq = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+    /* 先记代次再解锁：signal 发生在"解锁之后、等待之前"也不会丢 ——
+     * 它已经改变了 seq，下面的循环条件直接不成立。 */
+    pthread_mutex_unlock(m);
+    while (__atomic_load_n(&c->seq, __ATOMIC_ACQUIRE) == seq) {
+        futex_wait((int *)&c->seq, seq, -1);
+    }
+    pthread_mutex_lock(m);
+    return 0;
+}
+
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
+                           const struct timespec *abstime) {
+    if (!c || !m) return PTHREAD_EINVAL;
+    if (!abstime) { pthread_mutex_unlock(m); return PTHREAD_EINVAL; }
+
+    int seq = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(m);
+    int timed_out = 0;
+    while (__atomic_load_n(&c->seq, __ATOMIC_ACQUIRE) == seq) {
+        long r = futex_wait_abs((int *)&c->seq, seq, abstime);
+        if (r < 0 && __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE) == seq) {
+            timed_out = 1;      /* 内核只有在被唤醒或超时时才返回 */
+            break;
+        }
+    }
+    pthread_mutex_lock(m);
+    return timed_out ? PTHREAD_ETIMEDOUT : 0;
+}
+
+int pthread_cond_signal(pthread_cond_t *c) {
+    if (!c) return PTHREAD_EINVAL;
+    __atomic_fetch_add(&c->seq, 1, __ATOMIC_RELEASE);
+    futex_wake((int *)&c->seq, 1);
+    return 0;
+}
+
+int pthread_cond_broadcast(pthread_cond_t *c) {
+    if (!c) return PTHREAD_EINVAL;
+    __atomic_fetch_add(&c->seq, 1, __ATOMIC_RELEASE);
+    futex_wake((int *)&c->seq, 0x7FFFFFFF);
+    return 0;
+}
+
+/* ---- 读写锁：state >= 0 读者数，-1 写者独占 ---------------------------- */
+int pthread_rwlock_init(pthread_rwlock_t *l, const void *attr) {
+    (void)attr;
+    if (!l) return PTHREAD_EINVAL;
+    l->state = 0;
+    return 0;
+}
+int pthread_rwlock_destroy(pthread_rwlock_t *l) { (void)l; return 0; }
+
+int pthread_rwlock_rdlock(pthread_rwlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    for (;;) {
+        int s = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
+        if (s >= 0) {
+            if (__atomic_compare_exchange_n(&l->state, &s, s + 1, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return 0;
+            continue;                       /* 竞态：重读 */
+        }
+        futex_wait((int *)&l->state, s, -1);
+    }
+}
+
+int pthread_rwlock_tryrdlock(pthread_rwlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    int s = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
+    if (s < 0) return PTHREAD_EBUSY;
+    if (__atomic_compare_exchange_n(&l->state, &s, s + 1, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return 0;
+    return PTHREAD_EBUSY;
+}
+
+int pthread_rwlock_wrlock(pthread_rwlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    for (;;) {
+        int s = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
+        if (s == 0) {
+            if (__atomic_compare_exchange_n(&l->state, &s, -1, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return 0;
+            continue;
+        }
+        futex_wait((int *)&l->state, s, -1);
+    }
+}
+
+int pthread_rwlock_trywrlock(pthread_rwlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    int s = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
+    if (s != 0) return PTHREAD_EBUSY;
+    if (__atomic_compare_exchange_n(&l->state, &s, -1, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return 0;
+    return PTHREAD_EBUSY;
+}
+
+int pthread_rwlock_unlock(pthread_rwlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    int s = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
+    if (s == -1) {
+        __atomic_store_n(&l->state, 0, __ATOMIC_RELEASE);
+        futex_wake((int *)&l->state, 0x7FFFFFFF);   /* 读者和写者都可能被唤醒 */
+        return 0;
+    }
+    if (s > 0) {
+        if (__atomic_fetch_sub(&l->state, 1, __ATOMIC_RELEASE) == 1) {
+            /* 最后一个读者离开：唤醒一个写者 */
+            futex_wake((int *)&l->state, 1);
+        }
+        return 0;
+    }
+    return PTHREAD_EINVAL;
+}
+
+/* ---- 自旋锁 ------------------------------------------------------------ */
+int pthread_spin_init(pthread_spinlock_t *l, int pshared) {
+    (void)pshared;
+    if (!l) return PTHREAD_EINVAL;
+    l->lock = 0;
+    return 0;
+}
+int pthread_spin_destroy(pthread_spinlock_t *l) { (void)l; return 0; }
+int pthread_spin_lock(pthread_spinlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    while (__atomic_exchange_n(&l->lock, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&l->lock, __ATOMIC_RELAXED)) {
+            __asm__ volatile ("pause" ::: "memory");
+        }
+    }
+    return 0;
+}
+int pthread_spin_trylock(pthread_spinlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    int c = 0;
+    return __atomic_compare_exchange_n(&l->lock, &c, 1, 0,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)
+           ? 0 : PTHREAD_EBUSY;
+}
+int pthread_spin_unlock(pthread_spinlock_t *l) {
+    if (!l) return PTHREAD_EINVAL;
+    __atomic_store_n(&l->lock, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* ---- once -------------------------------------------------------------- */
+int pthread_once(pthread_once_t *o, void (*init_routine)(void)) {
+    if (!o) return PTHREAD_EINVAL;
+    int s = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
+    if (s == 2) return 0;
+    if (s == 0) {
+        int expect = 0;
+        if (__atomic_compare_exchange_n(&o->state, &expect, 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            if (init_routine) init_routine();
+            __atomic_store_n(&o->state, 2, __ATOMIC_RELEASE);
+            futex_wake((int *)&o->state, 0x7FFFFFFF);
+            return 0;
+        }
+    }
+    /* 别人正在执行（1）或已完成（2）：等它变成 2。 */
+    while (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) != 2) {
+        futex_wait((int *)&o->state, 1, -1);
+    }
+    return 0;
+}
+
+/* ---- barrier ----------------------------------------------------------- */
+int pthread_barrier_init(pthread_barrier_t *b, const void *attr, unsigned count) {
+    (void)attr;
+    if (!b || count == 0) return PTHREAD_EINVAL;
+    b->total = count;
+    b->count = 0;
+    b->waiting = 0;
+    b->seq = 0;
+    return 0;
+}
+int pthread_barrier_destroy(pthread_barrier_t *b) { (void)b; return 0; }
+
+int pthread_barrier_wait(pthread_barrier_t *b) {
+    if (!b) return PTHREAD_EINVAL;
+    unsigned idx = __atomic_fetch_add(&b->count, 1, __ATOMIC_ACQ_REL);
+    if (idx + 1 == b->total) {
+        /* 最后一个到达者：重置计数、推进代次、唤醒所有人。 */
+        b->count = 0;
+        __atomic_fetch_add(&b->seq, 1, __ATOMIC_RELEASE);
+        futex_wake((int *)&b->seq, 0x7FFFFFFF);
+        return 0;                            /* 该线程返回 -1 以外的特殊值无必要 */
+    }
+    int seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
+    while (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) == seq) {
+        futex_wait((int *)&b->seq, seq, -1);
+    }
+    return 0;
+}
+
 /* ---- 线程私有数据（POSIX TLS 接口） ----------------------------------- */
 int pthread_key_create(int *key, void (*destructor)(void *)) {
-    if (!key) return -1;
+    if (!key) return PTHREAD_EINVAL;
     slot_lock();
     int k = g_next_key;
-    if (k >= PTHREAD_KEYS_MAX) { slot_unlock(); return -1; }
+    if (k >= PTHREAD_KEYS_MAX) { slot_unlock(); return PTHREAD_EAGAIN; }
     g_next_key = k + 1;
     g_key_dtor[k] = destructor;
     slot_unlock();
@@ -390,22 +758,34 @@ int pthread_key_create(int *key, void (*destructor)(void *)) {
     return 0;
 }
 
+/*
+ * FIXED (1.0): 删除的 key 可以被重新分配。原实现只递增游标、从不回收，
+ * 8 次 create 之后永久失败（而 "8 个 key 用完了" 在多线程库里很快就会发生）。
+ */
 int pthread_key_delete(int key) {
-    if (key < 0 || key >= PTHREAD_KEYS_MAX) return -1;
+    if (key < 0 || key >= PTHREAD_KEYS_MAX) return PTHREAD_EINVAL;
+    slot_lock();
     g_key_dtor[key] = 0;
+    /* 游标回退到最低的空闲 key（只影响后续分配顺序，不改变已发出的编号）。 */
+    int lowest_free = g_next_key;
+    for (int k = 0; k < g_next_key; k++) {
+        if (!g_key_dtor[k]) { lowest_free = k; break; }
+    }
+    g_next_key = lowest_free;
+    slot_unlock();
     return 0;
 }
 
 int pthread_setspecific(int key, const void *value) {
-    if (key < 0 || key >= PTHREAD_KEYS_MAX) return -1;
-    struct pth_slot *s = slot_by_tid((int)pthread_self());
-    if (!s) return -1;
+    if (key < 0 || key >= PTHREAD_KEYS_MAX) return PTHREAD_EINVAL;
+    struct pth_slot *s = self_slot();
+    if (!s) return PTHREAD_EAGAIN;
     s->tsd[key] = (void *)value;
     return 0;
 }
 
 void *pthread_getspecific(int key) {
     if (key < 0 || key >= PTHREAD_KEYS_MAX) return 0;
-    struct pth_slot *s = slot_by_tid((int)pthread_self());
+    struct pth_slot *s = self_slot();
     return s ? s->tsd[key] : 0;
 }

@@ -22,6 +22,18 @@ struct file_ops {
      * zero length (O_TRUNC).  Implemented by the writable filesystems
      * (ramfs/tmpfs); absent for read-only virtual filesystems. */
     int (*truncate)(struct inode *inode);
+    /* FIXED (1.0): FTRUNCATE-REAL — resize an open file to an arbitrary
+     * length, growing or shrinking the backing allocation.
+     *
+     * truncate() above only implements the O_TRUNC "cut to zero" case.
+     * Without this callback the VFS fallback merely assigned
+     * inode->size = length, which for a memory-backed filesystem left the
+     * allocation smaller than the size: the next write copied inode->size
+     * bytes out of a capacity-byte block (heap over-read) and a read of
+     * the extended region returned stale heap contents.  Filesystems with
+     * a real allocation implement it; elsewhere the callback is NULL and
+     * the VFS keeps the historical size-only behaviour. */
+    int (*truncate_size)(struct inode *inode, size_t size);
     /* Directory operations (for directory inodes) */
     int (*lookup)(struct inode *dir, struct dentry *dentry);
     int (*create)(struct inode *dir, const char *name, int flags);
@@ -148,6 +160,11 @@ struct dentry {
 #define O_WRONLY  1
 #define O_RDWR    2
 #define O_CREAT   0100
+/* FIXED (v4.9.3): C-OEXCL — O_EXCL did not exist in this tree at all, so
+ * O_CREAT|O_EXCL (atomic create, used for lock files and "create exactly
+ * once" factories) silently behaved like a plain open when the file was
+ * already there.  Value matches Linux/asm-generic/fcntl.h. */
+#define O_EXCL    0200
 #define O_TRUNC   01000
 #define O_APPEND  02000
 #define O_CLOEXEC 02000000 /* FIXED (v4.5.0): P0-23 — close-on-exec open flag */

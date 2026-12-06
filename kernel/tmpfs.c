@@ -268,7 +268,18 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
             memcpy((char *)n->pages[page_idx] + page_off, src + total, chunk);
         } else {
             /* Allocation failed above (or a sparse hole): stop cleanly with
-             * the data that could be stored. */
+             * the data that could be stored.
+             * FIXED (v4.9.3): C-TMPFS-PARTIAL — a partial write must still
+             * publish what it stored: the early return left inode.size and the
+             * file offset untouched, so the bytes that HAD been copied into
+             * the page cache were unreachable (and a later write at the old
+             * offset silently overwrote them). */
+            if (total > 0) {
+                size_t reached = (size_t)(*offset) + total;
+                if (reached > n->inode.size) n->inode.size = reached;
+                *offset += (off_t)total;
+                n->mtime = 1;   /* "modified" marker; see the note below */
+            }
             spin_unlock(&tmpfs_lock);
             return (total > 0) ? (ssize_t)total : -1;
         }
@@ -279,7 +290,12 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
     if (new_size > n->inode.size)
         n->inode.size = new_size;
     *offset += (off_t)count;
-    n->mtime = 0;  /* FIXED (v4.3.3): TMPFS-001 — update mtime on write */
+    /* FIXED (v4.9.3): C-TMPFS-MTIME — this wrote 0 with a comment claiming it
+     * updated mtime, i.e. it cleared the value it claimed to set.  tmpfs has
+     * no wall clock access here, so a write records a non-zero "modified"
+     * marker rather than a timestamp; the field is only read back for
+     * diagnostics. */
+    n->mtime = 1;
 
     spin_unlock(&tmpfs_lock);
     return (ssize_t)count;
@@ -427,6 +443,8 @@ static int tmpfs_unlink(struct inode *dir, const char *name) {
 static int tmpfs_rmdir(struct inode *dir, const char *name) {
     struct tmpfs_inode *head = (struct tmpfs_inode *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+    /* FIXED (1.0): RMDIR-DOTDOT — never resolve "." or ".." here. */
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return -1;
 
     struct tmpfs_inode *victim = NULL;
 
@@ -670,12 +688,47 @@ static int tmpfs_truncate(struct inode *inode) {
     return 0;
 }
 
+/*
+ * FIXED (1.0): FTRUNCATE-REAL — arbitrary-length resize for tmpfs.
+ *
+ * Growing needs no allocation (tmpfs is sparse: a missing or NULL page slot
+ * reads as zeros, see tmpfs_read).  Shrinking releases the pages past the new
+ * end and zeroes the tail of the last surviving page — without that last
+ * step a shrink-then-grow would expose the old bytes after the former EOF.
+ */
+static int tmpfs_truncate_size(struct inode *inode, size_t size) {
+    struct tmpfs_inode *n = (struct tmpfs_inode *)inode->priv;
+    if (!n || n->inode.is_dir) return -1;
+
+    spin_lock(&tmpfs_lock);
+
+    if (size < n->inode.size) {
+        size_t keep = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+        for (size_t i = keep; i < n->num_pages; i++) {
+            if (n->pages && n->pages[i]) {
+                free_page(n->pages[i]);
+                n->pages[i] = NULL;
+            }
+        }
+        size_t tail = size % PAGE_SIZE;
+        if (tail && keep > 0 && n->pages && keep <= n->num_pages &&
+            n->pages[keep - 1]) {
+            memset((char *)n->pages[keep - 1] + tail, 0, PAGE_SIZE - tail);
+        }
+    }
+    n->inode.size = size;
+
+    spin_unlock(&tmpfs_lock);
+    return 0;
+}
+
 static struct file_ops tmpfs_file_ops = {
     .open   = tmpfs_open,
     .read   = tmpfs_read,
     .write  = tmpfs_write,
     .close  = tmpfs_close,
     .truncate = tmpfs_truncate,
+    .truncate_size = tmpfs_truncate_size,
     .lookup = NULL,
     .release_inode = tmpfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };

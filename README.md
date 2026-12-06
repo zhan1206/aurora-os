@@ -13,8 +13,8 @@
      These claims are cross-checked from the build artifacts by
      `make doc-check` (S8), which fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~104,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-308%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.9.3-blue)](CHANGELOG.md)
+[![Self Tests](https://img.shields.io/badge/tests-307%20baseline-brightgreen)](kernel/selftest.c)
+[![Version](https://img.shields.io/badge/version-v4.10.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -29,12 +29,12 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（v4.9.2 实测：BIOS 单核 306 项、BIOS 4 核 308 项、UEFI 单核 307 项、UEFI 4 核 309 项，实际数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 与 `make doc-check` 为准）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md；`scripts/check_syscall_abi.py` 由两个头文件交叉校验），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（BIOS 单核 307 / UEFI 单核 308 是两条单核基线；1.0 实测：BIOS 单核 307 项、BIOS 2/4 核 309 项、UEFI 单核 308 项、UEFI 四核 310 项——UEFI 走**自研 loader + FAT ESP**（`make uefi`）；同一 ISO 走 OVMF+GRUB 时实测为 305/307，差别来自按启动路径条件执行的用例数；**最终以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准**）+ 用户态 syscall_test（38 项断言）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
 - [ ] 待完善：GUI 上层应用生态（窗口/鼠标输入/合成器已真实接线，尚无应用）；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
 - [x] 自研 EFI loader 启动链（v4.7.1，v4.7.9 增强）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载内核（多 ESP/多路径回退，实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [x] UEFI 运行期服务（v4.7.9）：loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 `EFI_RUNTIME_SERVICES`，内核 `kernel/efi_runtime.c` 用 ms_abi 调用层接管——`GetTime` 作 RTC 时间源、`GetVariable` 读固件变量、`ResetSystem` 接关机/重启；OVMF 实测虚拟模式生效（`set-virtual status 0x0`）
 - [x] 签名内核 + GOP 像素格式（v4.7.9）：自写 SHA-256 + RSA-2048 PKCS#1 v1.5 验签（`make sign-kernel`、`make uefi SB_FORCE=1`）；`kernel/fb_format.c` 支持 24bpp/16bpp/15bpp/BitMask 等布局，framebuffer 经内核半区映射（PML4[256]）在用户任务上下文也可用
-- [ ] 未实现：KASLR（内核为非 PIE 固定地址镜像，`kaslr_offset` 恒为 0，启动日志明确打印 "not applied"）
+- [x] KASLR：内核以 PIE 链接，32 位 stub 在 `entry.S` 里搬到随机 2 MiB 对齐基址并处理 `.rela.dyn`（`tools/elf_embed_relocs.py` 把 RELA 转成 PROGBITS 以便 GRUB 接受），启动日志给出真实 slide 与重定位条数；`kaslr_selftest` 复核
 
 **已知限制**：
 - 仅 x86_64 可用，QEMU 实测；aarch64/riscv64/loongarch64 为**占位骨架**（有少量启动/上下文/页表头文件，但没有可构建、可运行的移植，`ARCH=` 也不是受支持的构建入口）<!-- TODO(Lead): boot-arch 模块将给出多架构最终口径，若与本行不同请以 boot-arch 结论覆盖 -->
@@ -395,7 +395,7 @@ AuroraOS
 │   ├── mem.c/h       # 伙伴系统物理页分配器 + Slab 内核堆
 │   ├── pagetable.c/h # x86_64 四级页表 + COW 写时复制
 │   ├── sched.c/h     # vruntime 公平调度器（红黑树就绪队列）+ 进程树 + 五状态机
-│   ├── syscall.c/h   # 192 个 dispatch case（183 编号）+ 6 参数 ABI
+│   ├── syscall.c/h   # 200 个 dispatch case（192 唯一编号）+ 6 参数 ABI
 │   ├── sysv_ipc.c/h  # System V IPC（共享内存/信号量/消息队列）
 │   ├── swap.c/h      # swap 换页子系统
 │   ├── signal.c/h    # 信号：18 种宏 + 用户态 handler + sigreturn
@@ -449,7 +449,7 @@ AuroraOS
 - **Fork**: COW 页面克隆 + 完整寄存器状态复制
 - **SMP 支持**: 多核启动与 AP 上线（2/8 核实测）；v4.7.5 起为**真实 per-CPU 调度**：每个在线 CPU 拥有自己的运行队列（vruntime 红黑树）、idle 任务、内核栈/TSS.RSP0 与调度循环；`create_task` 按在线 CPU 分散放置，`task_wakeup` 用 IPI_RESCHED 唤醒属主 CPU，CPU 即将空闲时 pull 式窃取（只窃未在执行的 READY 任务、保留源 CPU 至少一个任务），`current` 为 GS 相对 per-CPU 变量。局限：运行中任务无 stop-the-world 迁移、无 NUMA、无 RT 类（见 docs/archive/completion_status.md #6）
 
-### 系统调用（192 个 dispatch case / 183 个编号（257/325 为 AuroraOS 自定义：getenv/setenv；另有 8 个编号与 Linux ABI 冲突，见 docs/api.md））
+### 系统调用（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md））
 
 | 类别 | 系统调用 |
 |------|----------|
@@ -519,7 +519,7 @@ AuroraOS
 - **默认动作**: 终止/忽略
 
 ### 安全机制
-- **ASLR（用户态）**: 栈顶 + mmap 基址 + PIE 装载基址随机化（ChaCha20 CSPRNG，已接入 sys_exec/sys_mmap/PIE 路径）。**KASLR 未实现**：内核为非 PIE、固定物理地址镜像，`kaslr_offset` 恒为 0，启动日志打印 `KASLR: not applied`（v4.6.0 起不再虚报）
+- **ASLR（用户态）**: 栈顶 + mmap 基址 + PIE 装载基址随机化（ChaCha20 CSPRNG，已接入 sys_exec/sys_mmap/PIE 路径）。**KASLR（内核）已实现**：PIE 链接 + `entry.S` 自重定位（`.rela.dyn`，随机 2 MiB 对齐 slide），启动日志打印真实 slide / runtime base / 重定位条数，`kaslr_selftest` 复核（v4.8.0 L1）
 - **Stack Protector**: 栈溢出保护（canary 检查）
 - **SMAP/SMEP**: 按 CPUID 能力启用（CR4.SMEP/SMAP，STAC/CLAC 经 user_access.h 集中管理）；QEMU 需 `-cpu max` 才能暴露这些特性，否则按能力降级（不会假装启用）
 - **seccomp**: 经典 BPF 解释器 + `prctl(PR_SET_SECCOMP)` 安装路径；位图 384 位 + BPF 两级强制，边界比较已改为 64 位（v4.6.0，修复 32 位回绕）；仅对已安装过滤器的任务生效，无 TSYNC/多线程继承模型
@@ -631,7 +631,7 @@ uefi_smp1=308
 uefi_smp4=310
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.9.3
+kernel_version=v4.10.0
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes
@@ -730,7 +730,7 @@ v4.7.9 实测 240/240）。它不是 ISO 的
 手动测试方法见 [UEFI 应用（实验）](#uefi-应用实验)。
 
 ### Q: 如何添加新的系统调用？
-A: 1) 在 `kernel/include/syscall_numbers.h` 中添加编号（183 个 `SYS_*` 编号全部集中在这里，`kernel/syscall.h` 只是分发接口）；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
+A: 1) 在 `kernel/include/syscall_numbers.h` 中添加编号（192 个 `SYS_*` 编号全部集中在这里，`kernel/syscall.h` 只是分发接口）；2) 在 `kernel/syscall.c` 中实现处理函数；3) 在 `handle_syscall` 的 switch 中添加 case。
 
 ### Q: 如何添加新的文件系统？
 A: 实现 `struct super_block_operations` 和 `struct inode_operations` 接口，在 `kernel/fs.c` 中注册。

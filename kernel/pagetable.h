@@ -173,6 +173,18 @@ int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
                           uint64_t expected, uint64_t new_pte);
 
 /*
+ * FIXED (1.0): MPROTECT-RACE — apply @new_flags to every present 4KB leaf
+ * PTE in [start, end) under pt_lock, then flush the TLB on all CPUs with a
+ * single broadcast.  Frame address and A/D bits are preserved; 2MB huge
+ * pages are skipped.  Returns the number of PTEs actually changed.
+ *
+ * This is the only entry point mprotect() may use: writing leaf PTEs from
+ * outside pagetable.c bypasses both the lock and the shootdown.
+ */
+int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
+                            uint64_t new_flags);
+
+/*
  * FIXED (v4.6.0): RPT-§5.3 — swap-out scanner support: find the next mapped
  * user 4KB page at or after @start_va (page-aligned) in the current address
  * space.  Returns 1 with *out_va set, 0 if none.  The walk is locked.

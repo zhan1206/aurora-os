@@ -1532,6 +1532,11 @@ int fat32_rmdir(struct fat32_sb_info *sbi, uint32_t parent_cluster,
                 const char *name) {
     uint32_t cluster_size = sbi->cluster_size;
 
+    /* FIXED (1.0): RMDIR-DOTDOT — defence in depth behind vfs_rmdir():
+     * removing "." or ".." would free the parent directory's cluster chain. */
+    if (!name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return -EINVAL;
+
     /* Find the directory entry (and its exact slot) */
     uint32_t found_cluster = 0;
     uint8_t  found_attr = 0;

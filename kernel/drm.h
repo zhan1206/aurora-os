@@ -371,8 +371,18 @@ void drm_draw_text(int x, int y, const char *text, uint32_t color);
 /* Draw the window frame (title bar + borders) on the screen. */
 void drm_draw_window_frame(struct drm_window *window);
 
-/* Fill a rectangle on a raw 32bpp framebuffer. */
+/* Fill a rectangle on a raw 32bpp framebuffer.
+ *
+ * WARNING: unbounded — only the negative origin is clipped.  Callers that
+ * pass user-controlled geometry must use drm_fill_rect_bounded(). */
 void drm_fill_rect(void *fb, int pitch, int x, int y, int w, int h, uint32_t color);
+
+/* Fill a rectangle clipped to an explicit 32bpp surface (BGRX words,
+ * pitch = width * 4).  Negative origin and overrun past the right/bottom
+ * edge are clipped in 64-bit arithmetic.  This is the safe entry point for
+ * every path whose geometry comes from userspace. */
+void drm_fill_rect_bounded(void *fb, int pitch, int surface_w, int surface_h,
+                           int x, int y, int w, int h, uint32_t color);
 
 /* Get the compositor instance. */
 struct drm_compositor *drm_get_compositor(void);

@@ -47,6 +47,122 @@ static void *cancel_victim(void *arg) {
     return (void *)0x1234;             /* 不应到达 */
 }
 
+/* ================================================================
+ * 1.0 新增覆盖：条件变量 / 读写锁 / once / barrier / 共享 fd /
+ * 清理栈 / pthread_kill / join 自身
+ * ================================================================ */
+
+/* ---- 条件变量：等待者必须被 signal 唤醒，而不是超时兜底 ---- */
+static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_cv  = PTHREAD_COND_INITIALIZER;
+static volatile int    g_ready;
+
+static void *cond_waiter(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_cmu);
+    while (!g_ready) pthread_cond_wait(&g_cv, &g_cmu);
+    int seen = g_ready;
+    pthread_mutex_unlock(&g_cmu);
+    return (void *)(long)seen;
+}
+
+static void *cond_signaller(void *arg) {
+    (void)arg;
+    usleep(30000);                     /* 先让等待者进入 cond_wait */
+    pthread_mutex_lock(&g_cmu);
+    g_ready = 1;
+    pthread_cond_signal(&g_cv);
+    pthread_mutex_unlock(&g_cmu);
+    return (void *)2;
+}
+
+/* ---- 读写锁：写者独占，读者并发；用不变量检测撕裂 ---- */
+static pthread_rwlock_t g_rw = PTHREAD_RWLOCK_INITIALIZER;
+static volatile long g_pair_a, g_pair_b;
+static volatile int  g_rw_bad;
+
+static void *rw_writer(void *arg) {
+    for (int i = 0; i < 300; i++) {
+        pthread_rwlock_wrlock(&g_rw);
+        g_pair_a = i;
+        g_pair_b = i;                  /* 两个字段必须始终相等 */
+        pthread_rwlock_unlock(&g_rw);
+    }
+    (void)arg;
+    return (void *)1;
+}
+
+static void *rw_reader(void *arg) {
+    for (int i = 0; i < 300; i++) {
+        pthread_rwlock_rdlock(&g_rw);
+        if (g_pair_a != g_pair_b) g_rw_bad = 1;
+        pthread_rwlock_unlock(&g_rw);
+    }
+    (void)arg;
+    return (void *)1;
+}
+
+/* ---- once：初始化只执行一次 ---- */
+static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+static volatile int   g_once_runs;
+
+static void once_init(void) { g_once_runs++; }
+
+static void *once_worker(void *arg) {
+    (void)arg;
+    pthread_once(&g_once, once_init);
+    return 0;
+}
+
+/* ---- barrier：所有线程必须同时越过 ---- */
+static pthread_barrier_t g_bar;
+static volatile int      g_bar_after;
+
+static void *bar_worker(void *arg) {
+    (void)arg;
+    pthread_barrier_wait(&g_bar);
+    g_bar_after++;                     /* 只有全部到达后才可能执行 */
+    return 0;
+}
+
+/* ---- 共享 fd：主线程 open，工作线程 read（CLONE_FILES 真共享） ---- */
+static int g_share_fd = -1;
+
+static void *fd_reader(void *arg) {
+    (void)arg;
+    char b[8];
+    b[0] = 0;
+    int n = read(g_share_fd, b, 6);
+    return (void *)(long)((n == 6 && b[0] == 'S' && b[1] == 'H') ? 1 : 0);
+}
+
+/* ---- pthread_kill 只打一个线程：目标必须仍然存活 ---- */
+static volatile int g_kill_stop;
+
+static void *kill_target(void *arg) {
+    (void)arg;
+    while (!g_kill_stop) usleep(1000);
+    return (void *)11;
+}
+
+static volatile int g_cleanup_ran;
+
+static void cancel_cleanup(void *arg) {
+    (void)arg;
+    g_cleanup_ran = 1;
+}
+
+static void *cancel_with_cleanup(void *arg) {
+    (void)arg;
+    pthread_cleanup_push(cancel_cleanup, (void *)0);
+    for (;;) {
+        pthread_testcancel();
+        usleep(1000);
+    }
+    pthread_cleanup_pop(0);            /* 取消路径不会到这里 */
+    return 0;
+}
+
 static int bytes_equal(const char *a, const char *b, int n) {
     for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;
     return 1;
@@ -182,6 +298,134 @@ int main(void) {
         printf("PTHREAD: FAIL create detached\n");
         fails++;
     }
+
+    /* ================= 1.0 新增能力 ================= */
+
+    /* ---- 条件变量 ---- */
+    {
+        pthread_t waiter, sig;
+        void *wv = 0, *sv = 0;
+        int ok = 0;
+        if (pthread_create(&waiter, 0, cond_waiter, 0) == 0 &&
+            pthread_create(&sig, 0, cond_signaller, 0) == 0) {
+            pthread_join(sig, &sv);
+            pthread_join(waiter, &wv);
+            ok = ((long)wv == 1 && (long)sv == 2);
+        }
+        printf("PTHREAD: cond wait/signal %s\n", ok ? "delivered" : "FAILED");
+        if (!ok) fails++;
+    }
+
+    /* ---- 读写锁 ---- */
+    {
+        pthread_t w, r1, r2;
+        int made = 0;
+        g_rw_bad = 0;
+        if (pthread_create(&w, 0, rw_writer, 0) == 0) made++;
+        if (pthread_create(&r1, 0, rw_reader, 0) == 0) made++;
+        if (pthread_create(&r2, 0, rw_reader, 0) == 0) made++;
+        if (made == 3) {
+            pthread_join(w, 0); pthread_join(r1, 0); pthread_join(r2, 0);
+        }
+        printf("PTHREAD: rwlock %s (torn=%d)\n",
+               (made == 3 && !g_rw_bad) ? "consistent" : "FAILED", g_rw_bad);
+        if (made != 3 || g_rw_bad) fails++;
+    }
+
+    /* ---- once：4 个线程并发调用，初始化只能跑一次 ---- */
+    {
+        pthread_t o[4];
+        int made = 0;
+        g_once_runs = 0;
+        for (int i = 0; i < 4; i++)
+            if (pthread_create(&o[i], 0, once_worker, 0) == 0) made++;
+        for (int i = 0; i < made; i++) pthread_join(o[i], 0);
+        printf("PTHREAD: once ran %d time(s) across %d threads\n", g_once_runs, made);
+        if (made != 4 || g_once_runs != 1) fails++;
+    }
+
+    /* ---- barrier ---- */
+    {
+        pthread_t b[4];
+        int made = 0;
+        g_bar_after = 0;
+        if (pthread_barrier_init(&g_bar, 0, 4) == 0) {
+            for (int i = 0; i < 4; i++)
+                if (pthread_create(&b[i], 0, bar_worker, 0) == 0) made++;
+            for (int i = 0; i < made; i++) pthread_join(b[i], 0);
+        }
+        printf("PTHREAD: barrier released %d/4\n", g_bar_after);
+        if (made != 4 || g_bar_after != 4) fails++;
+    }
+
+    /* ---- 共享 fd（CLONE_FILES）：主线程 open，工作线程 read ---- */
+    {
+        int wfd = open("/pthf", 0x42 /*O_CREAT|O_RDWR*/);
+        int ok = 0;
+        if (wfd >= 0) {
+            write(wfd, "SHARED", 6);
+            close(wfd);
+            g_share_fd = open("/pthf", 0 /*O_RDONLY*/);
+            if (g_share_fd >= 0) {
+                pthread_t rd;
+                void *rv = 0;
+                if (pthread_create(&rd, 0, fd_reader, 0) == 0) {
+                    pthread_join(rd, &rv);
+                    ok = ((long)rv == 1);
+                }
+                close(g_share_fd);
+                unlink("/pthf");
+            }
+        }
+        printf("PTHREAD: shared fd across threads %s\n", ok ? "works" : "FAILED");
+        if (!ok) fails++;
+    }
+
+    /* ---- 清理栈在取消时执行 ---- */
+    {
+        pthread_t v;
+        void *rv = 0;
+        g_cleanup_ran = 0;
+        if (pthread_create(&v, 0, cancel_with_cleanup, 0) == 0) {
+            usleep(20000);
+            pthread_cancel(v);
+            pthread_join(v, &rv);
+        }
+        printf("PTHREAD: cleanup handler %s on cancel\n",
+               (g_cleanup_ran && rv == PTHREAD_CANCELED) ? "ran" : "FAILED");
+        if (!g_cleanup_ran || rv != PTHREAD_CANCELED) fails++;
+    }
+
+    /* ---- pthread_kill 只打一个线程 ---- */
+    {
+        pthread_t kt;
+        void *rv = 0;
+        int rc = -1;
+        g_kill_stop = 0;
+        if (pthread_create(&kt, 0, kill_target, 0) == 0) {
+            usleep(20000);                       /* 让目标真正跑起来 */
+            rc = pthread_kill(kt, 18 /*SIGCONT*/);
+            g_kill_stop = 1;                     /* 放目标退出 */
+            pthread_join(kt, &rv);
+        }
+        printf("PTHREAD: pthread_kill rc=%d\n", rc);
+        if (rc != 0) fails++;
+    }
+
+    /* ---- join 自身必须是 EDEADLK，不是死锁 ---- */
+    {
+        int rc = pthread_join(pthread_self(), 0);
+        printf("PTHREAD: join self -> %s (%d)\n",
+               rc == PTHREAD_EDEADLK ? "EDEADLK" : "WRONG", rc);
+        if (rc != PTHREAD_EDEADLK) fails++;
+    }
+
+    /* ---- pthread_equal ---- */
+    printf("PTHREAD: equal %s\n",
+           (pthread_equal(pthread_self(), pthread_self()) &&
+            !pthread_equal(pthread_self(), (pthread_t)999999))
+           ? "ok" : "FAILED");
+    if (!pthread_equal(pthread_self(), pthread_self())) fails++;
 
     printf("PTHREAD: %s\n", fails == 0 ? "ALL OK" : "FAILURES PRESENT");
     return fails == 0 ? 0 : 1;

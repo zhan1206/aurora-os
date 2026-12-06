@@ -1,12 +1,12 @@
 # AuroraOS 系统调用 API 文档
 
-<!-- NOTE: 183 个 Linux ABI 编号全部有 dispatch 分支，但**不是**"零 ENOSYS 缺口"。
+<!-- NOTE: 192 个编号全部有 dispatch 分支，但**不是**"零 ENOSYS 缺口"。
      逐个核对 kernel/syscall.c 与 kernel/gui_syscall.c：树里仍有 6 处返回 ENOSYS 的
      路径——2 处无条件 stub（`SYS_MODIFY_LDT` 的 `sys_modify_ldt()`；ext2 的
      `ext2_ops_rename()`，跨目录 rename 需要 inode 迁移，暂以 ENOSYS 降级），
      4 处"未知/不支持操作"的错误返回（futex 未知 cmd、`handle_syscall()` 的
      default 分支、越界 syscall 号、`gui_syscall_dispatch()` 的 default 分支）。
-     旧表述"183 个编号全部实现（零 ENOSYS 缺口）"在 v4.9.3 更正。
+     旧表述"183 个编号全部实现（零 ENOSYS 缺口）"在 v4.9.3 更正；编号总数在 v4.10.0 更正为 192。
      完整/权威的编号列表在 kernel/include/syscall_numbers.h（旧文档误写为
      kernel/syscall.h，v4.6.0 更正）。 -->
 <!-- 文档基线：核心接口在 v4.2.6 前后整理；编号与语义以 kernel/include/syscall_numbers.h
@@ -14,13 +14,19 @@
 
 ## 1. 概述
 
-> **ABI 冲突声明（v4.7.6）**：下列编号与 Linux x86_64 ABI 同名不同号，调用方移植时
-> 必须使用本项目的编号，不能假定与 Linux 一致：34（nice）、46/47（send/recv）、
-> 256（sbrk）、319/320（ACPI 扩展）、325（setenv）。其余编号与 Linux 一致。
+> **ABI 冲突声明（v4.10.0 逐号复核）**：下列编号与 Linux x86_64 的同号调用**语义不同**，
+> 调用方移植时必须使用本项目的编号，不能假定与 Linux 一致：
+> 34（本内核 nice / Linux pause）、46（send / sendmsg）、47（recv / recvmsg）、
+> 257（getenv / openat）、319（acpi_shutdown / memfd_create）、
+> 320（acpi_reboot / kexec_file_load）、325（setenv / mlock2）。
+> 256（sbrk）在 Linux x86_64 上是空号，因此不构成冲突（v4.7.6 的旧表把它列为冲突、
+> 却漏掉了真正冲突的 257，v4.10.0 更正）。
+> 这 7 项由 `scripts/check_syscall_abi.py` 与两份头文件的交叉校验守住：同名不同号或
+> 一号多名都会让门禁失败。
 >
-AuroraOS 提供 192 个 dispatch case（183 个编号，9 个为同号别名）的 Linux x86_64 ABI 兼容接口（另有自定义扩展如 `sbrk`/`getenv`/`setenv`/`acpi_shutdown`）。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档列出核心系统调用，完整列表见 `kernel/include/syscall_numbers.h`。
+AuroraOS 提供 200 个 dispatch case（192 个唯一编号，8 个为同号别名）的 Linux x86_64 ABI 兼容接口（另有自定义扩展如 `sbrk`/`getenv`/`setenv`/`acpi_shutdown`）。系统调用通过 `syscall` 指令触发，参数传递遵循 System V AMD64 ABI 约定。本文档列出核心系统调用，完整列表见 `kernel/include/syscall_numbers.h`。
 
-> **ENOSYS 现状（v4.9.3 核对）**：183 个 Linux ABI 编号都有 dispatch 分支，但
+> **ENOSYS 现状（v4.10.0 核对）**：192 个编号都有 dispatch 分支，但
 > **并非"零 ENOSYS"**——代码里仍有 6 处返回 ENOSYS 的路径：2 处无条件 stub
 > （`SYS_MODIFY_LDT` 的 `sys_modify_ldt()`、ext2 的 `ext2_ops_rename()`），
 > 4 处"未知/不支持操作"的错误返回（futex 未知 cmd、`handle_syscall()` 的 default

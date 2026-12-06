@@ -71,6 +71,43 @@ ifeq ($(ARCH),x86_64)
 CFLAGS_BASE += -DARCH_X86_64
 endif
 
+# ---------- 构建标识：-DBUILD_DATE / -DBUILD_TIME / -DGIT_HASH ----------
+# FIXED (v4.9.3): BUILD-STAMP — kernel/include/version.h 声称这几个宏“由
+# Makefile 通过 -D 传入”，并用 #ifndef 保护各自的回退值，但 Makefile 从来没
+# 传过：BUILD_DATE 静默退回 __DATE__（编译当天），GIT_HASH 恒为 "unknown"，
+# 于是启动横幅随日历变化，"逐字节可复现构建"的声明不成立（panic.c 还把
+# __TIME__ 编进了 .rodata，每次构建都不同）。
+#
+# 文本格式必须与 __DATE__/__TIME__ 完全一致（"Mmm dd yyyy"，日号空格填充；
+# "HH:MM:SS"），因为 version.h 把 BUILD_DATE 直接当 C 字符串字面量拼接。
+# 设置 SOURCE_DATE_EPOCH 时用它（可复现构建约定），否则取当前 UTC 时间；
+# LC_ALL=C 固定月份缩写，避免构建机的 locale 改变镜像字节；date 不可用时
+# 退化为 "unknown"。
+#
+# BUILD_TIME 只在 SOURCE_DATE_EPOCH 存在时注入：秒级变化的宏会进入
+# CFLAGS_SIG，让每次 make 都全量重编；未设置时保持 version.h 的 __TIME__
+# 回退（与历史行为一致）。
+SOURCE_DATE_EPOCH ?=
+ifneq ($(strip $(SOURCE_DATE_EPOCH)),)
+BUILD_DATE  := $(shell LC_ALL=C date -u -d @$(SOURCE_DATE_EPOCH) '+%b %e %Y' 2>/dev/null)
+BUILD_TIME  := $(shell LC_ALL=C date -u -d @$(SOURCE_DATE_EPOCH) '+%H:%M:%S' 2>/dev/null)
+endif
+ifeq ($(strip $(BUILD_DATE)),)
+BUILD_DATE  := $(shell LC_ALL=C date -u '+%b %e %Y' 2>/dev/null)
+endif
+ifeq ($(strip $(BUILD_DATE)),)
+BUILD_DATE  := unknown
+endif
+GIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null)
+ifeq ($(strip $(GIT_HASH)),)
+GIT_HASH := unknown
+endif
+
+CFLAGS_BASE += -DBUILD_DATE='"$(BUILD_DATE)"' -DGIT_HASH='"$(GIT_HASH)"'
+ifneq ($(strip $(BUILD_TIME)),)
+CFLAGS_BASE += -DBUILD_TIME='"$(BUILD_TIME)"'
+endif
+
 CFLAGS_RELEASE := -O2
 CFLAGS_DEBUG   := -g -O0 -DDEBUG
 
@@ -178,6 +215,18 @@ MODULE_PUBKEY_H   := tools/keys/module_pubkey.h
 
 # PIC/shared/PIE rules must not inherit the explicit non-PIC flags.
 USER_PIC_CFLAGS := $(filter-out -fno-pie -fno-pic,$(USER_CFLAGS)) -fPIC
+
+# FIXED (v4.9.3): LDSO-FLAGS — the ld.so compile flags existed in three
+# copies (this file, userspace/Makefile's LDSO_CFLAGS, userspace/ld-so/
+# Makefile's CFLAGS) and had drifted: the copy below was missing
+# -mno-mmx -mno-80387 -Wall -Wextra, so the same interpreter source produced
+# a different image depending on which Makefile built it.  This is the
+# canonical set; the other two files carry the identical option string and
+# must be kept in sync with it.  Only the include path differs per build
+# directory, so it stays on the rule line.
+LDSO_CFLAGS := -fPIC -ffreestanding -nostdlib -fno-stack-protector \
+               -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only \
+               -mno-red-zone -O2 -std=gnu17 -Wall -Wextra
 
 # FIXED (v4.7.2): rebuild the user-space programs whenever their SOURCE
 # CONTENT changes, not just when mtimes do.
@@ -287,10 +336,8 @@ userspace/dynhello: userspace/dynhello.c userspace/libdyn.so
 		-o $@ userspace/dynhello.c -Luserspace -ldyn
 
 userspace/ld-so/ld.so: userspace/ld-so/ld-so.c userspace/ld-so/ld-so.h
-	$(USER_CC) -fPIC -ffreestanding -nostdlib -fno-stack-protector \
-		-mno-sse -mgeneral-regs-only -mno-red-zone -O2 -std=gnu17 \
-		-Iuserspace/ld-so -shared -Bsymbolic -Wl,-soname,ld.so \
-		-o $@ userspace/ld-so/ld-so.c
+	$(USER_CC) $(LDSO_CFLAGS) -Iuserspace/ld-so -shared -Bsymbolic \
+		-Wl,-soname,ld.so -o $@ userspace/ld-so/ld-so.c
 
 # 嵌入源码由用户态二进制与已签名的内核模块派生；缺失或不新于输入时重新生成。
 # 顺序由 make 保证：$(EMBED_SRC) 依赖已签名的 mod_hello.ko。
@@ -450,7 +497,12 @@ DEPFLAGS := -MMD -MP
 # 内容哈希做成 stamp，内容变了就更新 mtime，所有 .o 作为**普通先决条件**
 # 依赖它（$< 仍是源文件，编译命令不变），配置切换即可靠地全量重编。
 CFLAGS_STAMP := $(BUILDDIR)/cflags.sha
-CFLAGS_SIG   := $(shell printf '%s' '$(CFLAGS)|$(USER_CFLAGS)|$(LDFLAGS)' | sha256sum | cut -d' ' -f1)
+# FIXED (v4.9.3): BUILD-STAMP — the injected build identity (date/time/git
+# hash) is part of the signature, so a new commit or a different pinned
+# SOURCE_DATE_EPOCH forces a rebuild of every object.  Unchanged values leave
+# the stamp (and therefore every object) untouched: repeated invocations on
+# the same day with the same HEAD stay incremental.
+CFLAGS_SIG   := $(shell printf '%s' '$(CFLAGS)|$(USER_CFLAGS)|$(LDFLAGS)|$(BUILD_DATE)|$(BUILD_TIME)|$(GIT_HASH)' | sha256sum | cut -d' ' -f1)
 
 $(CFLAGS_STAMP): FORCE
 	@mkdir -p $(dir $@)
@@ -683,7 +735,7 @@ distclean: clean
 	      userspace/fault_test \
 	      userspace/cat userspace/echo userspace/ls \
 	      userspace/dynhello userspace/libdyn.so userspace/ld-so/ld.so \
-	      userspace/ld-so/ld.so.o userspace/*.o
+	      userspace/ld-so/ld-so.o userspace/*.o
 	rm -f kernel/embedded_files.c
 	rm -f qemu_serial.log qemu_test.log ovmf_vars.fd nvme.img esp.img
 	rm -f build/BOOTX64.EFI

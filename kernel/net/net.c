@@ -193,12 +193,20 @@ static int ipv4_send_raw(struct net_if *iface, uint8_t *packet,
 /* FIXED (v4.3.4): IPV4-001 — Fragment a large packet */
 static int ipv4_fragment_and_send(struct net_if *iface, uint8_t *packet,
                                    uint16_t total_len, const uint8_t dst_ip[4], uint8_t proto) {
-    if (total_len <= (uint16_t)iface->mtu) {
+    /* FIXED (v4.9.3): NET-FRAG — compare against the interface MTU as an
+     * int: the old (uint16_t)iface->mtu cast truncated the loopback MTU
+     * 65536 to 0, so every loopback datagram was needlessly "fragmented". */
+    if ((int)total_len <= iface->mtu) {
         return ipv4_send_raw(iface, packet, total_len, dst_ip, proto);
     }
 
     /* Calculate fragment sizes */
     uint16_t hdr_len = 20;  /* standard IPv4 header */
+    /* FIXED (v4.9.3): NET-FRAG-ALIGN — every fragment except the last must
+     * carry a payload that is a multiple of 8 bytes (RFC 791); the mask was
+     * applied to a signed int expression, so guard the degenerate MTUs
+     * before using the result. */
+    if (iface->mtu <= (int)hdr_len + 7) return -EMSGSIZE;
     uint16_t max_data = (uint16_t)((iface->mtu - hdr_len) & ~7);  /* 8-byte aligned */
     uint16_t data_len = total_len - hdr_len;
     uint16_t offset = 0;
@@ -213,7 +221,7 @@ static int ipv4_fragment_and_send(struct net_if *iface, uint8_t *packet,
 
     while (offset < data_len) {
         uint16_t frag_len = (data_len - offset > max_data) ? max_data : (data_len - offset);
-        uint8_t more = (offset + frag_len < data_len) ? 0x20 : 0;  /* MF flag */
+        uint8_t more = (offset + frag_len < data_len) ? 1 : 0;  /* MF flag */
 
         /* Build fragment header */
         uint8_t *frag_pkt = (uint8_t *)kmalloc((size_t)iface->mtu);
@@ -222,7 +230,14 @@ static int ipv4_fragment_and_send(struct net_if *iface, uint8_t *packet,
         struct ipv4_hdr *frag_ip = (struct ipv4_hdr *)frag_pkt;
         memcpy(frag_ip, ip, hdr_len);
         frag_ip->total_len = htons(hdr_len + frag_len);
-        frag_ip->flags_frag = htons((offset / 8) | more);
+        /* FIXED (v4.9.3): NET-FRAG — the flags/offset word is a 16-bit
+         * network-order field: MF is bit 13 (0x2000), DF is bit 14 and the
+         * fragment offset lives in bits 12:0 in 8-byte units.  The old code
+         * used 0x20 for MF and byte-swapped (offset/8)|more as a whole,
+         * which put the offset in the wrong byte and set the reserved bit,
+         * so no receiver could ever reassemble a fragmented datagram. */
+        frag_ip->flags_frag = htons((uint16_t)((more ? 0x2000U : 0U) |
+                                               ((offset / 8U) & 0x1FFFU)));
         frag_ip->id = htons(id);
         frag_ip->checksum = 0;
         frag_ip->checksum = ip_checksum(frag_ip, hdr_len);
@@ -1677,6 +1692,13 @@ struct tcp_socket {
     int      dup_acks;
     int      fin_received;     /* the peer's FIN has been consumed */
     int      fin_sent;         /* our FIN has been transmitted */
+    /* FIXED (v4.9.3): NET-SHUTDOWN — half-close direction state.
+     *   shut_rd: SHUT_RD was requested: received data is ACKed/discarded and
+     *            read() returns EOF.
+     *   shut_wr: SHUT_WR was requested: the FIN has been queued and further
+     *            writes fail with EPIPE. */
+    int      shut_rd;
+    int      shut_wr;
     /* FIXED (v4.5.1): P1-SOCKOPT — per-socket options (see udp_socket). */
     int      so_reuseaddr;
     int      so_keepalive;
@@ -2207,6 +2229,8 @@ int tcp_connect(int sock, const uint8_t dst_ip[4], uint16_t dst_port) {
     s->peer_mss = TCP_MAX_SEGMENT;
     s->fin_received = 0;
     s->fin_sent = 0;
+    s->shut_rd = 0;   /* FIXED (v4.9.3): NET-SHUTDOWN */
+    s->shut_wr = 0;
     s->snd_buf_len = 0;
     s->rx_len = 0;
     s->ooo_count = 0;
@@ -2260,6 +2284,13 @@ int tcp_send(int sock, const void *data, int len) {
     if (!s) {
         spin_unlock(&tcp_lock);
         return -1;
+    }
+
+    /* FIXED (v4.9.3): NET-SHUTDOWN — after shutdown(SHUT_WR) the send
+     * direction is closed: further writes must fail with EPIPE (POSIX). */
+    if (s->shut_wr) {
+        spin_unlock(&tcp_lock);
+        return -EPIPE;
     }
 
     /* FIXED (v4.2.9): BUG-HTTP-HANDSHAKE — Only allow send() in
@@ -2322,6 +2353,14 @@ int tcp_recv(int sock, void *buf, int max_len) {
     if (!s) {
         spin_unlock(&tcp_lock);
         return -1;
+    }
+
+    /* FIXED (v4.9.3): NET-SHUTDOWN — after shutdown(SHUT_RD) the receive
+     * direction is closed: read() returns EOF (0).  Buffered bytes were
+     * discarded by tcp_shutdown(). */
+    if (s->shut_rd) {
+        spin_unlock(&tcp_lock);
+        return 0;
     }
 
     if (s->rx_len <= 0) {
@@ -2868,8 +2907,36 @@ int tcp_accept(int sock, uint8_t remote_ip[4], uint16_t *remote_port) {
     return accepted_id;
 }
 
+/*
+ * FIXED (v4.9.3): NET-SHUTDOWN — shutdown(2) used to ignore `how` entirely
+ * and behaved like close() (it even freed the socket for a non-connected
+ * descriptor).  The socket-level half-close is now:
+ *
+ *   SHUT_RD   (0) — stop delivering data.  Buffered bytes are discarded,
+ *                   later tcp_recv() returns 0 (EOF), and in-order segments
+ *                   that still arrive are ACKed and discarded so the peer is
+ *                   not stalled.
+ *   SHUT_WR   (1) — queue our FIN exactly once and fail later tcp_send()
+ *                   calls with EPIPE.  In FIN_WAIT1/FIN_WAIT2/LAST_ACK the
+ *                   FIN is already on the wire, so the flag alone is set.
+ *   SHUT_RDWR (2) — both directions.
+ *
+ * Any other `how` is EINVAL.  A descriptor that is not connected
+ * (CLOSED/LISTEN/SYN_SENT/SYN_RECEIVED) is ENOTCONN and is left alone:
+ * shutdown() must not release the fd (a following close() still owns it).
+ *
+ * Known limitations (documented rather than silently accepted): after
+ * SHUT_RD the stack keeps ACKing and discarding instead of sending an RST on
+ * further data; a FIN is not retransmitted by an independent timer (the
+ * existing RTO path only retransmits buffered data); and the syscall layer
+ * (kernel/syscall.c) still maps every negative return to ENOTCONN, so the
+ * EINVAL above is not visible to user space from there.
+ */
 int tcp_shutdown(int sock, int how) {
-    (void)how;
+    if (how != 0 && how != 1 && how != 2) {
+        return -EINVAL;   /* not SHUT_RD / SHUT_WR / SHUT_RDWR */
+    }
+
     spin_lock(&tcp_lock);
     struct tcp_socket *s = tcp_find_socket(sock);
     if (!s) {
@@ -2877,32 +2944,38 @@ int tcp_shutdown(int sock, int how) {
         return -1;
     }
 
-    if (s->state == TCP_ESTABLISHED) {
-        tcp_set_state(s, TCP_FIN_WAIT1);
-        /* FIXED (v4.2.1): Hold lock through tcp_send_packet.  (BUG-NET-H2) */
-        tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
-        spin_unlock(&tcp_lock);
-        return 0;
-    }
+    int want_rd = (how == 0 || how == 2);
+    int want_wr = (how == 1 || how == 2);
 
-    if (s->state == TCP_CLOSE_WAIT) {
-        tcp_set_state(s, TCP_LAST_ACK);
-        /* FIXED (v4.2.1): Hold lock through tcp_send_packet.  (BUG-NET-H2) */
-        tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
-        spin_unlock(&tcp_lock);
-        return 0;
-    }
-
-    /* FIXED (v4.6.0): RPT-§11.4 — half-open and terminal states are
-     * released instead of returning -1, which left them allocated. */
+    /* shutdown() on a socket that never reached a connected state. */
     if (s->state == TCP_CLOSED || s->state == TCP_LISTEN ||
         s->state == TCP_SYN_SENT || s->state == TCP_SYN_RECEIVED) {
-        tcp_socket_free(s);
         spin_unlock(&tcp_lock);
-        return 0;
+        return -ENOTCONN;
     }
 
-    /* FIN_WAIT1/FIN_WAIT2/LAST_ACK/TIME_WAIT: already shutting down. */
+    if (want_rd) {
+        s->shut_rd = 1;
+        /* A read after SHUT_RD returns EOF, so queued data is gone. */
+        s->rx_len = 0;
+        s->ooo_count = 0;
+        s->sack.num_blocks = 0;
+    }
+
+    if (want_wr && !s->shut_wr) {
+        s->shut_wr = 1;
+        if (s->state == TCP_ESTABLISHED) {
+            tcp_set_state(s, TCP_FIN_WAIT1);
+            /* FIXED (v4.2.1): Hold lock through tcp_send_packet.  (BUG-NET-H2) */
+            tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
+        } else if (s->state == TCP_CLOSE_WAIT) {
+            tcp_set_state(s, TCP_LAST_ACK);
+            tcp_send_packet(s, TCP_FIN | TCP_ACK, NULL, 0);
+        }
+        /* FIN_WAIT1/FIN_WAIT2/LAST_ACK/TIME_WAIT already carry/shutdown
+         * the send direction; no second FIN may be emitted. */
+    }
+
     spin_unlock(&tcp_lock);
     return 0;
 }
@@ -3190,6 +3263,19 @@ static void tcp_process_data(struct tcp_socket *s, uint32_t seq,
         return;
     }
 
+    /* FIXED (v4.9.3): NET-SHUTDOWN — the receive side was shut down:
+     * consume in-order bytes (so the peer's data is ACKed and its window
+     * keeps moving) but never deliver them.  Out-of-order data is simply
+     * re-ACKed at the current receive point. */
+    if (s->shut_rd) {
+        if (seq == s->rcv_nxt) {
+            s->rcv_nxt += (uint32_t)payload_len;
+        }
+        s->ack_num = s->rcv_nxt;
+        tcp_send_packet(s, TCP_ACK, NULL, 0);
+        return;
+    }
+
     if (seq == s->rcv_nxt) {
         if (tcp_rx_deliver(s, seq, payload, payload_len) == 0) {
             /* Receive buffer full: reject the segment (no ACK advance) and
@@ -3213,17 +3299,33 @@ static void tcp_process_data(struct tcp_socket *s, uint32_t seq,
  * congestion window and detects duplicate ACKs (fast retransmit).
  * FIXED (v4.6.0): RPT-§11.4 — ACKs used to be recorded without releasing
  * the retransmission buffer, and duplicate ACKs never caused a retransmit.
+ *
+ * FIXED (v4.9.3): NET-TCP-ACK-RANGE — the ACK is now validated strictly
+ * against the outstanding range (snd_una, snd_nxt].  The old code accepted
+ * any value above snd_una that did not exceed snd_max, relying on signed
+ * RFC-1982 comparisons: an ACK about 2^31 away from snd_una compared as
+ * "greater" and moved snd_una backwards, rewinding the send window onto
+ * already-ACKed bytes.  Using the unsigned difference instead rejects both
+ * behind-snd_una and beyond-snd_nxt ACKs for any 32-bit value.
+ * Returns 0 when the ACK is acceptable (a duplicate ACK included) and -1
+ * when the whole segment must be dropped (RFC 793 "not acceptable").
  * Caller holds tcp_lock. */
-static void tcp_process_ack(struct tcp_socket *s, uint32_t peer_ack,
-                            uint16_t window) {
-    if (seq_gt(peer_ack, s->snd_max)) {
-        /* ACK for data never sent: ignore (forged/invalid). */
-        return;
+static int tcp_process_ack(struct tcp_socket *s, uint32_t peer_ack,
+                           uint16_t window) {
+    uint32_t in_flight = s->seq_num - s->snd_una;   /* bytes/FIN in flight */
+    uint32_t acked = peer_ack - s->snd_una;
+
+    if (acked > in_flight) {
+        /* ACK behind snd_una (huge unsigned difference) or beyond snd_nxt:
+         * invalid / forged.  Drop the segment and leave the window alone. */
+        log_printf(LOG_LEVEL_DEBUG,
+                   "tcp: dropping out-of-window ACK=%u snd_una=%u snd_nxt=%u "
+                   "sock=%d\n", peer_ack, s->snd_una, s->seq_num, s->id);
+        return -1;
     }
     s->peer_window = window;
 
-    if (seq_gt(peer_ack, s->snd_una)) {
-        uint32_t acked = peer_ack - s->snd_una;
+    if (acked > 0) {
         if ((int)acked > s->snd_buf_len) acked = (uint32_t)s->snd_buf_len;
         if (s->snd_buf && acked > 0) {
             memmove(s->snd_buf, s->snd_buf + acked,
@@ -3234,16 +3336,17 @@ static void tcp_process_ack(struct tcp_socket *s, uint32_t peer_ack,
         s->dup_acks = 0;
         s->last_peer_ack = peer_ack;
         tcp_cong_on_ack(s->id, peer_ack, 0);
-    } else if (peer_ack == s->snd_una && s->snd_buf_len > 0) {
+    } else if (s->snd_buf_len > 0) {
         s->dup_acks++;
         tcp_cong_on_ack(s->id, peer_ack, s->dup_acks);
         if (s->dup_acks == 3) {
             /* Fast retransmit: re-send the oldest unacknowledged segment. */
             tcp_enter_fast_recovery(s);
         }
-    } else if (peer_ack == s->snd_una) {
+    } else {
         s->dup_acks = 0;
     }
+    return 0;
 }
 
 /* Send an RFC-793 RST for a segment that matched no connection. */
@@ -3679,9 +3782,15 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
          *    feeds congestion control, detects duplicate ACKs).
          *    FIXED (v4.6.0): RPT-§11.4 — the old code only bumped snd_una
          *    and never released the retransmission buffer or ran fast
-         *    retransmit. */
+         *    retransmit.
+         *    FIXED (v4.9.3): NET-TCP-ACK-RANGE — an unacceptable ACK drops
+         *    the whole segment instead of being recorded. */
         if (flags & TCP_ACK) {
-            tcp_process_ack(sock, ntohl(tcp->ack_num), ntohs(tcp->window));
+            if (tcp_process_ack(sock, ntohl(tcp->ack_num),
+                                ntohs(tcp->window)) != 0) {
+                spin_unlock(&tcp_lock);
+                break;
+            }
         }
 
         /* 2. Payload BEFORE the FIN.
@@ -3722,7 +3831,13 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         }
 
         if (flags & TCP_ACK) {
-            tcp_process_ack(sock, ntohl(tcp->ack_num), ntohs(tcp->window));
+            /* FIXED (v4.9.3): NET-TCP-ACK-RANGE — drop the segment when the
+             * ACK is outside (snd_una, snd_nxt]. */
+            if (tcp_process_ack(sock, ntohl(tcp->ack_num),
+                                ntohs(tcp->window)) != 0) {
+                spin_unlock(&tcp_lock);
+                break;
+            }
         }
         if (payload_len > 0) {
             tcp_process_data(sock, seq, payload, payload_len);
@@ -3759,7 +3874,13 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
         }
 
         if (flags & TCP_ACK) {
-            tcp_process_ack(sock, ntohl(tcp->ack_num), ntohs(tcp->window));
+            /* FIXED (v4.9.3): NET-TCP-ACK-RANGE — drop the segment when the
+             * ACK is outside (snd_una, snd_nxt]. */
+            if (tcp_process_ack(sock, ntohl(tcp->ack_num),
+                                ntohs(tcp->window)) != 0) {
+                spin_unlock(&tcp_lock);
+                break;
+            }
         }
         if (payload_len > 0) {
             tcp_process_data(sock, seq, payload, payload_len);
@@ -3819,17 +3940,28 @@ static void tcp_handle_packet(const uint8_t src_ip[4],
 /* ================================================================
  * Loopback Device
  * ================================================================ */
+/* FIXED (v4.9.3): NET-RX-MTU — the loopback MTU stays 65536 (legal for a
+ * loopback link: it lets local TCP hand 1460-byte segments and larger
+ * datagrams to the stack without fragmentation), and the queue now stores
+ * each frame in an exactly-sized kmalloc buffer instead of a fixed 2048-byte
+ * slot.  The old pair of 16 x 2048-byte slots meant every frame > 2048 bytes
+ * was silently truncated yet reported as sent, so a local UDP/TCP transfer
+ * larger than the staging slot delivered corrupt data.  Oversized frames are
+ * now rejected up front (-EMSGSIZE) and a received frame that does not fit
+ * the caller's buffer is dropped with an error instead of being truncated.
+ * The receive staging buffer in net_poll_body() is sized for the largest
+ * legal Ethernet frame so the "maximum" MTU really is end-to-end usable. */
 #define LOOPBACK_MTU  65536
+#define LOOPBACK_MAX_FRAME (LOOPBACK_MTU + (int)sizeof(struct eth_hdr))
 
 /* FIXED (v4.2.9): BUG-LOOPBACK — Use a ring buffer queue instead of a
  * single static buffer.  The old design used one buffer that was
  * overwritten by every subsequent send(), causing data loss when
  * multiple packets were sent before being consumed. */
 #define LOOPBACK_QUEUE_SIZE 16
-#define LOOPBACK_BUF_SIZE 2048
 
 static struct {
-    uint8_t data[LOOPBACK_BUF_SIZE];
+    uint8_t *data;   /* FIXED (v4.9.3): NET-RX-MTU — owned kmalloc copy */
     int len;
 } loopback_queue[LOOPBACK_QUEUE_SIZE];
 static int loopback_head = 0;  /* next to dequeue */
@@ -3839,14 +3971,31 @@ static spinlock_t loopback_lock;
 
 static int loopback_send(struct net_device *netdev, const void *data, int len) {
     (void)netdev;
+    if (!data || len <= 0) return -EINVAL;
+    /* FIXED (v4.9.3): NET-RX-MTU — reject instead of silently truncating. */
+    if (len > LOOPBACK_MAX_FRAME) {
+        log_printf(LOG_LEVEL_DEBUG,
+                   "loopback: dropping oversized frame (%d > %d bytes)\n",
+                   len, LOOPBACK_MAX_FRAME);
+        return -EMSGSIZE;
+    }
+
+    uint8_t *copy = (uint8_t *)kmalloc((size_t)len);
+    if (!copy) return -ENOMEM;
+    memcpy(copy, data, (size_t)len);
+
     spin_lock(&loopback_lock);
     if (loopback_count >= LOOPBACK_QUEUE_SIZE) {
         /* Queue full — drop oldest */
+        if (loopback_queue[loopback_head].data) {
+            kfree(loopback_queue[loopback_head].data);
+            loopback_queue[loopback_head].data = NULL;
+        }
+        loopback_queue[loopback_head].len = 0;
         loopback_head = (loopback_head + 1) % LOOPBACK_QUEUE_SIZE;
         loopback_count--;
     }
-    if (len > LOOPBACK_BUF_SIZE) len = LOOPBACK_BUF_SIZE;
-    memcpy(loopback_queue[loopback_tail].data, data, (size_t)len);
+    loopback_queue[loopback_tail].data = copy;
     loopback_queue[loopback_tail].len = len;
     loopback_tail = (loopback_tail + 1) % LOOPBACK_QUEUE_SIZE;
     loopback_count++;
@@ -3861,13 +4010,33 @@ static int loopback_recv(struct net_device *netdev, void *buf, int max_len) {
         spin_unlock(&loopback_lock);
         return 0;
     }
-    int copy_len = loopback_queue[loopback_head].len;
-    if (copy_len > max_len) copy_len = max_len;
-    memcpy(buf, loopback_queue[loopback_head].data, (size_t)copy_len);
+    int frame_len = loopback_queue[loopback_head].len;
+    if (frame_len > max_len) {
+        /* FIXED (v4.9.3): NET-RX-MTU — a frame that does not fit the
+         * caller's buffer is an explicit drop-with-error, never a silent
+         * truncation reported as success.  Dequeue it either way so one
+         * oversized frame cannot wedge the queue. */
+        if (loopback_queue[loopback_head].data) {
+            kfree(loopback_queue[loopback_head].data);
+            loopback_queue[loopback_head].data = NULL;
+        }
+        loopback_queue[loopback_head].len = 0;
+        loopback_head = (loopback_head + 1) % LOOPBACK_QUEUE_SIZE;
+        loopback_count--;
+        spin_unlock(&loopback_lock);
+        log_printf(LOG_LEVEL_DEBUG,
+                   "loopback: dropping frame larger than RX buffer "
+                   "(%d > %d bytes)\n", frame_len, max_len);
+        return -EMSGSIZE;
+    }
+    memcpy(buf, loopback_queue[loopback_head].data, (size_t)frame_len);
+    kfree(loopback_queue[loopback_head].data);
+    loopback_queue[loopback_head].data = NULL;
+    loopback_queue[loopback_head].len = 0;
     loopback_head = (loopback_head + 1) % LOOPBACK_QUEUE_SIZE;
     loopback_count--;
     spin_unlock(&loopback_lock);
-    return copy_len;
+    return frame_len;
 }
 
 static int loopback_up(struct net_device *netdev) {
@@ -4202,8 +4371,21 @@ static void tcp_reap_states(void) {
     spin_unlock(&tcp_lock);
 }
 
+/* FIXED (v4.9.3): NET-RX-MTU — the receive staging buffer must be able to
+ * hold the largest frame this stack can hand to a driver: the maximum link
+ * MTU (65536, used by loopback) plus the 14-byte Ethernet header.  An IPv4
+ * datagram is at most 65535 bytes, so this also covers every legal IP frame
+ * (65549 bytes).  The old 2048-byte on-stack buffer silently truncated every
+ * larger frame: the driver copied min(frame_len, max_len) and reported
+ * success, so the upper layers parsed a chopped frame as if it were
+ * complete. */
+#define NET_RX_FRAME_MAX (65536 + (int)sizeof(struct eth_hdr))
+
 static int net_poll_body(void) {
-    uint8_t buf[2048];
+    /* net_poll() is single-instance (see the reentrancy guard above), so one
+     * static buffer is enough and it must not live on the kernel stack: at
+     * 64 KiB it would overflow the stack. */
+    static uint8_t buf[NET_RX_FRAME_MAX];
     int i;
     int drained = 0;
 
@@ -4220,7 +4402,24 @@ static int net_poll_body(void) {
          * packets as soon as the peer sent faster than the poll rate. */
         for (int k = 0; k < 16; k++) {
             int len = eth_recv(net_ifs[i].netdev, buf, (int)sizeof(buf));
-            if (len <= 0) break;
+            if (len < 0) {
+                /* FIXED (v4.9.3): NET-RX-MTU — an explicitly dropped
+                 * oversized frame was already counted/logged by the driver;
+                 * keep draining the rest.  Any other driver error ends this
+                 * interface's batch (the next poll retries). */
+                if (len == -EMSGSIZE) continue;
+                break;
+            }
+            if (len == 0) break;
+            /* Validate the driver's length against the staging buffer: a
+             * frame larger than this cannot be handled by the stack, so it
+             * is an explicit drop rather than a truncated "success". */
+            if (len > (int)sizeof(buf)) {
+                log_printf(LOG_LEVEL_DEBUG,
+                           "net: dropping oversized RX frame (%d > %d bytes)\n",
+                           len, (int)sizeof(buf));
+                continue;
+            }
             process_eth_frame(net_ifs[i].netdev, buf, len);
             drained++;
         }

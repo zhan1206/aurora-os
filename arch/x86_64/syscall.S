@@ -3,12 +3,18 @@
  *
  * Frame contract (MUST stay in sync with kernel/include/trapframe.h):
  *   entry: RSP is loaded from GS:200 (this task's kernel stack top), then
- *   15 slots are pushed (lowest address first):
- *     [0] user RSP, [1] user RIP, [2..14] rax rcx rdx rsi rdi r8 r9 r10
- *     r11 r12 r13 r14 r15.
+ *   17 slots are pushed (lowest address first):
+ *     [0] user RSP, [1] user RIP, [2..16] rax rcx rdx rsi rdi r8 r9 r10
+ *     r11 r12 r13 r14 r15 rbx rbp.
  *   syscall_trap() receives RSP+0 as `struct trapframe *`.
  *   exit: 13 pops, add $16 (drops the two extra slots), then sysretq with
  *   RCX = user RIP and R11 = user RFLAGS.
+ *
+ * FIXED (v4.9.3): C-SIG-REGS — rbp and rbx are now saved in the frame.  The
+ * signal layer restores the whole user register set on sigreturn(), and both
+ * of these are callee-saved registers that compiled user code keeps live
+ * across a delivered signal; leaving them out of the frame made every
+ * handler that used them corrupt the interrupted code on return.
  *
  * FIXED (v4.6.0): RPT-§8.1 — the exit path used to load the user RSP into
  * RSP *before* swapgs/sysretq and left interrupts enabled.  Between that
@@ -33,9 +39,9 @@
 
 .extern syscall_trap
 
-/* Bytes of the 15-slot trapframe.  The exit path uses it to find slot 0
+/* Bytes of the 17-slot trapframe.  The exit path uses it to find slot 0
  * (user RSP) relative to the kernel stack top after the register pops. */
-    .set TF_BYTES, 120
+    .set TF_BYTES, 136
 
 syscall_entry:
     /* swapgs to use kernel GS base (both bases hold the same per-CPU
@@ -58,6 +64,8 @@ syscall_entry:
 
     /* Save registers into a trapframe on the kernel stack (order must be
      * consistent with struct trapframe). */
+    push %rbp
+    push %rbx
     push %r15
     push %r14
     push %r13
@@ -74,9 +82,7 @@ syscall_entry:
 
     /*
      * Push user RIP and RSP so the frame is exactly `struct trapframe`
-     * (15 slots; the struct has 15 fields and slot 0 is the user RSP).
-     * FIXED (v4.6.0): RPT-§8.1 (Low) — the old comment called the slot
-     * read below "slot 7"; it is frame offset 0 / slot 0.
+     * (17 slots; the struct has 17 fields and slot 0 is the user RSP).
      */
     push %rcx          /* user RIP (also kept in the rcx field) */
     push %gs:208       /* user RSP */
@@ -87,7 +93,7 @@ syscall_entry:
     /*
      * FIXED (v4.6.0): RPT-§8.1 — SysV requires RSP % 16 == 0 immediately
      * before `call` (the callee then runs with the ABI's 8 mod 16).  The
-     * kernel stack top is 16-byte aligned and the frame is 15*8 = 120
+     * kernel stack top is 16-byte aligned and the frame is 17*8 = 136
      * bytes, i.e. 8 mod 16, so the call used to be made with a
      * misaligned stack.  It was latent (kernel is built with -mno-sse)
      * but would #GP on the first aligned SSE spill.  The padding is
@@ -100,7 +106,7 @@ syscall_entry:
 
     /* syscall_return_point: fork children return here to go through the
      * normal syscall return path.  At this label RSP points at the
-     * 15-slot trapframe (slot 0 = this task's user RSP). */
+     * 17-slot trapframe (slot 0 = this task's user RSP). */
 syscall_return_point:
 
     /*
@@ -132,10 +138,11 @@ syscall_return_point:
      */
     add $16, %rsp
 
-    /* Restore the 13 general-purpose registers (pop in reverse push
+    /* Restore the 15 general-purpose registers (pop in reverse push
      * order).  Push order at entry was ... rdi, rdx, rcx, rax, so the
      * pops must be rax, rcx, rdx, then RDI, then RSI (the old sequence
-     * popped rsi before rdi and silently swapped the two). */
+     * popped rsi before rdi and silently swapped the two).  rbx/rbp are
+     * the last two pushes, so they pop last (FIXED (v4.9.3): C-SIG-REGS). */
     pop %rax
     pop %rcx
     pop %rdx
@@ -149,6 +156,8 @@ syscall_return_point:
     pop %r13
     pop %r14
     pop %r15
+    pop %rbx
+    pop %rbp
 
     /*
      * FIXED (v4.6.0): RPT-§8.1 — close the exit window:

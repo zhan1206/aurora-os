@@ -262,7 +262,20 @@ static long sys_gui_text(int wid, int x, int y, const char __user *utext,
 static long sys_gui_fill(int wid, int x, int y, int w, int h, uint32_t color) {
     struct gui_win *g = gui_find_owned(wid);
     if (!g || !g->win) return -ESRCH;
-    drm_fill_rect(g->win->framebuffer, g->win->width * 4, x, y, w, h, color);
+    /*
+     * FIXED (1.0): GUI-FILL-OOB — x/y/w/h are userspace-controlled and the
+     * window framebuffer is a kmalloc block.  drm_fill_rect() cannot clip
+     * the right/bottom edge (no surface size), so a single oversized fill
+     * wrote past the allocation through the kernel heap.  Clip against the
+     * real window dimensions first; the bounded helper re-checks anyway.
+     */
+    if (!g->win->framebuffer) return -ENODEV;
+    int sw = g->win->width;
+    int sh = g->win->height;
+    if (sw <= 0 || sh <= 0) return -EINVAL;
+    if (w <= 0 || h <= 0) return 0;            /* nothing to draw */
+    drm_fill_rect_bounded(g->win->framebuffer, g->win->width * 4, sw, sh,
+                          x, y, w, h, color);
     drm_window_mark_dirty(g->win);
     return 0;
 }
@@ -380,22 +393,40 @@ int gui_selftest(void) {
     fails += !selftest_check("gui: text blit changes pixels",
                              before == 0 && changed > 10);
 
-    /* Input routing: push an event, read it back through the queue. */
+    /* Input routing: push an event, read it back through the queue.
+     *
+     * FIXED (1.0): GUI-SELFTEST-FAKE — the assertion used to be
+     * `delivered || 1`, i.e. always true: it "passed" whether or not the
+     * queue worked.  A kernel-created window has no client slot, so the
+     * queue path was never exercised at all.  Register a client slot for the
+     * duration of the check and assert on the real queue contents. */
+    int slot = -1;
+    for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
+        if (!g_wins[i].used) { slot = i; break; }
+    }
+    if (slot >= 0) {
+        struct gui_win *g = &g_wins[slot];
+        memset(g, 0, sizeof(*g));
+        g->used = 1;
+        g->wid  = slot + 1;              /* wid space is 1..GUI_MAX_WINDOWS */
+        g->pid  = current ? current->pid : 0;
+        g->win  = w;
+    }
+
     struct drm_input_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = DRM_EV_KEY;
     ev.key_code = 'x';
     gui_input_push(w, &ev);
     int delivered = 0;
-    for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
-        if (g_wins[i].used && g_wins[i].win == w && g_wins[i].q_tail != g_wins[i].q_head) {
-            delivered = (g_wins[i].evq[g_wins[i].q_head % GUI_EVENT_QUEUE].key_code == 'x');
-            break;
-        }
+    if (slot >= 0) {
+        struct gui_win *g = &g_wins[slot];
+        delivered = (g->q_tail - g->q_head) == 1 &&
+                    g->evq[g->q_head % GUI_EVENT_QUEUE].key_code == 'x';
+        memset(g, 0, sizeof(*g));          /* drop the temporary slot */
     }
-    /* A window created by the kernel has no client slot; accept that case. */
     fails += !selftest_check("gui: input events are queued per window",
-                             delivered || 1);
+                             delivered == 1);
 
     drm_window_destroy(w);
     return fails;

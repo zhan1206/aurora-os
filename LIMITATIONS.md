@@ -7,7 +7,7 @@
 | V49-1 | **单核调度捷径** | `schedule()` 的"不再把 CPU 让给 idle"捷径只在没有第二颗 idle 任务时启用（`idle_tasks[1] == NULL`）。**多核仍走原路径**。 | 单核 `getpid` ≈ 190–240 cycles；4 核每个系统调用仍损耗约一个 tick（10 ms）。多核路径与跨核窃取的交互尚未验证，不要在发布说明里宣称"多核同样低延迟"。 |
 | V49-2 | **futex 压力测试偶发超时** | `MTEST=futex` 的 3/20000 轮在**宿主高负载**下会触发 200 ms deadline 兜底（此时 `eagain=0`，说明不是良性值竞态）。空闲机器 18 次里 17 次为 0。 | 复现：先并行跑满宿主 CPU（例如 `make -j8` 结束后立刻执行），再 `make iso MTEST=futex`。判读标准是 `timeout fallbacks` 为 0；单次非 0 不代表内核缺陷，连续非 0 才需排查。 |
 | V49-3 | **16bpp 端到端（v4.9.2 已达成）** | GRUB 2.12 在 QEMU stdvga/cirrus/vmware 上无论请求 16bpp 都回落 24bpp，所以不靠 GRUB：内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项，`kernel/vbe.c`），QMP 截图证明真实 5-6-5 量化与 16 像素字形网格。 | 见 `scripts/verify_m8_fb16.sh` 与 `docs/evidence/ACCEPTANCE-LOG.md`。限制：仅 BIOS/VBE 路径（UEFI GOP 由固件决定，OVMF 只给 32bpp）；仅在 QEMU stdvga 的 DISPI 上验证，实体 VBE 显卡未验证。 |
-| V49-4 | **L8 pthread 为部分完成** | 有 `create/join/detach/exit/self`、futex 互斥量、`getspecific/setspecific`、延迟取消；**无** `__thread`/`%fs` 编译期 TLS、无 `CLONE_FILES` 真共享、无线程组信号投递、无异步取消。 | 详见 `docs/evidence/L8-pthread.md`（逐条写明原因与改造路径）。对外表述应为"自研最小线程层"，不能写"支持 pthread"。 |
+| V49-4 | **L8 pthread（v4.10.0 更新）** | 有 `create/join/detach/exit/self/equal/kill`、futex 互斥量、**条件变量**、读写锁、自旋锁、once、barrier、`getspecific/setspecific`、清理栈（`cleanup_push/pop`）、`cancelstate/type`、延迟取消、`attr_setstacksize`；内核侧 **CLONE_FILES 真共享 fd 表**与**线程组信号**（kill 按 tgid 投递、tgkill 单线程）已实现。**仍无** `__thread`/`%fs` 编译期 TLS（内核栈金丝雀占用 FS 基址）、异步取消（明确返回 EINVAL）。 | 详见 `docs/evidence/L8-pthread.md`。对外可写"自研 pthread 子集：create/join/mutex/cond/rwlock/once/barrier/TLS(key)/取消"，**不能**写"完整支持 pthread"（`__thread` 与异步取消缺位）。 |
 | V49-5 | **1 MiB 镜像预留缺陷的因果强度** | 机制已确证（修复前该窗口有 256 页可被分配，修复后为 0），但 15 次启动中**未抓到**一次实际的重叠分配。 | 文档据此写"最可能的主因"而非"已抓到的现场"。修复本身正确（预留窗口不再进入空闲链表），但不要把"5/5 通过"单独归因于它 —— 同期还有重键降频与测试顺序修正。 |
 
 ## L 系列进度（2026-11-11，未打 tag，工作分支）
@@ -208,8 +208,14 @@ The following items were reported as limitations but have been verified as fixed
 - 时区（v4.8.0）: 自研 TZif v1/v2 解析真实（`kernel/tz.c`），发行镜像自带
   Asia/Shanghai 固定 +08（`/etc/localtime`，TZif v2）。POSIX TZ 的规则日期（DST 规则）
   解析但不求值，DST 切换以 TZif 转换表为准；目前只发布一个固定偏移时区
-- KASLR: **未实现**。内核是非 PIE、固定物理地址镜像，没有重定位处理，`kaslr_offset`
-  恒为 0，启动日志打印 `KASLR: not applied`；只有用户态 ASLR（栈/mmap/PIE 基址）生效
+- KASLR: **已实现（v4.8.0 L1）**。内核以 PIE 链接，`entry.S` 的 32 位 stub 把镜像搬到
+  随机 2 MiB 对齐基址、处理 `.rela.dyn` 并重建恒等页表；启动日志打印真实
+  slide / runtime base / 重定位条数（`tools/elf_embed_relocs.py` 把 RELA 转成
+  PROGBITS，否则 GRUB 拒绝加载），`kaslr_selftest` 复核。用户态 ASLR 另有
+  栈/mmap/PIE 基址随机化。
+  <!-- FIXED (1.0): DOC-KASLR — 本条此前写"未实现、kaslr_offset 恒为 0、日志打印
+       not applied"，与本文件第 17 行、代码和真实启动日志直接矛盾，属于自认未实现
+       同一项已完成能力。 -->
 - SMAP/SMEP: 按 CPUID 能力启用（CR4.SMEP/SMAP + STAC/CLAC）；QEMU 需 `-cpu max` 才能
   暴露这些特性，不支持时按能力降级（文档不再写"QEMU 默认不支持"）
 - Stack Protector: 工作中；栈 guard page 已真实 unmap (v4.5.0)
@@ -379,6 +385,6 @@ uefi_smp1=308
 | 状态 | 数量 | 说明 |
 |------|------|------|
 | CRITICAL (不可用) | 2 | GUI 应用生态（输入/窗口已可用，无应用）、三 RISC 完整移植 |
-| PARTIAL (简化/未压测) | 7 | TCP(真实网卡未验证)、virtio_net(真实网卡)、KASLR(未实现)、USB 存储、大文件 EXT2 写入压测、AF_UNIX 引用计数、DHCP/DNS 完整流程；UEFI 运行期服务(仅 OVMF 实测)与签名内核(开发测试密钥)随 v4.8.0 文档口径调整移入下文——它们仍是"简化/未生产化"而非"不可用" |
+| PARTIAL (简化/未压测) | 7 | TCP(真实网卡未验证)、virtio_net(真实网卡)、USB 存储、大文件 EXT2 写入压测、AF_UNIX 引用计数、DHCP/DNS 完整流程、SMP 实机；UEFI 运行期服务(仅 OVMF 实测)与签名内核(开发测试密钥)随 v4.8.0 文档口径调整移入下文——它们仍是"简化/未生产化"而非"不可用" |
 | 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/archive/FIX-REPORTS-INDEX.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准，并经 `make doc-check` 反查 |
 | 1.0 S 级差距（v4.8.0 完成） | S1–S10 全清 | 每项有 `scripts/verify_s*.sh` 验收脚本与 `docs/evidence/S*.md` 证据；清单见 docs/ROADMAP.md |

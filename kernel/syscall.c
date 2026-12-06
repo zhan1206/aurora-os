@@ -413,6 +413,19 @@ long sys_open(const char *path, int flags) {
     if (len < 0) { current->t_errno = EFAULT; return -1; }
     kpath[len] = '\0';  /* ensure null termination */
 
+    /* FIXED (v4.9.3): C-OEXCL — O_CREAT|O_EXCL must fail with EEXIST when the
+     * path already resolves.  The create path below only runs when vfs_open()
+     * failed, so without this pre-check an existing file was simply opened and
+     * the caller (mkstemp/lockfile style code) could not tell that it had not
+     * created anything. */
+    if ((flags & O_CREAT) && (flags & O_EXCL)) {
+        struct inode *existing = vfs_lookup(kpath);
+        if (existing) {
+            current->t_errno = EEXIST;
+            return -1;
+        }
+    }
+
     struct file *filp = vfs_open(kpath, flags);
     if (!filp) {
         /* O_CREAT: if file doesn't exist and O_CREAT is set, create it */
@@ -1106,68 +1119,46 @@ static long sys_msync(void *addr, size_t length, int flags) {
 /* ================================================================
  * mprotect — change memory protection
  *
- * Walks the 4-level page table (PML4→PDPT→PD→PT) for each page in the
- * given range. Updates the PTE protection flags while preserving the
- * physical address. Skips non-present pages and huge (2MB) pages.
+ * Applies the new protection to the VMA range and to every present 4KB leaf
+ * PTE in the range.  Huge (2MB) pages are left alone (the caller must split
+ * them first, exactly as unmap_page() does).
  *
- * Uses INVLPG to flush stale TLB entries for each modified page.
+ * FIXED (1.0): MPROTECT-RACE — the previous version walked the page table
+ * itself, wrote pt[pt_idx] without pt_lock and flushed only the local TLB.
+ * On SMP another CPU kept its stale writable translation (defeating the
+ * protection), and a concurrent fork/unmap/COW could leave the write
+ * pointing at a page table that had already been released.  It also updated
+ * the VMAs with an overlap-and-overwrite loop while `va_page` had already
+ * advanced to the end of the range, so in the common case no VMA was updated
+ * at all — and the COW fast path, which trusts VM_WRITE, then re-enabled
+ * write access on the next fault.  vma_set_prot_range() (which does the
+ * splitting correctly) existed but had zero callers.
+ *
+ * Order matters: the VMA range is updated FIRST because it may allocate
+ * split nodes and fail with ENOMEM, and a failure must not leave the PTEs
+ * changed.
  * ================================================================ */
 static long sys_mprotect(void *addr, size_t length, int prot) {
     if (!addr || length == 0) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(addr, length)) { current->t_errno = EFAULT; return -1; }
 
     uint64_t va = (uint64_t)(uintptr_t)addr;
-    uint64_t va_end = va + length;
-    uint64_t va_page = va & ~0xFFFULL;
+    uint64_t va_end = va + (uint64_t)length;
 
     uint64_t new_flags = PTE_USER | PTE_PRESENT;
     if (prot & 2) new_flags |= PTE_RW;      /* PROT_WRITE */
     if (!(prot & 4)) new_flags |= PTE_NX;    /* PROT_EXEC */
 
-    /* Walk page table for each page in the range */
-    while (va_page < va_end) {
-        uint64_t pml4_idx = (va_page >> 39) & 0x1FF;
-        uint64_t pdpt_idx = (va_page >> 30) & 0x1FF;
-        uint64_t pd_idx   = (va_page >> 21) & 0x1FF;
-        uint64_t pt_idx   = (va_page >> 12) & 0x1FF;
+    uint64_t vma_perm = VM_READ;
+    if (prot & 2) vma_perm |= VM_WRITE;
+    if (prot & 4) vma_perm |= VM_EXEC;
 
-        uint64_t *pml4 = (uint64_t *)phys_to_virt(current->cr3);
-        if (!(pml4[pml4_idx] & PTE_PRESENT)) { va_page += PAGE_SIZE; continue; }
-        uint64_t *pdpt = (uint64_t *)phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
-        if (!(pdpt[pdpt_idx] & PTE_PRESENT)) { va_page += PAGE_SIZE; continue; }
-        uint64_t *pd = (uint64_t *)phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
-        if (!(pd[pd_idx] & PTE_PRESENT)) { va_page += PAGE_SIZE; continue; }
-        if (pd[pd_idx] & PTE_PS) { va_page += PAGE_SIZE; continue; } /* skip huge pages */
-        uint64_t *pt = (uint64_t *)phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-        if (!(pt[pt_idx] & PTE_PRESENT)) { va_page += PAGE_SIZE; continue; }
-
-        /* Update protection flags, preserving the physical address */
-        pt[pt_idx] = (pt[pt_idx] & PTE_ADDR_MASK) | new_flags;
-        asm volatile ("invlpg (%0)" :: "r"(va_page) : "memory");
-        va_page += PAGE_SIZE;
+    if (vma_set_prot_range(current, va, va_end, vma_perm) != 0) {
+        current->t_errno = ENOMEM;
+        return -1;
     }
 
-    /*
-     * FIXED (v4.6.0): RPT-§4.6 — keep the VMA permission flags in sync
-     * with the page tables.  The COW fast path in the page-fault handler
-     * consults the VMA's VM_WRITE bit before re-enabling write access, so
-     * an mprotect(PROT_READ) that only edited PTEs would still be
-     * bypassed by one write fault (the reported COW bug).  Non-permission
-     * VMA bits (VM_GROWSDOWN/VM_SHM) are preserved.
-     */
-    {
-        uint64_t vma_perm = VM_READ;
-        if (prot & 2) vma_perm |= VM_WRITE;
-        if (prot & 4) vma_perm |= VM_EXEC;
-
-        spin_lock((spinlock_t *)&current->vma_lock);
-        for (struct vm_area *v = current->vm_areas; v; v = v->next) {
-            if (v->vm_start >= va + length || v->vm_end <= va_page) continue;
-            v->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
-                          | vma_perm;
-        }
-        spin_unlock((spinlock_t *)&current->vma_lock);
-    }
+    (void)pagetable_protect_range(current->cr3, va, va_end, new_flags);
     return 0;
 }
 
@@ -1504,7 +1495,25 @@ static long wrap_sys_pipe(int *fds) {
 /* CLONE_VFORK flag for vfork semantics */
 #define CLONE_VFORK 0x00004000
 
+/*
+ * FIXED (1.0): FORK-FRAME-RACE (2) — the child-specific clone fields are
+ * installed here, before sched_start_task() publishes the child.
+ *
+ * sys_clone() used to write child->clear_child_tid / child->fs_base *after*
+ * sys_fork() returned, i.e. after the child was already runnable and could
+ * exit and be freed: a write into a freed task_struct on -smp 4 (observed as
+ * "unhandled at CR2=0x400000" plus a bogus exception).  The values are passed
+ * down instead and written while the child is still invisible.
+ */
+static long sys_fork_ex(int flags, uint64_t new_stack,
+                        void *child_ctid, void *child_tls);
+
 long sys_fork(int flags, uint64_t new_stack) {
+    return sys_fork_ex(flags, new_stack, NULL, NULL);
+}
+
+static long sys_fork_ex(int flags, uint64_t new_stack,
+                        void *child_ctid, void *child_tls) {
     if (!current) { current->t_errno = ESRCH; return -1; }
 
     /*
@@ -1536,16 +1545,54 @@ long sys_fork(int flags, uint64_t new_stack) {
         if (!child_cr3) { current->t_errno = ENOMEM; return -1; }
     }
 
+    /*
+     * FIXED (1.0): CLONE_FILES — reserve the shared-table reference BEFORE
+     * the child exists.  Unwinding a half-created task would have to undo the
+     * pid registration, the kernel stack and (for a thread) a CR3 that
+     * belongs to the parent, so the only failure is an up-front allocation.
+     */
+    int share_files = (flags & 0x00000400 /* CLONE_FILES */) != 0;
+    struct fd_table_shared *fdsh = NULL;
+    if (share_files) {
+        fdsh = fd_table_prepare_shared(current);
+        if (!fdsh) {
+            extern void free_pagetable(uint64_t pml4_phys);
+            if (!share_vm) free_pagetable(child_cr3);
+            current->t_errno = ENOMEM;
+            return -1;
+        }
+    }
+
     /* Create child task that starts from the fork return point */
     struct task_struct *child = create_task(NULL);
     if (!child) {
         extern void free_pagetable(uint64_t pml4_phys);
+        if (fdsh) fd_table_abort_shared(fdsh);
         free_pagetable(child_cr3);
         current->t_errno = ENOMEM; return -1;
     }
 
     child->cr3 = child_cr3;
     if (share_vm) child->is_thread = 1;
+
+    /*
+     * FIXED (1.0): THREAD-GROUP + CLONE_FILES.
+     *
+     * A thread inherits its creator's thread group id (kill() must reach
+     * every thread of the process); a new process starts its own group with
+     * its own pid as leader.  When CLONE_FILES is set the descriptor table is
+     * shared by reference instead of being left empty, so open() in one
+     * thread is immediately visible to read() in another.
+     */
+    child->tgid = share_vm ? current->tgid : child->pid;
+    /* FIXED (1.0): PS-NAME — a child inherits its parent's name until it
+     * exec's something else, so /proc/ps never shows an empty NAME for a
+     * process (zombies included). */
+    if (child->name[0] == '\0' && current->name[0] != '\0') {
+        strncpy(child->name, current->name, sizeof(child->name) - 1);
+        child->name[sizeof(child->name) - 1] = '\0';
+    }
+    if (fdsh) fd_table_attach(child, fdsh);
     /* FIXED (v4.6.0): RPT-§4.7 — the cloned page table belongs to the
      * child; task_free() only releases an owned CR3 (vfork children that
      * would share the parent's tables must leave this 0). */
@@ -1640,13 +1687,13 @@ long sys_fork(int flags, uint64_t new_stack) {
      * The child's stack layout (from create_task):
      *   [0..6]   context_switch frame (r15..ret_addr) — 7 slots
      *   [7..8]   user_rsp, user_rip — skipped by add $16, %rsp
-     *   [9..21]  syscall regs (13 slots) — SAME order as the pushes in
+     *   [9..23]  syscall regs (15 slots) — SAME order as the pushes in
      *            arch/x86_64/syscall.S, i.e. [9]=rax, [10]=rcx, ...,
-     *            [17]=r11 (RFLAGS), [21]=r15.
+     *            [17]=r11 (RFLAGS), [21]=r15, [22]=rbx, [23]=rbp.
      *
      * FIXED (v4.4.4): P0-2 — Trapframe was written at child_sp[0..12],
      * overwriting the context_switch frame and user_rsp/user_rip slots.
-     * create_task() reserves the syscall regs at [9..21], so we must
+     * create_task() reserves the syscall regs at [9..23], so we must
      * write there to avoid corrupting the child's context_switch restore
      * frame and the user_rsp/user_rip values.
      *
@@ -1655,6 +1702,9 @@ long sys_fork(int flags, uint64_t new_stack) {
      * child resumed with rax=parent r15, rsi=RFLAGS, r11=parent rsi
      * and r14=user RIP.  Slots now follow the assembly layout and the
      * corrected struct trapframe in kernel/include/trapframe.h.
+     *
+     * FIXED (v4.9.3): C-SIG-REGS — rbx/rbp joined the trapframe, so the
+     * child's inherited register image carries two more slots.
      */
     if (current->current_tf && child->rsp) {
         struct trapframe *parent_tf = (struct trapframe *)current->current_tf;
@@ -1679,6 +1729,8 @@ long sys_fork(int flags, uint64_t new_stack) {
         child_sp[19] = parent_tf->r13;
         child_sp[20] = parent_tf->r14;
         child_sp[21] = parent_tf->r15;
+        child_sp[22] = parent_tf->rbx;
+        child_sp[23] = parent_tf->rbp;
     }
 
     /* Child inherits the parent's fd table with every underlying resource
@@ -1692,7 +1744,16 @@ long sys_fork(int flags, uint64_t new_stack) {
      * copied, AF_UNIX takes unix_socket_fork(), UDP/TCP/epoll take their
      * registry reference, and anything unrecognised is left closed in
      * the child (fail closed). */
-    fd_fork_inherit(current, child);
+    /*
+     * FIXED (1.0): CLONE_FILES — nothing to inherit when the table is shared.
+     *
+     * fd_fork_inherit() writes child->fd_table[i] = FD_ENTRY_FREE first and
+     * then re-installs a duplicated entry.  With a shared table that means it
+     * clears the PARENT's descriptors in place and re-creates them (every
+     * file gets an extra reference, every capability entry is reallocated and
+     * the old one leaked).  Threads must simply share the table as-is.
+     */
+    if (!share_files) fd_fork_inherit(current, child);
 
     /* Child inherits parent's signal handlers */
     if (current->sig) {
@@ -1716,6 +1777,20 @@ long sys_fork(int flags, uint64_t new_stack) {
      * must not be scheduled until the child releases the address
      * space (via execve) or exits.
      */
+    /* FIXED (1.0): FORK-FRAME-RACE (2) — clone child fields, still invisible. */
+    if (child_ctid) child->clear_child_tid = (uintptr_t)child_ctid;
+    if (child_tls)  child->fs_base = (uint64_t)(uintptr_t)child_tls;
+
+    /*
+     * FIXED (1.0): FORK-FRAME-RACE — publish the child only now that its
+     * kernel frame, fd table, signal state and identity are complete.  Until
+     * this call the child is TASK_BLOCKED and absent from every run queue, so
+     * no other CPU can run it with the placeholder frame (see create_task).
+     * This must happen before the vfork parent blocks, or the parent would
+     * wait for a child that is never scheduled.
+     */
+    sched_start_task(child);
+
     if (is_vfork) {
         current->vfork_done = 0;
         child->vfork_done = 0;
@@ -1856,6 +1931,16 @@ static long kstat_ext_fill(struct inode *inode, struct kstat_ext *statbuf) {
     return 0;
 }
 
+static long k_stat(const char *kpath, struct kstat_ext *statbuf, int follow) {
+    struct inode *inode = follow ? vfs_lookup(kpath) : vfs_lookup_nofollow(kpath);
+    if (!inode) {
+        if (current->t_errno != ENAMETOOLONG)
+            current->t_errno = follow ? ENOENT : ENOENT;
+        return -1;
+    }
+    return kstat_ext_fill(inode, statbuf);
+}
+
 static long sys_stat(const char *path, struct kstat_ext *statbuf) {
     if (!path || !statbuf) { current->t_errno = EFAULT; return -1; }
     if (!user_addr_range_ok(statbuf, sizeof(struct kstat_ext))) {
@@ -1866,13 +1951,7 @@ static long sys_stat(const char *path, struct kstat_ext *statbuf) {
     int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
     if (len < 0) { current->t_errno = EFAULT; return -1; }
     kpath[len] = '\0';
-
-    struct inode *inode = vfs_lookup(kpath);
-    if (!inode) {
-        if (current->t_errno != ENAMETOOLONG) current->t_errno = ENOENT;
-        return -1;
-    }
-    return kstat_ext_fill(inode, statbuf);
+    return k_stat(kpath, statbuf, 1);
 }
 
 /* FIXED (v4.4.2): BUILD-11 — UDP_SOCKET_MAGIC moved before first use in sys_socket.
@@ -2704,15 +2783,19 @@ static int sys_resolve_dirfd_path(int dirfd, const char *upath,
 
 /* ================================================================
  * SYS_MKDIR — Create a directory
+ * ================================================================
+ * FIXED (1.0): AT-KPATH — split into a kernel-path core plus a copy wrapper.
+ *
+ * The *at() family resolves the user's dirfd into an absolute KERNEL path and
+ * then has to operate on that string.  It used to hand the kernel pointer to
+ * these wrappers, which copy the path with strncpy_from_user(); that check
+ * rejects anything outside the user address range, so mkdirat/unlinkat/
+ * chmodat/... all failed with EFAULT and the entire family was dead code.
+ * Cores take an already validated kernel path; the sys_* wrappers are a thin
+ * "copy from user, then call the core".
  * ================================================================ */
-static long sys_mkdir(const char *path, int mode) {
+static long k_mkdir(const char *kpath, int mode) {
     (void)mode;
-    if (!path) { current->t_errno = EFAULT; return -1; }
-    char kpath[256];
-    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0) { current->t_errno = EFAULT; return -1; }
-    kpath[len] = '\0';
-
     int ret = vfs_mkdir(kpath);
     if (ret < 0) {
         /* FIXED (v4.7.0): vfs_mkdir() already sets the precise error
@@ -2734,6 +2817,15 @@ static long sys_mkdir(const char *path, int mode) {
     return 0;
 }
 
+static long sys_mkdir(const char *path, int mode) {
+    if (!path) { current->t_errno = EFAULT; return -1; }
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+    return k_mkdir(kpath, mode);
+}
+
 /* ================================================================
  * FIXED (v4.5.1): P0-AT — SYS_MKNOD: create a filesystem node.
  * Regular files are created through the parent directory's create op
@@ -2741,9 +2833,8 @@ static long sys_mkdir(const char *path, int mode) {
  * are owned by devtmpfs in this kernel, so they return a deterministic
  * EPERM with a logged reason (POSIX permits this).
  * ================================================================ */
-static long sys_mknod(const char *path, int mode, unsigned int dev) {
+static long k_mknod(const char *kpath, int mode, unsigned int dev) {
     (void)dev;
-    if (!path) { current->t_errno = EFAULT; return -1; }
     if (mode & 0170000) {
         if ((mode & 0170000) != 0100000) { /* not S_IFREG */
             log_printf(LOG_LEVEL_WARN, "mknod: device nodes unsupported "
@@ -2752,11 +2843,6 @@ static long sys_mknod(const char *path, int mode, unsigned int dev) {
             return -1;
         }
     }
-
-    char kpath[256];
-    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0) { current->t_errno = EFAULT; return -1; }
-    kpath[len] = '\0';
     if (kpath[0] != '/') { current->t_errno = ENOENT; return -1; }
 
     /* Split into parent directory path + name. */
@@ -2793,21 +2879,22 @@ static long sys_mknod(const char *path, int mode, unsigned int dev) {
     return 0;
 }
 
+static long sys_mknod(const char *path, int mode, unsigned int dev) {
+    if (!path) { current->t_errno = EFAULT; return -1; }
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+    return k_mknod(kpath, mode, dev);
+}
+
 /* ================================================================
  * FIXED (v4.5.1): P0-AT — SYS_LINK: hard links.  The filesystems in
  * this kernel (ramfs/tmpfs/ext2/fat32) do not implement a link
  * operation, so this is a REAL, deterministic EPERM with a logged
  * reason (POSIX allows EPERM when the filesystem lacks hard links).
  * ================================================================ */
-static long sys_link(const char *oldpath, const char *newpath) {
-    if (!oldpath || !newpath) { current->t_errno = EFAULT; return -1; }
-    char kold[256], knew[256];
-    int lo = strncpy_from_user(kold, oldpath, sizeof(kold) - 1);
-    int ln = strncpy_from_user(knew, newpath, sizeof(knew) - 1);
-    if (lo < 0 || ln < 0) { current->t_errno = EFAULT; return -1; }
-    kold[lo] = '\0';
-    knew[ln] = '\0';
-
+static long k_link(const char *kold, const char *knew) {
     if (vfs_lookup(kold) == NULL) { current->t_errno = ENOENT; return -1; }
 
     log_printf(LOG_LEVEL_WARN, "link: hard links unsupported on current filesystems (%s -> %s)\n",
@@ -2816,16 +2903,21 @@ static long sys_link(const char *oldpath, const char *newpath) {
     return -1;
 }
 
+static long sys_link(const char *oldpath, const char *newpath) {
+    if (!oldpath || !newpath) { current->t_errno = EFAULT; return -1; }
+    char kold[256], knew[256];
+    int lo = strncpy_from_user(kold, oldpath, sizeof(kold) - 1);
+    int ln = strncpy_from_user(knew, newpath, sizeof(knew) - 1);
+    if (lo < 0 || ln < 0) { current->t_errno = EFAULT; return -1; }
+    kold[lo] = '\0';
+    knew[ln] = '\0';
+    return k_link(kold, knew);
+}
+
 /* ================================================================
  * SYS_RMDIR — Remove a directory
  * ================================================================ */
-static long sys_rmdir(const char *path) {
-    if (!path) { current->t_errno = EFAULT; return -1; }
-    char kpath[256];
-    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0) { current->t_errno = EFAULT; return -1; }
-    kpath[len] = '\0';
-
+static long k_rmdir(const char *kpath) {
     int ret = vfs_rmdir(kpath);
     if (ret < 0) {
         /* FIXED (v4.7.0): keep the VFS's specific errno (ENOENT, ENOTDIR,
@@ -2836,16 +2928,19 @@ static long sys_rmdir(const char *path) {
     return 0;
 }
 
-/* ================================================================
- * SYS_UNLINK — Remove a file
- * ================================================================ */
-static long sys_unlink(const char *path) {
+static long sys_rmdir(const char *path) {
     if (!path) { current->t_errno = EFAULT; return -1; }
     char kpath[256];
     int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
     if (len < 0) { current->t_errno = EFAULT; return -1; }
     kpath[len] = '\0';
+    return k_rmdir(kpath);
+}
 
+/* ================================================================
+ * SYS_UNLINK — Remove a file
+ * ================================================================ */
+static long k_unlink(const char *kpath) {
     int ret = vfs_unlink(kpath);
     if (ret < 0) {
         /* FIXED (v4.7.0): keep the VFS's specific errno (ENOENT, EISDIR,
@@ -2856,18 +2951,19 @@ static long sys_unlink(const char *path) {
     return 0;
 }
 
+static long sys_unlink(const char *path) {
+    if (!path) { current->t_errno = EFAULT; return -1; }
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+    return k_unlink(kpath);
+}
+
 /* ================================================================
  * SYS_RENAME — Rename a file or directory
  * ================================================================ */
-static long sys_rename(const char *oldpath, const char *newpath) {
-    if (!oldpath || !newpath) { current->t_errno = EFAULT; return -1; }
-    char kold[256], knew[256];
-    int len_old = strncpy_from_user(kold, oldpath, sizeof(kold) - 1);
-    int len_new = strncpy_from_user(knew, newpath, sizeof(knew) - 1);
-    if (len_old < 0 || len_new < 0) { current->t_errno = EFAULT; return -1; }
-    kold[len_old] = '\0';
-    knew[len_new] = '\0';
-
+static long k_rename(const char *kold, const char *knew) {
     int ret = vfs_rename(kold, knew);
     if (ret < 0) {
         /*
@@ -2882,19 +2978,33 @@ static long sys_rename(const char *oldpath, const char *newpath) {
     return 0;
 }
 
+static long sys_rename(const char *oldpath, const char *newpath) {
+    if (!oldpath || !newpath) { current->t_errno = EFAULT; return -1; }
+    char kold[256], knew[256];
+    int len_old = strncpy_from_user(kold, oldpath, sizeof(kold) - 1);
+    int len_new = strncpy_from_user(knew, newpath, sizeof(knew) - 1);
+    if (len_old < 0 || len_new < 0) { current->t_errno = EFAULT; return -1; }
+    kold[len_old] = '\0';
+    knew[len_new] = '\0';
+    return k_rename(kold, knew);
+}
+
 /* ================================================================
  * SYS_CHMOD — Change file mode
  * ================================================================ */
+static long k_chmod(const char *kpath, int mode) {
+    int ret = vfs_chmod(kpath, mode);
+    if (ret < 0) { current->t_errno = EACCES; return -1; }
+    return 0;
+}
+
 static long sys_chmod(const char *path, int mode) {
     if (!path) { current->t_errno = EFAULT; return -1; }
     char kpath[256];
     int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
     if (len < 0) { current->t_errno = EFAULT; return -1; }
     kpath[len] = '\0';
-
-    int ret = vfs_chmod(kpath, mode);
-    if (ret < 0) { current->t_errno = EACCES; return -1; }
-    return 0;
+    return k_chmod(kpath, mode);
 }
 
 /* ================================================================
@@ -3404,11 +3514,22 @@ static long sys_shutdown(int sockfd, int how) {
     if (stype < 0) { current->t_errno = EBADF; return -1; }
 
     if (stype == FD_ENTRY_UNIX) {
-        /* Half-close (SHUT_RD/SHUT_WR) is not modelled for unix sockets,
-         * so `how` is accepted but the socket is fully closed, matching
-         * the documented behaviour of this stack. */
-        (void)how;
-        return fd_close(current, sockfd);
+        /*
+         * FIXED (v4.9.3): UNIX-SHUTDOWN — shutdown(2) used to ignore `how`
+         * and fully close the descriptor.  POSIX (and every server that does
+         * a write-half close to signal EOF) expects a half-close that leaves
+         * the descriptor open.  Delegate to the socket-level primitive.
+         */
+        struct unix_sock *usk = fd_to_unix_sock(sockfd);
+        if (!usk) { current->t_errno = EBADF; return -1; }
+        int rc = unix_shutdown(usk, how);
+        if (rc < 0) {
+            current->t_errno = (rc == -ENOTCONN) ? ENOTCONN
+                             : (rc == -EINVAL)   ? EINVAL
+                                                 : EIO;
+            return -1;
+        }
+        return 0;
     }
     if (stype == FD_ENTRY_UDP) {
         /* shutdown() on a connectionless datagram socket is ENOTCONN. */
@@ -3500,13 +3621,7 @@ static long sys_getsockname(int sockfd, void *addr, int *addrlen) {
 #define S_IWUSR 00200
 #define S_IXUSR 00100
 
-static long sys_access(const char *path, int mode) {
-    if (!path) { current->t_errno = EFAULT; return -1; }
-    char kpath[256];
-    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0) { current->t_errno = EFAULT; return -1; }
-    kpath[len] = '\0';
-
+static long k_access(const char *kpath, int mode) {
     struct inode *inode = vfs_lookup(kpath);
     if (!inode) { set_lookup_errno(); return -1; }
 
@@ -3537,6 +3652,15 @@ static long sys_access(const char *path, int mode) {
     }
 
     return 0;
+}
+
+static long sys_access(const char *path, int mode) {
+    if (!path) { current->t_errno = EFAULT; return -1; }
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+    return k_access(kpath, mode);
 }
 
 /* ================================================================
@@ -3591,6 +3715,16 @@ static long sys_fchown(int fd, int uid, int gid) {
  * file owner passes).  Truncation to zero goes through the filesystem's
  * truncate() op so data pages are actually released; other lengths adjust
  * the inode size (the in-memory filesystems' existing model).
+ *
+ * FIXED (v4.9.3): C-FTRUNC-BOUNDS — growing a file this way used to be a
+ * kernel-heap out-of-bounds read on ramfs: the inode size was raised without
+ * touching the allocation and ramfs_read() then memcpy'd `size` bytes out of
+ * the (smaller) heap block, leaking unrelated kernel memory to user space.
+ * VFS cannot police that generically, so the contract is now explicit and
+ * enforced by the filesystems: every read path bounds itself by its own
+ * allocation (ramfs tracks an allocation `capacity`, tmpfs is page-based,
+ * ext2 zero-fills sparse blocks).  Growing stays legal POSIX behaviour — the
+ * new tail reads as zeros.
  * ================================================================ */
 static long sys_ftruncate(int fd, off_t length) {
     if (!current) return -1;
@@ -3622,7 +3756,23 @@ static long sys_ftruncate(int fd, off_t length) {
         return -1;
     }
 
-    if (length == 0 && filp->inode->ops && filp->inode->ops->truncate) {
+    /*
+     * FIXED (1.0): FTRUNCATE-REAL — prefer the filesystem's resize callback.
+     *
+     * The old code hijacked inode->size directly for every non-zero length,
+     * bypassing the filesystem entirely: a memory-backed file ended up with
+     * size > capacity, so the next write copied `size` bytes out of a
+     * `capacity`-byte block (kernel heap over-read whose residue became file
+     * contents).  The O_TRUNC-to-zero path keeps using truncate(); the new
+     * callback handles arbitrary lengths and returns -1 on allocation
+     * failure, which the caller must not mask.
+     */
+    if (filp->inode->ops && filp->inode->ops->truncate_size) {
+        if (filp->inode->ops->truncate_size(filp->inode, (size_t)length) < 0) {
+            current->t_errno = EIO;
+            return -1;
+        }
+    } else if (length == 0 && filp->inode->ops && filp->inode->ops->truncate) {
         if (filp->inode->ops->truncate(filp->inode) < 0) {
             current->t_errno = EIO;
             return -1;
@@ -3659,15 +3809,7 @@ static long sys_fsync(int fd) {
 /* ================================================================
  * SYS_READLINK — Read target of symbolic link
  * ================================================================ */
-static long sys_readlink(const char *path, char *buf, size_t bufsize) {
-    if (!path || !buf) { current->t_errno = EFAULT; return -1; }
-    if (!user_addr_range_ok(buf, bufsize)) { current->t_errno = EFAULT; return -1; }
-
-    char kpath[256];
-    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0) { current->t_errno = EFAULT; return -1; }
-    kpath[len] = '\0';
-
+static long k_readlink(const char *kpath, char *buf, size_t bufsize) {
     /* FIXED (v4.2.9): BUG-SYMLINK — Read symlink target from inode.
      * FIXED (v4.6.0): RPT-§10.1 — resolve WITHOUT following the final
      * symlink: vfs_lookup() now follows links, so readlink() on a symlink
@@ -3698,19 +3840,20 @@ static long sys_readlink(const char *path, char *buf, size_t bufsize) {
     return -1;
 }
 
+static long sys_readlink(const char *path, char *buf, size_t bufsize) {
+    if (!path || !buf) { current->t_errno = EFAULT; return -1; }
+    if (!user_addr_range_ok(buf, bufsize)) { current->t_errno = EFAULT; return -1; }
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+    return k_readlink(kpath, buf, bufsize);
+}
+
 /* ================================================================
  * SYS_SYMLINK — Create a symbolic link
  * ================================================================ */
-static long sys_symlink(const char *target, const char *linkpath) {
-    if (!target || !linkpath) { current->t_errno = EFAULT; return -1; }
-
-    char ktarget[256], klink[256];
-    int tlen = strncpy_from_user(ktarget, target, sizeof(ktarget) - 1);
-    int llen = strncpy_from_user(klink, linkpath, sizeof(klink) - 1);
-    if (tlen < 0 || llen < 0) { current->t_errno = EFAULT; return -1; }
-    ktarget[tlen] = '\0';
-    klink[llen] = '\0';
-
+static long k_symlink(const char *ktarget, int tlen, const char *klink) {
     /* FIXED (v4.2.9): BUG-SYMLINK — Create symlink inode with target stored */
     /* Create the symlink file and store the target in the inode */
     struct file *f = vfs_open(klink, O_CREAT | O_WRONLY);
@@ -3727,6 +3870,19 @@ static long sys_symlink(const char *target, const char *linkpath) {
     }
     vfs_close(f);
     return 0;
+}
+
+static long sys_symlink(const char *target, const char *linkpath) {
+    if (!target || !linkpath) { current->t_errno = EFAULT; return -1; }
+
+    char ktarget[256], klink[256];
+    int tlen = strncpy_from_user(ktarget, target, sizeof(ktarget) - 1);
+    int llen = strncpy_from_user(klink, linkpath, sizeof(klink) - 1);
+    if (tlen < 0 || llen < 0) { current->t_errno = EFAULT; return -1; }
+    ktarget[tlen] = '\0';
+    klink[llen] = '\0';
+
+    return k_symlink(ktarget, tlen, klink);
 }
 
 /* ================================================================
@@ -4226,6 +4382,27 @@ static long sys_madvise(void *addr, size_t length, int advice) {
 }
 
 /* ================================================================
+ * Wall/monotonic clock helpers shared by clock_gettime() and futex.
+ *
+ * FIXED (1.0): CLOCK-MONOTONIC-RES — CLOCK_MONOTONIC used to be reported in
+ * whole seconds (rtc_get_uptime_seconds()), while the scheduler, sleep and
+ * futex deadline engine all run on the 100 Hz tick.  A program that used
+ * clock_gettime(CLOCK_MONOTONIC) to build an absolute timeout therefore got a
+ * value up to 1 s behind the clock those waits actually compare against.
+ * Both now use the tick as the single timebase.
+ * ================================================================ */
+#define TICK_MS 10u   /* 100 Hz */
+
+static uint64_t clock_now_ms(int realtime) {
+    if (realtime) {
+        uint64_t s = 0, us = 0;
+        rtc_get_timeval(&s, &us);
+        return s * 1000u + us / 1000u;
+    }
+    return perf.uptime_ticks * (uint64_t)TICK_MS;
+}
+
+/* ================================================================
  * SYS_CLOCK_GETTIME — Get clock time
  * ================================================================ */
 static long sys_clock_gettime(int clock_id, struct timespec *tp) {
@@ -4234,18 +4411,20 @@ static long sys_clock_gettime(int clock_id, struct timespec *tp) {
     }
 
     struct timespec ts;
-    uint64_t tv_sec, tv_usec;
-    rtc_get_timeval(&tv_sec, &tv_usec);
-
     switch (clock_id) {
-        case 0: /* CLOCK_REALTIME */
+        case 0: { /* CLOCK_REALTIME */
+            uint64_t tv_sec, tv_usec;
+            rtc_get_timeval(&tv_sec, &tv_usec);
             ts.tv_sec = tv_sec;
             ts.tv_nsec = tv_usec * 1000;
             break;
-        case 1: /* CLOCK_MONOTONIC */
-            ts.tv_sec = rtc_get_uptime_seconds();
-            ts.tv_nsec = 0;
+        }
+        case 1: { /* CLOCK_MONOTONIC — tick resolution, see above */
+            uint64_t ms = clock_now_ms(0);
+            ts.tv_sec = ms / 1000u;
+            ts.tv_nsec = (ms % 1000u) * 1000000u;
             break;
+        }
         default:
             current->t_errno = EINVAL;
             return -1;
@@ -4334,13 +4513,7 @@ static long sys_fcntl(int fd, int cmd, long arg) {
 /* ================================================================
  * SYS_CHOWN — Change file owner by path (simplified)
  * ================================================================ */
-static long sys_chown(const char *path, int uid, int gid) {
-    if (!path) { current->t_errno = EFAULT; return -1; }
-    char kpath[256];
-    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
-    if (len < 0) { current->t_errno = EFAULT; return -1; }
-    kpath[len] = '\0';
-
+static long k_chown(const char *kpath, int uid, int gid) {
     /* FIXED (v4.3.2): CAP-001 — Require CAP_CHOWN to change file ownership */
     if (!cap_has_capability(CAP_CHOWN) && (uid != (int)-1 || gid != (int)-1)) {
         current->t_errno = EPERM;
@@ -4363,6 +4536,15 @@ static long sys_chown(const char *path, int uid, int gid) {
     if (uid != -1) inode->uid = uid;
     if (gid != -1) inode->gid = gid;
     return 0;
+}
+
+static long sys_chown(const char *path, int uid, int gid) {
+    if (!path) { current->t_errno = EFAULT; return -1; }
+    char kpath[256];
+    int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    kpath[len] = '\0';
+    return k_chown(kpath, uid, gid);
 }
 
 /* ================================================================
@@ -5050,9 +5232,29 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
     char *raw_buf = (char *)kmalloc(GETDENTS_BUF_SIZE);
     if (!raw_buf) { current->t_errno = ENOMEM; return -1; }
 
+    /*
+     * FIXED (v4.9.3): C-GETDENTS-OFFSET — never convert more internal records
+     * than the caller's buffer can hold.
+     *
+     * A linux_dirent64 record is at most twice the size of the internal
+     * ext2_dir_entry record it comes from (24 bytes for a 1-char name vs 12
+     * internal; the ratio only shrinks as the name grows), so reading at most
+     * count/2 internal bytes guarantees that every record converted fits in
+     * `count`.  The old code read a fixed 2 KiB chunk and then rewound
+     * filp->offset to `saved_off + raw_pos` — but raw_pos excludes records
+     * that did not fit AND excludes on-disk gaps (deleted entries), so the
+     * rewound offset could land in the middle of a directory record.  The next
+     * call then reported "ext2: corrupt dir entry" / EIO (observed with
+     * `ls` on a 400-entry ext2 directory: 42 names, then EIO).
+     */
+    size_t raw_want = GETDENTS_BUF_SIZE;
+    if ((size_t)count / 2 < raw_want) raw_want = (size_t)count / 2;
+    if (raw_want < 16) raw_want = 16;
+    if (raw_want > GETDENTS_BUF_SIZE) raw_want = GETDENTS_BUF_SIZE;
+
     /* Save current offset and use vfs_read to get raw directory data */
     off_t saved_off = filp->offset;
-    ssize_t raw_len = vfs_read(filp, raw_buf, GETDENTS_BUF_SIZE);
+    ssize_t raw_len = vfs_read(filp, raw_buf, raw_want);
     if (raw_len < 0) { kfree(raw_buf); current->t_errno = (int)(-raw_len); return -1; }
     if (raw_len == 0) { kfree(raw_buf); return 0; }
 
@@ -5115,12 +5317,26 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
      * the caller's buffer permanently (each call lost up to a whole
      * 2 KiB chunk).  If not even one entry fits, report EINVAL instead
      * of returning 0 and looping forever.
+     *
+     * FIXED (v4.9.3): C-GETDENTS-OFFSET — with raw_want sized to count/2 every
+     * record does fit, so `saved_off + raw_pos` is only used as a fallback for
+     * the "no room at all" case.  Normally the file offset is left where
+     * vfs_read() advanced it, which is the filesystem's own (on-disk) position
+     * and therefore always a valid resume point.  Rewinding to
+     * saved_off + raw_pos was wrong for any directory whose byte stream has
+     * holes (deleted entries skipped by the filesystem), because that value is
+     * a compacted-stream offset, not a directory offset.
      */
     if (out_pos == 0 && raw_pos == 0) {
         current->t_errno = EINVAL;
         return -1;
     }
-    filp->offset = saved_off + (off_t)raw_pos;
+    if (raw_pos < (size_t)raw_len) {
+        /* Some records were not converted (only possible when the caller's
+         * buffer was smaller than the minimum record set): do not advance past
+         * them, resume at the compacted position. */
+        filp->offset = saved_off + (off_t)raw_pos;
+    }
 
     return (long)out_pos;
 }
@@ -5342,11 +5558,13 @@ long sys_setresgid(int rgid, int egid, int sgid) {
  * Supported operations:
  *   FUTEX_WAIT / FUTEX_WAIT_BITSET / FUTEX_WAKE /
  *   FUTEX_REQUEUE / FUTEX_CMP_REQUEUE
- * FUTEX_PRIVATE_FLAG (bit 7) and FUTEX_CLOCK_REALTIME (bit 8) are
- * accepted and masked off: there are no shared-address-space thread
- * groups yet, so the private fast path is the only path, and clock
- * selection does not apply (the monotonic uptime tick is used for
- * both; absolute-realtime semantics are not implemented yet).
+ * FUTEX_PRIVATE_FLAG (bit 7) is accepted and masked off: there is a single
+ * shared futex table keyed by (address space, uaddr), so the private fast
+ * path is the only path and the flag changes nothing.
+ *
+ * FIXED (1.0): FUTEX-CLOCK-RT — FUTEX_CLOCK_REALTIME (bit 8) is now honoured
+ * and FUTEX_WAIT_BITSET timeouts are absolute, as on Linux.  Both used to be
+ * treated as relative monotonic ticks (see the deadline code below).
  * FIXED (v4.5.1): FUTEX-002 — WAIT timeouts are enforced with the
  * same deadline mechanism as nanosleep (sleep_until + sleepers_inc);
  * the utime slot carries the requeue count for the requeue ops,
@@ -5357,6 +5575,7 @@ long sys_setresgid(int rgid, int egid, int sgid) {
 #define FUTEX_REQUEUE        3
 #define FUTEX_CMP_REQUEUE    4
 #define FUTEX_WAIT_BITSET    9
+#define FUTEX_WAKE_BITSET   10
 #define FUTEX_PRIVATE_FLAG   128
 #define FUTEX_CLOCK_REALTIME 256
 
@@ -5374,15 +5593,34 @@ long sys_setresgid(int rgid, int egid, int sgid) {
  *  - Wakeups go through task_wakeup(), the only legal re-queue entry.
  */
 #define MAX_FUTEX_WAITERS 64
+/* Slot states.  FIXED (v4.9.3): B-FUTEX-STATE — a woken waiter used to be
+ * unrecoverable: futex_wake_one_unlocked() set was_woken = 1 and then
+ * immediately cleared the slot, so futex_was_woken() (which requires
+ * used && was_woken) could never observe it.  The waiter therefore always
+ * looked like a timeout, and a FUTEX_WAKE arriving after the deadline was
+ * reported to userspace as ETIMEDOUT.  A woken slot now stays in FUTEX_REAP
+ * until the waiter itself reaps it. */
+#define FUTEX_SLOT_FREE  0
+#define FUTEX_SLOT_WAIT  1
+#define FUTEX_SLOT_REAP  2
 static struct {
     uint64_t key;            /* FIXED (v4.7.0): physical page + offset */
     struct task_struct *task;
     uint32_t bitset;
     uint64_t deadline;       /* FUTEX-002: uptime tick deadline, 0 = none */
     int was_woken;           /* FUTEX-002: is the slot being released by futex_wake? */
-    int used;
+    int used;                /* FUTEX_SLOT_* */
 } futex_waiters[MAX_FUTEX_WAITERS];
 static spinlock_t futex_lock = { 0 };
+
+static void futex_slot_clear(int i) {
+    futex_waiters[i].was_woken = 0;
+    futex_waiters[i].used = FUTEX_SLOT_FREE;
+    futex_waiters[i].task = NULL;
+    futex_waiters[i].key = 0;
+    futex_waiters[i].bitset = 0;
+    futex_waiters[i].deadline = 0;
+}
 
 static void futex_wake_one_unlocked(int i) {
     struct task_struct *t = futex_waiters[i].task;
@@ -5392,12 +5630,10 @@ static void futex_wake_one_unlocked(int i) {
          * so the waiter was never scheduled again. */
         task_wakeup(t);
         futex_waiters[i].was_woken = 1;
+        futex_waiters[i].used = FUTEX_SLOT_REAP;
+        return;
     }
-    futex_waiters[i].used = 0;
-    futex_waiters[i].task = NULL;
-    futex_waiters[i].key = 0;
-    futex_waiters[i].bitset = 0;
-    futex_waiters[i].deadline = 0;
+    futex_slot_clear(i);
 }
 
 /*
@@ -5430,13 +5666,17 @@ static uint64_t futex_key(const int *uaddr) {
     return ((uint64_t)(current ? (uint64_t)current->pid : 0) << 48) ^ va;
 }
 
-static int futex_wake(int *uaddr, int max_wake) {
+static int futex_wake_bitset(int *uaddr, int max_wake, uint32_t bitset) {
     int woken = 0;
     uint64_t key = futex_key(uaddr);
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS && woken < max_wake; i++) {
-        if (futex_waiters[i].used &&
-            futex_waiters[i].key == key) {
+        /* FIXED (v4.9.3): B-FUTEX-BITSET — honour the wake bitset: only
+         * waiters whose WAIT_BITSET intersects it may be woken (Linux).  The
+         * old code ignored the bitset entirely. */
+        if (futex_waiters[i].used == FUTEX_SLOT_WAIT &&
+            futex_waiters[i].key == key &&
+            (futex_waiters[i].bitset & bitset) != 0) {
             futex_wake_one_unlocked(i);
             woken++;
         }
@@ -5454,7 +5694,7 @@ static int futex_requeue(int *src, int max_wake, int *dst, int max_requeue) {
     uint64_t dst_key = futex_key(dst);
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
-        if (!futex_waiters[i].used ||
+        if (futex_waiters[i].used != FUTEX_SLOT_WAIT ||
             futex_waiters[i].key != src_key) continue;
         if (futex_waiters[i].task && futex_waiters[i].task->state == TASK_BLOCKED) {
             if (max_wake > 0) {
@@ -5517,7 +5757,7 @@ static int futex_wait_atomic(int *uaddr, int val, uint32_t bitset,
 
     int slot = -1;
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
-        if (!futex_waiters[i].used) { slot = i; break; }
+        if (futex_waiters[i].used == FUTEX_SLOT_FREE) { slot = i; break; }
     }
     if (slot < 0) {
         spin_unlock(&futex_lock);
@@ -5529,7 +5769,7 @@ static int futex_wait_atomic(int *uaddr, int val, uint32_t bitset,
     futex_waiters[slot].bitset   = bitset;
     futex_waiters[slot].deadline = deadline;
     futex_waiters[slot].was_woken = 0;
-    futex_waiters[slot].used     = 1;
+    futex_waiters[slot].used     = FUTEX_SLOT_WAIT;
 
     if (has_timeout) {
         current->sleep_until = deadline;
@@ -5548,12 +5788,15 @@ static int futex_wait_atomic(int *uaddr, int val, uint32_t bitset,
 }
 
 /* FUTEX-002: was this task released by futex_wake (rather than a
- * timeout)?  Must be called before futex_wait_remove(). */
+ * timeout)?  Must be called before futex_wait_remove().
+ * FIXED (v4.9.3): B-FUTEX-STATE — a woken waiter now sits in FUTEX_SLOT_REAP
+ * with was_woken set, so this actually reports the wake reason. */
 static int futex_was_woken(struct task_struct *task) {
     int woken = 0;
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
-        if (futex_waiters[i].used && futex_waiters[i].task == task &&
+        if (futex_waiters[i].used == FUTEX_SLOT_REAP &&
+            futex_waiters[i].task == task &&
             futex_waiters[i].was_woken) {
             woken = 1;
             break;
@@ -5563,11 +5806,16 @@ static int futex_was_woken(struct task_struct *task) {
     return woken;
 }
 
+/* FIXED (v4.9.3): B-FUTEX-STATE — reap this task's slot without waking it.
+ * The old code called futex_wake_one_unlocked() here, i.e. task_wakeup() on a
+ * task that was already running. */
 static void futex_wait_remove(struct task_struct *task) {
     spin_lock(&futex_lock);
     for (int i = 0; i < MAX_FUTEX_WAITERS; i++) {
-        if (futex_waiters[i].used && futex_waiters[i].task == task) {
-            futex_wake_one_unlocked(i);
+        if ((futex_waiters[i].used == FUTEX_SLOT_WAIT ||
+             futex_waiters[i].used == FUTEX_SLOT_REAP) &&
+            futex_waiters[i].task == task) {
+            futex_slot_clear(i);
         }
     }
     spin_unlock(&futex_lock);
@@ -5605,7 +5853,21 @@ static long sys_futex(int *uaddr, int futex_op, int val,
         /* FIXED (v4.5.1): FUTEX-002 — enforce the WAIT timeout with the
          * same deadline mechanism as nanosleep.  A zero timeout returns
          * ETIMEDOUT immediately (Linux semantics); a NULL timeout blocks
-         * indefinitely. */
+         * indefinitely.
+         *
+         * FIXED (1.0): FUTEX-CLOCK-RT — two ABI gaps closed here.
+         *
+         *  1. FUTEX_CLOCK_REALTIME was masked off, so an absolute realtime
+         *     deadline was interpreted as a monotonic tick count.  With a
+         *     ~2026 wall clock that is ~56 years, i.e. an effective
+         *     "forever"; once condition variables are layered on top the
+         *     error becomes a silent hang rather than a visible bug.
+         *  2. FUTEX_WAIT_BITSET timeouts are ABSOLUTE in the selected clock
+         *     (Linux); only FUTEX_WAIT is relative.  The old code treated
+         *     both as relative.
+         *
+         * FUTEX_CLOCK_REALTIME is only defined for FUTEX_WAIT_BITSET, so
+         * combining it with FUTEX_WAIT is EINVAL, as on Linux. */
         uint64_t deadline = 0;
         if (timeout) {
             if (!user_addr_range_ok(timeout, sizeof(struct timespec))) {
@@ -5615,17 +5877,40 @@ static long sys_futex(int *uaddr, int futex_op, int val,
             if (safe_copy_from_user(&ts, timeout, sizeof(ts)) != 0) {
                 current->t_errno = EFAULT; return -1;
             }
+            /* FIXED (v4.9.3): B-FUTEX-TIMEOUT — struct timespec's fields are
+             * unsigned in this tree, so a "negative" tv_nsec arrives as a huge
+             * value and is rejected by the range check below (it used to be
+             * accepted and then produced a garbage tick count).  tv_sec is
+             * clamped to the same 24h ceiling as nanosleep. */
             if (ts.tv_nsec > 999999999) {
                 current->t_errno = EINVAL; return -1;
             }
+            int clock_rt = (futex_op & FUTEX_CLOCK_REALTIME) != 0;
+            if (clock_rt && cmd != FUTEX_WAIT_BITSET) {
+                current->t_errno = EINVAL; return -1;
+            }
+
             uint64_t sec = (uint64_t)ts.tv_sec;
             if (sec > 86400) sec = 86400;      /* cap ~24h (matches nanosleep) */
             uint64_t target_ms = sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-            uint64_t target_ticks = target_ms / 10;   /* 100 Hz tick */
-            if (target_ticks == 0) {
-                current->t_errno = ETIMEDOUT; return -1;  /* zero timeout */
+            uint64_t now_ms = clock_now_ms(clock_rt);
+
+            if (cmd == FUTEX_WAIT_BITSET) {
+                /* Absolute deadline in the requested clock. */
+                if (target_ms <= now_ms) {
+                    current->t_errno = ETIMEDOUT; return -1;
+                }
+                uint64_t delta_ms = target_ms - now_ms;
+                uint64_t delta_ticks = (delta_ms + TICK_MS - 1) / TICK_MS;
+                deadline = perf.uptime_ticks + delta_ticks;
+            } else {
+                /* FUTEX_WAIT: relative. */
+                uint64_t target_ticks = target_ms / TICK_MS;
+                if (target_ticks == 0) {
+                    current->t_errno = ETIMEDOUT; return -1;  /* zero timeout */
+                }
+                deadline = perf.uptime_ticks + target_ticks;
             }
-            deadline = perf.uptime_ticks + target_ticks;
         }
 
         /* M4: enqueue + block in one critical section (see
@@ -5662,7 +5947,12 @@ static long sys_futex(int *uaddr, int futex_op, int val,
         }
         return 0;
     } else if (cmd == FUTEX_WAKE) {
-        return futex_wake(uaddr, val);
+        return futex_wake_bitset(uaddr, val, 0xFFFFFFFFu);
+    } else if (cmd == FUTEX_WAKE_BITSET) {
+        /* FIXED (v4.9.3): B-FUTEX-BITSET — WAIT_BITSET waits are only
+         * wakeable through WAKE_BITSET with an intersecting mask. */
+        if (val3 == 0) { current->t_errno = EINVAL; return -1; }
+        return futex_wake_bitset(uaddr, val, (uint32_t)val3);
     } else if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) {
         if (!uaddr2 || !user_addr_range_ok(uaddr2, sizeof(int))) {
             current->t_errno = EFAULT; return -1;
@@ -5797,7 +6087,7 @@ void sys_clear_child_tid(struct task_struct *t) {
         int zero = 0;
         (void)safe_copy_to_user(p, &zero, sizeof(int));
         /* Wake anyone waiting on the tid (pthread_join path). */
-        (void)futex_wake(p, 0x7fffffff);
+        (void)futex_wake_bitset(p, 0x7fffffff, 0xFFFFFFFFu);
     }
 }
 
@@ -5813,15 +6103,21 @@ static long sys_set_tid_address(int *tidptr) {
  * POSIX (v4.2.6): SYS_TGKILL — Send signal to thread group
  * ================================================================ */
 static long sys_tgkill(int tgid, int tid, int sig) {
-    /* Simplified: route to kill() which handles signal delivery.
-     * FIXED (v4.5.0): P1-TGKILL — enforce the same kill permission that
-     * sys_kill uses; previously tgkill bypassed cap_can_kill entirely. */
-    (void)tgid;
+    /* FIXED (v4.5.0): P1-TGKILL — enforce the same kill permission that
+     * sys_kill uses; previously tgkill bypassed cap_can_kill entirely.
+     * FIXED (1.0): THREAD-GROUP — deliver to exactly one thread (pthread_kill
+     * must not hit the whole group) and verify the tgid, as Linux does. */
     if (!cap_can_kill(current, tid)) {
         current->t_errno = EPERM;
         return -1;
     }
-    return do_sys_kill(tid, sig);
+    extern int do_sys_tkill(int tid, int sig);
+    struct task_struct *t = find_task_by_pid(tid);
+    if (!t) { current->t_errno = ESRCH; return -1; }
+    int real_tgid = t->tgid;
+    task_put(t);
+    if (tgid > 0 && tgid != real_tgid) { current->t_errno = ESRCH; return -1; }
+    return do_sys_tkill(tid, sig);
 }
 
 /* ================================================================
@@ -5984,7 +6280,7 @@ static long sys_mkdirat(int dirfd, const char *path, int mode) {
     char kpath[256];
     if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
         return -1;
-    return sys_mkdir(kpath, mode);
+    return k_mkdir(kpath, mode);
 }
 
 /* ================================================================
@@ -5996,7 +6292,7 @@ static long sys_mknodat(int dirfd, const char *path, int mode, unsigned int dev)
     char kpath[256];
     if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
         return -1;
-    return sys_mknod(kpath, mode, dev);
+    return k_mknod(kpath, mode, dev);
 }
 
 /* ================================================================
@@ -6011,7 +6307,7 @@ static long sys_fchownat(int dirfd, const char *path, int uid, int gid, int flag
         current->t_errno = EOPNOTSUPP;
         return -1;
     }
-    return sys_chown(kpath, uid, gid);
+    return k_chown(kpath, uid, gid);
 }
 
 /* ================================================================
@@ -6023,9 +6319,9 @@ static long sys_unlinkat(int dirfd, const char *path, int flags) {
     if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
         return -1;
     if (flags & 0x200) { /* AT_REMOVEDIR */
-        return sys_rmdir(kpath);
+        return k_rmdir(kpath);
     }
-    return sys_unlink(kpath);
+    return k_unlink(kpath);
 }
 
 /* ================================================================
@@ -6042,7 +6338,7 @@ static long sys_linkat(int olddirfd, const char *oldpath,
     if (sys_resolve_dirfd_path(newdirfd, newpath, knew, sizeof(knew)) != 0)
         return -1;
     if (flags & 0x100) { current->t_errno = EOPNOTSUPP; return -1; } /* AT_SYMLINK_FOLLOW n/a */
-    return sys_link(kold, knew);
+    return k_link(kold, knew);
 }
 
 /* ================================================================
@@ -6054,7 +6350,7 @@ static long sys_symlinkat(const char *target, int newdirfd,
     char klink[256];
     if (sys_resolve_dirfd_path(newdirfd, linkpath, klink, sizeof(klink)) != 0)
         return -1;
-    return sys_symlink(target, klink);
+    return k_symlink(target, (int)strlen(target), klink);
 }
 
 /* ================================================================
@@ -6065,7 +6361,7 @@ static long sys_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz
     char kpath[256];
     if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
         return -1;
-    return sys_readlink(kpath, buf, bufsize);
+    return k_readlink(kpath, buf, bufsize);
 }
 
 /* ================================================================
@@ -6076,7 +6372,7 @@ static long sys_fchmodat(int dirfd, const char *path, int mode) {
     char kpath[256];
     if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
         return -1;
-    return sys_chmod(kpath, mode);
+    return k_chmod(kpath, mode);
 }
 
 /* ================================================================
@@ -6097,7 +6393,7 @@ static long sys_faccessat(int dirfd, const char *path, int mode, int flags) {
     char kpath[256];
     if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
         return -1;
-    return sys_access(kpath, mode);
+    return k_access(kpath, mode);
 }
 
 /* ================================================================
@@ -6319,7 +6615,8 @@ static long sys_lstat(const char *path, struct kstat_ext *buf) {
     /* FIXED (v4.6.0): RPT-§10.1 — lstat() must NOT follow the final
      * symlink.  It used to alias stat(), which was harmless only while
      * vfs_lookup() never followed links; now the resolver follows them, so
-     * lstat has to use the no-follow lookup to report the link itself. */
+     * lstat has to use the no-follow lookup to report the link itself.
+     * FIXED (1.0): AT-KPATH — shares k_stat() with the *at() family. */
     if (!path || !buf) { current->t_errno = EFAULT; return -1; }
     if (!user_addr_range_ok(buf, sizeof(struct kstat_ext))) {
         current->t_errno = EFAULT; return -1;
@@ -6328,13 +6625,7 @@ static long sys_lstat(const char *path, struct kstat_ext *buf) {
     int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
     if (len < 0) { current->t_errno = EFAULT; return -1; }
     kpath[len] = '\0';
-
-    struct inode *inode = vfs_lookup_nofollow(kpath);
-    if (!inode) {
-        if (current->t_errno != ENAMETOOLONG) current->t_errno = ENOENT;
-        return -1;
-    }
-    return kstat_ext_fill(inode, buf);
+    return k_stat(kpath, buf, 0);
 }
 
 /* ================================================================
@@ -6530,22 +6821,42 @@ static long sys_clock_getres(int clk_id, struct timespec *res) {
     return 0;
 }
 
-/* renameat -> rename (dirfd ignored) */
+/* renameat: real dirfd resolution on BOTH sides.
+ *
+ * FIXED (1.0): AT-DIRFD — this wrapper used to drop both dirfd arguments and
+ * call rename() on the raw strings, so renameat(dirfd_a, "x", dirfd_b, "y")
+ * looked the paths up relative to the CWD instead of the two directories.
+ * The kernel already had sys_resolve_dirfd_path() (used by every other *at
+ * call); use it here too. */
 static long sys_renameat(int olddirfd, const char *oldpath,
                          int newdirfd, const char *newpath) {
-    (void)olddirfd; (void)newdirfd;
-    return sys_rename(oldpath, newpath);
+    char kold[256], knew[256];
+    if (sys_resolve_dirfd_path(olddirfd, oldpath, kold, sizeof(kold)) != 0)
+        return -1;
+    if (sys_resolve_dirfd_path(newdirfd, newpath, knew, sizeof(knew)) != 0)
+        return -1;
+    return k_rename(kold, knew);
 }
 
-/* newfstatat: honour AT_SYMLINK_NOFOLLOW (0x100) by using lstat().
- * FIXED (v4.6.0): RPT-§10.1 — flags was ignored while vfs_lookup() now
- * follows symlinks; dirfd-relative resolution is still not implemented. */
+/* newfstatat: honour BOTH AT_SYMLINK_NOFOLLOW and a real dirfd.
+ * FIXED (1.0): AT-DIRFD — dirfd was discarded ("(void)dirfd"), so
+ * fstatat(dirfd, "file", ...) resolved against the CWD. */
 #define AT_SYMLINK_NOFOLLOW 0x100
 static long sys_newfstatat(int dirfd, const char *path,
                            struct kstat_ext *buf, int flags) {
-    (void)dirfd;
-    if (flags & AT_SYMLINK_NOFOLLOW) return sys_lstat(path, buf);
-    return sys_stat(path, buf);
+    char kpath[256];
+    if (path && path[0] != '/') {
+        if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
+            return -1;
+    } else {
+        const char *src = path;
+        if (!src) { current->t_errno = EFAULT; return -1; }
+        int len = strncpy_from_user(kpath, src, sizeof(kpath) - 1);
+        if (len < 0) { current->t_errno = EFAULT; return -1; }
+        kpath[len] = '\0';
+    }
+    if (flags & AT_SYMLINK_NOFOLLOW) return k_stat(kpath, buf, 0);
+    return k_stat(kpath, buf, 1);
 }
 
 /* futimesat / utime: timestamps not tracked — no-op success */
@@ -7195,22 +7506,23 @@ static long sys_clone(unsigned long flags, void *stack, void *ptid,
         return pid;
     }
 
-    long pid = sys_fork((int)(flags | 0x00000200 /* CLONE_THREAD */),
-                        (uint64_t)(uintptr_t)stack);
+    /*
+     * FIXED (1.0): FORK-FRAME-RACE (2) — cleartid/tls are handed to
+     * sys_fork_ex(), which installs them while the child is still
+     * TASK_BLOCKED.  Looking the child up afterwards and writing into it
+     * raced with the child exiting and being freed.
+     */
+    int want_ctid = (flags & CLONE_CHILD_CLEARTID) && ctid &&
+                    user_addr_range_ok(ctid, sizeof(int));
+    int want_tls  = (flags & CLONE_SETTLS) && tls;
+
+    long pid = sys_fork_ex((int)(flags | 0x00000200 /* CLONE_THREAD */),
+                           (uint64_t)(uintptr_t)stack,
+                           want_ctid ? (void *)ctid : NULL,
+                           want_tls ? (void *)tls : NULL);
     if (pid <= 0) return pid;
 
     int cpid = (int)pid;
-
-    /* cleartid / tls 属于**子任务**，用 pid 查回来（带一次引用）。 */
-    struct task_struct *child = task_get_by_pid(cpid);
-    if (child) {
-        if ((flags & CLONE_CHILD_CLEARTID) && ctid &&
-            user_addr_range_ok(ctid, sizeof(int)))
-            child->clear_child_tid = (uintptr_t)ctid;
-        if ((flags & CLONE_SETTLS) && tls)
-            child->fs_base = (uint64_t)(uintptr_t)tls;
-        task_put(child);
-    }
 
     if ((flags & CLONE_PARENT_SETTID) && ptid &&
         user_addr_range_ok(ptid, sizeof(int)))

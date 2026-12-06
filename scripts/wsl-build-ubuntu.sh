@@ -18,9 +18,12 @@ sudo apt update
 # FIXED (v4.6.0): RPT-§16.2 — mtools and python3 are required by the
 # iso/embed targets; they were missing, so `make iso` failed on a clean
 # machine set up by this script.  qemu-utils provides qemu-img.
+# FIXED (v4.9.3): SQFS-DEP — squashfs-tools (mksquashfs) is required by
+# `make iso`/`make sqfs` as well.
 sudo apt install -y build-essential binutils make gcc g++ nasm grub-pc-bin \
     grub-efi-amd64-bin \
-    xorriso mtools qemu-system-x86 qemu-utils python3 python3-yaml
+    xorriso mtools qemu-system-x86 qemu-utils python3 python3-yaml \
+    squashfs-tools
 
 # Create simple wrappers for x86_64-elf-* if cross tools are not installed
 for tool in gcc ld objcopy; do

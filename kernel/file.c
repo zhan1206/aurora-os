@@ -156,27 +156,153 @@ static struct unix_sock *fd_entry_unix(uintptr_t payload) {
     return sk;
 }
 
+/* ================================================================
+ * FIXED (1.0): CLONE_FILES — refcounted descriptor table.
+ *
+ * A thread created with CLONE_FILES must see the descriptors its siblings
+ * open, close and dup.  The table is therefore a heap object shared by every
+ * task whose fd_shared pointer references it; a task that does not share
+ * points at its own inline arrays (fd_local / fd_local_flags).
+ *
+ * fd_create_lock serializes the array mutations of ALL tables: the arrays are
+ * small and the critical sections are a few instructions long, so one global
+ * lock is cheaper than per-table bookkeeping and cannot be nested with a
+ * filesystem lock (it is never held across a vfs_* call).
+ * ================================================================ */
+struct fd_table_shared {
+    int       refs;
+    uintptr_t entries[MAX_FDS];
+    uint32_t  flags[MAX_FDS];
+};
+
+static spinlock_t fd_create_lock = { 0 };
+
 /* Allocate the lowest free fd slot >= 3 (0/1/2 are the console fds,
  * which sys_read/sys_write handle by number unless a real descriptor has
  * been installed there via dup2, e.g. shell redirection). */
 static int fd_alloc_slot(struct task_struct *t, uintptr_t entry) {
-    if (!t || entry == FD_ENTRY_FREE) return -1;
+    if (!t || !t->fd_table || entry == FD_ENTRY_FREE) return -1;
+    spin_lock(&fd_create_lock);
     for (int i = 3; i < MAX_FDS; ++i) {
         if (t->fd_table[i] == FD_ENTRY_FREE) {
             t->fd_table[i] = entry;
             t->fd_flags[i] = 0;
+            spin_unlock(&fd_create_lock);
             return i;
         }
     }
+    spin_unlock(&fd_create_lock);
     return -1;
 }
 
 void fd_table_init(struct task_struct *t) {
     if (!t) return;
+    t->fd_shared = NULL;
+    t->fd_table  = t->fd_local;
+    t->fd_flags  = t->fd_local_flags;
     for (int i = 0; i < MAX_FDS; ++i) {
         t->fd_table[i] = FD_ENTRY_FREE;  /* all bits set = unused */
         t->fd_flags[i] = 0;              /* FIXED (v4.5.0): P0-23 */
     }
+}
+
+/*
+ * fd_table_share — make @child share @parent's descriptor table.
+ *
+ * Called from clone() when CLONE_FILES is set.  If the parent is still using
+ * its inline arrays they are moved into a heap object first, so that both
+ * tasks reference the same one.  Returns 0 on success, -1 on ENOMEM (the
+ * caller must then fail the clone: silently falling back to two independent
+ * tables would break the exact contract the caller asked for).
+ */
+int fd_table_share(struct task_struct *parent, struct task_struct *child) {
+    if (!parent || !child) return -1;
+
+    struct fd_table_shared *sh = parent->fd_shared;
+    if (!sh) {
+        sh = (struct fd_table_shared *)kmalloc(sizeof(*sh));
+        if (!sh) return -1;
+        sh->refs = 1;
+        for (int i = 0; i < MAX_FDS; i++) {
+            sh->entries[i] = parent->fd_table[i];
+            sh->flags[i]   = parent->fd_flags[i];
+        }
+        parent->fd_shared = sh;
+        parent->fd_table  = sh->entries;
+        parent->fd_flags  = sh->flags;
+    }
+
+    sh->refs++;
+    child->fd_shared = sh;
+    child->fd_table  = sh->entries;
+    child->fd_flags  = sh->flags;
+    return 0;
+}
+
+/*
+ * fd_table_prepare_shared — reserve a share reference BEFORE create_task().
+ *
+ * clone(CLONE_FILES) must not fail after the child task exists: unwinding a
+ * half-created task (registered pid, kernel stack, possibly a shared CR3) is
+ * exactly the class of rollback this kernel avoids.  The reference for the
+ * future child is taken up front; fd_table_attach() consumes it.
+ *
+ * Returns the shared table (refs already counted for the child) or NULL when
+ * the allocation fails; fd_table_abort_shared() gives the reference back.
+ */
+struct fd_table_shared *fd_table_prepare_shared(struct task_struct *parent) {
+    if (!parent) return NULL;
+    struct fd_table_shared *sh = parent->fd_shared;
+    if (!sh) {
+        sh = (struct fd_table_shared *)kmalloc(sizeof(*sh));
+        if (!sh) return NULL;
+        sh->refs = 1;
+        for (int i = 0; i < MAX_FDS; i++) {
+            sh->entries[i] = parent->fd_table[i];
+            sh->flags[i]   = parent->fd_flags[i];
+        }
+        parent->fd_shared = sh;
+        parent->fd_table  = sh->entries;
+        parent->fd_flags  = sh->flags;
+    }
+    sh->refs++;               /* reference reserved for the child */
+    return sh;
+}
+
+void fd_table_attach(struct task_struct *child, struct fd_table_shared *sh) {
+    if (!child || !sh) return;
+    child->fd_shared = sh;
+    child->fd_table  = sh->entries;
+    child->fd_flags  = sh->flags;
+}
+
+void fd_table_abort_shared(struct fd_table_shared *sh) {
+    if (!sh) return;
+    spin_lock(&fd_create_lock);
+    int last = (--sh->refs <= 0);
+    spin_unlock(&fd_create_lock);
+    if (last) kfree(sh);
+}
+
+/*
+ * fd_table_release — drop this task's reference to its table.
+ *
+ * The descriptors themselves are closed by fd_close_all() on process exit;
+ * this only frees the shared container when the last referencing task goes
+ * away.  A task that still owns its inline arrays has nothing to do.
+ */
+void fd_table_release(struct task_struct *t) {
+    if (!t || !t->fd_shared) return;
+    struct fd_table_shared *sh = t->fd_shared;
+    t->fd_shared = NULL;
+    t->fd_table  = t->fd_local;
+    t->fd_flags  = t->fd_local_flags;
+    fd_table_init(t);
+
+    spin_lock(&fd_create_lock);
+    int last = (--sh->refs <= 0);
+    spin_unlock(&fd_create_lock);
+    if (last) kfree(sh);
 }
 
 /* FIXED (v4.5.0): P0-23 — per-fd flag accessors (FD_CLOEXEC) */
@@ -200,9 +326,11 @@ uintptr_t fd_entry_raw(struct task_struct *t, int fd) {
 }
 
 void fd_entry_clear(struct task_struct *t, int fd) {
-    if (!t || fd < 0 || fd >= MAX_FDS) return;
+    if (!t || !t->fd_table || fd < 0 || fd >= MAX_FDS) return;
+    spin_lock(&fd_create_lock);
     t->fd_table[fd] = FD_ENTRY_FREE;
     t->fd_flags[fd] = 0;
+    spin_unlock(&fd_create_lock);
 }
 
 int fd_entry_type_of(struct task_struct *t, int fd) {
@@ -408,6 +536,16 @@ int fd_close(struct task_struct *t, int fd) {
      * the process appeared to hang.  Detect the untagged case first.
      */
     if (FD_ENTRY_GET_TYPE(entry) == 0) {
+        /*
+         * FIXED (v4.9.3): UNIX-CLOSE-REF — validate the object before
+         * dereferencing it, exactly like fd_entry_unix()/fd_to_unix_sock()
+         * do: the payload must be a plausible pointer AND carry
+         * UNIX_SOCK_MAGIC (magic is cleared before the object is freed).
+         * unix_close() then drops ONE reference only: dup()/fork() added a
+         * reference each (unix_socket_fork()), so the peer link and the
+         * buffers survive until the last descriptor is closed.  A stale or
+         * already-released entry is simply cleared above and ignored.
+         */
         struct unix_sock *sk = fd_entry_unix(entry);
         if (sk) {
             unix_close(sk);

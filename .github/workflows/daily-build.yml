@@ -76,6 +76,9 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
+          # FIXED (v4.9.3): SQFS-DEP — `make iso` / `make sqfs` need
+          # mksquashfs (squashfs-tools); without it
+          # scripts/build_squashfs_image.sh exits 1 and the ISO job failed.
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential \
             xorriso \
@@ -84,7 +87,8 @@ jobs:
             mtools \
             qemu-system-x86 \
             qemu-utils \
-            python3
+            python3 \
+            squashfs-tools
 
       # ── Build Userspace ──────────────────────────────────────────
       # FIXED (v4.6.0): RPT-§4.22 — use the root Makefile entry point

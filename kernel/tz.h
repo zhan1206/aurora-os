@@ -81,6 +81,19 @@ int tz_offset_at(uint64_t epoch, int32_t *offset, const char **abbr);
 int tz_format_epoch(uint64_t epoch, int use_utc, char *buf, size_t bufsize);
 
 /*
+ * FIXED (1.0): LOGIN-TZ — the two strings the login banner needs, rendered in
+ * the system timezone (/etc/localtime):
+ *   time_out -> "HH:MM"
+ *   date_out -> "YYYY-MM-DD  Ddd"
+ *
+ * The banner used to print the raw RTC (UTC) while the shell's `date` printed
+ * local time, so the same boot showed two different clocks.  Returns 0 on
+ * success, -1 on a short buffer (or when no clock can be read).
+ */
+int tz_login_strings(char *time_out, size_t time_size,
+                     char *date_out, size_t date_size);
+
+/*
  * Materialise the embedded /etc/localtime (TZif v2, compiled in from
  * build/localtime_tzif.h) on the mounted root filesystem.  Called from
  * fs_init() after the root mount.  Returns 0 on success, -1 when the root

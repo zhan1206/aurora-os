@@ -874,9 +874,52 @@ static int virtio_blk_probe_device(struct pci_device *pci) {
     dev->is_legacy = 0;
 
     uint16_t dev_id = pci->device_id;
-    if (dev_id >= 0x1000 && dev_id <= 0x103F) {
-        dev->is_legacy = 1;
-        log_printf(LOG_LEVEL_INFO, "virtio-blk: legacy device detected\n");
+    int modern_capable = 0;
+
+    /*
+     * FIXED (v4.9.3): VIRTIO-BLK-TRANSPORT — mirror the probe order of
+     * virtio_net.c: parse the modern PCI capabilities first and use them
+     * whenever a common config capability exists, regardless of the device
+     * id.  QEMU's default virtio-blk-pci is a TRANSITIONAL device: id 0x1001
+     * (legacy range) with the full modern capability set.  The old code
+     * classified it as legacy from the id alone and forced the QUEUE_PFN
+     * path, so a modern-only device could never work.  Only a device with no
+     * usable modern capability falls back to legacy I/O; a modern-only
+     * device (id >= 0x1040) that fails capability parsing is an error
+     * instead of a bogus legacy attempt.
+     */
+    if (dev_id >= 0x1040) {
+        dev->is_legacy = 0;
+        modern_capable = 1;   /* must succeed, no legacy fallback */
+    } else if (dev_id >= 0x1000 && dev_id <= 0x103F) {
+        dev->is_legacy = 0;   /* try modern first */
+    } else {
+        log_printf(LOG_LEVEL_WARN,
+                   "virtio-blk: unexpected device id 0x%04x, trying modern\n",
+                   dev_id);
+    }
+
+    /* Enable bus mastering and memory space (needed before MMIO access) */
+    uint16_t cmd = pci_read_config16(pci->bus, pci->device, pci->function,
+                                     PCI_CONFIG_COMMAND);
+    cmd |= PCI_CMD_BUS_MASTER | PCI_CMD_MEMORY_SPACE;
+    pci_write_config16(pci->bus, pci->device, pci->function,
+                       PCI_CONFIG_COMMAND, cmd);
+
+    if (!dev->is_legacy) {
+        if (virtio_pci_parse_caps(dev, mmio_slot) == 0) {
+            log_printf(LOG_LEVEL_INFO,
+                       "virtio-blk: using modern (PCI capability) transport\n");
+        } else if (modern_capable) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-blk: modern-only device without usable capabilities\n");
+            kfree(dev);
+            return -1;
+        } else {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: no modern capabilities, using legacy I/O\n");
+            dev->is_legacy = 1;
+        }
     }
 
     if (dev->is_legacy) {
@@ -887,21 +930,8 @@ static int virtio_blk_probe_device(struct pci_device *pci) {
             return -1;
         }
         dev->legacy_io_base = (uint16_t)(bar0 & PCI_BAR_IO_MASK);
-    }
-
-    /* Enable bus mastering and memory space */
-    uint16_t cmd = pci_read_config16(pci->bus, pci->device, pci->function,
-                                     PCI_CONFIG_COMMAND);
-    cmd |= PCI_CMD_BUS_MASTER | PCI_CMD_MEMORY_SPACE;
-    pci_write_config16(pci->bus, pci->device, pci->function,
-                       PCI_CONFIG_COMMAND, cmd);
-
-    if (!dev->is_legacy) {
-        if (virtio_pci_parse_caps(dev, mmio_slot) != 0) {
-            log_printf(LOG_LEVEL_DEBUG,
-                       "virtio-blk: failed to parse PCI caps, trying legacy\n");
-            dev->is_legacy = 1;
-        }
+        log_printf(LOG_LEVEL_INFO, "virtio-blk: legacy BAR0 io=0x%x\n",
+                   dev->legacy_io_base);
     }
 
     if (virtio_device_init(dev) != 0) {

@@ -134,9 +134,10 @@ struct usb_device *usb_find_by_class(uint8_t class_code) {
     return NULL;
 }
 
-/* Identity mapping: virtual == physical for kernel heap */
-/* FIXED (v4.2.7): BUG-XHCI-7 - virt_to_phys macro for DMA correctness */
-#define virt_to_phys(vaddr) ((uint64_t)(uintptr_t)(vaddr))
+/* FIXED (v4.9.3): XHCI-BOUNCE-IN/BULK — the old virt_to_phys(vaddr) macro
+ * (a plain virtual-to-physical cast that only worked inside the 1 GiB
+ * identity map) is gone: caller buffers now go through the xhci_dma_alloc()
+ * bounce buffers used by the control-transfer path. */
 
 /* ================================================================
  * Real-time wait bounds
@@ -159,6 +160,28 @@ static int xhci_deadline_expired(uint64_t start_tsc, uint32_t timeout_ms) {
     uint64_t budget = (uint64_t)timeout_ms * XHCI_TSC_CYCLES_PER_MS;
     if (budget == 0) budget = XHCI_TSC_CYCLES_PER_MS;
     return (xhci_rdtsc() - start_tsc) >= budget;
+}
+
+/* ================================================================
+ * FIXED (v4.9.3): XHCI-SPEED-MAP — single Port Speed ID (PSI) mapping.
+ *
+ * Per xHCI 1.1 §4.19.1: 1 = Full Speed, 2 = Low Speed, 3 = High Speed,
+ * 4 = SuperSpeed, 5 = SuperSpeedPlus.  The returned value is also the speed
+ * code stored in the slot context (DW0 bits 23:20).  The cold-plug path and
+ * the hot-plug path used two different copies of this table; the hot-plug
+ * copy still said LOW=1/FULL=2, so a hot-plugged low-/full-speed device was
+ * programmed with the wrong EP0 max packet size and Address Device failed.
+ * Both sites now call this one helper so a third copy cannot drift.
+ * ================================================================ */
+static uint8_t xhci_port_speed_id_to_speed(uint32_t speed_id) {
+    switch (speed_id) {
+    case XHCI_PORT_SPEED_FULL:       return 1;
+    case XHCI_PORT_SPEED_LOW:        return 2;
+    case XHCI_PORT_SPEED_HIGH:       return 3;
+    case XHCI_PORT_SPEED_SUPER:      return 4;
+    case XHCI_PORT_SPEED_SUPER_PLUS: return 5;
+    default:                         return 3;   /* assume high speed */
+    }
 }
 
 static struct xhci_trb *xhci_ring_enqueue(struct xhci_transfer_ring *ring);
@@ -824,19 +847,8 @@ int xhci_reset_port(struct xhci_controller *hc, uint32_t port_index) {
 
     /* Read port speed */
     uint32_t speed_id = (portsc & XHCI_PORTSC_SPEED_MASK) >> XHCI_PORTSC_SPEED_SHIFT;
-    uint8_t speed = 0;
-    switch (speed_id) {
-        /* FIXED (v4.6.0): RPT-§12.1 — xHCI PSI values are 1 = Full Speed,
-         * 2 = Low Speed; the old table had them swapped, so low-speed
-         * devices were programmed with the full-speed slot context (and
-         * vice versa) and never enumerated. */
-        case XHCI_PORT_SPEED_FULL:   speed = 1; break;
-        case XHCI_PORT_SPEED_LOW:    speed = 2; break;
-        case XHCI_PORT_SPEED_HIGH:   speed = 3; break;
-        case XHCI_PORT_SPEED_SUPER:  speed = 4; break;
-        case XHCI_PORT_SPEED_SUPER_PLUS: speed = 5; break;
-        default: speed = 3; break; /* Assume high-speed */
-    }
+    /* FIXED (v4.9.3): XHCI-SPEED-MAP — one shared PSI mapping. */
+    uint8_t speed = xhci_port_speed_id_to_speed(speed_id);
 
     /* Issue port reset */
     portsc |= XHCI_PORTSC_PR;
@@ -1162,15 +1174,9 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
         }
 
         uint32_t speed_id = (portsc & XHCI_PORTSC_SPEED_MASK) >> XHCI_PORTSC_SPEED_SHIFT;
-        uint8_t speed = 0;
-        switch (speed_id) {
-            case XHCI_PORT_SPEED_LOW:       speed = 1; break;
-            case XHCI_PORT_SPEED_FULL:      speed = 2; break;
-            case XHCI_PORT_SPEED_HIGH:      speed = 3; break;
-            case XHCI_PORT_SPEED_SUPER:     speed = 4; break;
-            case XHCI_PORT_SPEED_SUPER_PLUS: speed = 5; break;
-            default: speed = 3; break;
-        }
+        /* FIXED (v4.9.3): XHCI-SPEED-MAP — use the one shared PSI mapping
+         * (previously this copy had LOW=1/FULL=2). */
+        uint8_t speed = xhci_port_speed_id_to_speed(speed_id);
 
         log_printf(LOG_LEVEL_INFO, "xHCI: port %d speed=%d, enumerating...\n", port_id, speed);
 
@@ -1800,6 +1806,66 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
  * doorbell.  The old HID poll loop only peeked at the event ring, so the
  * USB keyboard/mouse could never deliver a report.
  * ================================================================ */
+
+/*
+ * FIXED (v4.9.3): XHCI-BOUNCE-IN — interrupt-IN transfers used
+ * virt_to_phys(buf) on the caller's buffer, so the controller DMAed into it
+ * as if the virtual address were physical.  Only kernel heap inside the
+ * 1 GiB identity map is safe there.  As in get_descriptor(), the transfer
+ * now targets a bounce buffer from xhci_dma_alloc() and the completed bytes
+ * are copied back into the caller's buffer by _poll().  The TRB lives in the
+ * controller-owned ring between submit and poll, so the bounce buffer has to
+ * outlive _submit(): a small static table tracks the in-flight entry per
+ * (controller, slot, endpoint).  Only one transfer is in flight per endpoint
+ * (ring->pending), and the HID poll path is single-threaded.
+ */
+#define XHCI_INT_IN_BOUNCE_MAX 32
+
+struct xhci_int_in_bounce {
+    struct xhci_controller *hc;
+    uint8_t  slot_id;
+    uint8_t  ep_id;
+    uint16_t len;
+    void    *user_buf;
+    void    *dma_buf;
+    int      used;
+};
+
+static struct xhci_int_in_bounce int_in_bounce[XHCI_INT_IN_BOUNCE_MAX];
+
+static struct xhci_int_in_bounce *xhci_int_in_bounce_find(
+    struct xhci_controller *hc, uint8_t slot_id, uint8_t ep_id) {
+    for (int i = 0; i < XHCI_INT_IN_BOUNCE_MAX; i++) {
+        if (int_in_bounce[i].used && int_in_bounce[i].hc == hc &&
+            int_in_bounce[i].slot_id == slot_id &&
+            int_in_bounce[i].ep_id == ep_id) {
+            return &int_in_bounce[i];
+        }
+    }
+    return NULL;
+}
+
+static struct xhci_int_in_bounce *xhci_int_in_bounce_alloc(
+    struct xhci_controller *hc, uint8_t slot_id, uint8_t ep_id) {
+    for (int i = 0; i < XHCI_INT_IN_BOUNCE_MAX; i++) {
+        if (!int_in_bounce[i].used) {
+            memset(&int_in_bounce[i], 0, sizeof(int_in_bounce[i]));
+            int_in_bounce[i].used = 1;
+            int_in_bounce[i].hc = hc;
+            int_in_bounce[i].slot_id = slot_id;
+            int_in_bounce[i].ep_id = ep_id;
+            return &int_in_bounce[i];
+        }
+    }
+    return NULL;
+}
+
+static void xhci_int_in_bounce_release(struct xhci_int_in_bounce *b) {
+    if (!b) return;
+    if (b->dma_buf) xhci_dma_free(b->dma_buf);
+    memset(b, 0, sizeof(*b));
+}
+
 int xhci_interrupt_in_submit(struct xhci_controller *hc, uint8_t slot_id,
                              uint8_t ep_id, void *buf, uint16_t len) {
     if (!hc || !buf || len == 0 || slot_id == 0 || slot_id > hc->max_slots) return -1;
@@ -1812,14 +1878,36 @@ int xhci_interrupt_in_submit(struct xhci_controller *hc, uint8_t slot_id,
     if (!ring->trbs) return -1;
     if (ring->pending) return 0;    /* one transfer in flight per endpoint */
 
+    /* FIXED (v4.9.3): XHCI-BOUNCE-IN — DMA-safe bounce buffer instead of
+     * handing the controller the caller's virtual address. */
+    struct xhci_int_in_bounce *b = xhci_int_in_bounce_find(hc, slot_id, ep_id);
+    if (b) xhci_int_in_bounce_release(b);   /* stale, completion never polled */
+    b = xhci_int_in_bounce_alloc(hc, slot_id, ep_id);
+    if (!b) {
+        log_printf(LOG_LEVEL_WARN, "xHCI: no bounce slot for interrupt-IN\n");
+        return -1;
+    }
+    uint64_t dma_phys = 0;
+    void *dma_buf = xhci_dma_alloc(len, &dma_phys);
+    if (!dma_buf) {
+        xhci_int_in_bounce_release(b);
+        return -1;
+    }
+    b->user_buf = buf;
+    b->len = len;
+    b->dma_buf = dma_buf;
+
     struct xhci_trb trb;
     memset(&trb, 0, sizeof(trb));
-    trb.parameter = virt_to_phys(buf);
+    trb.parameter = dma_phys;
     trb.status = (uint32_t)len & XHCI_TRB_LEN_MASK;
     trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
                 | XHCI_TRB_IOC;
 
-    xhci_ring_enqueue_trb(ring, &trb);
+    if (xhci_ring_enqueue_trb(ring, &trb) == 0) {
+        xhci_int_in_bounce_release(b);
+        return -1;
+    }
     ring->pending = 1;
     ring->pending_len = len;
 
@@ -1847,16 +1935,29 @@ int xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,
     xhci_clear_interrupt_pending(hc);
     ring->pending = 0;
 
+    /* FIXED (v4.9.3): XHCI-BOUNCE-IN — find and release the bounce entry
+     * that _submit() parked for this endpoint. */
+    struct xhci_int_in_bounce *b = xhci_int_in_bounce_find(hc, slot_id, ep_id);
+
     if (rec.cc != XHCI_CC_SUCCESS && rec.cc != XHCI_CC_SHORT_PACKET) {
         log_printf(LOG_LEVEL_WARN,
                    "xHCI: interrupt-IN failed on slot %u ep %u (cc=%u)\n",
                    (unsigned)slot_id, (unsigned)ep_id, (unsigned)rec.cc);
+        xhci_int_in_bounce_release(b);
         return -1;
     }
 
     uint32_t residual = rec.residual;
     if (residual > ring->pending_len) residual = ring->pending_len;
-    if (transferred) *transferred = ring->pending_len - residual;
+    uint32_t moved = ring->pending_len - residual;
+    if (b) {
+        if (moved > (uint32_t)b->len) moved = (uint32_t)b->len;
+        if (moved > 0 && b->user_buf && b->dma_buf) {
+            memcpy(b->user_buf, b->dma_buf, (size_t)moved);
+        }
+        xhci_int_in_bounce_release(b);
+    }
+    if (transferred) *transferred = moved;
     return 1;
 }
 
@@ -1883,10 +1984,30 @@ int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
     if (ring->pending) return 0;          /* one TD in flight per endpoint */
     if (len > XHCI_TRB_LEN_MASK) return -1;
 
+    /*
+     * FIXED (v4.9.3): XHCI-BOUNCE-BULK — the TRB used virt_to_phys(buf), a
+     * plain cast: the controller DMAs the caller's buffer as if it were a
+     * physical address.  That is only valid inside the 1 GiB identity map
+     * (kernel heap), so a user/kernel-high-half buffer made the controller
+     * write arbitrary physical memory.  Use the same DMA bounce buffer as the
+     * get_descriptor control path: copy in for OUT, copy back for IN, free on
+     * every path.  Endpoint id is odd for IN, even for OUT.
+     */
+    int is_in = (ep_id & 1) != 0;
+    uint64_t dma_phys = 0;
+    void *dma_buf = NULL;
+    if (len) {
+        dma_buf = xhci_dma_alloc(len, &dma_phys);
+        /* -1 (not -ENOMEM): this translation unit does not include errno.h and
+         * every other error path in this function returns -1. */
+        if (!dma_buf) return -1;
+        if (!is_in) memcpy(dma_buf, buf, (size_t)len);
+    }
+
     if (len) {
         struct xhci_trb trb;
         memset(&trb, 0, sizeof(trb));
-        trb.parameter = virt_to_phys(buf);
+        trb.parameter = dma_phys;
         trb.status = len & XHCI_TRB_LEN_MASK;
         trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
                     | XHCI_TRB_IOC;
@@ -1916,12 +2037,18 @@ int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
                            timeout_ms ? timeout_ms : XHCI_TIMEOUT_MS,
                            &residual) != 0) {
         ring->pending = 0;
+        if (dma_buf) xhci_dma_free(dma_buf);
         return -1;
     }
     ring->pending = 0;
 
     if (residual > len) residual = len;
-    if (transferred) *transferred = len - residual;
+    uint32_t moved = len - residual;
+    if (is_in && dma_buf && moved > 0) {
+        memcpy(buf, dma_buf, (size_t)moved);
+    }
+    if (dma_buf) xhci_dma_free(dma_buf);
+    if (transferred) *transferred = moved;
     return 0;
 }
 

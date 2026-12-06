@@ -431,29 +431,39 @@ int ipv6_send(const ipv6_addr_t *dst, uint8_t next_header,
         return -1;
     }
 
-    /* Resolve destination MAC using NDP */
+    /*
+     * Resolve the destination MAC.
+     *
+     * FIXED (1.0): IPv6-NDP-RECURSION — multicast destinations MUST be
+     * resolved before NDP is consulted.  The old order called ndp_lookup()
+     * unconditionally; on a cache miss that function emits a Neighbor
+     * Solicitation addressed to the solicited-node multicast group, which
+     * re-enters ipv6_send(), misses the cache again, emits another
+     * solicitation...  The neighbour cache never stores multicast entries
+     * (NS/NA handling rejects multicast targets), so the recursion had no
+     * exit condition: the first non-::1 IPv6 send with a registered
+     * interface overflowed the kernel stack.  Multicast needs no
+     * resolution at all — it maps directly onto 33:33:xx:xx:xx:xx.
+     */
     uint8_t dst_mac[6];
-    int ndp_ret = ndp_lookup(dst, dst_mac);
-    if (ndp_ret != 0) {
-        if (ipv6_is_multicast(dst->addr)) {
-            /* IPv6 multicast maps into 33:33:xx:xx:xx:xx (low 32 bits). */
-            dst_mac[0] = 0x33;
-            dst_mac[1] = 0x33;
-            dst_mac[2] = dst->addr[12];
-            dst_mac[3] = dst->addr[13];
-            dst_mac[4] = dst->addr[14];
-            dst_mac[5] = dst->addr[15];
-        } else {
-            /*
-             * FIXED (v4.6.0): RPT-§11.5 — for a UNICAST destination with
-             * no neighbour entry the old code fabricated a multicast MAC
-             * and sent the frame into the void (and, worse, a receiver
-             * could see it).  ndp_lookup() already emitted the Neighbor
-             * Solicitation; drop this packet and let the retry succeed
-             * once the advertisement caches the mapping.
-             */
-            return -1;
-        }
+    if (ipv6_is_multicast(dst->addr)) {
+        /* IPv6 multicast maps into 33:33:xx:xx:xx:xx (low 32 bits). */
+        dst_mac[0] = 0x33;
+        dst_mac[1] = 0x33;
+        dst_mac[2] = dst->addr[12];
+        dst_mac[3] = dst->addr[13];
+        dst_mac[4] = dst->addr[14];
+        dst_mac[5] = dst->addr[15];
+    } else if (ndp_lookup(dst, dst_mac) != 0) {
+        /*
+         * FIXED (v4.6.0): RPT-§11.5 — for a UNICAST destination with
+         * no neighbour entry the old code fabricated a multicast MAC
+         * and sent the frame into the void (and, worse, a receiver
+         * could see it).  ndp_lookup() already emitted the Neighbor
+         * Solicitation; drop this packet and let the retry succeed
+         * once the advertisement caches the mapping.
+         */
+        return -1;
     }
 
     uint8_t *packet = (uint8_t *)kmalloc((size_t)total);

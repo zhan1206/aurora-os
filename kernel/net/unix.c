@@ -490,6 +490,13 @@ int unix_send(struct unix_sock *sk, const void *data, int len) {
         return -ENOTCONN;
     }
 
+    /* FIXED (v4.9.3): UNIX-SHUTDOWN — our send direction was shut down by
+     * shutdown(SHUT_WR); further writes fail with EPIPE (POSIX). */
+    if (!sk->write_open) {
+        spin_unlock(&sk->lock);
+        return -EPIPE;
+    }
+
     /*
      * FIXED (v4.6.0): RPT-§11.6 — take a temporary reference on the peer
      * before dropping our own lock.  The old comment claimed "we hold a
@@ -596,8 +603,12 @@ int unix_recv(struct unix_sock *sk, void *buf, int max_len) {
             goto out;
         }
         if (sk->count > 0) break;
-        if (!sk->write_open) {
-            /* EOF: peer closed its write side */
+        /* FIXED (v4.9.3): UNIX-SHUTDOWN — EOF when our receive direction is
+         * closed: shutdown(SHUT_RD) and the peer's close() both clear
+         * read_open.  The old test used write_open, which mixed up the two
+         * directions once half-close existed. */
+        if (!sk->read_open) {
+            /* EOF: peer closed its write side / we shut our read side */
             spin_unlock(&sk->lock);
             ret = 0;
             goto out;
@@ -653,6 +664,75 @@ out:
 }
 
 /* ================================================================
+ * unix_shutdown — half-close one or both directions
+ *
+ * FIXED (v4.9.3): UNIX-SHUTDOWN — shutdown(2) used to ignore `how` and
+ * simply close() the descriptor (see kernel/syscall.c).  This is the
+ * socket-level primitive the syscall layer must call for a real half-close;
+ * the descriptor stays open afterwards.  Direction model (kept consistent
+ * with the existing helpers):
+ *   read_open  — this socket's receive path is open; cleared for SHUT_RD
+ *                and by unix_close().
+ *   write_open — this socket's send path is open; cleared for SHUT_WR, so
+ *                unix_send()/unix_sendto() fail with EPIPE.
+ * SHUT_WR also clears the peer's read_open because the peer can no longer
+ * receive anything from us: its reads return leftover data and then EOF.
+ * SOCK_DGRAM queues already received are left in place for SHUT_RD (POSIX
+ * allows discarding them; this implementation does not).
+ *
+ * NOTE: kernel/syscall.c is not part of this fix batch and still routes an
+ * AF_UNIX shutdown() to fd_close(); until its owner calls this function the
+ * half-close is only available to in-kernel callers.
+ * ================================================================ */
+int unix_shutdown(struct unix_sock *sk, int how) {
+    if (!sk || sk->magic != UNIX_SOCK_MAGIC) return -EINVAL;
+    if (how != 0 && how != 1 && how != 2) return -EINVAL;  /* SHUT_* */
+
+    int want_rd = (how == 0 || how == 2);
+    int want_wr = (how == 1 || how == 2);
+
+    spin_lock(&sk->lock);
+    if (sk->state != UNIX_CONNECTED) {
+        spin_unlock(&sk->lock);
+        return -ENOTCONN;
+    }
+    struct unix_sock *peer = sk->peer;
+    if (peer) unix_sock_get(peer);   /* temporary ref while we drop the lock */
+    spin_unlock(&sk->lock);
+
+    if (want_rd) {
+        spin_lock(&sk->lock);
+        sk->read_open = 0;
+        if (sk->type == SOCK_STREAM) {
+            /* Discard queued bytes; resync head to tail so data written
+             * afterwards is read from the right ring position. */
+            sk->count = 0;
+            sk->head = sk->tail;
+        }
+        unix_wake_all(&sk->blocked_readers);
+        spin_unlock(&sk->lock);
+    }
+
+    if (want_wr) {
+        spin_lock(&sk->lock);
+        sk->write_open = 0;
+        unix_wake_all(&sk->blocked_writers);
+        spin_unlock(&sk->lock);
+
+        if (peer) {
+            spin_lock(&peer->lock);
+            /* From now on the peer sees EOF after the data already queued. */
+            peer->read_open = 0;
+            unix_wake_all(&peer->blocked_readers);
+            spin_unlock(&peer->lock);
+        }
+    }
+
+    if (peer) unix_sock_put(peer);
+    return 0;
+}
+
+/* ================================================================
  * unix_sendto (SOCK_DGRAM)
  * ================================================================ */
 int unix_sendto(struct unix_sock *sk, const void *data, int len,
@@ -663,6 +743,9 @@ int unix_sendto(struct unix_sock *sk, const void *data, int len,
 
     /* FIXED (v4.6.0): RPT-§11.6 — reject absurd single datagrams. */
     if (len > UNIX_DGRAM_MAX_MSG) return -EMSGSIZE;
+
+    /* FIXED (v4.9.3): UNIX-SHUTDOWN — no datagrams after SHUT_WR. */
+    if (!sk->write_open) return -EPIPE;
 
     spin_lock(&unix_global_lock);
 
@@ -853,7 +936,31 @@ static void unix_socket_flush_queues(struct unix_sock *sk) {
  * unix_close
  * ================================================================ */
 void unix_close(struct unix_sock *sk) {
+    /* FIXED (v4.9.3): UNIX-CLOSE-REF — validate before dereferencing, using
+     * the same magic check as fd_to_unix_sock()/fd_entry_unix().  The magic
+     * is cleared by unix_sock_put() before the object is freed, so a stale
+     * descriptor is rejected here instead of being dereferenced.
+     *
+     * Hold a temporary self-reference across the whole close: a peer that is
+     * closing concurrently takes a temporary reference on us, and without
+     * the self-reference our ownership drop below could free the object
+     * while the peer's close still needs it (the UAF the audit reported on
+     * the old unconditional teardown). */
     if (!sk || sk->magic != UNIX_SOCK_MAGIC) return;
+    unix_sock_get(sk);
+
+    /* FIXED (v4.9.3): UNIX-CLOSE-REF — POSIX close() only drops THIS
+     * descriptor's reference.  dup()/fork() add one reference each
+     * (unix_socket_fork()), and the connection (peer link, open flags,
+     * buffers) must survive until the LAST descriptor is closed.  The old
+     * code tore the peer link down on every close, so close(dup(fd)) split
+     * a live connection. */
+    if (__sync_sub_and_fetch(&sk->refcount, 1) != 1) {
+        /* Not the last owner: just drop the self reference and keep the
+         * socket connected. */
+        unix_sock_put(sk);
+        return;
+    }
 
     /* 1. Remove from the global bound-socket registry (registry lock only;
      *    lock order is global -> socket everywhere). */
@@ -943,7 +1050,10 @@ void unix_close(struct unix_sock *sk) {
         unix_sock_put(child);
     }
 
-    /* 5. Drop the ownership reference (frees when this was the last one). */
+    /* 5. Drop the self reference taken above (frees when no peer temporary
+     * reference remains).  FIXED (v4.9.3): UNIX-CLOSE-REF — the ownership
+     * reference was already dropped at the top, so this is the last one for
+     * the last descriptor. */
     unix_sock_put(sk);
 }
 
@@ -956,7 +1066,7 @@ void unix_close(struct unix_sock *sk) {
  * The scheduler calls this from its task-exit path (see unix.h) so the
  * nodes are unlinked and freed before the task_struct is released.
  *
- * Limitation (documented in FIXME-net section of the audit report): this
+ * Limitation (also listed in LIMITATIONS.md under the AF_UNIX section): this
  * walks the bound-socket registry only, so a task blocked on an unbound
  * connected socket is not covered — such sockets are reachable only from
  * fd tables, which the net stack cannot walk from here.
@@ -1020,7 +1130,7 @@ int unix_poll(struct unix_sock *sk, int events) {
                 revents |= UPOLLIN;
             } else if (connected && sk->count > 0) {
                 revents |= UPOLLIN;
-            } else if (connected && !sk->write_open) {
+            } else if (connected && !sk->read_open) {
                 revents |= UPOLLIN;   /* EOF is readable */
             }
         }
@@ -1039,12 +1149,15 @@ int unix_poll(struct unix_sock *sk, int events) {
             }
         }
         if (events & UPOLLOUT) {
-            if (sk->read_open) revents |= UPOLLOUT;  /* DGRAM is writable */
+            if (sk->write_open) revents |= UPOLLOUT;  /* DGRAM is writable */
             else revents |= UPOLLHUP;
         }
     }
 
-    int want_out = (events & UPOLLOUT) && sk->type == SOCK_STREAM && connected;
+    /* FIXED (v4.9.3): UNIX-SHUTDOWN — a socket whose send direction was
+     * shut down is never reported writable. */
+    int want_out = (events & UPOLLOUT) && sk->type == SOCK_STREAM &&
+                   connected && sk->write_open;
     struct unix_sock *peer = NULL;
     if (want_out) {
         peer = sk->peer;

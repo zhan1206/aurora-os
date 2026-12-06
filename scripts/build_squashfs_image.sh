@@ -42,12 +42,24 @@ printf 'Hello from squashfs data/hello.txt\n' > "$STAGE/data/hello.txt"
 # -no-xattrs         no extended attributes (the driver does not parse them)
 # -all-root          deterministic ownership
 # -noappend/-no-progress/-quiet   reproducible, quiet build
-mksquashfs "$STAGE" "$OUT" -noappend -no-progress -comp gzip -no-fragments \
-    -no-xattrs -all-root -quiet >/dev/null 2>&1 || {
+#
+# FIXED (v4.9.3): SQFS-DIAG — mksquashfs used to be run with its stdout *and*
+# stderr redirected to /dev/null, so a failure printed only "mksquashfs
+# failed" with no reason (the usual one being a missing or too-old
+# squashfs-tools, which is exactly what a fresh build environment hits).  The
+# build stays quiet on success (-quiet already asks for that) but replays the
+# real mksquashfs diagnostics on failure.
+SQFS_LOG="$(dirname "$OUT")/mksquashfs.log"
+if ! mksquashfs "$STAGE" "$OUT" -noappend -no-progress -comp gzip \
+        -no-fragments -no-xattrs -all-root -quiet >"$SQFS_LOG" 2>&1; then
     echo "build_squashfs_image: mksquashfs failed for $OUT" >&2
+    echo "--- mksquashfs output ($SQFS_LOG) ---" >&2
+    cat "$SQFS_LOG" >&2
+    echo "--- end mksquashfs output ---" >&2
     rm -f "$OUT"
     exit 1
-}
+fi
+rm -f "$SQFS_LOG"
 
 # Self-written sanity checks: the archive must exist, start with the squashfs
 # magic "hsqs" and be a plausible size.  Fail the build otherwise.

@@ -60,6 +60,91 @@ struct signal_state *signal_alloc(void) {
 /* ================================================================
  * do_sys_kill
  * ================================================================ */
+/*
+ * FIXED (1.0): THREAD-GROUP — post one signal to one task.
+ *
+ * Extracted from do_sys_kill() so a group-wide delivery can call it per
+ * thread.  Every rule (blocked mask, default-ignored SIGCHLD, SIGCONT
+ * resuming a stopped task, wakeup through task_wakeup) stays in one place.
+ */
+static int signal_post(struct task_struct *target, int sig) {
+    int wake = 0;
+    int resume_stopped = 0;
+
+    sig_lock();
+
+    if (target->sig) {
+        target->sig->pending |= (1ULL << sig);
+    } else {
+        target->sig = signal_alloc();
+        if (!target->sig) {
+            sig_unlock();
+            return -1;
+        }
+        target->sig->pending |= (1ULL << sig);
+    }
+
+    /* FIXED (v4.6.0): RPT-§7.3 — SIGCONT resumes a SIGSTOP-stop task even
+     * if the signal itself is blocked; clear the job-control stop flag. */
+    if (sig == SIGCONT && target->stopped) {
+        target->stopped = 0;
+        resume_stopped = 1;
+    }
+
+    /* A SIGSTOP-stopped task is in TASK_BLOCKED (with task->stopped set),
+     * so one test covers both blocking and job-control stops. */
+    if (target->state == TASK_BLOCKED) {
+        /* Don't wake a blocked task if the signal is in its blocked mask */
+        if (!(target->sig->blocked & (1ULL << sig))) {
+            /* FIXED (v4.6.0): RPT-§7.3 — default-ignored SIGCHLD must not
+             * wake a blocked task (signal_would_deliver() already had this
+             * rule; do_sys_kill did not, so an orphaned SIGCHLD turned
+             * legitimate blocking waits into spurious wakeups). */
+            int default_ignored = (sig == SIGCHLD &&
+                                   target->sig->actions[sig].sa_handler == SIG_DFL);
+            if (sig == SIGKILL || sig == SIGCONT ||
+                (target->sig->actions[sig].sa_handler != SIG_IGN &&
+                 !default_ignored)) {
+                wake = 1;
+            }
+        }
+    }
+    if (resume_stopped) wake = 1;
+
+    sig_unlock();
+
+    if (wake) {
+        /* FIXED (v4.5.1): P0-SIG-WAKE — wake through task_wakeup(): it
+         * re-READYs the task AND re-inserts it into its run queue's RB
+         * tree (a blocked task's node is erased by task_block_current). */
+        task_wakeup(target);
+    }
+    return 0;
+}
+
+/*
+ * FIXED (1.0): THREAD-GROUP — per-thread signal delivery (tkill/tgkill).
+ *
+ * do_sys_kill() now broadcasts to the whole thread group, which is right for
+ * kill(2) but wrong for pthread_kill(): POSIX says that one targets a single
+ * thread.  This entry point posts to exactly one task, with the same rule
+ * set as signal_post().
+ */
+int do_sys_tkill(int tid, int sig) {
+    if (sig < 1 || sig >= NSIG) {
+        if (current) current->t_errno = EINVAL;
+        return -1;
+    }
+    struct task_struct *t = task_get_by_pid(tid);
+    if (!t) {
+        if (current) current->t_errno = ESRCH;
+        return -1;
+    }
+    int ret = signal_post(t, sig);
+    task_put(t);
+    return ret;
+}
+
 int do_sys_kill(int pid, int sig) {
     /* FIXED (v4.6.0): RPT-§7.3 — the internal helper used to return -1
      * without setting the caller's errno, so POSIX callers (and the stricter
@@ -110,63 +195,36 @@ int do_sys_kill(int pid, int sig) {
 
     log_printf(LOG_LEVEL_DEBUG, "signal: kill(pid=%d, sig=%d)\n", pid, sig);
 
-    int wake = 0;
-    int resume_stopped = 0;
-
-    sig_lock();
-
-    if (target->sig) {
-        target->sig->pending |= (1ULL << sig);
-    } else {
-        target->sig = signal_alloc();
-        if (!target->sig) {
-            sig_unlock();
-            /* REFCOUNT (v4.2.6): Release reference held by task_get_by_pid */
+    /*
+     * FIXED (1.0): THREAD-GROUP — deliver to every thread of the process.
+     *
+     * The old code resolved exactly one task and posted the signal there, so
+     * SIGTERM to a process left its pthreads running and a signal aimed at a
+     * non-leader thread never reached the rest of the group.  POSIX signal
+     * delivery is per process.  Each thread keeps its own pending/blocked
+     * masks, so posting to each is the correct per-thread part of that
+     * contract.
+     */
+    {
+        int members[16];
+        int n = sched_collect_thread_group(target->tgid, members, 16);
+        if (n > 1) {
             task_put(target);
-            return -1;
-        }
-        target->sig->pending |= (1ULL << sig);
-    }
-
-    /* FIXED (v4.6.0): RPT-§7.3 — SIGCONT resumes a SIGSTOP-stop task even
-     * if the signal itself is blocked; clear the job-control stop flag. */
-    if (sig == SIGCONT && target->stopped) {
-        target->stopped = 0;
-        resume_stopped = 1;
-    }
-
-    /* A SIGSTOP-stopped task is in TASK_BLOCKED (with task->stopped set),
-     * so one test covers both blocking and job-control stops. */
-    if (target->state == TASK_BLOCKED) {
-        /* Don't wake a blocked task if the signal is in its blocked mask */
-        if (!(target->sig->blocked & (1ULL << sig))) {
-            /* FIXED (v4.6.0): RPT-§7.3 — default-ignored SIGCHLD must not
-             * wake a blocked task (signal_would_deliver() already had this
-             * rule; do_sys_kill did not, so an orphaned SIGCHLD turned
-             * legitimate blocking waits into spurious wakeups). */
-            int default_ignored = (sig == SIGCHLD &&
-                                   target->sig->actions[sig].sa_handler == SIG_DFL);
-            if (sig == SIGKILL || sig == SIGCONT ||
-                (target->sig->actions[sig].sa_handler != SIG_IGN &&
-                 !default_ignored)) {
-                wake = 1;
+            for (int i = 0; i < n; i++) {
+                struct task_struct *m = task_get_by_pid(members[i]);
+                if (!m) continue;
+                (void)signal_post(m, sig);
+                task_put(m);
             }
+            return 0;
         }
     }
-    if (resume_stopped) wake = 1;
 
-    sig_unlock();
-
-    if (wake) {
-        /* FIXED (v4.5.1): P0-SIG-WAKE — wake through task_wakeup(): it
-         * re-READYs the task AND re-inserts it into its run queue's RB
-         * tree (a blocked task's node is erased by task_block_current). */
-        task_wakeup(target);
-    }
+    int ret = signal_post(target, sig);
 
     /* REFCOUNT (v4.2.6): Release reference held by task_get_by_pid */
     task_put(target);
-    return 0;
+    return ret;
 }
 
 /* ================================================================
@@ -290,6 +348,10 @@ void do_sys_sigreturn(void) {
             current->current_tf->rax = frame.rax;
             current->current_tf->rip = frame.rip;
             current->current_tf->rsp = frame.rsp;
+            /* FIXED (v4.9.3): C-SIG-REGS — the interrupted code must resume
+             * with its own rbx/rbp, not the handler's. */
+            current->current_tf->rbx = frame.rbx;
+            current->current_tf->rbp = frame.rbp;
         } else {
             /* Fallback: restore RIP/RSP from saved context only */
             current->current_tf->rip = current->sig->saved_rip;
@@ -586,6 +648,10 @@ void check_signals(void) {
         frame.rflags = current->current_tf->r11;  /* R11 holds RFLAGS from syscall entry */
         frame.rsp    = user_rsp;
         frame.blocked = sig->blocked;
+        /* FIXED (v4.9.3): C-SIG-REGS — preserve the callee-saved registers
+         * the handler is allowed to clobber. */
+        frame.rbx    = current->current_tf->rbx;
+        frame.rbp    = current->current_tf->rbp;
 
         /* Store saved context in per-task signal_state (thread-safe) */
         sig->saved_rsp = frame.rsp;

@@ -1318,15 +1318,18 @@ int module_sign_verify(const uint8_t *module_data, size_t module_size) {
 /*
  * module_sign_is_enabled: Check if module signature verification is enabled.
  *
- * Controlled by the MODULE_SIGN_CHECK compile-time flag.
- * When enabled, all modules must pass ECDSA signature verification.
- * When disabled, modules are loaded without verification (development mode).
+ * FIXED (v4.9.3): E-MOD-FAILOPEN — this used to be opt-in: verification only
+ * ran when the build defined -DMODULE_SIGN_CHECK, so any build without that
+ * flag silently loaded unsigned modules while the documentation promised
+ * "fails closed".  A security property must not depend on remembering a
+ * compiler flag, so verification is now ON by default and only an explicit,
+ * deliberately scary opt-out switches it off.
  */
 int module_sign_is_enabled(void) {
-#ifdef MODULE_SIGN_CHECK
-    return 1;
+#ifdef MODULE_SIGN_SKIP
+    return 0;   /* explicit development opt-out; logs a warning in module.c */
 #else
-    return 0;
+    return 1;   /* default: every module must carry a valid ECDSA signature */
 #endif
 }
 /* ================================================================

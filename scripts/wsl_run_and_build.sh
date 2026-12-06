@@ -4,10 +4,13 @@ set -euo pipefail
 # Install prerequisites (requires sudo)
 # FIXED (v4.6.0): RPT-§16.2 — mtools (grub-mkrescue) and python3-yaml were
 # missing, so the ISO build could fail on a freshly provisioned machine.
+# FIXED (v4.9.3): SQFS-DEP — squashfs-tools (mksquashfs) is required by the
+# ISO target as well.
 sudo apt update
 sudo apt install -y build-essential binutils make gcc g++ nasm grub-pc-bin \
     grub-efi-amd64-bin \
-    xorriso mtools qemu-system-x86 qemu-utils python3 python3-yaml
+    xorriso mtools qemu-system-x86 qemu-utils python3 python3-yaml \
+    squashfs-tools
 
 # FIXED (v4.5.1): P2-17 — derive the repository path from the script
 # location instead of hardcoding /mnt/d/自制操作系统.

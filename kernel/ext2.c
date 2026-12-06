@@ -81,19 +81,39 @@ static int write_block(struct block_device *bdev, uint32_t block_size,
      * a matching journal is active.  Previously ext2 wrote every block
      * (inode/bitmap/GD/data) directly to the device, so the journal's
      * crash-recovery guarantee never applied to the real filesystem
-     * (audit finding).  On journal errors fall back to a direct write. */
+     * (audit finding).
+     *
+     * FIXED (1.0): JOURNAL-SILENT-BYPASS — inside a compound transaction a
+     * failed journal_write() (capacity exhausted) used to fall through to a
+     * DIRECT device write.  The transaction still committed the other blocks,
+     * so recovery could replay an older journaled copy of the same bitmap
+     * block over that direct write: leaked or doubly-allocated blocks.  A
+     * capacity overrun is now a hard error that the caller must see; the
+     * multi-block free paths were restructured to run after the commit so
+     * the limit is no longer reachable in normal operation.
+     *
+     * Only when no transaction can be opened at all (journal broken) does
+     * this fall back to a direct write, and it says so. */
     if (journal_check_bdev(bdev, block_size)) {
-        /* FIXED (v4.6.0): RPT-§10.4 — inside a compound transaction a plain
-         * journal_begin() must not be used; add the block to the active
-         * transaction instead (it is committed once by ext2_txn_end()). */
         if (journal_compound_active()) {
             if (journal_write(block_num, buf) == 0) return 0;
-        } else if (journal_begin(1) == 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "ext2: journal transaction full at block %u "
+                       "(capacity %u) — write refused\n",
+                       block_num, 64u);
+            return -EIO;
+        }
+        if (journal_begin(1) == 0) {
             if (journal_write(block_num, buf) == 0 && journal_commit() == 0)
                 return 0;
             journal_rollback();
+            log_printf(LOG_LEVEL_ERR,
+                       "ext2: journal write failed for block %u\n", block_num);
+            return -EIO;
         }
-        /* Fall through to the direct write on journal failure */
+        log_printf(LOG_LEVEL_WARN,
+                   "ext2: journal unavailable, direct write of block %u\n",
+                   block_num);
     }
     /* FIXED (v4.6.0): RPT-§10.7 — same geometry/length contract as read_block. */
     if (!bdev || !buf) return -EINVAL;
@@ -127,6 +147,47 @@ static int ext2_write_gd(struct ext2_sb_info *sbi, uint32_t group) {
 /* ================================================================
  * Internal helpers
  * ================================================================ */
+
+/*
+ * FIXED (v4.9.3): C-EXT2-SBCOUNT — persist the cached superblock.
+ *
+ * ext2_alloc_block()/ext2_free_block()/ext2_alloc_inode()/ext2_free_inode()
+ * only ever maintained the per-group counters in the cached group descriptor
+ * table (and wrote those back), so s_free_blocks_count and
+ * s_free_inodes_count in the superblock went stale the moment the filesystem
+ * was modified.  Every external check (e2fsck, dumpe2fs, the host's own
+ * mkfs-time accounting) then reports a corrupt filesystem even though the
+ * bitmaps and group descriptors are correct.
+ *
+ * The superblock lives at byte offset 1024 of the filesystem and is never
+ * block-aligned for devices whose logical block is larger than 1 KiB, so it
+ * is written through the block-device layer directly (not through the
+ * journal, whose addressing unit is a filesystem block) — the same way the
+ * mount path reads it.
+ */
+static int ext2_write_sb(struct ext2_sb_info *sbi) {
+    if (!sbi || !sbi->sb_raw || !sbi->bdev) return -EINVAL;
+    uint32_t dev_bs = sbi->bdev->block_size;
+    if (dev_bs == 0) return -EINVAL;
+    const uint8_t *sb = (const uint8_t *)sbi->sb_raw;
+
+    if (dev_bs <= 1024) {
+        uint32_t per_sector = 1024u / dev_bs;      /* 2 @512B, 1 @1 KiB */
+        uint64_t sector     = 1024u / dev_bs;
+        return block_dev_write(sbi->bdev, sb, sector, (int)per_sector, 1024);
+    }
+    if (dev_bs < 2048) return -EINVAL;             /* cannot hold [1024,2048) */
+    uint8_t *tmp = (uint8_t *)kmalloc(dev_bs);
+    if (!tmp) return -ENOMEM;
+    if (block_dev_read(sbi->bdev, tmp, 0, 1, dev_bs) < 0) {
+        kfree(tmp);
+        return -EIO;
+    }
+    memcpy(tmp + 1024, sb, 1024);
+    int rc = block_dev_write(sbi->bdev, tmp, 0, 1, dev_bs);
+    kfree(tmp);
+    return rc;
+}
 
 /*
  * Round up to the next multiple of 4 (required for directory entry lengths).
@@ -804,6 +865,10 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
                     write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
                     sbi->gd[group].bg_free_blocks_count--;
                     ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
+                    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — superblock counter. */
+                    if (sbi->sb_raw->s_free_blocks_count > 0)
+                        sbi->sb_raw->s_free_blocks_count--;
+                    (void)ext2_write_sb(sbi);
                     found = group_start + i;
                     kfree(bitmap);
                     ext2_alloc_unlock();
@@ -861,6 +926,10 @@ static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
                     write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
                     sbi->gd[group].bg_free_inodes_count--;
                     ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
+                    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — superblock counter. */
+                    if (sbi->sb_raw->s_free_inodes_count > 0)
+                        sbi->sb_raw->s_free_inodes_count--;
+                    (void)ext2_write_sb(sbi);
                     kfree(bitmap);
                     ext2_alloc_unlock();
                     return group * sbi->inodes_per_group + i + 1;
@@ -904,6 +973,9 @@ static void ext2_free_block(struct ext2_sb_info *sbi, uint32_t blk) {
     write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
     sbi->gd[group].bg_free_blocks_count++;
     ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
+    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — keep the superblock counter in sync. */
+    sbi->sb_raw->s_free_blocks_count++;
+    (void)ext2_write_sb(sbi);
     kfree(bitmap);
 }
 
@@ -936,6 +1008,9 @@ static void ext2_free_inode(struct ext2_sb_info *sbi, uint32_t ino) {
     write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
     sbi->gd[group].bg_free_inodes_count++;
     ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
+    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — keep the superblock counter in sync. */
+    sbi->sb_raw->s_free_inodes_count++;
+    (void)ext2_write_sb(sbi);
     kfree(bitmap);
 }
 
@@ -1536,11 +1611,71 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
  * VFS file operations tables
  * ================================================================ */
 
+/*
+ * ext2_file_truncate: release every data block of a regular file and reset
+ * its size to zero.
+ *
+ * FIXED (v4.9.3): C-EXT2-TRUNC — ext2 had no truncate op at all, so the
+ * O_TRUNC branch in sys_open() silently did nothing when the root filesystem
+ * was ext2: `> file` redirection kept the old contents and the file stayed
+ * allocated.  The block tree is released through the same helper unlink()
+ * uses, inside one journal transaction, and the on-disk inode is written
+ * back with an empty address space (i_dir_acl also carries the high 32 size
+ * bits for regular files, so it must be cleared too).
+ */
+static int ext2_file_truncate(struct inode *inode) {
+    if (!inode || !inode->priv) return -EINVAL;
+    if (inode->is_dir) return -EISDIR;
+
+    struct ext2_inode_info *info = (struct ext2_inode_info *)inode->priv;
+    struct ext2_sb_info *sbi = info->sbi;
+    if (!sbi) return -EINVAL;
+
+    ext2_dir_lock();
+    /*
+     * FIXED (1.0): JOURNAL-SILENT-BYPASS — split "detach the blocks" from
+     * "release them".
+     *
+     * Releasing one block drives three metadata writes (block bitmap, group
+     * descriptor, superblock), so freeing N blocks needed 3N journal slots
+     * while a compound transaction holds at most one journal-descriptor's
+     * worth (48-49 blocks at 1KB).  Any file larger than ~16 blocks overran
+     * the transaction and the overflow silently bypassed the journal.
+     *
+     * The inode update (empty address space, size 0) is the atomic part and
+     * commits first; the actual frees then run one small transaction each.
+     * A crash in between leaks blocks (fsck reclaims them) but can never
+     * double-free or resurrect data, because the inode that referenced them
+     * is already unreachable and durable.
+     */
+    int txn = ext2_txn_begin(sbi, 8);
+
+    struct ext2_inode freed = info->raw;      /* block map, before clearing */
+    memset(info->raw.i_block, 0, sizeof(info->raw.i_block));
+    info->raw.i_size    = 0;
+    info->raw.i_blocks  = 0;
+    info->raw.i_dir_acl = 0;
+
+    int ret = ext2_write_inode_raw(sbi, info->inode_num, &info->raw);
+
+    ext2_txn_end(sbi, txn);
+
+    if (ret == 0) {
+        ext2_free_inode_blocks(sbi, &freed);
+        inode->size = 0;
+    }
+    ext2_dir_unlock();
+
+    if (ret < 0) return -EIO;
+    return 0;
+}
+
 static struct file_ops ext2_file_ops = {
     .open   = ext2_file_open,
     .read   = ext2_file_read,
     .write  = ext2_file_write,
     .close  = ext2_file_close,
+    .truncate = ext2_file_truncate,
     .lookup = NULL,
 };
 
@@ -1552,9 +1687,22 @@ static int ext2_ops_unlink(struct inode *dir, const char *name);
 static int ext2_ops_rename(struct inode *olddir, const char *oldname,
                            struct inode *newdir, const char *newname);
 
+/*
+ * FIXED (v4.9.3): C-DIR-ENUM — getdents(2) reaches a filesystem through
+ * vfs_read(), so a directory whose file_ops has .read == NULL cannot be
+ * enumerated at all.  ext2_readdir() has existed since v4.3 and already
+ * emits exactly the internal ext2_dir_entry layout that sys_getdents64()
+ * consumes, but nothing ever called it (dead code): on an ext2 root every
+ * `ls`, `cat <dir>` and getdents64() failed and the kernel shell silently
+ * fell back to the dentry cache, so only names that had been looked up
+ * before were ever listed.  This adapter is the missing bridge.
+ */
+static ssize_t ext2_dir_read(struct file *filp, void *buf, size_t count,
+                             off_t *offset);
+
 static struct file_ops ext2_dir_ops = {
     .open   = ext2_file_open,
-    .read   = NULL,    /* directories use readdir, not read */
+    .read   = ext2_dir_read,
     .write  = NULL,
     .close  = ext2_file_close,
     .lookup = ext2_dir_lookup,
@@ -1736,6 +1884,26 @@ ssize_t ext2_readdir(struct inode *dir, void *buf, size_t bufsize,
     kfree(block_buf);
     *offset = (off_t)pos;
     return (ssize_t)total;
+}
+
+/*
+ * ext2_dir_read: struct file_ops.read adapter for directories.
+ *
+ * FIXED (v4.9.3): C-DIR-ENUM — wired into ext2_dir_ops.read.  VFS and the
+ * getdents64 implementation both go through vfs_read(), which passes the
+ * caller's cookie in *offset; ext2_readdir() uses exactly that protocol
+ * (it advances *offset past the entries it emitted and returns 0 at EOF).
+ *
+ * count < 16 cannot hold even a minimal record (8-byte header + 1-byte
+ * name, 4-byte aligned), so report 0 instead of spinning the caller.
+ */
+static ssize_t ext2_dir_read(struct file *filp, void *buf, size_t count,
+                             off_t *offset) {
+    if (!filp || !filp->inode || !filp->inode->priv) return -EINVAL;
+    if (!filp->inode->is_dir) return -ENOTDIR;
+    if (!buf || !offset) return -EINVAL;
+    if (count < 16) return 0;
+    return ext2_readdir(filp->inode, buf, count, offset);
 }
 
 /*
@@ -1994,6 +2162,74 @@ out_free_inode:
  * (cross-directory rename needs inode migration — deferred).
  * ================================================================ */
 
+/*
+ * ext2_bmap: resolve a logical block number to its on-disk physical block
+ * without reading the data.  Returns 0 for a hole (sparse block) or on any
+ * malformed chain.
+ *
+ * FIXED (v4.9.3): C-DIR-12BLK — the directory-entry helpers used to index
+ * raw.i_block[logical_block] directly, which is only valid for the first 12
+ * (direct) blocks.  They therefore had to bail out at block 12, so every
+ * directory larger than 12 KiB became unmanageable: unlink()/rmdir() reported
+ * ENOENT and lookups silently missed entries even though ext2_create() was
+ * free to grow the directory into the indirect blocks.  ext2_bmap() gives
+ * those helpers a correct physical-block address for the whole address
+ * range (direct / single / double / triple indirect), matching the
+ * read-only chain walk in ext2_read_data_block().
+ */
+static uint32_t ext2_bmap(struct ext2_sb_info *sbi, const struct ext2_inode *raw,
+                          uint32_t logical_block) {
+    if (!sbi || !raw) return 0;
+    uint32_t block_size = sbi->block_size;
+    uint32_t ptrs = block_size / 4;
+    uint32_t blk;
+
+    if (logical_block < EXT2_NDIR_BLOCKS) {
+        blk = raw->i_block[logical_block];
+        return (blk != 0 && blk < sbi->sb_raw->s_blocks_count) ? blk : 0;
+    }
+    logical_block -= EXT2_NDIR_BLOCKS;
+
+    /* Pick the indirect depth and the index vector for it. */
+    int level;
+    if (logical_block < ptrs) {
+        level = 1;
+    } else {
+        logical_block -= ptrs;
+        if ((uint64_t)logical_block < (uint64_t)ptrs * ptrs) {
+            level = 2;
+        } else {
+            logical_block -= ptrs * ptrs;
+            if ((uint64_t)logical_block >= (uint64_t)ptrs * ptrs * ptrs) return 0;
+            level = 3;
+        }
+    }
+
+    uint32_t idx[3] = {0, 0, 0};
+    uint32_t rest = logical_block;
+    for (int l = level; l > 0; l--) {
+        uint64_t span = 1;
+        for (int k = 1; k < l; k++) span *= ptrs;
+        idx[level - l] = (uint32_t)(rest / span);
+        rest = (uint32_t)(rest % span);
+    }
+
+    blk = raw->i_block[EXT2_NDIR_BLOCKS + (level - 1)];
+    for (int i = 0; i < level; i++) {
+        if (blk == 0 || blk >= sbi->sb_raw->s_blocks_count) return 0;
+        uint32_t *ind = (uint32_t *)kmalloc(block_size);
+        if (!ind) return 0;
+        if (read_block(sbi->bdev, block_size, blk, ind) < 0) {
+            kfree(ind);
+            return 0;
+        }
+        uint32_t next = ind[idx[i]];
+        kfree(ind);
+        blk = next;
+    }
+    return (blk != 0 && blk < sbi->sb_raw->s_blocks_count) ? blk : 0;
+}
+
 /* Find a directory entry by name; return its inode number (0 = absent). */
 static uint32_t ext2_find_dir_entry(struct ext2_sb_info *sbi,
                                     struct ext2_inode_info *dir_info,
@@ -2008,7 +2244,9 @@ static uint32_t ext2_find_dir_entry(struct ext2_sb_info *sbi,
     for (uint32_t off = 0; off < dir_size; ) {
         uint32_t logical_block = off / block_size;
         uint32_t block_offset = off % block_size;
-        if (logical_block >= EXT2_NDIR_BLOCKS) break;
+        /* FIXED (v4.9.3): C-DIR-12BLK — scan the whole directory, not just
+         * its 12 direct blocks.  The loop bound (dir_size) plus the -EFBIG
+         * guard inside ext2_read_data_block() keep logical_block in range. */
         if (ext2_read_data_block(sbi, &dir_info->raw, logical_block, block_buf) < 0)
             break;
 
@@ -2049,7 +2287,13 @@ static uint32_t ext2_remove_dir_entry(struct ext2_sb_info *sbi,
     for (uint32_t off = 0; off < dir_size; ) {
         uint32_t logical_block = off / block_size;
         uint32_t block_offset = off % block_size;
-        if (logical_block >= EXT2_NDIR_BLOCKS) break;
+        /* FIXED (v4.9.3): C-DIR-12BLK — a directory may grow past its direct
+         * blocks; the physical block of the entry being edited has to be
+         * resolved through the indirect chain (raw.i_block[logical_block] is
+         * only valid for logical_block < 12 and would have written the edit
+         * into an unrelated block for anything larger). */
+        uint32_t phys = ext2_bmap(sbi, &dir_info->raw, logical_block);
+        if (phys == 0) break;
         if (ext2_read_data_block(sbi, &dir_info->raw, logical_block, block_buf) < 0)
             break;
 
@@ -2065,9 +2309,7 @@ static uint32_t ext2_remove_dir_entry(struct ext2_sb_info *sbi,
                 strncmp(de->name, name, name_len) == 0) {
                 result = de->inode;
                 de->inode = 0;   /* deleted slot; lookup skips inode==0 */
-                if (write_block(sbi->bdev, block_size,
-                                dir_info->raw.i_block[logical_block],
-                                block_buf) < 0) {
+                if (write_block(sbi->bdev, block_size, phys, block_buf) < 0) {
                     result = 0;
                 }
                 goto done;
@@ -2093,7 +2335,9 @@ static int ext2_dir_is_empty(struct ext2_sb_info *sbi,
     for (uint32_t off = 0; off < dir_size; ) {
         uint32_t logical_block = off / block_size;
         uint32_t block_offset = off % block_size;
-        if (logical_block >= EXT2_NDIR_BLOCKS) break;
+        /* FIXED (v4.9.3): C-DIR-12BLK — the emptiness test must look at every
+         * block: stopping at 12 let rmdir() delete a directory that still had
+         * live entries in its indirect blocks (silent data loss). */
         if (ext2_read_data_block(sbi, &dir_info->raw, logical_block, block_buf) < 0)
             break;
 
@@ -2161,9 +2405,17 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
         return -EISDIR;
     }
 
-    /* FIXED (v4.6.0): RPT-§10.4 — the entry removal, inode/link update and
-     * block freeing form one journal transaction. */
-    int txn = ext2_txn_begin(sbi, 48);
+    /* FIXED (v4.6.0): RPT-§10.4 — the entry removal and inode/link update
+     * form one journal transaction.
+     *
+     * FIXED (1.0): JOURNAL-SILENT-BYPASS — the block and inode release used to
+     * be inside that same transaction.  Freeing one block costs three
+     * metadata writes, so a file larger than ~16 blocks overflowed the
+     * compound transaction and the overflow silently fell through to direct
+     * writes, which crash recovery could then overwrite with stale journaled
+     * bitmap copies.  The frees now happen after the commit: a crash midway
+     * leaks blocks (fsck reclaims) but never corrupts allocation metadata. */
+    int txn = ext2_txn_begin(sbi, 8);
 
     uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
     if (removed == 0 || removed != ino) {
@@ -2171,6 +2423,9 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
         ext2_dir_unlock();
         return -EIO;
     }
+
+    struct ext2_inode released = raw;   /* copy of the block map */
+    int release = 0;
 
     if (raw.i_links_count > 1) {
         /* FIXED (v4.6.0): RPT-§10.4 — maintain the on-disk link count. */
@@ -2181,22 +2436,34 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
             return -EIO;
         }
     } else {
-        /* FIXED (v4.6.0): RPT-§10.4 — release the data blocks, then the
-         * inode; previously the blocks/inode bitmap bit were simply leaked. */
-        ext2_free_inode_blocks(sbi, &raw);
+        /* FIXED (v4.6.0): RPT-§10.4 — release the inode; the blocks follow
+         * after the commit (see above). */
         memset(&raw, 0, sizeof(raw));
         raw.i_links_count = 0;
-        (void)ext2_write_inode_raw(sbi, ino, &raw);
-        ext2_free_inode(sbi, ino);
+        if (ext2_write_inode_raw(sbi, ino, &raw) < 0) {
+            ext2_txn_end(sbi, txn);
+            ext2_dir_unlock();
+            return -EIO;
+        }
+        release = 1;
     }
 
     ext2_txn_end(sbi, txn);
+
+    if (release) {
+        ext2_free_inode_blocks(sbi, &released);
+        ext2_free_inode(sbi, ino);
+    }
     ext2_dir_unlock();
     return 0;
 }
 
 static int ext2_ops_rmdir(struct inode *dir, const char *name) {
     if (!dir || !dir->priv || !name) return -EINVAL;
+    /* FIXED (1.0): RMDIR-DOTDOT — defence in depth behind vfs_rmdir(): the
+     * backend must never hand "." or ".." to the free path, which would
+     * release the parent directory's blocks and inode. */
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return -EINVAL;
     struct ext2_inode_info *di = (struct ext2_inode_info *)dir->priv;
     struct ext2_sb_info *sbi = di->sbi;
 
@@ -2230,8 +2497,12 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
     }
 
     /* FIXED (v4.6.0): RPT-§10.4 — transaction: entry removal + inode/block
-     * freeing + parent link update. */
-    int txn = ext2_txn_begin(sbi, 48);
+     * freeing + parent link update.
+     * FIXED (1.0): JOURNAL-SILENT-BYPASS — block release moved after the
+     * commit; freeing a large directory's blocks inside the compound
+     * transaction overran its capacity and the overflow bypassed the
+     * journal (see ext2_ops_unlink). */
+    int txn = ext2_txn_begin(sbi, 8);
 
     uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
     if (removed == 0 || removed != ino) {
@@ -2240,19 +2511,23 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
         return -EIO;
     }
 
-    /* FIXED (v4.6.0): RPT-§10.4 — free the child's "."/".." block and every
-     * other block it may own before releasing the inode. */
-    ext2_free_inode_blocks(sbi, &raw);
+    struct ext2_inode released = raw;   /* block map, before clearing */
+
+    /* FIXED (v4.6.0): RPT-§10.4 — clear the on-disk inode (the "."/".."
+     * block and any other block it owns are released after the commit). */
     memset(&raw, 0, sizeof(raw));
     raw.i_links_count = 0;
     (void)ext2_write_inode_raw(sbi, ino, &raw);
-    ext2_free_inode(sbi, ino);
 
     /* Decrement the parent's subdirectory link count (the ".." backref). */
     if (di->raw.i_links_count > 1) di->raw.i_links_count--;
     ext2_write_inode_raw(sbi, di->inode_num, &di->raw);
 
     ext2_txn_end(sbi, txn);
+
+    ext2_free_inode_blocks(sbi, &released);
+    ext2_free_inode(sbi, ino);
+
     ext2_dir_unlock();
     return 0;
 }

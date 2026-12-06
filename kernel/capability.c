@@ -111,11 +111,24 @@ int cap_can_kill(struct task_struct *caller, int target_pid) {
     if (caller->euid == 0) return 1;
     if (target_pid == caller->pid) return 1;
 
+    /*
+     * FIXED (1.0): CAP-KILL-REFLEAK — find_task_by_pid() bumps ref_count
+     * (sched.c), and every return path here dropped the pointer without a
+     * matching task_put().  Each kill of a valid target therefore leaked
+     * one reference permanently, so task_free() was unreachable and the
+     * 8192-entry PID space eventually ran out.  Hold the reference for the
+     * duration of the check and release it on every path.
+     */
     struct task_struct *t = find_task_by_pid(target_pid);
     if (!t) return 1;  /* let do_sys_kill() report ESRCH */
-    if (t == caller) return 1;
-    if (t->euid == caller->euid) return 1;
-    return 0;
+    int allowed;
+    if (t == caller) {
+        allowed = 1;
+    } else {
+        allowed = (t->euid == caller->euid);
+    }
+    task_put(t);
+    return allowed;
 }
 
 /* FIXED (v4.5.0): SEC-CAP — real setuid permission.

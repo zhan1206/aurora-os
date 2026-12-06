@@ -11,8 +11,8 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      9
-#define AURORAOS_PATCH      2
+#define AURORAOS_MINOR      10
+#define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -62,8 +62,25 @@
  * for the single-core scheduler shortcut), P2-1 guest TCP loopback
  * (INADDR_ANY bind + the accepted socket takes the reached address), and M8's
  * real 16bpp scanout (Bochs VBE DISPI mode set, plus the Multiboot2
- * framebuffer-mask fix that had made every 16bpp descriptor invalid). */
-#define AURORAOS_VERSION    "AuroraOS v4.9.2"
+ * framebuffer-mask fix that had made every 16bpp descriptor invalid).
+ * v4.10.0 is the 1.0 release-candidate repair batch: the multi-core syscall
+ * latency (the single-core scheduler shortcut now applies on every CPU, with
+ * per-CPU vruntime inheritance), the SMP fork frame race that made L8 crash
+ * on multi-core boots, CLONE_FILES thread-group semantics, IPv6 NDP
+ * recursion, GUI_FILL heap overrun, capability reference leak, mprotect
+ * locking/TLB shootdown, ramfs/tmpfs ftruncate overflow, journal capacity
+ * bypass, rmdir("..") metadata corruption, the two syscall ABI headers, the
+ * pthread condition-variable/cleanup/attribute surface, and the documentation
+ * claims that contradicted the code (KASLR, selftest counts, ABI conflicts).
+ * Source annotations for this batch read "FIXED (1.0)".
+ * v4.9.3 repairs the external-audit findings: squashfs-tools added to every
+ * build environment (Dockerfile, CI workflows, build.sh, README), the
+ * BUILD_DATE/GIT_HASH -D injection that version.h always claimed but the
+ * Makefile never performed (SOURCE_DATE_EPOCH honoured), the ld.so flag
+ * drift, the kernel-shell command count, the stale KASLR / ENOSYS /
+ * CLONE_VM / AF_UNIX documentation, and the user-space libc sprintf %s,
+ * stdio buffering and getenv/setenv defects. */
+#define AURORAOS_VERSION    "AuroraOS v4.10.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

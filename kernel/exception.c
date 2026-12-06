@@ -220,8 +220,8 @@ void generic_exception_handler(void) {
  * frame layout is documented in that file; indices below are in 8-byte
  * slots:
  *      0 rax   1 rcx   2 rdx   3 rsi   4 rdi   5 r8   6 r9   7 r10
- *      8 r11   9 r12  10 r13  11 r14  12 r15  13 vector 14 error
- *     15 rip  16 cs   17 rflags 18 rsp  19 ss
+ *      8 r11   9 r12  10 r13  11 r14  12 r15  13 rbx  14 rbp
+ *     15 vector 16 error 17 rip 18 cs 19 rflags 20 rsp 21 ss
  *
  * Delivery strategy:
  *   - A synthetic `struct trapframe` is built from the fault-time user
@@ -248,6 +248,9 @@ enum {
     UEXC_RAW_RAX = 0, UEXC_RAW_RCX, UEXC_RAW_RDX, UEXC_RAW_RSI, UEXC_RAW_RDI,
     UEXC_RAW_R8, UEXC_RAW_R9, UEXC_RAW_R10, UEXC_RAW_R11, UEXC_RAW_R12,
     UEXC_RAW_R13, UEXC_RAW_R14, UEXC_RAW_R15,
+    /* FIXED (v4.9.3): C-SIG-REGS — exc_common now saves rbx/rbp right after
+     * r15, so the vector/error/CPU-frame slots all moved up by two. */
+    UEXC_RAW_RBX, UEXC_RAW_RBP,
     UEXC_RAW_VECTOR, UEXC_RAW_ERROR, UEXC_RAW_RIP, UEXC_RAW_CS,
     UEXC_RAW_RFLAGS, UEXC_RAW_RSP, UEXC_RAW_SS,
 };
@@ -313,6 +316,10 @@ uint64_t exception_user_dispatch(uint64_t vector, uint64_t error_code,
     tf.r13  = raw[UEXC_RAW_R13];
     tf.r14  = raw[UEXC_RAW_R14];
     tf.r15  = raw[UEXC_RAW_R15];
+    /* FIXED (v4.9.3): C-SIG-REGS — the exception frame carries rbx/rbp now,
+     * so a signal delivered for a user fault also preserves them. */
+    tf.rbx  = raw[UEXC_RAW_RBX];
+    tf.rbp  = raw[UEXC_RAW_RBP];
 
     /* The signal machinery is only allowed to see this frame for the
      * duration of the call; the task may have a real syscall frame
@@ -342,6 +349,10 @@ uint64_t exception_user_dispatch(uint64_t vector, uint64_t error_code,
         raw[UEXC_RAW_R13] = tf.r13;
         raw[UEXC_RAW_R14] = tf.r14;
         raw[UEXC_RAW_R15] = tf.r15;
+        /* FIXED (v4.9.3): C-SIG-REGS — hand the handler its own rbx/rbp
+         * (any value the signal layer left in tf survives the trip). */
+        raw[UEXC_RAW_RBX] = tf.rbx;
+        raw[UEXC_RAW_RBP] = tf.rbp;
         raw[UEXC_RAW_RIP] = tf.rip;
         raw[UEXC_RAW_RFLAGS] = tf.r11;      /* trapframe keeps RFLAGS in r11 */
         raw[UEXC_RAW_RSP] = tf.rsp;

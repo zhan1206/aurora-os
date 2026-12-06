@@ -37,7 +37,19 @@
 #define SYS_shmctl       31
 #define SYS_dup          32
 #define SYS_dup2         33
-#define SYS_pause        34
+/*
+ * FIXED (1.0): ABI-SPLIT — these two numbers are NOT Linux-compatible and
+ * the header used to claim the Linux names anyway.
+ *
+ * Linux 34 = pause, 46 = sendmsg, 47 = recvmsg.  This kernel implements
+ * nice at 34 and send/recv at 46/47 (kernel/syscall.h).  Declaring
+ * SYS_pause/SYS_sendmsg/SYS_recvmsg here made a userspace call compile
+ * cleanly and then land in a *different* syscall — pause() silently changed
+ * scheduling priority.  The names are gone on purpose: calling one is now a
+ * compile error instead of a silent semantic mismatch, and the numbers that
+ * really exist are exported under their real names.
+ */
+#define SYS_nice         34
 #define SYS_nanosleep    35
 #define SYS_getitimer    36
 #define SYS_alarm        37
@@ -49,8 +61,13 @@
 #define SYS_accept       43
 #define SYS_sendto       44
 #define SYS_recvfrom     45
-#define SYS_sendmsg      46
-#define SYS_recvmsg      47
+/*
+ * FIXED (1.0): ABI-SPLIT — 46/47 are send(2)/recv(2) here, not the Linux
+ * sendmsg/recvmsg.  See the note above SYS_nice.  There is no sendmsg or
+ * recvmsg implementation in this kernel, so no number is exported for them.
+ */
+#define SYS_send         46
+#define SYS_recv         47
 #define SYS_shutdown     48
 #define SYS_bind         49
 #define SYS_listen       50
@@ -164,6 +181,21 @@
  * assigns 257 to SYS_getenv (custom, see kernel/syscall.h).  Do NOT
  * define SYS_openat here: user code must use SYS_getenv for 257. */
 #define SYS_getenv       257
+/*
+ * FIXED (1.0): ABI-SPLIT — every number the dispatcher actually implements
+ * is now exported here under its real name.  These ten were reachable from
+ * kernel code but had no userspace name at all, which is how the two headers
+ * drifted apart without anyone noticing.
+ */
+#define SYS_sbrk         256
+#define SYS_pipe2        293
+#define SYS_prlimit64    302
+#define SYS_name_to_handle_at 303
+#define SYS_getcpu       309
+#define SYS_getrandom    318
+#define SYS_acpi_shutdown 319
+#define SYS_acpi_reboot  320
+#define SYS_membarrier   324
 #define SYS_mkdirat      258
 #define SYS_mknodat      259
 #define SYS_fchownat     260

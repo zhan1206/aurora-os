@@ -172,6 +172,23 @@ void efi_runtime_status_banner(void) {
     }
 }
 
+/*
+ * FIXED (v4.9.3): E-RT-CRC — CRC-32/ISO-HDLC (the one UEFI specifies for
+ * EFI_TABLE_HEADER.CRC32: reflected polynomial 0xEDB88320, init and final XOR
+ * 0xFFFFFFFF).  Self-written because the kernel has no generic CRC helper.
+ */
+static uint32_t efi_rt_crc32(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 void efi_runtime_init(struct uefi_boot_info *bi) {
     g_rt = NULL;
     g_rt_mode = 0;
@@ -263,6 +280,39 @@ void efi_runtime_init(struct uefi_boot_info *bi) {
         log_printf(LOG_LEVEL_DEBUG,
                    "efi-rt: runtime table header size %u (UEFI 2.x reports %u)\n",
                    (unsigned)rt->hdr.header_size, EFI_RT_TABLE_UEFI2_SIZE);
+    }
+
+    /*
+     * FIXED (v4.9.3): E-RT-CRC — the table header carries a CRC32, and it was
+     * never checked even though this code claims to "prove the pointer really
+     * is a UEFI table".  A corrupted or truncated table whose signature
+     * happened to survive would have been executed as firmware code.  The CRC
+     * is computed over HeaderSize bytes with the Crc32 field taken as zero
+     * (UEFI 2.x, section 4.2).  A firmware that leaves Crc32 zero cannot be
+     * verified, which is reported but not treated as fatal (some firmware does
+     * this); a *non-zero* CRC that does not match is.
+     */
+    if (g_rt_hdr_ok) {
+        if (rt->hdr.crc32 == 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "efi-rt: runtime table header has no CRC32; skipping "
+                       "integrity check\n");
+            g_rt_hdr_ok = 0;
+        } else {
+            uint32_t want = rt->hdr.crc32;
+            rt->hdr.crc32 = 0;
+            uint32_t got = efi_rt_crc32((const uint8_t *)rt,
+                                        (size_t)rt->hdr.header_size);
+            rt->hdr.crc32 = want;               /* restore the firmware image */
+            if (got != want) {
+                log_printf(LOG_LEVEL_ERR,
+                           "efi-rt: runtime table CRC32 mismatch "
+                           "(computed 0x%08x, header 0x%08x); refusing the "
+                           "handoff\n", (unsigned)got, (unsigned)want);
+                g_rt_rejected = 1;
+                return;
+            }
+        }
     }
 
     /*

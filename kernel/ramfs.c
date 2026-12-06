@@ -31,6 +31,14 @@ struct ramfs_node {
     struct ramfs_node *next;     /* next sibling in parent's children list */
     struct ramfs_node *children; /* first child (for directories) */
     char             *data;
+    /* FIXED (v4.9.3): C-FTRUNC-BOUNDS — bytes actually allocated at `data`.
+     * `inode.size` is what the user asked for and can be changed
+     * independently of the allocation (ftruncate()/O_TRUNC grew it without
+     * reallocating), so every read/write must be bounded by THIS value.
+     * Before it existed, ramfs_read() copied `inode.size` bytes out of a
+     * smaller heap block: ftruncate(fd, 100) on a 10-byte file made the very
+     * next read a kernel-heap out-of-bounds read (information disclosure). */
+    size_t            capacity;
 };
 
 static struct ramfs_node *ramfs_root = NULL;
@@ -105,13 +113,31 @@ static ssize_t ramfs_read(struct file *filp, void *buf, size_t count,
      * replace n->data, causing a use-after-free.  (BUG-FS-H5)
      */
     spin_lock(&ramfs_lock);
-    if (*offset < 0 || *offset >= (off_t)n->inode.size) {
+    /* FIXED (v4.9.3): C-FTRUNC-BOUNDS — never trust inode.size alone: it can
+     * be larger than the allocation (see struct ramfs_node.capacity).  Reads
+     * are bounded by the LOGICAL size, but the bytes that come from past the
+     * allocation are supplied as zeros (POSIX hole semantics) instead of
+     * being copied out of unrelated heap memory. */
+    size_t logical = (size_t)n->inode.size;
+    if (*offset < 0 || (size_t)(*offset) >= logical) {
         spin_unlock(&ramfs_lock);
         return 0;
     }
     size_t toread = count;
-    if ((size_t)(*offset) + toread > n->inode.size) toread = n->inode.size - (*offset);
-    if (toread > 0) memcpy(buf, n->data + (*offset), toread);
+    if ((size_t)(*offset) + toread > logical)
+        toread = logical - (size_t)(*offset);
+    if (toread > 0) {
+        size_t off = (size_t)(*offset);
+        if (off >= n->capacity) {
+            memset(buf, 0, toread);
+        } else {
+            size_t in_alloc = toread;
+            if (off + in_alloc > n->capacity) in_alloc = n->capacity - off;
+            memcpy(buf, n->data + off, in_alloc);
+            if (in_alloc < toread) memset((uint8_t *)buf + in_alloc, 0,
+                                          toread - in_alloc);
+        }
+    }
     *offset += (off_t)toread;
     spin_unlock(&ramfs_lock);
     return (ssize_t)toread;
@@ -214,21 +240,47 @@ static ssize_t ramfs_write(struct file *filp, const void *buf, size_t count,
         /* Expand buffer */
         char *new_data = (char *)kmalloc(new_size);
         if (!new_data) { spin_unlock(&ramfs_lock); return -1; }
-        if (n->data && n->inode.size > 0)
-            memcpy(new_data, n->data, n->inode.size);
         /*
          * FIXED (v4.7.2): zero the hole between the old end of file and the
          * write offset.  A sparse write (pwrite at offset 4096 on an empty
          * file) used to expose whatever the freshly kmalloc'd block held —
          * i.e. stale heap contents from a previous allocation (audit S-B5).
+         *
+         * FIXED (1.0): RAMFS-WRITE-OVERREAD — the copy length used to be
+         * n->inode.size, but ftruncate() could grow the logical size beyond
+         * the allocation, so this memcpy read past the end of the old block
+         * (heap over-read, and the residue landed in the file).  The
+         * allocation is the hard bound; zero-filling first also covers the
+         * [capacity, size) tail that ftruncate promised to zero.
          */
-        if ((size_t)(*offset) > n->inode.size) {
-            memset(new_data + n->inode.size, 0,
-                   (size_t)(*offset) - n->inode.size);
-        }
+        memset(new_data, 0, new_size);
+        size_t have = (n->capacity < n->inode.size) ? n->capacity : n->inode.size;
+        if (have > new_size) have = new_size;
+        if (n->data && have > 0) memcpy(new_data, n->data, have);
         if (n->data) kfree(n->data);
         n->data = new_data;
         n->inode.size = new_size;
+        /* FIXED (v4.9.3): C-FTRUNC-BOUNDS — the allocation now really is
+         * new_size bytes. */
+        n->capacity = new_size;
+    } else if ((size_t)(*offset) + count > n->capacity) {
+        /*
+         * The logical size already covered this write but the allocation does
+         * not.  Grow the buffer to the LOGICAL size, not merely to the write
+         * end: capacity must never be smaller than size, otherwise a later
+         * read of the file (which is bounded by size) walks past the block.
+         */
+        size_t want = (size_t)(*offset) + count;
+        if (want < n->inode.size) want = n->inode.size;
+        char *new_data = (char *)kmalloc(want);
+        if (!new_data) { spin_unlock(&ramfs_lock); return -1; }
+        memset(new_data, 0, want);
+        size_t have = (n->capacity < n->inode.size) ? n->capacity : n->inode.size;
+        if (have > want) have = want;
+        if (n->data && have > 0) memcpy(new_data, n->data, have);
+        if (n->data) kfree(n->data);
+        n->data = new_data;
+        n->capacity = want;
     }
 
     memcpy(n->data + (*offset), buf, count);
@@ -336,6 +388,8 @@ static int ramfs_unlink(struct inode *dir, const char *name) {
 static int ramfs_rmdir(struct inode *dir, const char *name) {
     struct ramfs_node *head = (struct ramfs_node *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+    /* FIXED (1.0): RMDIR-DOTDOT — never resolve "." or ".." here. */
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return -1;
 
     struct ramfs_node *victim = NULL;
 
@@ -589,6 +643,52 @@ static int ramfs_truncate(struct inode *inode) {
         n->data = NULL;
     }
     n->inode.size = 0;
+    /* FIXED (v4.9.3): C-FTRUNC-BOUNDS — the allocation is gone too. */
+    n->capacity = 0;
+    spin_unlock(&ramfs_lock);
+    return 0;
+}
+
+/*
+ * FIXED (1.0): FTRUNCATE-REAL — resize to an arbitrary length.
+ *
+ * ftruncate(fd, N) for N != 0 used to fall through to a bare
+ * `inode->size = N` in the VFS with no allocation behind it.  The file then
+ * had size > capacity, and the next write copied `inode->size` bytes out of
+ * a `capacity`-byte block: a kernel heap over-read whose tail (stale heap
+ * contents from a previous allocation) was then written into the file
+ * visible to userspace.
+ *
+ * Growing allocates exactly N bytes and zero-fills them, so the extended
+ * region reads as zeros as POSIX requires and no heap residue is exposed.
+ * Shrinking keeps the first min(capacity, N) bytes.
+ */
+static int ramfs_truncate_size(struct inode *inode, size_t size) {
+    struct ramfs_node *n = (struct ramfs_node *)inode->priv;
+    if (!n || n->inode.is_dir) return -1;
+
+    spin_lock(&ramfs_lock);
+
+    char *new_data = NULL;
+    if (size > 0) {
+        new_data = (char *)kmalloc(size);
+        if (!new_data) { spin_unlock(&ramfs_lock); return -1; }
+        memset(new_data, 0, size);
+
+        /* Neither n->data nor the logical size is trustworthy as a copy
+         * length: the allocation is the hard bound, the size is the
+         * logical one.  Take the smaller of the two, then clamp to the
+         * new (possibly smaller) length. */
+        size_t have = (n->capacity < n->inode.size) ? n->capacity : n->inode.size;
+        if (have > size) have = size;
+        if (n->data && have) memcpy(new_data, n->data, have);
+    }
+
+    if (n->data) kfree(n->data);
+    n->data = new_data;
+    n->capacity = size;
+    n->inode.size = size;
+
     spin_unlock(&ramfs_lock);
     return 0;
 }
@@ -599,6 +699,7 @@ static struct file_ops ramfs_file_ops = {
     .write  = ramfs_write,
     .close  = ramfs_close,
     .truncate = ramfs_truncate,
+    .truncate_size = ramfs_truncate_size,
     .lookup = NULL,
     .release_inode = ramfs_release_inode,   /* FIXED (v4.6.0): RPT-§4.9 */
 };
@@ -699,6 +800,8 @@ int ramfs_add_file(const char *name, const char *content) {
     }
     memcpy(n->data, content, n->inode.size);
     n->data[n->inode.size] = '\0';
+    /* FIXED (v4.9.3): C-FTRUNC-BOUNDS — record what was really allocated. */
+    n->capacity = n->inode.size + 1;
 
     /* Insert at head of directory children list */
     n->next = ramfs_root->children;
@@ -750,6 +853,8 @@ int ramfs_add_file_data(const char *name, const void *data, size_t size) {
         return -1;
     }
     memcpy(n->data, data, size);
+    /* FIXED (v4.9.3): C-FTRUNC-BOUNDS — record what was really allocated. */
+    n->capacity = size;
 
     n->next = ramfs_root->children;
     ramfs_root->children = n;

@@ -36,6 +36,10 @@ PIC_CFLAGS := $(filter-out -fno-pie -fno-pic,$(USER_CFLAGS)) -fPIC
 # ld.so is a shared object, not an executable; its flags are kept identical
 # to the historical ld-so/Makefile so the kernel's PT_INTERP loader sees the
 # same kind of image.
+# FIXED (v4.9.3): LDSO-FLAGS — this is the canonical ld.so option set (see
+# the root Makefile's LDSO_CFLAGS); userspace/ld-so/Makefile carries the same
+# string.  They must not drift again: the root rule used to omit
+# -mno-mmx -mno-80387 -Wall -Wextra.
 LDSO_CFLAGS := -fPIC -ffreestanding -nostdlib -fno-stack-protector \
                -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only \
                -mno-red-zone -O2 -std=gnu17 -Wall -Wextra

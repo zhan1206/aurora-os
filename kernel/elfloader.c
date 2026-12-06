@@ -1780,11 +1780,32 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
      * First, invalidate all TLB entries on ALL CPUs, then free the
      * old page tables.  Previously, free_pagetable was called before
      * the TLB shootdown, so remote CPUs could still access freed
-     * page tables via stale TLB entries. */
+     * page tables via stale TLB entries.
+     *
+     * FIXED (v4.9.3): B-EXEC-THREADS — a CLONE_VM sibling thread still has
+     * this PML4 in its task_struct (threads share cr3, cr3_owned = 0).  The
+     * old code freed the page table unconditionally, so after an exec every
+     * sibling thread returned into an address space whose PML4/PDPT/PD pages
+     * had been handed back to the buddy allocator: the next walk read freed
+     * memory (UAF, and a silent duplicate-mapping source).  POSIX wants those
+     * threads terminated before exec returns; this kernel has no cross-CPU
+     * thread-teardown handshake yet, so the address space is kept alive
+     * instead of being freed under them (a bounded leak, chosen over memory
+     * corruption).  See LIMITATIONS.md. */
     extern void smp_tlb_shootdown_all(void);
+    extern int sched_vm_users(uint64_t cr3, int exclude_pid);
     if (old_pml4) {
         smp_tlb_shootdown_all();
-        free_pagetable(old_pml4);
+        int still_used = sched_vm_users(old_pml4, current->pid);
+        if (still_used == 0) {
+            free_pagetable(old_pml4);
+        } else {
+            log_printf(LOG_LEVEL_WARN,
+                       "exec: keeping old address space %p alive — %d sibling "
+                       "thread(s) still share it (exec does not terminate "
+                       "thread groups; see LIMITATIONS.md)\n",
+                       (void *)(uintptr_t)old_pml4, still_used);
+        }
     }
 
     /* The new image's VMAs are now installed; release the old image's. */

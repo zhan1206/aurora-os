@@ -1750,11 +1750,17 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         else
             image_span = 0;
 
+        /* FIXED (v4.9.3): E-KASLR-FAIL — neither load attempt may be assumed
+         * to have succeeded.  The old code fell through the retry loop and
+         * carried on with kaslr_slide = 0 even when BOTH attempts had failed,
+         * so it then resolved the kernel entry symbol, applied .rela.dyn
+         * relocations (i.e. WROTE to addresses that were never allocated) and
+         * jumped into unloaded memory.  Fail closed instead. */
+        int kernel_loaded = 0;
         for (int attempt = 0; attempt < 2; attempt++) {
             uint64_t slide = (attempt == 0) ? pick_kernel_slide(image_span) : 0;
             int loaded = 1;
             uint16_t loaded_last = 0;
-
             for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
                 Elf64_Phdr *ph = &phdrs[i];
                 if (ph->p_type != PT_LOAD) continue;
@@ -1777,6 +1783,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 status = BS->AllocatePages(AllocateAddress, EfiLoaderData, pages,
                                            &alloc_addr);
                 if (EFI_ERROR(status) || alloc_addr != ph->p_paddr + slide) {
+                    /* FIXED (v4.9.3): E-KASLR-DIAG — name the firmware memory
+                     * type that blocks the segment (print_map_entry() existed
+                     * but was never called, which also made it dead code). */
+                    print_map_entry(BS, SystemTable, ph->p_paddr + slide);
                     loaded = 0;
                     loaded_last = i;
                     break;
@@ -1805,6 +1815,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
             if (loaded) {
                 kaslr_slide = slide;
+                kernel_loaded = 1;
                 break;
             }
 
@@ -1816,6 +1827,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 BS->FreePages(ph->p_paddr + slide, pages);
             }
             conout(SystemTable, (CHAR16 *)L"KASLR: candidate base occupied, retrying at the link address\r\n");
+        }
+
+        /* FIXED (v4.9.3): E-KASLR-FAIL — see the flag declaration above. */
+        if (!kernel_loaded) {
+            conout(SystemTable,
+                   (CHAR16 *)L"\r\nERROR: cannot load the kernel at any base "
+                             L"(KASLR candidate and link address both refused)\r\n");
+            status = EFI_LOAD_ERROR;
+            goto fail;
         }
 
         conout(SystemTable, (CHAR16 *)L"KASLR: loader slide=");

@@ -220,31 +220,45 @@ static ssize_t pipe_read_body(struct pipe_ring *ring, void *buf, size_t count,
 
     for (;;) {
         char tmp[256];
-        size_t chunk;
 
         pipe_spin_lock(&ring->lock);
 
         if (ring->count > 0) {
-            chunk = count;
-            if (chunk > ring->count) chunk = ring->count;
-            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+            /*
+             * FIXED (1.0): PIPE-SHORT-READ — read(4096) on a full 4 KiB pipe
+             * used to return 256 bytes: the bounce buffer is 256 bytes and
+             * the code returned after a single chunk.  POSIX only allows a
+             * short read when the pipe has no more data (or a signal
+             * interrupts it), so every bulk read over a pipe was silently
+             * truncated — `cat` of anything larger than 256 bytes, and any
+             * read()/write() loop that trusts the request size.
+             *
+             * Drain as much as the request asks for, in bounce-sized chunks,
+             * while the lock is held (the destination is always a kernel
+             * staging buffer here, see the VFS contract above).
+             */
+            size_t want = count;
+            if (want > ring->count) want = ring->count;
+            size_t done = 0;
+            while (done < want) {
+                size_t chunk = want - done;
+                if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
 
-            /* Move bytes from the ring into a kernel bounce buffer while
-             * the lock is held, then copy to the (kernel) destination with
-             * the lock released. */
-            size_t first = PIPE_BUF_SIZE - ring->head;
-            if (first > chunk) first = chunk;
-            memcpy(tmp, ring->buf + ring->head, first);
-            if (chunk > first) memcpy(tmp + first, ring->buf, chunk - first);
-            ring->head = (ring->head + (uint32_t)chunk) % PIPE_BUF_SIZE;
-            ring->count -= (uint32_t)chunk;
+                size_t first = PIPE_BUF_SIZE - ring->head;
+                if (first > chunk) first = chunk;
+                memcpy(tmp, ring->buf + ring->head, first);
+                if (chunk > first) memcpy(tmp + first, ring->buf, chunk - first);
+                ring->head = (ring->head + (uint32_t)chunk) % PIPE_BUF_SIZE;
+                ring->count -= (uint32_t)chunk;
+
+                memcpy((char *)buf + done, tmp, chunk);
+                done += chunk;
+            }
 
             /* Wake ALL blocked writers now that space is available. */
             pipe_wake_all(&ring->blocked_writers);
             pipe_spin_unlock(&ring->lock);
-
-            memcpy(buf, tmp, chunk);
-            return (ssize_t)chunk;
+            return (ssize_t)done;
         }
 
         if (!ring->write_open) {

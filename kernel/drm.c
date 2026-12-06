@@ -1405,6 +1405,23 @@ void drm_draw_window_frame(struct drm_window *window) {
     drm_draw_text(title_x, title_y, window->title, text_color);
 }
 
+/* ================================================================
+ * Bounded rectangle fill for user-controlled geometry.
+ *
+ * FIXED (1.0): GUI-FILL-OOB — sys_gui_fill() passed the userspace x/y/w/h
+ * straight into drm_fill_rect(), which never clips the right/bottom edge
+ * (it cannot: the surface size is not a parameter).  One call such as
+ * gui_fill(0, 0, 0, 0x7fffffff, 0x7fffffff, c) then wrote linearly past the
+ * kmalloc'd window framebuffer, i.e. through the kernel heap.
+ *
+ * This wrapper reuses the compositor's clipping logic (gui_fill_rect with a
+ * NULL format = kernel 32bpp BGRX buffer) so there is exactly one clipper.
+ * ================================================================ */
+void drm_fill_rect_bounded(void *fb, int pitch, int surface_w, int surface_h,
+                           int x, int y, int w, int h, uint32_t color) {
+    gui_fill_rect(fb, pitch, surface_w, surface_h, x, y, w, h, color, NULL);
+}
+
 /*
  * Raw rectangle fill (public, caller owns the buffer).
  * The surface size is unknown here, so only the negative side can be

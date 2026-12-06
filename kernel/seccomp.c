@@ -418,9 +418,17 @@ int seccomp_run_bpf(const struct sock_filter *prog, uint16_t len,
              * through executes pc+1.  FIXED (v4.5.0): P0-17 —
              * previously `pc += insn->k` was relative to the jump
              * itself, making k=0 a self-loop that hit the exec limit
-             * and returned KILL for every normal fall-through. */
-            pc += (uint32_t)insn->k + 1;
-            if (pc >= len) return -1;  /* bounds check */
+             * and returned KILL for every normal fall-through.
+             * FIXED (v4.9.3): E-SECCOMP-JA — do the addition in 64 bits.
+             * `(uint32_t)insn->k + 1` wrapped for k = 0xFFFFFFFF and the
+             * result landed back inside the program: a "forward-only" jump
+             * could therefore jump backwards (the 4096-instruction budget was
+             * the only thing that stopped it). */
+            {
+                uint64_t target = (uint64_t)pc + (uint64_t)insn->k + 1;
+                if (target >= (uint64_t)len) return -1;  /* bounds check */
+                pc = (uint32_t)target;
+            }
             continue;  /* skip pc++ at end of loop */
 
         case BPF_JMP | BPF_JEQ | BPF_K:

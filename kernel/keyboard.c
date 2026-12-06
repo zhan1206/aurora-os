@@ -310,8 +310,16 @@ void keyboard_c_handler(void *stack) {
              */
             if (current) {
                 /* Skip if current is the shell (PID 1) */
+                /*
+                 * FIXED (v4.9.3): D-KBD-OOB — bound the scan by the ARRAY, not
+                 * by a magic 27 that only happened to leave the 5-byte compare
+                 * inside `char name[32]`.  The ordering also evaluated
+                 * name[i] before the bound check.
+                 */
                 int is_shell = 0;
-                for (int i = 0; current->name[i] && i < 27; i++) {  /* FIXED: prevent name[i+4] OOB */
+                for (int i = 0;
+                     (size_t)i + 5 <= sizeof(current->name) && current->name[i];
+                     i++) {
                     if (current->name[i] == 's' && current->name[i+1] == 'h' &&
                         current->name[i+2] == 'e' && current->name[i+3] == 'l' &&
                         current->name[i+4] == 'l') {

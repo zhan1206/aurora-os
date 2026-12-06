@@ -1,6 +1,6 @@
 /*
- * aslr.c - Address Space Layout Randomization for user space, plus an honest
- *          (i.e. non-functional) KASLR placeholder.
+ * aslr.c - Address Space Layout Randomization for user space, plus the C-side
+ *          bookkeeping for kernel ASLR (KASLR).
  *
  * What actually works here:
  *   - a ChaCha20-based PRNG seeded at boot from every cheap entropy source
@@ -8,23 +8,33 @@
  *     CPUID, stack/return address);
  *   - randomization of the user-space mmap base, user stack top and PIE load
  *     base (the callers in syscall.c/elfloader.c consume these);
- *   - a kernel-wide random byte source for sys_getrandom().
+ *   - a kernel-wide random byte source for sys_getrandom();
+ *   - KASLR bookkeeping (L1): kernel/entry.S relocates the PIE kernel image
+ *     to a randomized 2 MiB-aligned physical base before paging is enabled,
+ *     applies .rela.dyn and rebuilds the identity page tables.  The stub
+ *     passes the slide to kernel_main(), which hands it to kaslr_set_slide();
+ *     kaslr_apply_slide() converts a link-time constant into its runtime
+ *     address, kaslr_init() reports the real slide / runtime base / relocation
+ *     counts in the boot log, and kaslr_selftest() checks that the relocation
+ *     was actually applied (see the "KASLR (L1, 2026-11)" section below).
  *
- * What does NOT work, and is no longer claimed to:
- *   - Kernel text/data ASLR.  The kernel is linked at a fixed physical
- *     address, loaded there by the bootloader and identity-mapped; nothing
- *     in the image is position independent and there is no relocation
- *     processing.  kaslr_init() therefore generates NO kernel slide and
- *     reports that plainly instead of inventing a number nobody consumes
- *     (FIXED (v4.6.0): RPT-§5.4 — the old code produced a "kernel text
- *     offset" and a "direct map offset" that no code ever applied, while the
- *     boot banner claimed KASLR was initialized).
+ * KASLR is not generated here: the C code only records and reports what the
+ * boot stub did.  The kernel is linked -pie (see the Makefile's LDFLAGS and
+ * linker.ld), so the slide comes from the stub's randomized load address, not
+ * from this file.
+ *
+ * FIXED (v4.9.3): ASLR-HDR — this header was a v4.6.0 leftover that still
+ * claimed "the kernel is linked at a fixed physical address ... nothing in
+ * the image is position independent ... kaslr_init() therefore generates NO
+ * kernel slide", while the very same file (see "KASLR (L1, 2026-11)" below)
+ * records and applies the slide produced by kernel/entry.S.  Only this
+ * comment block was stale; the code was already correct.
  *
  * Entropy honesty: on a CPU without RDRAND (QEMU TCG's default) the boot
  * entropy is dominated by the boot-time TSC and the RTC wall clock.  That is
- * enough to make user-space ASLR non-deterministic across boots, but it is
- * not "cryptographically secure" against an attacker who can observe the
- * boot; the log line says exactly which sources were available.
+ * enough to make the layouts non-deterministic across boots, but it is not
+ * "cryptographically secure" against an attacker who can observe the boot;
+ * the log line says exactly which sources were available.
  */
 #include "aslr.h"
 #include "pagetable.h"

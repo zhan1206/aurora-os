@@ -26,9 +26,12 @@ endif
 # FIXED (v4.6.0): RPT-S14.2 - keep these identical to userspace/Makefile's
 # LDSO_CFLAGS so the kernel's -mno-sse/-mno-red-zone user-entry contract is
 # never violated by one of the two build entry points.
+# FIXED (v4.9.3): LDSO-FLAGS — the option string is now byte-identical to
+# userspace/Makefile's LDSO_CFLAGS and the root Makefile's LDSO_CFLAGS
+# (the local include path moved to the compile rule, where it belongs).
 CFLAGS  := -fPIC -ffreestanding -nostdlib -fno-stack-protector \
-           -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only -mno-red-zone \
-           -O2 -std=gnu17 -I. -Wall -Wextra
+           -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only \
+           -mno-red-zone -O2 -std=gnu17 -Wall -Wextra
 LDFLAGS := -nostdlib -shared -Bsymbolic
 
 TARGET  := ld.so
@@ -40,7 +43,7 @@ OBJS    := ld-so.o
 all: $(TARGET)
 
 ld-so.o: ld-so.c ld-so.h
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -I. -c $< -o $@
 
 $(TARGET): $(OBJS)
 	$(LD) $(LDFLAGS) -o $@ $^

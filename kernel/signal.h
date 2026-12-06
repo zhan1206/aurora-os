@@ -58,6 +58,10 @@ struct sigframe {
     uint64_t rsi, rdi, rdx, rcx, rax;
     uint64_t rip, rflags, rsp;
     uint64_t blocked;    /* FIXED (v4.2.8): BUG-SIGRETURN-MASK — saved signal mask */
+    /* FIXED (v4.9.3): C-SIG-REGS — rbx/rbp are callee-saved and were never
+     * part of the frame, so a handler that used them made the interrupted
+     * code resume with the handler's values (see arch/x86_64/syscall.S). */
+    uint64_t rbx, rbp;
 };
 
 struct signal_state {
@@ -81,6 +85,8 @@ struct signal_state {
 
 /* Send a signal to a process */
 int do_sys_kill(int pid, int sig);
+/* FIXED (1.0): THREAD-GROUP — single-thread delivery for tkill/tgkill. */
+int do_sys_tkill(int tid, int sig);
 
 /* Set signal handler */
 int do_sys_sigaction(int signo, const struct sigaction *act,

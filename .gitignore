@@ -21,7 +21,12 @@ Thumbs.db
 
 # Logs
 *.log
-*.txt
+# FIXED (v4.9.3): IGN-TXT — a bare `*.txt` hid any real .txt source/doc file
+# added anywhere in the tree.  The only .txt files this repo actually
+# generates are CI/review scratch notes, and both directories are ignored
+# wholesale below, so the rule is now scoped to them instead of global.
+/.ci/*.txt
+/.review/*.txt
 
 # Generated embedded files
 kernel/embedded_files.c
@@ -48,6 +53,7 @@ userspace/stub_test
 userspace/cat
 userspace/echo
 userspace/ls
+userspace/edit
 userspace/fault_test
 
 # Python cache
@@ -86,3 +92,9 @@ tools/__pycache__/
 # M-series user-space acceptance program
 userspace/mstress
 userspace/pthread_test
+
+# FIXED (v4.9.3): IGN-SCRATCH — local scratch/evidence directories that used
+# to rely on .git/info/exclude (i.e. were invisible on a fresh clone and
+# showed up as untracked noise): worktrees/notes and QMP screendumps.
+/.wt/
+/.screenshots/

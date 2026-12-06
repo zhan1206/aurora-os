@@ -15,10 +15,17 @@
  * pointer handed to the C dispatcher):
  *      0 rax     8 rcx    16 rdx    24 rsi    32 rdi
  *     40 r8     48 r9     56 r10    64 r11    72 r12
- *     80 r13    88 r14    96 r15   104 vector 112 error
- *    120 rip   128 cs    136 rflags
- *    144 rsp   152 ss        (CPU-pushed only when CS.RPL changed to 0,
+ *     80 r13    88 r14    96 r15   104 rbx   112 rbp
+ *    120 vector 128 error 136 rip  144 cs    152 rflags
+ *    160 rsp   168 ss        (CPU-pushed only when CS.RPL changed to 0,
  *                             i.e. only for a ring-3 fault)
+ *
+ * FIXED (v4.9.3): C-SIG-REGS — rbx and rbp are now part of the saved frame.
+ * sigreturn() restores everything a signal handler may clobber, and rbx/rbp
+ * are callee-saved registers that ordinary compiled code keeps live across a
+ * signal (frame pointer + GPR allocation).  Without them in the frame a
+ * handler that used either register silently corrupted the interrupted
+ * code, and there was no way to reconstruct them on the way back.
  */
 
     .text
@@ -27,10 +34,10 @@
     .extern exception_user_dispatch
 
 /* Offsets of the raw frame (bytes). */
-    .set EXC_CS,     16*8
-    .set EXC_VECTOR, 13*8
-    .set EXC_ERROR,  14*8
-    .set EXC_RIP,    15*8
+    .set EXC_CS,     18*8
+    .set EXC_VECTOR, 15*8
+    .set EXC_ERROR,  16*8
+    .set EXC_RIP,    17*8
 
 /*
  * Macro: EXC_HANDLER_NOERR(vector)
@@ -82,7 +89,7 @@ exc_handler_\vector:
  *              generic panic path with the frame still intact.
  *   RPL == 0 : unchanged kernel-mode panic path.
  *
- * iretq return path: the 13 GPRs are popped first, then vector/error are
+ * iretq return path: the 15 GPRs are popped first, then vector/error are
  * skipped (16 bytes) so RSP points at the CPU frame (rip/cs/rflags/rsp/ss)
  * and iretq returns to ring 3 with the user RSP restored from the frame.
  * No swapgs is needed on either edge: both GS bases hold the same per-CPU
@@ -90,6 +97,8 @@ exc_handler_\vector:
  * ================================================================ */
 exc_common:
     /* Save caller-saved registers */
+    push %rbp
+    push %rbx
     push %r15
     push %r14
     push %r13
@@ -114,7 +123,7 @@ exc_common:
      *   %rsi = error code
      *   %rdx = pointer to the raw frame (see the layout above)
      * Stack alignment: the kernel stack top is 16-byte aligned; a ring-3
-     * fault pushes 5 qwords + 2 (vector/error) + 13 = 160 bytes, so RSP is
+     * fault pushes 5 qwords + 2 (vector/error) + 15 = 176 bytes, so RSP is
      * 16-byte aligned here and RSP%16 == 0 at the `call` (SysV ABI).
      */
     mov EXC_VECTOR(%rsp), %rdi
@@ -139,15 +148,17 @@ exc_common:
     pop %r13
     pop %r14
     pop %r15
+    pop %rbx
+    pop %rbp
     add $16, %rsp              /* drop vector + error-code slots */
     iretq
 
 exc_common_kernel:
     /*
      * Arguments for generic_exception_handler:
-     *   %rdi = vector number   (at RSP + 13*8)
-     *   %rsi = error code      (at RSP + 14*8)
-     *   %rdx = RIP             (at RSP + 15*8)
+     *   %rdi = vector number   (at RSP + 15*8)
+     *   %rsi = error code      (at RSP + 16*8)
+     *   %rdx = RIP             (at RSP + 17*8)
      */
     mov EXC_VECTOR(%rsp), %rdi
     mov EXC_ERROR(%rsp), %rsi

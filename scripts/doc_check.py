@@ -142,7 +142,7 @@ DOC_NUMBERS_END = re.compile(r"<!--\s*/DOC-NUMBERS\s*-->")
 # "WARN only" entries use keys=() - they are reported but never fail.
 PROSE_CHECKS = (
     ("README.md", "Self-Tests badge", r"tests-(\d+)%20baseline",
-     ("uefi_smp1",)),
+     ("bios_smp1",)),
     ("README.md", "BIOS 单核 NNN 项", r"BIOS 单核\s*(\d+)\s*项",
      ("bios_smp1",)),
     ("README.md", "UEFI 单核 NNN 项", r"UEFI 单核\s*(\d+)\s*项",

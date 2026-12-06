@@ -661,6 +661,53 @@ int tz_format_epoch(uint64_t epoch, int use_utc, char *buf, size_t bufsize) {
     return 0;
 }
 
+/*
+ * FIXED (1.0): LOGIN-TZ — login banner strings in the system timezone.
+ *
+ * The banner used rtc_format_time()/rtc_format_date(), which print the raw
+ * RTC register values (UTC).  The shell's `date` goes through
+ * tz_format_epoch() and therefore printed CST.  Depending on whether the RTC
+ * is stored in local time or UTC, that is either two clocks on one screen or
+ * a silently wrong banner; the only consistent source is /etc/localtime,
+ * which the shell already uses.
+ */
+int tz_login_strings(char *time_out, size_t time_size,
+                     char *date_out, size_t date_size) {
+    if (!time_out || !date_out || time_size < 6 || date_size < 18) return -1;
+
+    extern void rtc_get_timeval(uint64_t *tv_sec, uint64_t *tv_usec);
+    uint64_t epoch = 0, usec = 0;
+    rtc_get_timeval(&epoch, &usec);
+    if (epoch == 0) return -1;               /* RTC not read yet */
+
+    int32_t offset = 0;
+    const char *abbr = "UTC";
+    if (!g_loaded) (void)tz_load();
+    if (tz_offset_at(epoch, &offset, &abbr) < 0) {
+        offset = 0;
+        abbr = "UTC";
+    }
+
+    int64_t local = (int64_t)epoch + offset;
+    if (local < 0) local = 0;
+
+    int64_t year;
+    unsigned month, day, hour, minute, second, weekday;
+    tz_split_epoch(local, &year, &month, &day, &hour, &minute, &second,
+                   &weekday);
+
+    static const char *const dow_names[7] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+    };
+
+    int n = snprintf(time_out, time_size, "%02u:%02u", hour, minute);
+    if (n < 0 || (size_t)n >= time_size) return -1;
+    n = snprintf(date_out, date_size, "%04lld-%02u-%02u  %s",
+                 (long long)year, month, day, dow_names[weekday % 7]);
+    if (n < 0 || (size_t)n >= date_size) return -1;
+    return 0;
+}
+
 /* ================================================================
  * /etc/localtime installation (called from fs_init once root is mounted)
  * ================================================================ */

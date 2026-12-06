@@ -416,6 +416,50 @@ struct task_struct *find_task_by_pid(int pid) {
  * Returns a task with ref_count incremented, or NULL if not found.
  * Includes ZOMBIE tasks (unlike find_task_by_pid which skips them)
  * so that waitpid() can collect them. */
+
+/*
+ * FIXED (1.0): THREAD-GROUP — collect every live task of a thread group.
+ *
+ * Signal delivery is per process, not per thread: kill(tid) or kill(tgid)
+ * must reach all threads of the group, otherwise SIGTERM to a process leaves
+ * its pthreads running (and a signal targeted at a non-leader thread reaches
+ * only that thread).  Returns the number of task ids written to @out.
+ */
+int sched_collect_thread_group(int tgid, int *out, int max) {
+    if (!out || max <= 0 || tgid <= 0) return 0;
+    int n = 0;
+    pid_lock_acq();
+    for (int pid = 0; pid < MAX_PID && n < max; pid++) {
+        struct task_struct *t = pid_table[pid];
+        if (!t || t->state == TASK_DEAD) continue;
+        if (t->tgid == tgid || t->pid == tgid) out[n++] = t->pid;
+    }
+    pid_lock_rel();
+    return n;
+}
+
+/*
+ * FIXED (v4.9.3): B-EXEC-THREADS — count the tasks that still reference an
+ * address space (@cr3), excluding @exclude_pid.  exec() must not free the
+ * page table of the image it is replacing while a CLONE_VM sibling thread is
+ * still scheduled with it: the sibling would walk freed page tables on its
+ * next syscall/return (use-after-free).  The caller uses this to decide
+ * whether the old PML4 can be released.
+ */
+int sched_vm_users(uint64_t cr3, int exclude_pid) {
+    if (!cr3) return 0;
+    int users = 0;
+    pid_lock_acq();
+    for (int pid = 0; pid < MAX_PID; ++pid) {
+        struct task_struct *t = pid_table[pid];
+        if (!t || t->pid == exclude_pid) continue;
+        if (t->state == TASK_DEAD) continue;
+        if (t->cr3 == cr3) users++;
+    }
+    pid_lock_rel();
+    return users;
+}
+
 struct task_struct *task_get_by_pid(int pid) {
     if (pid < 0 || pid >= MAX_PID) return NULL;
     pid_lock_acq();
@@ -456,8 +500,15 @@ void task_free(struct task_struct *t) {
 
     log_printf(LOG_LEVEL_DEBUG, "task_free: freeing pid=%d (%s)\n", t->pid, t->name);
 
-    /* 1. Close all file descriptors */
-    fd_close_all(t);
+    /* 1. Close all file descriptors.
+     *
+     * FIXED (1.0): CLONE_FILES — a thread's descriptors belong to the whole
+     * process: do_exit_current() already skips fd_close_all() for threads,
+     * and task_free() must skip it too, otherwise the last reference to a
+     * thread would close the shared table out from under its siblings.  Only
+     * the table reference is dropped here. */
+    if (!t->is_thread) fd_close_all(t);
+    fd_table_release(t);
 
     /* 2. Free all VMAs */
     vma_free_all(t);
@@ -739,7 +790,8 @@ void scheduler_init(void) {
         init->cap_effective = 0xFFFFFFFFFFFFFFFFULL;
         init->cap_permitted = 0xFFFFFFFFFFFFFFFFULL;
         strncpy(init->name, "init", sizeof(init->name) - 1);
-        fd_table_init(init);
+        init->tgid = init->pid;   /* FIXED (1.0): THREAD-GROUP — leader of its own group */
+    fd_table_init(init);
 
         /* Do NOT add init to the circular run queue — it has no stack
          * and never runs.  Children are reparented here on exit. */
@@ -839,20 +891,24 @@ struct task_struct *create_task(void (*fn)(void)) {
          * Layout at RSP (lowest → highest address):
          *   [0..6]   context_switch frame (r15..ret_addr) — 7 slots
          *   [7..8]   user_rsp, user_rip — skipped by add $16, %rsp
-         *   [9..21]  syscall regs — SAME order as arch/x86_64/syscall.S
+         *   [9..23]  syscall regs — SAME order as arch/x86_64/syscall.S
          *            pushes: [9]=rax, [10]=rcx, [11]=rdx, [12]=rdi,
          *            [13]=rsi, [14]=r8, [15]=r9, [16]=r10, [17]=r11,
-         *            [18]=r12, [19]=r13, [20]=r14, [21]=r15.
+         *            [18]=r12, [19]=r13, [20]=r14, [21]=r15, [22]=rbx,
+         *            [23]=rbp.
          *
          * FIXED (v4.5.0): P0-1 — RFLAGS and user RIP were previously
          * written to [13] and [20] (the rsi/r14 slots of the assembly
          * layout), so a fork child resumed with rsi=RFLAGS and
-         * r14=0x400000.  sys_fork() overwrites [9..21] from the
+         * r14=0x400000.  sys_fork() overwrites [9..23] from the
          * parent's trapframe anyway; these are sane defaults for a
          * child that runs before sys_fork fills the frame.
+         *
+         * FIXED (v4.9.3): C-SIG-REGS — the frame grew from 22 to 24 slots
+         * when rbx/rbp were added to struct trapframe.
          */
-        uint64_t *frame_start = sp - 22;
-        for (int i = 0; i < 22; i++) frame_start[i] = 0;
+        uint64_t *frame_start = sp - 24;
+        for (int i = 0; i < 24; i++) frame_start[i] = 0;
 
         /* --- context_switch frame at [0..6] --- */
         /* [0]=r15, [1]=r14, [2]=r13, [3]=r12, [4]=rbx, [5]=rbp — already zeroed */
@@ -862,12 +918,12 @@ struct task_struct *create_task(void (*fn)(void)) {
         frame_start[7] = 0;          /* user RSP (will be set by fork) */
         frame_start[8] = 0x400000;   /* user RIP = default entry */
 
-        /* --- syscall regs at [9..21] --- */
+        /* --- syscall regs at [9..23] --- */
         /* [9]=rax (=0, return value), [11]=rdx, [12]=rdi, [13]=rsi,
            [14]=r8, [15]=r9, [16]=r10 — already zeroed */
         frame_start[10] = 0x400000;  /* RCX = user RIP */
         frame_start[17] = 0x202;     /* R11 = user RFLAGS (IF=1) */
-        /* [18]=r12, [19]=r13, [20]=r14, [21]=r15 — already zeroed */
+        /* [18]=r12, [19]=r13, [20]=r14, [21]=r15, [22]=rbx, [23]=rbp */
 
         sp = frame_start;
     }
@@ -881,7 +937,22 @@ struct task_struct *create_task(void (*fn)(void)) {
     t->priority    = 128;        /* default medium priority */
     t->time_slice  = BASE_SLICE * (256 - t->priority) / 256;
     if (t->time_slice < 1) t->time_slice = 1;
-    t->vruntime    = min_vruntime;  /* start at current min for fairness */
+    /*
+     * FIXED (1.0): SCHED-VRUNTIME-INHERIT — the starting vruntime is chosen
+     * after the destination queue is known (see below).
+     *
+     * The old code always used the GLOBAL min_vruntime.  On SMP each CPU
+     * accounts vruntime at its own scale, and that global is simply whichever
+     * CPU switched last, so a fresh task could inherit a foreign debt it can
+     * never repay: on -smp 2 the selftest showed a worker starting at
+     * vruntime 34385 while its destination CPU was running at 3403.  The
+     * worker therefore never became the tree minimum, never ran, and the
+     * parent spun in waitpid until the selftest timed out.
+     *
+     * A new task must start at the minimum of the queue it is about to join
+     * (or at the global floor when that queue is empty).
+     */
+    t->vruntime    = min_vruntime;  /* provisional; refined below */
     t->cpu_mask    = 0xFF;       /* allow all CPUs */
     t->parent      = current;
     t->children    = NULL;
@@ -920,6 +991,10 @@ struct task_struct *create_task(void (*fn)(void)) {
     t->pgid       = t->pid;
     t->session_id = t->pid;
 
+    /* FIXED (1.0): THREAD-GROUP — a fresh task leads its own group until
+     * clone() decides otherwise (sys_fork inherits the creator's tgid for
+     * threads). */
+    t->tgid = t->pid;
     fd_table_init(t);
     pid_register(t->pid, t);
 
@@ -962,6 +1037,30 @@ struct task_struct *create_task(void (*fn)(void)) {
     struct run_queue *rq = &per_cpu_rq[target_cpu];
     uint64_t create_irq_flags = irq_save();
     spin_lock(&rq->lock);
+    {
+        /* FIXED (1.0): SCHED-VRUNTIME-INHERIT — join the destination queue's
+         * own vruntime scale instead of a possibly unrelated global floor.
+         *
+         * The idle task sits in the same tree with vruntime = UINT64_MAX
+         * (it only runs when nothing else can), so taking the tree minimum
+         * blindly handed a brand-new task that sentinel value: it could then
+         * never become the minimum and never ran at all.  That is exactly the
+         * boot-time symptom observed after the first version of this fix —
+         * echo_server_task (queue without idle) started, bootstrap_task
+         * (queue holding idle) never did, so the self-test never printed.
+         * Skip pid 0 and fall back to the global floor when only idle is
+         * present. */
+        struct rb_node *mn = rb_find_min(&rq->ready_tree);
+        while (mn) {
+            struct task_struct *mt =
+                (struct task_struct *)((uintptr_t)mn - offsetof(struct task_struct, rb_node));
+            if (mt->pid != 0 && mt->vruntime != UINT64_MAX) {
+                t->vruntime = mt->vruntime;
+                break;
+            }
+            mn = rb_next(mn);
+        }
+    }
     if (rq->head == NULL) {
         t->next = t;
         rq->head = t;
@@ -976,19 +1075,96 @@ struct task_struct *create_task(void (*fn)(void)) {
     irq_restore(create_irq_flags);
 
     /*
+     * FIXED (1.0): FORK-FRAME-RACE — a fork/clone child must NOT be published
+     * as runnable here.
+     *
+     * create_task(NULL) returns a child whose kernel frame still holds the
+     * placeholder return values (user RIP 0x400000, user RSP 0).  sys_fork()
+     * fills the real ones from the parent's trapframe *after* create_task()
+     * returns.  Until v4.9.3 the child was enqueued and an IPI was sent from
+     * inside create_task(), so on any SMP boot another CPU could switch to it
+     * in that window and return to user with the placeholder frame — observed
+     * as "Page fault: unhandled at CR2=0x400000 RIP=0x400000 RSP=0x0" followed
+     * by a kernel #PF when the stack slot was later reused.  That is why L8
+     * (pthread) passed on -smp 1 and crashed on -smp 2 and above.
+     *
+     * Such a child is created TASK_BLOCKED and left off every queue;
+     * sys_fork() calls sched_start_task() once the frame is complete.
+     */
+    if (!fn) {
+        /* Undo the enqueue performed above: keep the child invisible. */
+        uint64_t f2 = irq_save();
+        spin_lock(&rq->lock);
+        rq_tree_erase(rq, t);
+        rq_list_unlink(rq, t);
+        if (rq->count > 0) rq->count--;
+        spin_unlock(&rq->lock);
+        irq_restore(f2);
+        t->state = TASK_BLOCKED;
+    }
+
+    /*
      * FIXED (v4.7.4): the target CPU may be parked in `hlt` inside its idle
      * loop; without an IPI the task would wait for the next timer tick.
      * The reschedule IPI wakes it out of hlt and it re-enters schedule().
+     * Skipped for a fork child: it is not on any queue yet (see above).
      */
-    if (target_cpu != current_cpu_id()) {
+    if (fn && target_cpu != current_cpu_id()) {
         smp_send_ipi(target_cpu, IPI_RESCHED_VECTOR);
     }
 
     add_child(current, t);
 
+    /*
+     * FIXED (1.0): PS-NAME — give kernel-created tasks a name.
+     *
+     * create_task() zero-fills ->name and only exec() fills it in, so every
+     * task that never exec'd (kernel threads, most zombies) showed a blank
+     * NAME column in /proc/ps.  A placeholder that says what the task is beats
+     * an empty column.
+     */
+    if (t->name[0] == '\0' && fn) {
+        strncpy(t->name, "kthread", sizeof(t->name) - 1);
+    }
+
     /* FIXED (v4.3.7): BUG-1G — reduce debug output spam */
     log_printf(LOG_LEVEL_DEBUG, "Created task pid=%d on CPU %d\n", t->pid, target_cpu);
     return t;
+}
+
+/*
+ * FIXED (1.0): FORK-FRAME-RACE — publish a fully initialized fork/clone
+ * child.
+ *
+ * create_task(NULL) leaves the child TASK_BLOCKED and off every run queue so
+ * that no CPU can run it while sys_fork() is still writing its trapframe.
+ * This is the "commit" step: link it into its CPU's run queue and wake that
+ * CPU.
+ */
+void sched_start_task(struct task_struct *t) {
+    if (!t) return;
+    int cpu = t->cpu_id;
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    struct run_queue *rq = &per_cpu_rq[cpu];
+
+    uint64_t f = irq_save();
+    spin_lock(&rq->lock);
+    if (!t->in_ready_tree) {
+        if (rq->head == NULL) {
+            t->next = t;
+            rq->head = t;
+        } else {
+            t->next = rq->head->next;
+            rq->head->next = t;
+        }
+        rq->count++;
+        t->state = TASK_READY;
+        rq_tree_insert(rq, t);
+    }
+    spin_unlock(&rq->lock);
+    irq_restore(f);
+
+    if (cpu != current_cpu_id()) smp_send_ipi(cpu, IPI_RESCHED_VECTOR);
 }
 
 /* ================================================================
@@ -1017,7 +1193,9 @@ static volatile int sched_yield_pending[MAX_CPUS];
  *
  * The shortcut exists so that a task which calls schedule() without
  * blocking does not pay a pointless double context switch (to idle and
- * straight back) on a single CPU.  Its precondition, "nothing else is
+ * straight back).  FIXED (1.0): it now applies on every CPU, not just the
+ * single-core configuration — see the P0-1 note in schedule().  Its
+ * precondition, "nothing else is
  * runnable", was mistaken for "nothing else has work to do": the idle
  * task is this kernel's device poller (console RX, net_poll, USB HID and
  * the compositor are all driven from the idle loop).  A kernel task that
@@ -1037,6 +1215,15 @@ static volatile int sched_yield_pending[MAX_CPUS];
  */
 #define SCHED_SHORTCUT_BUDGET 64
 static int sched_shortcut_run[MAX_CPUS];
+
+/*
+ * FIXED (1.0): per-CPU re-key counter for the shortcut path.  It used to be a
+ * function-static shared by every CPU, so on SMP the "every 16th call" rate
+ * became "every 16th call system-wide", and the non-atomic ++ could miss
+ * updates.  Per-CPU keeps the rate exactly what the single-core measurements
+ * calibrated.
+ */
+static unsigned sched_rekey_tick[MAX_CPUS];
 
 /* Called by the idle loop once it has serviced the device pollers. */
 void sched_note_poll_run(int cpu) {
@@ -1179,7 +1366,8 @@ retry_pick:
     /* If no runnable task found (or only current), fall back to idle or round-robin */
     if (!next) {
         /*
-         * M3 性能修复（单核）：继续运行 current，而不是把 CPU 让给 idle。
+         * Keep the current task running instead of handing the CPU to the
+         * idle task when it is itself the tree's minimum.
          *
          * 诊断（临时日志）显示：这里 cur=4 st=READY idle_st=READY cnt=3，
          * 而 rb_find_min() 返回的 key 正是 current 自己的 vruntime ——
@@ -1197,30 +1385,55 @@ retry_pick:
          *   3. 重键回树 —— 任务必须留在公平队列里；"摘出树"的写法会让
          *      它再也回不来（SMP 上表现为 rq_has_runnable() 恒假）。
          *
-         * 只在单核启用：记账/重键与跨核偷任务（rq_runnable_count）的
-         * 交互尚未验证，4 核实测会 panic。多核保持原路径（慢一个 tick，
-         * 但稳定）。
+         * FIXED (1.0): 多核推广（P0-1）。
+         *
+         * v4.9.3 把这段限制在 `idle_tasks[1] == NULL`（即只有单核），
+         * 理由是"记账/重键与跨核偷任务的交互未验证，4 核会 panic"。
+         * 代价是所有 ≥2 核机器上每次系统调用固定多等一个时钟节拍：
+         * -smp 2 实测 getpid 32,024,056 cycles（10.0 ms），pipe×300 慢 91 倍。
+         * 真实机器都是多核，所以这是唯一的功能性硬伤。
+         *
+         * 现在取消该门限。跨核交互逐项核对如下（全部在 rq->lock 内）：
+         *   - 记账/erase/insert 都在本地 rq->lock 里，偷任务的
+         *     rq_take_ready() 必须同时持有源/目的两把锁，所以不可能
+         *     在本临界区内把 current 摘走；
+         *   - current 的 on_cpu 非 0 且 state 为 RUNNING/READY，偷取
+         *     条件（state==READY && on_cpu==0）永不成立，不会把正在本核
+         *     执行的栈迁到别的核上；
+         *   - rekey 计数改为每 CPU 独立（原来是跨核共享的 static，
+         *     自增非原子，会把重键频次算乱）；
+         *   - 预算用尽后交还 idle 一轮，并在交还时复位预算 —— 复位放在
+         *     这里而不是只放在 BSP 的 poller 里，因为 AP 的空闲循环不跑
+         *     设备轮询；否则 AP 上预算耗尽后每次都会立刻回到 idle，即使
+         *     有可运行任务，形成永久空转。
          */
         {
-            /* 单核判据：本 CPU 之外没有第二个 idle 任务（AP 上线时才建）。
-             * 不能调用 get_cpu_count() —— 它在启动早期（SMP 尚未初始化）
-             * 读未初始化的状态，实测会让内核在自检前 panic。 */
-            extern struct task_struct *idle_tasks[];
-            if (!voluntary_yield && idle_tasks[1] == NULL &&
+            if (!voluntary_yield &&
                 current != local_idle &&
+                /*
+                 * FIXED (1.0): only when nothing else on this CPU can run.
+                 *
+                 * Being the tree minimum is not the same as being the only
+                 * runnable task: a woken task whose vruntime is slightly
+                 * higher than ours is still waiting for the CPU, and keeping
+                 * ours running until its own vruntime catches up is a
+                 * latency spike (observed as an occasional failed loopback
+                 * handshake in the network self-test).  The shortcut exists
+                 * to avoid a pointless switch to idle, so it now demands
+                 * exactly that: no other runnable task.
+                 */
+                !rq_has_runnable_other(rq, current) &&
                 (current->state == TASK_RUNNING ||
                  current->state == TASK_READY)) {
                 /*
                  * P0-2 (1.0): the shortcut may not be taken forever.  Once
                  * the per-CPU budget is exhausted this CPU is handed to the
-                 * idle task for one round so the device pollers run; that
-                 * round resets the budget (sched_note_poll_run()).  Without
-                 * this a busy kernel task starved the only poller and S10
-                 * (userspace shell on -smp 1) never saw a keystroke.
+                 * idle task for one round so the device pollers run.
                  */
                 if (sched_shortcut_run[cpu_id] < SCHED_SHORTCUT_BUDGET) {
                     sched_shortcut_run[cpu_id]++;
                 } else if (local_idle && local_idle != current) {
+                    sched_shortcut_run[cpu_id] = 0;
                     next = local_idle;
                     goto switch_to_next;
                 }
@@ -1242,13 +1455,14 @@ retry_pick:
                  * 树操作 —— 实测跑到 10 万规模时崩掉，而 stress=10000 时
                  * 300 项全过。vruntime 仍然每次都记账，树里的 key 最多滞后
                  * 15 次；任务被抢占切换时那段路径还会再重键一次。
+                 *
+                 * FIXED (1.0): 每 CPU 独立计数。原来的 static 是跨核共享的，
+                 * 四个核一起自增既非原子也把"每 16 次"算成"全局每 16 次"，
+                 * 单核上的降频实测数据在多核下不成立。
                  */
-                {
-                    static unsigned rekey_tick;
-                    if ((++rekey_tick & 15u) == 0u) {
-                        rq_tree_erase(rq, current);
-                        rq_tree_insert(rq, current);
-                    }
+                if ((++sched_rekey_tick[cpu_id] & 15u) == 0u) {
+                    rq_tree_erase(rq, current);
+                    rq_tree_insert(rq, current);
                 }
                 current->state = TASK_RUNNING;
                 spin_unlock(&rq->lock);
@@ -1876,6 +2090,11 @@ void do_exit_current(int code) {
     if (!current->is_thread) {
         /* Close all fds */
         fd_close_all(current);
+
+        /* FIXED (1.0): CLONE_FILES — drop the table reference after the
+         * descriptors are closed.  Threads skip both: their table is the
+         * process's, and the last thread out releases it in task_free(). */
+        fd_table_release(current);
 
         /* System V IPC cleanup: drop shared-memory attaches (v4.5.1).
          * Must run before vma_free_all/free_pagetable so the shared pages'

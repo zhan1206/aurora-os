@@ -1978,22 +1978,30 @@ static void do_login(void) {
     static const char root_pw_hash[65] =
         "e788f2d17ed69fa128a222f1138800a9202348b2a82011b91c28891baa9f88f5";
 
-    /* Read RTC for real-time display */
+    /* Read the wall clock for the banner.
+     * FIXED (1.0): LOGIN-TZ — render in the system timezone (/etc/localtime)
+     * so the banner and the shell's `date` agree; the old code printed the raw
+     * RTC (UTC) here while `date` printed local time. */
     char time_str[16];
     char date_str[48];
 
-    if (rtc_format_time(time_str, sizeof(time_str)) != 0) {
-        time_str[0] = '1'; time_str[1] = '4'; time_str[2] = ':';
-        time_str[3] = '3'; time_str[4] = '0'; time_str[5] = '\0';
-    }
-    if (rtc_format_date(date_str, sizeof(date_str)) != 0) {
-        date_str[0] = '2'; date_str[1] = '0'; date_str[2] = '2'; date_str[3] = '6';
-        date_str[4] = '-'; date_str[5] = '0'; date_str[6] = '6';
-        date_str[7] = '-'; date_str[8] = '1'; date_str[9] = '9';
-        date_str[10] = ' '; date_str[11] = ' ';
-        date_str[12] = 'F'; date_str[13] = 'r'; date_str[14] = 'i';
-        date_str[15] = 'd'; date_str[16] = 'a'; date_str[17] = 'y';
-        date_str[18] = '\0';
+    extern int tz_login_strings(char *time_out, size_t time_size,
+                                char *date_out, size_t date_size);
+    if (tz_login_strings(time_str, sizeof(time_str),
+                         date_str, sizeof(date_str)) != 0) {
+        if (rtc_format_time(time_str, sizeof(time_str)) != 0) {
+            time_str[0] = '1'; time_str[1] = '4'; time_str[2] = ':';
+            time_str[3] = '3'; time_str[4] = '0'; time_str[5] = '\0';
+        }
+        if (rtc_format_date(date_str, sizeof(date_str)) != 0) {
+            date_str[0] = '2'; date_str[1] = '0'; date_str[2] = '2'; date_str[3] = '6';
+            date_str[4] = '-'; date_str[5] = '0'; date_str[6] = '6';
+            date_str[7] = '-'; date_str[8] = '1'; date_str[9] = '9';
+            date_str[10] = ' '; date_str[11] = ' ';
+            date_str[12] = 'F'; date_str[13] = 'r'; date_str[14] = 'i';
+            date_str[15] = 'd'; date_str[16] = 'a'; date_str[17] = 'y';
+            date_str[18] = '\0';
+        }
     }
 
     console_vcenter(10);

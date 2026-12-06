@@ -271,11 +271,28 @@ void fs_init(void) {
     {
         struct block_device *ramdisk = block_dev_find("ramdisk0");
         if (ramdisk) {
-            /* Quick superblock check before attempting mount */
+            /*
+             * FIXED (1.0): EXT2-EMPTY-RAMDISK — the default ramdisk is a
+             * zero-filled 1 MiB buffer: nothing installs a filesystem image
+             * into it at boot (the embedded ext2 demo image is used by the
+             * ext2 self-test on its own private device).  The old code ran
+             * fsck_quick_check() on that empty device, printed
+             * "ext2 superblock check failed, attempting recovery" and then
+             * ran the backup-superblock search — on every single boot, over a
+             * device that never had a filesystem.  That looked like a corrupt
+             * disk and hid the real (and correct) behaviour, which is simply
+             * "no ext2 image on ramdisk0".
+             *
+             * A device without the ext2 magic is now skipped outright; the
+             * recovery path stays for a ramdisk that really is damaged.
+             */
             if (fsck_quick_check(ramdisk) < 0) {
-                log_printf(LOG_LEVEL_WARN, "fs: ext2 superblock check failed, attempting recovery\n");
-                fsck_restore_superblock(ramdisk);
+                log_printf(LOG_LEVEL_INFO,
+                           "fs: ramdisk0 carries no ext2 image, using ramfs root\n");
+                goto ramfs_fallback;
             }
+            /* A damaged superblock on a populated ramdisk is handled inside
+             * fsck_run() below (it retries from the backup). */
 
             struct super_block *ext2_sb = ext2_mount(ramdisk);
             if (ext2_sb) {

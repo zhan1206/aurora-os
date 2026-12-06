@@ -57,7 +57,7 @@ struct pci_device;
 #define NVME_CAP_MQES_MASK      0x0000FFFFULL  /* Maximum Queue Entries Supported */
 #define NVME_CAP_CQR            0x00010000ULL  /* Contiguous Queues Required */
 #define NVME_CAP_AMS_MASK       0x00060000ULL  /* Arbitration Mechanism Supported */
-#define NVME_CAP_TO             0x00FF0000ULL  /* Timeout */
+#define NVME_CAP_TO             0xFF000000ULL  /* Timeout (bits 31:24) */
 #define NVME_CAP_DSTRD_MASK     0x000F00000000ULL  /* Doorbell Stride */
 #define NVME_CAP_NSSRS          0x001000000000ULL  /* NVM Subsystem Reset Supported */
 #define NVME_CAP_CSS_MASK       0x00FF000000000000ULL  /* Command Sets Supported */

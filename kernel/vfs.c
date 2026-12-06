@@ -1329,6 +1329,21 @@ int vfs_rmdir(const char *path) {
         return -1;
     }
 
+    /*
+     * FIXED (1.0): RMDIR-DOTDOT — POSIX forbids removing "." and "..".
+     *
+     * Nothing rejected them anywhere (this layer, sys_rmdir, or the ext2 /
+     * fat32 / ramfs backends).  rmdir("/a/..") therefore reached the
+     * filesystem, deleted the parent directory's ".." entry and released
+     * the PARENT's blocks and inode — instant on-disk metadata corruption
+     * reachable by any user process.  Reject at the single point every
+     * rmdir path goes through.
+     */
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        vfs_set_errno(EINVAL);
+        return -1;
+    }
+
     struct inode *parent = vfs_lookup_ref(parent_path);
     if (!parent) {
         vfs_set_errno(ENOENT);
@@ -1366,6 +1381,14 @@ int vfs_unlink(const char *path) {
     const char *name = NULL;
     if (vfs_split_path(path, parent_path, sizeof(parent_path), &name) != 0) {
         vfs_set_errno(ENAMETOOLONG);
+        return -1;
+    }
+
+    /* FIXED (1.0): RMDIR-DOTDOT — "." and ".." are not unlinkable names
+     * either; ext2/fat32 would otherwise free the parent's directory
+     * blocks through their unlink path. */
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        vfs_set_errno(EINVAL);
         return -1;
     }
 

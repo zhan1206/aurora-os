@@ -760,12 +760,17 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
 
     /* Invalidate the whole 2MB range everywhere BEFORE any old page is
      * released, so no CPU can use a stale translation to touch a page that
-     * is being handed back to the allocator. */
-    for (int i = 0; i < 512; i++) {
-        uint64_t va = vaddr + (uint64_t)i * 4096;
-        invlpg(va);
-        smp_tlb_shootdown(va);
-    }
+     * is being handed back to the allocator.
+     *
+     * FIXED (v4.9.3): A-HUGE-TLB — one broadcast full flush instead of 512
+     * synchronous per-page shootdowns inside the pt_lock + IF=0 window.  That
+     * loop was the anti-pattern v4.7.5 removed from split_huge_page() and
+     * unmap_page() (each iteration waited for an ACK from every CPU, so an
+     * ELF load of a >=2 MB segment held pt_lock shut for milliseconds and
+     * concurrent requests timed out).  smp_tlb_shootdown_all() flushes this
+     * CPU as well (see tlb_shootdown_common), so no separate invlpg is
+     * needed. */
+    smp_tlb_shootdown_all();
 
     if (old_huge && old_huge != (paddr & PTE_ADDR_MASK)) {
         (void)page_ref_dec(old_huge);            /* release the block mapping */
@@ -1091,6 +1096,70 @@ int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
     return replaced;
 }
 
+/*
+ * FIXED (1.0): MPROTECT-RACE — apply a protection change to every present
+ * 4KB leaf PTE in [start, end) as one locked operation.
+ *
+ * sys_mprotect() used to walk the four levels itself and write pt[pt_idx]
+ * directly: no pt_lock (so it raced fork/unmap/COW and could write through a
+ * page table that had just been released), and only a local invlpg (so other
+ * CPUs kept a stale writable translation and bypassed the new protection).
+ * The 64-bit arithmetic also overflowed on a range near the top of the
+ * address space.
+ *
+ * Protection bits are replaced; the physical address and the access/dirty
+ * bits are preserved.  2MB huge pages are skipped — callers split them
+ * first, exactly as unmap_page() does.
+ *
+ * One broadcast flush at the end instead of one IPI per page: a per-page
+ * shootdown under pt_lock is the ACK-timeout scenario documented at
+ * pagetable_replace_pte().  smp_tlb_shootdown_all() flushes this CPU too.
+ */
+int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
+                            uint64_t new_flags) {
+    if (!pml4_phys || start >= end) return 0;
+
+    uint64_t va = start & ~(PAGE_SIZE - 1);
+    uint64_t stop = (end + (PAGE_SIZE - 1)) & ~(PAGE_SIZE - 1);
+    if (stop < end) stop = ~0ULL;             /* overflow: clamp to the top */
+    int changed = 0;
+
+    spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
+
+    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    for (; va < stop; va += PAGE_SIZE) {
+        uint64_t e = pml4[(va >> 39) & 0x1FF];
+        if (!(e & PTE_PRESENT)) continue;
+        uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+        e = pdpt[(va >> 30) & 0x1FF];
+        if (!(e & PTE_PRESENT) || (e & PTE_PS)) continue;
+        uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+        e = pd[(va >> 21) & 0x1FF];
+        if (!(e & PTE_PRESENT) || (e & PTE_PS)) continue;
+        uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+        uint64_t *slot = &pt[(va >> 12) & 0x1FF];
+        uint64_t old = *slot;
+        if (!(old & PTE_PRESENT)) continue;
+
+        /* Keep the frame plus the soft/hardware status bits (A/D), swap in
+         * the caller's protection.  PWT/PCD belong to the old mapping's
+         * cache policy, so they are dropped for a normal user page. */
+        uint64_t nv = (old & (PTE_ADDR_MASK | PTE_ACCESSED | PTE_DIRTY)) |
+                      new_flags;
+        if (nv != old) {
+            *slot = nv;
+            changed++;
+        }
+    }
+
+    irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
+
+    if (changed) smp_tlb_shootdown_all();
+    return changed;
+}
+
 /* ================================================================
  * FIXED (v4.6.0): RPT-§5.3 — swap-out page scanner support.
  *
@@ -1204,8 +1273,18 @@ static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx);
  *   - hole: stays a hole (the lazy fault path will allocate on demand).
  * Called with pt_lock held; returns 0 on success, -1 if the clone must be
  * aborted (OOM while duplicating a swap slot).
+ *
+ * FIXED (v4.9.3): B-COW-TLB — @parent_ro is incremented whenever the parent's
+ * PTE had to lose write access.  clone_current_pml4() then issues ONE
+ * smp_tlb_shootdown_all() after the walk instead of broadcasting per page,
+ * which keeps the critical section short while making the write-protection
+ * visible on every CPU.  The old comment justified the local-only invlpg with
+ * "the address space belongs to exactly one task", which stopped being true
+ * when CLONE_VM threads landed: a sibling thread on another CPU can keep a
+ * stale writable translation and write straight through the COW isolation.
  */
-static int clone_leaf_cow(uint64_t *src_pt, uint64_t *dst_pt, int l, uint64_t va) {
+static int clone_leaf_cow(uint64_t *src_pt, uint64_t *dst_pt, int l,
+                          uint64_t va, int *parent_ro) {
     uint64_t src_pte = src_pt[l];
     if (src_pte & PTE_PRESENT) {
         uint64_t phys_page  = src_pte & PTE_ADDR_MASK;
@@ -1214,21 +1293,9 @@ static int clone_leaf_cow(uint64_t *src_pt, uint64_t *dst_pt, int l, uint64_t va
         uint64_t cow_flags = (old_flags & ~PTE_RW) | PTE_PRESENT;
         src_pt[l] = phys_page | cow_flags;
         dst_pt[l] = phys_page | cow_flags;
-        /*
-         * FIXED (v4.7.5): local invlpg, not a broadcast shootdown.
-         *
-         * This runs once per cloned 4KB page with pt_lock held and IF=0, and
-         * the old smp_tlb_shootdown(va) waited for an ACK from every CPU in
-         * that window.  On -smp 4 the fork test therefore held pt_lock shut
-         * for milliseconds, and any concurrent TLB request aimed at this CPU
-         * timed out ("tlb: ACK timeout from CPU 3", sender CPU 0 / idle
-         * reaper) — the fallback then gave up and left a potentially stale
-         * TLB.  Only the calling CPU can hold TLB entries for this address
-         * space: it belongs to exactly one task (no CLONE_VM/threads), that
-         * task cannot run on two CPUs (task_struct.on_cpu), and a migration
-         * reloads CR3 and thereby drops the old entries.  So invalidating the
-         * current CPU is sufficient and the critical section stays short.
-         */
+        if (parent_ro && (old_flags & PTE_RW)) (*parent_ro)++;
+        /* Local invalidation keeps this CPU correct immediately; the
+         * cross-CPU flush is batched by the caller (see above). */
         invlpg(va);
         return 0;
     }
@@ -1295,6 +1362,9 @@ static int clone_pde_2mb_cow(uint64_t src_pde, uint64_t *dst_pd_slot) {
 
 uint64_t clone_current_pml4(void) {
     int dbg_walked = 0, dbg_allocs = 0;
+    /* FIXED (v4.9.3): B-COW-TLB — number of parent leaf PTEs that lost write
+     * access during the walk; flushed on every CPU once at the end. */
+    int parent_ro = 0;
     /*
      * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
      *
@@ -1491,7 +1561,7 @@ uint64_t clone_current_pml4(void) {
                               ((uint64_t)l << 12);
                 /* FIXED (v4.6.0): RPT-§4.5/§5.3 — COW-share the leaf page
                  * (or duplicate its swap slot) via the unified helper. */
-                if (clone_leaf_cow(src_pt, dst_pt, l, va) != 0) {
+                if (clone_leaf_cow(src_pt, dst_pt, l, va, &parent_ro) != 0) {
                     free_pagetable_subtree(new_pdpt0_phys, 1);
                     dst_pml4[0] = 0;
                     goto fail;
@@ -1560,7 +1630,24 @@ uint64_t clone_current_pml4(void) {
                  * filled with zero pages (silent data corruption on fork).
                  * Now they are shared (read-only) or copied (writable). */
                 if (src_pde & PTE_PS) {
-                    if (clone_pde_2mb_cow(src_pde, &dst_pd[k]) != 0) goto fail;
+                    /* FIXED (v4.9.3): A-FORK-2MB — clone_pde_2mb_cow()
+                     * returns 0 = shared unchanged, 1 = shared read-only and
+                     * the PARENT must lose write access, -1 = hard failure.
+                     * This branch used to treat a non-zero return as failure,
+                     * so any writable 2 MB user page above 512 GiB made the
+                     * whole fork fail with ENOMEM; it also never cleared the
+                     * parent's PTE_RW, so a writable huge page stayed writable
+                     * in the parent and its stores leaked into the child's
+                     * "shared" block.  This is the same protocol the PML4[0]
+                     * path above uses (see the crc == 1 block there). */
+                    int crc = clone_pde_2mb_cow(src_pde, &dst_pd[k]);
+                    if (crc < 0) goto fail;
+                    if (crc == 1) {
+                        src_pd[k] = src_pde & ~(uint64_t)PTE_RW;
+                        smp_tlb_shootdown(((uint64_t)i << 39) |
+                                          ((uint64_t)j << 30) |
+                                          ((uint64_t)k << 21));
+                    }
                     continue;
                 }
 
@@ -1577,11 +1664,19 @@ uint64_t clone_current_pml4(void) {
                      * page or duplicate its swap entry (see helper). */
                     uint64_t va = ((uint64_t)i << 39) | ((uint64_t)j << 30) |
                                   ((uint64_t)k << 21) | ((uint64_t)l << 12);
-                    if (clone_leaf_cow(src_pt, dst_pt, l, va) != 0) goto fail;
+                    if (clone_leaf_cow(src_pt, dst_pt, l, va, &parent_ro) != 0)
+                        goto fail;
                 }
             }
         }
     }
+
+    /* FIXED (v4.9.3): B-COW-TLB — one batched cross-CPU flush for every
+     * parent PTE that lost write access.  The per-page invlpg inside
+     * clone_leaf_cow() only fixes this CPU; a CLONE_VM sibling running
+     * elsewhere could still hold a writable translation and write through
+     * the COW isolation. */
+    if (parent_ro > 0) smp_tlb_shootdown_all();
 
     log_printf(LOG_LEVEL_DEBUG, "pagetable: COW-cloned pml4 %p -> %p\n",
                (void *)(uintptr_t)current_cr3, (void *)(uintptr_t)new_cr3);

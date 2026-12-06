@@ -32,6 +32,8 @@
 #include "include/trapframe.h"
 
 struct file;  /* FIXED (v4.5.1): P1-MMAP-FILE — forward decl for vm_area */
+/* FIXED (1.0): CLONE_FILES — refcounted descriptor table (kernel/file.c). */
+struct fd_table_shared;
 
 #define MAX_FDS 16
 #define FD_CLOEXEC   1   /* FIXED (v4.5.0): P0-23 — close-on-exec flag */
@@ -135,7 +137,18 @@ struct task_struct {
                                    * FIXED (v4.1.6): changed from void* to proper type (BUG 6.2) */
 
     /* --- Identity --- */
-    int       pid;             /* process ID */
+    int       pid;             /* task ID (what clone returns; per-thread) */
+    /*
+     * FIXED (1.0): THREAD-GROUP — thread group id.
+     *
+     * `pid` identifies a single task (a thread), which is what clone()
+     * returns and what CLONE_CHILD_SETTID writes.  POSIX signal delivery is
+     * per *process*: kill(pid) must reach every thread of the group, and
+     * SIGTERM sent to the leader must terminate its threads too.  tgid is
+     * the leader's pid and is inherited by every thread created from it.
+     * Process creation (fork/clone without CLONE_THREAD) starts a new group.
+     */
+    int       tgid;            /* thread group ID (== leader's pid) */
     char      name[32];        /* process name */
     /* FIXED (v4.3.9): BUILD-02 — Add UID/GID fields to task_struct */
     uint32_t  uid;             /* User ID */
@@ -205,11 +218,23 @@ struct task_struct {
     /* FIXED (v4.2.8): BUG-VFORK-WAKE — only vfork children should wake the parent */
     int       vfork_child;     /* 1 if this task was created via vfork (CLONE_VFORK) */
 
-    /* --- File descriptors --- */
-    uintptr_t fd_table[MAX_FDS];
-    /* FIXED (v4.5.0): P0-23 — per-fd flags (FD_CLOEXEC).  fd_table itself
-     * stays a plain pointer array; flags live in this parallel array. */
-    uint32_t  fd_flags[MAX_FDS];
+    /* --- File descriptors ---
+     *
+     * FIXED (1.0): CLONE_FILES — the descriptor table is now indirected.
+     *
+     * `fd_table` used to be an inline array that every task owned outright,
+     * and clone() did not even copy it, so a thread could not see a file its
+     * sibling opened ("main thread accepts, worker thread reads" simply
+     * could not work).  The pointers below point either at this task's own
+     * inline arrays (fd_local / fd_local_flags, the default) or at a
+     * refcounted fd_table_shared created by clone(CLONE_FILES).  Array
+     * indexing is unchanged at every call site.
+     */
+    uintptr_t *fd_table;       /* -> fd_local or a shared table */
+    uint32_t  *fd_flags;       /* parallel flag array (FD_CLOEXEC) */
+    struct fd_table_shared *fd_shared;  /* non-NULL when shared/refcounted */
+    uintptr_t  fd_local[MAX_FDS];
+    uint32_t   fd_local_flags[MAX_FDS];
 
     /* --- Signals --- */
     struct signal_state *sig;  /* per-task signal state (lazy alloc) */
@@ -353,6 +378,10 @@ struct run_queue {
 
 void scheduler_init(void);
 struct task_struct *create_task(void (*fn)(void));
+/* FIXED (1.0): FORK-FRAME-RACE — a create_task(NULL) child is created
+ * TASK_BLOCKED and off every queue; sys_fork() publishes it here once its
+ * trapframe has been filled from the parent. */
+void sched_start_task(struct task_struct *t);
 void schedule(void);
 void yield(void);
 void check_resched(void);
@@ -491,6 +520,14 @@ void task_free(struct task_struct *t);
 /* ============ File descriptor API ============ */
 
 void fd_table_init(struct task_struct *t);
+/* FIXED (1.0): CLONE_FILES — reference-counted sharing of the fd table. */
+int  fd_table_share(struct task_struct *parent, struct task_struct *child);
+void fd_table_release(struct task_struct *t);
+struct fd_table_shared *fd_table_prepare_shared(struct task_struct *parent);
+void fd_table_attach(struct task_struct *child, struct fd_table_shared *sh);
+void fd_table_abort_shared(struct fd_table_shared *sh);
+/* FIXED (1.0): THREAD-GROUP — enumerate the live tasks of a thread group. */
+int  sched_collect_thread_group(int tgid, int *out, int max);
 uint32_t fd_get_flags(struct task_struct *t, int fd);   /* FIXED (v4.5.0): P0-23 */
 void fd_set_flags(struct task_struct *t, int fd, uint32_t flags);
 int fd_alloc(struct task_struct *t, void *filp);

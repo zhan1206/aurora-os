@@ -41,16 +41,19 @@ err()   { echo -e "${RED}[ERROR]${NC} $*"; }
 # `./build.sh iso`/`clean`/`format`) and never checked the tools the ISO
 # target actually needs (grub-mkrescue, xorriso, mtools, python3), so a
 # machine following the docs could fail halfway through the build.
+# FIXED (v4.9.3): SQFS-DEP — the ISO target also hard-depends on mksquashfs
+# (scripts/build_squashfs_image.sh exits 1 when it is absent), so a missing
+# squashfs-tools is now reported up front by the same check.
 check_build_deps() {
     local missing=()
-    for cmd in make grub-mkrescue xorriso mcopy python3; do
+    for cmd in make grub-mkrescue xorriso mcopy mksquashfs python3; do
         if ! command -v "$cmd" &>/dev/null; then
             missing+=("$cmd")
         fi
     done
     if [ ${#missing[@]} -gt 0 ]; then
         err "Missing build dependencies: ${missing[*]}"
-        echo "Install with: sudo apt install build-essential xorriso grub-pc-bin mtools python3"
+        echo "Install with: sudo apt install build-essential xorriso grub-pc-bin mtools squashfs-tools python3"
         exit 1
     fi
     ok "Build dependencies satisfied"

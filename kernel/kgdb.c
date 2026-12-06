@@ -1619,6 +1619,29 @@ void kgdb_handle_exception(struct kgdb_exc_frame *frame) {
     if (!g_kgdb.initialized || !frame) return;
     if (g_kgdb.in_handler) return;           /* recursive INT3: ignore */
 
+    /*
+     * FIXED (v4.9.3): E-BP-RPL — #BP is an unprivileged instruction and the
+     * IDT gate has DPL=3 (so a user `int3` does not #GP), but this handler is
+     * reached for ring-3 faults too.  Without this check any user task could
+     * execute `int3` and park the whole kernel in the KGDB command loop (or in
+     * the serial RSP wait) — an unprivileged denial of service and a debugger
+     * hijack.  A ring-3 #BP is a POSIX SIGTRAP, nothing else: hand it to the
+     * signal dispatcher, which either runs the user handler or terminates the
+     * task, and then let the stub iretq with the (possibly redirected) frame.
+     *
+     * struct kgdb_exc_frame and exc_common's raw frame have the same layout
+     * (15 GPRs, vector, error code, CPU frame), so the frame pointer can be
+     * passed to exception_user_dispatch() unchanged.
+     */
+    if ((frame->cs & 3) == 3) {
+        extern uint64_t exception_user_dispatch(uint64_t vector,
+                                                uint64_t error_code,
+                                                uint64_t *raw);
+        (void)exception_user_dispatch(frame->vector, frame->error_code,
+                                      (uint64_t *)frame);
+        return;                              /* iretq through the frame */
+    }
+
     /* FIXED (v4.8.0): #BP is delivered through an IST=3 gate (irq.c), so
      * the CPU always pushed a full frame including RSP/SS, even from ring 0.
      * The old "same privilege => no RSP/SS" normalisation overwrote the
@@ -1699,6 +1722,23 @@ void kgdb_handle_debug(struct kgdb_exc_frame *frame) {
     if (!g_kgdb.initialized || !frame) return;
 
     /*
+     * FIXED (v4.9.3): E-DB-RPL — a ring-3 #DB (the user set TF, or a hardware
+     * breakpoint fired) must become SIGTRAP.  The old code returned without
+     * touching the frame, so the stub iretq'd back to user mode with TF still
+     * set: the very next instruction raised #DB again and the CPU spun in an
+     * unkillable loop.  Clear TF and let the signal layer decide.
+     */
+    if ((frame->cs & 3) == 3) {
+        extern uint64_t exception_user_dispatch(uint64_t vector,
+                                                uint64_t error_code,
+                                                uint64_t *raw);
+        frame->rflags &= ~0x100ULL;          /* clear TF */
+        (void)exception_user_dispatch(frame->vector, frame->error_code,
+                                      (uint64_t *)frame);
+        return;
+    }
+
+    /*
      * FIXED (v4.8.0): the #DB gate has IST=0 (irq.c), so a ring-0 #DB does
      * not push RSP/SS: offsets 160/168 of struct kgdb_exc_frame are live
      * stack of the interrupted context.  Publishing the interrupted RSP
@@ -1708,7 +1748,14 @@ void kgdb_handle_debug(struct kgdb_exc_frame *frame) {
      * untouched).
      */
     if ((frame->cs & 3) != 3) {
-        g_rsp_rsp_override = (uint64_t)(uintptr_t)&frame->rip;
+        /* FIXED (v4.9.3): E-DB-RSP — the #DB gate has IST=0, so a ring-0 #DB
+         * leaves the CPU-pushed frame as just RIP, CS, RFLAGS (no RSP/SS
+         * slots).  The interrupted RSP is therefore the address of the RIP
+         * slot plus those three qwords (= &frame->rsp, which is live stack
+         * and must not be read).  The old code published the RIP slot's own
+         * address as the RSP, so gdb saw $rsp 24 bytes too low and every
+         * backtrace was off by three frames. */
+        g_rsp_rsp_override = (uint64_t)(uintptr_t)&frame->rip + 24;
         g_rsp_ss_override = 0x10;
         g_rsp_override_valid = 1;
     }

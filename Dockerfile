@@ -53,6 +53,10 @@ RUN if [ -n "$UBUNTU_SNAPSHOT" ]; then \
 # FIXED (v4.6.0): RPT-§16.2 — removed qemu-system-x86/qemu-utils (~500 MB)
 # and cmake: the container never runs QEMU and the tree has no CMake build.
 # clang-tidy was likewise removed; only clang-format is used (format.sh).
+# FIXED (v4.9.3): SQFS-DEP — `make iso` hard-depends on mksquashfs (the ISO
+# carries build/aurora.sqfs as a Multiboot2 module), but squashfs-tools was
+# absent from this list, so the documented `docker run ... aurora-os` command
+# failed in scripts/build_squashfs_image.sh.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-x86-64-linux-gnu \
     binutils-x86-64-linux-gnu \
@@ -63,6 +67,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make \
     python3 \
     clang-format \
+    squashfs-tools \
     && rm -rf /var/lib/apt/lists/*
 
 # Set up cross-compiler symlinks

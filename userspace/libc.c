@@ -11,6 +11,10 @@
  * brk-backed heap); see the per-function FIXED markers below.
  */
 #include "libc.h"
+/* FIXED (v4.9.3): ENV-TABLE — the setenv() argument checks need the real
+ * errno values; use the kernel's single source of truth rather than a local
+ * copy of the numbers (libc.h already includes a kernel header the same way). */
+#include "../kernel/include/errno.h"
 
 int errno = 0;
 
@@ -397,11 +401,12 @@ static int fmt_emit_repeat(fmt_emit_fn emit, void *ctx, char c, int count) {
  * prefix   : non-zero to print "0x" before the digits
  * pad_zero : '0' flag - zeros go after sign/prefix, before digits
  * width    : minimum field width (0 = none)
+ * left     : '-' flag - pad on the right instead (overrides '0')
  */
 static int fmt_number(fmt_emit_fn emit, void *ctx,
                       unsigned long long v, int negative,
                       int base, int upper, int prefix,
-                      int pad_zero, int width) {
+                      int pad_zero, int width, int left) {
     char digits[24];
     int nd = 0;
     do {
@@ -413,11 +418,15 @@ static int fmt_number(fmt_emit_fn emit, void *ctx,
     /* digits[] is reversed: least-significant first */
     int total = (negative ? 1 : 0) + (prefix ? 2 : 0) + nd;
     int n = 0;
-    if (!pad_zero) n += fmt_emit_repeat(emit, ctx, ' ', width - total);
+    /* FIXED (v4.9.3): FMT-PREC — '-' (left align) was parsed but ignored; it
+     * now pads the right-hand side and takes precedence over '0' padding, as
+     * C requires. */
+    if (!left && !pad_zero) n += fmt_emit_repeat(emit, ctx, ' ', width - total);
     if (negative) { emit(ctx, '-'); ++n; }
     if (prefix) { emit(ctx, '0'); emit(ctx, 'x'); n += 2; }
-    if (pad_zero) n += fmt_emit_repeat(emit, ctx, '0', width - total);
+    if (!left && pad_zero) n += fmt_emit_repeat(emit, ctx, '0', width - total);
     for (int i = nd - 1; i >= 0; i--) { emit(ctx, digits[i]); ++n; }
+    if (left) n += fmt_emit_repeat(emit, ctx, ' ', width - total);
     return n;
 }
 
@@ -431,14 +440,31 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
         p++;
         if (*p == '%') { emit(ctx, '%'); p++; ++total; continue; }
 
-        int pad_zero = 0, width = 0, is_long = 0, is_llong = 0, alt_form = 0;
+        int pad_zero = 0, left = 0, width = 0, precision = -1;
+        int is_long = 0, is_llong = 0, alt_form = 0;
         /* FIXED (v4.7.2): '#' (alternate form) was not parsed at all, so
          * %x/%X always printed "0x" and that prefix ate two columns of the
          * %08x zero padding (audit D-7/S-D6).  C requires the prefix only
          * for %#x / %#X (and %p, which keeps it unconditionally). */
-        if (*p == '#') { alt_form = 1; p++; }
-        if (*p == '0') { pad_zero = 1; p++; }
+        /* FIXED (v4.9.3): FMT-PREC — '%-' and '.' were not parsed either, so
+         * "%.5s" printed the literal "%.", "%-10s" printed "%-10s" and
+         * "%-6d" was right-aligned.  Flags are now parsed in any order and
+         * the precision is honoured by %s (max characters). */
+        for (;;) {
+            if (*p == '#')      { alt_form = 1; p++; }
+            else if (*p == '-') { left     = 1; p++; }
+            else if (*p == '0') { pad_zero = 1; p++; }
+            else break;
+        }
         while (*p >= '0' && *p <= '9') { width = width * 10 + (*p - '0'); p++; }
+        if (*p == '.') {
+            p++;
+            precision = 0;
+            while (*p >= '0' && *p <= '9') {
+                precision = precision * 10 + (*p - '0');
+                p++;
+            }
+        }
         if (*p == 'l') { is_long = 1; p++; if (*p == 'l') { is_llong = 1; p++; } }
 
         int prefix = 0;
@@ -446,13 +472,28 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
         case 's': {
             const char *s = __builtin_va_arg(ap, const char *);
             if (!s) s = "(null)";
-            while (*s) { emit(ctx, *s++); ++total; }
+            /* FIXED (v4.9.3): FMT-PREC — precision bounds the copied bytes,
+             * width pads the field, '-' left-aligns. */
+            int len = 0;
+            while (s[len] && (precision < 0 || len < precision)) len++;
+            int pad = (width > len) ? width - len : 0;
+            if (!left) total += (unsigned long)fmt_emit_repeat(emit, ctx, ' ',
+                                                               pad);
+            for (int i = 0; i < len; i++) { emit(ctx, s[i]); ++total; }
+            if (left) total += (unsigned long)fmt_emit_repeat(emit, ctx, ' ',
+                                                              pad);
             break;
         }
-        case 'c':
+        case 'c': {
+            int pad = (width > 1) ? width - 1 : 0;
+            if (!left) total += (unsigned long)fmt_emit_repeat(emit, ctx, ' ',
+                                                               pad);
             emit(ctx, (char)__builtin_va_arg(ap, int));
             ++total;
+            if (left) total += (unsigned long)fmt_emit_repeat(emit, ctx, ' ',
+                                                              pad);
             break;
+        }
         case 'd':
         case 'i': {
             if (is_llong || is_long) {
@@ -461,7 +502,7 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                 int neg = sv < 0;
                 if (neg) uv = 0ULL - uv;
                 total += (unsigned long)fmt_number(emit, ctx, uv, neg, 10, 0,
-                                                  0, pad_zero, width);
+                                                  0, pad_zero, width, left);
             } else {
                 int sv = __builtin_va_arg(ap, int);
                 /*
@@ -477,7 +518,7 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                     : (unsigned long long)(unsigned int)sv;
                 int neg = sv < 0;
                 total += (unsigned long)fmt_number(emit, ctx, uv, neg, 10, 0,
-                                                  0, pad_zero, width);
+                                                  0, pad_zero, width, left);
             }
             break;
         }
@@ -486,7 +527,7 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                 ? __builtin_va_arg(ap, unsigned long long)
                 : (unsigned long long)__builtin_va_arg(ap, unsigned int);
             total += (unsigned long)fmt_number(emit, ctx, uv, 0, 10, 0, 0,
-                                               pad_zero, width);
+                                               pad_zero, width, left);
             break;
         }
         case 'x':
@@ -497,14 +538,14 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
             prefix = alt_form;
             total += (unsigned long)fmt_number(emit, ctx, uv, 0, 16,
                                                (*p == 'X'), prefix,
-                                               pad_zero, width);
+                                               pad_zero, width, left);
             break;
         }
         case 'p': {
             unsigned long long uv = (unsigned long long)
                 __builtin_va_arg(ap, void *);
             total += (unsigned long)fmt_number(emit, ctx, uv, 0, 16, 0, 1,
-                                               pad_zero, width);
+                                               pad_zero, width, left);
             break;
         }
         default:
@@ -562,12 +603,25 @@ int snprintf(char *buf, size_t size, const char *fmt, ...) {
     return (need > 0x7FFFFFFFUL) ? 0x7FFFFFFF : (int)need;
 }
 
-/* -- sprintf: legacy unbounded API.  The destination must hold at least
- * 501 bytes; the NUL now goes to buf[min(n,500)] instead of buf[n] for an
- * unbounded n. -- */
+/* -- sprintf: legacy unbounded API with a hard SPRINTF_CAP-byte ceiling.
+ *
+ * FIXED (v4.9.3): FMT-CAP — the 500-byte cap is a property of this
+ * implementation (there is no destination size to respect, so the formatter
+ * can only guess).  It cannot be removed safely, so it is documented and made
+ * observable instead of silent:
+ *   - at most 500 bytes of output are stored, and buf is always NUL-terminated
+ *     at buf[min(len, 500)], so the caller must provide >= 501 bytes;
+ *   - the return value is the FULL length the conversion needs (the C99
+ *     snprintf convention), so `sprintf(...) > 500` is a reliable
+ *     truncation test;
+ *   - %s now honours width/precision ("%.5s" no longer prints the literal
+ *     "%.", see vformat()).
+ * Prefer snprintf() whenever the destination has a known size. */
+#define SPRINTF_CAP 500
+
 int sprintf(char *buf, const char *fmt, ...) {
     if (!buf) return 0;
-    struct fmt_buf ctx = { buf, 500, 0 };
+    struct fmt_buf ctx = { buf, SPRINTF_CAP, 0 };
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
     unsigned long need = vformat(fmt_putc_bounded, &ctx, fmt, ap);
@@ -777,22 +831,37 @@ void *realloc(void *ptr, unsigned long size) {
 
 /* ================================================================
  * Standard I/O: FILE, fopen/fclose/fread/fwrite
+ *
+ * FIXED (v4.9.3): STDIO-UNBUFFERED — this layer is deliberately UNBUFFERED,
+ * and now says so.  fopen() used to malloc() a 4096-byte buffer per stream
+ * that fread()/fwrite() never touched (4 KiB wasted per open file and a
+ * buffer-size field that lied about the behaviour), while the actual code did
+ * one read()/write() syscall per call and one syscall per byte through
+ * fgetc()/fputc().
+ *
+ * A real buffered implementation was considered and rejected for this round:
+ * it needs an fflush()/atexit flush so data is not lost when a program calls
+ * exit() without fclose(), plus read-after-write and fork/exec flush rules.
+ * Getting that wrong loses output silently, so the honest choice is the
+ * unbuffered one below (every call performs its I/O immediately; there is
+ * nothing to flush).
+ *
+ * Consequences (documented, not silent):
+ *   - fgetc()/fputc() cost one syscall per byte: read()/write() whole
+ *     blocks instead when the size is known;
+ *   - there is no fflush(); fclose() only closes the descriptor;
+ *   - fread() loops until the requested count is satisfied or EOF/error, so
+ *     it does NOT return short reads early the way POSIX fread() may.
  * ================================================================ */
 struct __aurora_FILE {
     int           fd;
     int           eof;
     int           error;
-    char         *buf;
-    unsigned long buf_size;
-    unsigned long buf_pos;
-    unsigned long buf_len;
 };
 
-#define BUFSIZ 4096
-
-static FILE _stdin  = {0, 0, 0, NULL, 0, 0, 0};
-static FILE _stdout = {1, 0, 0, NULL, 0, 0, 0};
-static FILE _stderr = {2, 0, 0, NULL, 0, 0, 0};
+static FILE _stdin  = {0, 0, 0};
+static FILE _stdout = {1, 0, 0};
+static FILE _stderr = {2, 0, 0};
 
 FILE *stdin  = &_stdin;
 FILE *stdout = &_stdout;
@@ -819,17 +888,12 @@ FILE *fopen(const char *path, const char *mode) {
     fp->fd = fd;
     fp->eof = 0;
     fp->error = 0;
-    fp->buf = (char *)malloc(BUFSIZ);
-    fp->buf_size = fp->buf ? BUFSIZ : 0;
-    fp->buf_pos = 0;
-    fp->buf_len = 0;
     return fp;
 }
 
 int fclose(FILE *fp) {
     if (!fp) return EOF;
     int ret = close(fp->fd);
-    if (fp->buf) free(fp->buf);
     free(fp);
     return ret;
 }
@@ -865,6 +929,9 @@ unsigned long fwrite(const void *ptr, unsigned long size, unsigned long nmemb, F
     return written / size;
 }
 
+/* One byte per call and one syscall per byte: this layer has no buffering
+ * (see the STDIO-UNBUFFERED note above), so prefer read()/write() for bulk
+ * I/O. */
 int fgetc(FILE *fp) {
     unsigned char c;
     if (fread(&c, 1, 1, fp) != 1) return EOF;
@@ -882,26 +949,120 @@ int fputc(int c, FILE *fp) {
  *
  * FIXED (v4.6.0): RPT-S14.1 - the old getenv() passed only the name to
  * SYS_getenv, but the kernel API is getenv(name, value, size) and returned
- * EINVAL for the missing buffer.  The wrapper now supplies a static buffer,
- * pre-zeroes it (the kernel copies the bytes but historically did not write
- * a terminator - kernel/syscall.c is being fixed by sys-abi) and returns it.
+ * EINVAL for the missing buffer.  The wrapper supplies a buffer and
+ * pre-zeroes it (the kernel copies the bytes and, since v4.7.2, writes the
+ * terminator itself).
+ *
+ * FIXED (v4.9.3): ENV-TABLE — two further POSIX gaps are fixed here:
+ *   - getenv() wrote every result into ONE static buffer, so a second call
+ *     invalidated the pointer returned by the first.  Results are now cached
+ *     in a small static table (one entry per variable name), so a pointer
+ *     stays valid across further getenv() calls;
+ *   - setenv() ignored `overwrite` (the kernel's SYS_setenv always updates).
+ *     overwrite == 0 now leaves an existing variable untouched.
+ *
+ * Limits are enforced instead of silently truncating: the kernel environment
+ * stores names up to 63 bytes and values up to 255 bytes
+ * (kernel/syscall.c sys_setenv), so longer arguments are rejected with
+ * EINVAL.  The cache holds LIBC_ENV_MAX distinct variables; when it is full
+ * the oldest slot is recycled, which is the only remaining deviation from
+ * POSIX (a pointer returned more than LIBC_ENV_MAX distinct variables ago
+ * becomes stale).
  * ================================================================ */
+#define LIBC_ENV_MAX   16
+#define LIBC_ENV_NAME  64      /* kernel: char kname[64]  */
+#define LIBC_ENV_VAL   256     /* kernel: char kvalue[256] */
+
+struct libc_env_entry {
+    int  used;
+    char name[LIBC_ENV_NAME];
+    char value[LIBC_ENV_VAL];
+};
+
+static struct libc_env_entry env_cache[LIBC_ENV_MAX];
+static int env_next_victim = 0;
+
+static struct libc_env_entry *env_find(const char *name) {
+    for (int i = 0; i < LIBC_ENV_MAX; i++) {
+        if (env_cache[i].used && strcmp(env_cache[i].name, name) == 0)
+            return &env_cache[i];
+    }
+    return NULL;
+}
+
+/* A free slot, or the round-robin victim once the table is full. */
+static struct libc_env_entry *env_slot(void) {
+    for (int i = 0; i < LIBC_ENV_MAX; i++) {
+        if (!env_cache[i].used) return &env_cache[i];
+    }
+    struct libc_env_entry *e = &env_cache[env_next_victim % LIBC_ENV_MAX];
+    env_next_victim = (env_next_victim + 1) % LIBC_ENV_MAX;
+    return e;
+}
+
+/* Bounded copy that always NUL-terminates (dst_size includes the NUL). */
+static void env_store(char *dst, unsigned long dst_size, const char *src) {
+    unsigned long i = 0;
+    while (i + 1 < dst_size && src[i]) { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+}
+
 char *getenv(const char *name) {
-    static char value[256];
-    if (!name) return NULL;
+    if (!name || !name[0]) return NULL;
+    /* The kernel truncates a >63-byte name to 63 bytes, so no stored variable
+     * can match it: the answer is NULL without a syscall. */
+    if (strlen(name) >= LIBC_ENV_NAME) return NULL;
+
+    struct libc_env_entry *e = env_find(name);
+    if (e) return e->value;
+
+    char value[LIBC_ENV_VAL];
     for (unsigned long i = 0; i < sizeof(value); i++) value[i] = '\0';
     long ret = sys_call(SYS_getenv, (long)name, (long)value,
                         (long)sizeof(value));
-    if (ret < 0) return NULL;
+    if (ret < 0) return NULL;   /* ENOENT: the variable does not exist */
     value[sizeof(value) - 1] = '\0';
-    return value;
+
+    e = env_slot();
+    e->used = 1;
+    env_store(e->name, sizeof(e->name), name);
+    env_store(e->value, sizeof(e->value), value);
+    return e->value;
 }
 
 int setenv(const char *name, const char *value, int overwrite) {
-    /* The kernel always updates an existing variable; `overwrite` is
-     * accepted for POSIX source compatibility. */
-    (void)overwrite;
-    return (int)sys_call(SYS_setenv, (long)name, (long)value, 0);
+    if (!name || !name[0] || !value) { errno = EINVAL; return -1; }
+    for (const char *p = name; *p; p++) {
+        if (*p == '=') { errno = EINVAL; return -1; }
+    }
+    if (strlen(name) >= LIBC_ENV_NAME || strlen(value) >= LIBC_ENV_VAL) {
+        errno = EINVAL;   /* kernel limits above: no silent truncation */
+        return -1;
+    }
+
+    /* FIXED (v4.9.3): ENV-TABLE — SYS_setenv has no overwrite flag, so
+     * overwrite == 0 is implemented by asking whether the variable exists. */
+    if (!overwrite) {
+        char probe[LIBC_ENV_VAL];
+        for (unsigned long i = 0; i < sizeof(probe); i++) probe[i] = '\0';
+        if (sys_call(SYS_getenv, (long)name, (long)probe,
+                     (long)sizeof(probe)) >= 0) {
+            /* Already set: POSIX says the value must not change.  Keep the
+             * cache coherent with the kernel's (unchanged) value. */
+            struct libc_env_entry *ce = env_find(name);
+            if (ce) env_store(ce->value, sizeof(ce->value), probe);
+            return 0;
+        }
+    }
+
+    if (sys_call(SYS_setenv, (long)name, (long)value, 0) < 0) return -1;
+
+    struct libc_env_entry *e = env_find(name);
+    if (!e) e = env_slot();
+    e->used = 1;
+    env_store(e->name, sizeof(e->name), name);
+    env_store(e->value, sizeof(e->value), value);
+    return 0;
 }
 
 /* ================================================================

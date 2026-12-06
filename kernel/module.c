@@ -273,8 +273,29 @@ static char *module_read_section(const uint8_t *image, size_t image_size,
     return NULL;
 }
 
+/*
+ * FIXED (v4.9.3): E-MOD-CYCLE — dependency auto-loading used to recurse
+ * straight back into module_load(), so a dependency cycle (A depends on B,
+ * B depends on A — constructible with perfectly valid signatures) recursed
+ * until the kernel stack overflowed and panicked.  Every load is now tracked
+ * with a depth counter; past the limit the load is refused with a clear
+ * error instead of taking the machine down.
+ */
+#define MODULE_MAX_DEP_DEPTH 8
+static int module_load_internal(const char *path, int depth);
+
 int module_load(const char *path) {
+    return module_load_internal(path, 0);
+}
+
+static int module_load_internal(const char *path, int depth) {
     if (!path) return -1;
+    if (depth > MODULE_MAX_DEP_DEPTH) {
+        log_printf(LOG_LEVEL_ERR,
+                   "module_load: dependency chain too deep at '%s' "
+                   "(cycle? limit %d)\n", path, MODULE_MAX_DEP_DEPTH);
+        return -1;
+    }
 
     /* FIXED (v4.5.1): P1-MOD-DEPS/META — metadata and dependency state
      * collected from the ELF's .modinfo.* / .aurora_deps sections and
@@ -331,10 +352,13 @@ int module_load(const char *path) {
      * Module signatures are real ECDSA P-256 (secp256r1) over SHA-256
      * (kernel/module_sign.c: finite-field arithmetic, scalar mult,
      * SHA-256, ECDSA verify; offline signing via tools/module_sign.py).
-     * Verification is compiled in by default (MODULE_SIGN_CHECK) and
-     * FAILS CLOSED: with the unprovisioned development key every module
-     * without a valid signature is rejected.  Provision a real key pair
-     * with `make gen-key` (injects build/pubkey.h via -include).
+     * Verification is compiled in by default and FAILS CLOSED: with the
+     * unprovisioned development key every module without a valid signature is
+     * rejected.  Provision a real key pair with `make gen-key` (injects
+     * build/pubkey.h via -include).
+     * FIXED (v4.9.3): E-MOD-FAILOPEN — "by default" is now literal: the check
+     * no longer depends on -DMODULE_SIGN_CHECK being present (see
+     * module_sign_is_enabled()).
      * ================================================================ */
 #if MODULE_DEV_MODE
     /* FIXED (v4.3.3): MOD-003 — Dev mode: skip signature check */
@@ -355,6 +379,12 @@ int module_load(const char *path) {
             return -1;
         }
         log_printf(LOG_LEVEL_INFO, "module_load: %s signature verified\n", path);
+    } else {
+        /* FIXED (v4.9.3): E-MOD-FAILOPEN — say it out loud when the build
+         * deliberately opted out of signature verification. */
+        log_printf(LOG_LEVEL_WARN,
+                   "module_load: signature verification DISABLED at build time "
+                   "(MODULE_SIGN_SKIP) — loading %s unverified\n", path);
     }
 #endif /* FIXED (v4.3.3): MOD-003 */
 
@@ -1091,11 +1121,11 @@ int module_load(const char *path) {
                 size_t nlen = strlen(dep_names[i]);
                 if (nlen < sizeof(try_path) - 4) {
                     memcpy(try_path, dep_names[i], nlen + 1);
-                    if (module_load(dep_names[i]) != 0) {
+                    if (module_load_internal(dep_names[i], depth + 1) != 0) {
                         /* append ".ko" (kernel has no strcat) */
                         size_t tl = strlen(try_path);
                         memcpy(try_path + tl, ".ko", 4);
-                        module_load(try_path);
+                        module_load_internal(try_path, depth + 1);
                     }
                 }
                 mod->deps[i] = module_find(dep_names[i]);
