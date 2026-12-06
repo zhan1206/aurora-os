@@ -1193,6 +1193,38 @@ void drm_input_handle_key(int key_code, int pressed) {
     /* Actual Alt+Tab handling is done in keyboard.c which calls drm_input_cycle_focus */
 }
 
+/*
+ * FIXED (1.0): GUI-MOUSE-APP — deliver pointer events to the application.
+ *
+ * Until now only DRM_EV_KEY ever reached a client queue (keyboard.c was the
+ * single caller of drm_input_dispatch_event()); mouse motion and buttons were
+ * consumed by the window manager only, so gui_event.mouse_x/mouse_y/
+ * mouse_button were always 0 in userspace and GUI_POLL could never see a
+ * click.  Everything below the router already existed (per-window queues,
+ * hit-testing, cursor clamping) — only the wiring was missing.
+ *
+ * Coordinates are WINDOW-RELATIVE (client area), matching gui_event's
+ * documented contract; a position on the frame/title bar is clamped into the
+ * client area so an application never sees a negative offset.
+ */
+static void drm_input_emit_mouse(int type, int button) {
+    struct drm_window *w =
+        drm_find_window_at(g_compositor.cursor_x, g_compositor.cursor_y);
+    if (!w) return;
+
+    struct drm_input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    ev.mouse_x = g_compositor.cursor_x - (w->x + DRM_WIN_BORDER);
+    ev.mouse_y = g_compositor.cursor_y - (w->y + DRM_WIN_TITLE_HEIGHT);
+    if (ev.mouse_x < 0) ev.mouse_x = 0;
+    if (ev.mouse_y < 0) ev.mouse_y = 0;
+    if (ev.mouse_x >= w->width)  ev.mouse_x = w->width - 1;
+    if (ev.mouse_y >= w->height) ev.mouse_y = w->height - 1;
+    ev.mouse_button = button;
+    gui_input_push(w, &ev);
+}
+
 void drm_input_handle_mouse_move(int dx, int dy) {
     if (!g_compositor.initialized) return;
     g_compositor.cursor_x += dx;
@@ -1203,13 +1235,22 @@ void drm_input_handle_mouse_move(int dx, int dy) {
         g_compositor.cursor_x = g_compositor.screen_width - 1;
     if (g_compositor.cursor_y >= g_compositor.screen_height)
         g_compositor.cursor_y = g_compositor.screen_height - 1;
+
+    /* FIXED (1.0): GUI-MOUSE-APP — the window under the cursor learns about
+     * the move.  Only motion counts; the event carries the absolute position
+     * in window coordinates, so a client does not have to integrate deltas. */
+    if (dx != 0 || dy != 0) drm_input_emit_mouse(DRM_EV_MOUSE_MOVE, 0);
 }
 
 void drm_input_handle_mouse_button(int button, int pressed) {
-    /* button: 1=left, 2=middle, 3=right (the click-to-raise path uses
-     * position only; button filtering arrives with future GUI focus). */
-    (void)button;
     if (!g_compositor.initialized) return;
+
+    /* FIXED (1.0): GUI-MOUSE-APP — deliver the button (press and release,
+     * with 1=left/2=middle/3=right as the compositor numbers them) to the
+     * window under the cursor BEFORE the focus change, so the click reaches
+     * the window the user actually pressed on. */
+    if (button) drm_input_emit_mouse(DRM_EV_MOUSE_BUTTON, button);
+
     if (!pressed) return;
 
     struct drm_window *w = drm_find_window_at(g_compositor.cursor_x, g_compositor.cursor_y);
