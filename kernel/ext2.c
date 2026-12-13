@@ -22,6 +22,7 @@
 #include "include/errno.h"
 #include "mem.h"
 #include "smp.h"
+#include "sched.h"    /* FIXED (v4.11.0): P1-20 — task_block_current/task_wakeup */
 #include <string.h>
 
 /* ================================================================
@@ -48,8 +49,105 @@ struct ext2_inode_info {
     struct ext2_inode raw;              /* cached on-disk inode */
     uint32_t inode_num;                 /* inode number */
     struct ext2_sb_info *sbi;           /* pointer to fs-private data */
-    spinlock_t write_lock;              /* FIXED (v4.2.0): per-inode write lock (BUG-FS-H3) */
 };
+
+/* ================================================================
+ * FIXED (v4.11.0): P1-20 + P2-26 — ext2 mutation serialization moved from
+ * spinlocks held across disk I/O to ONE blocking (sleeping) filesystem
+ * mutex.
+ *
+ * Before this change ext2 held three MCS spinlocks while driving the block
+ * device:
+ *   - ext2_alloc_lock over the bitmap read-modify-write of
+ *     ext2_alloc_block()/ext2_alloc_inode() (plus the GD/SB sync writes),
+ *   - ext2_dir_lock over create/unlink/rmdir/truncate including the whole
+ *     journal transaction and its commit,
+ *   - a per-inode write_lock over the complete file-write loop.
+ * Block I/O in this kernel is synchronous polling (milliseconds per
+ * operation), so "spinlock" here meant other CPUs spinning for the whole
+ * device transaction, with the MCS holder even preemptible; the journal
+ * commit also ran inside those critical sections.
+ *
+ * The replacement is a single blocking lock: a second writer parks itself
+ * in a wait list and blocks in the scheduler (task_block_current(), woken
+ * by task_wakeup() — the exact protocol pipe.c uses) instead of burning
+ * another CPU.  The disk I/O and the journal commit now run with no
+ * spinlock held.  Coarse-grained on purpose: this ext2 implementation has
+ * one writer path and correctness (WAL transaction boundaries, bitmap
+ * read-modify-write atomicity) is what matters here.
+ *
+ * This also fixes P2-26: the per-inode write_lock lived in the inode
+ * *instance*, so after a dentry eviction the same (dev,ino) was rebuilt
+ * with a fresh lock and two writers could enter the file simultaneously.
+ * A single filesystem-wide lock has no per-instance state to lose.
+ *
+ * Lock order: ext2_lock nests outside the block-device/journal locks, and
+ * filesystem callbacks are never entered while vfs_lock is held, so a
+ * blocking lock is safe here.  A waiter may be woken early (signal
+ * delivery wakes blocked tasks); in that case it removes itself from the
+ * list and waits again, it never mistakes a spurious wakeup for ownership.
+ * ================================================================ */
+struct ext2_waiter {
+    struct task_struct *task;
+    struct ext2_waiter *next;
+    int granted;
+};
+
+static spinlock_t ext2_lock_guard_ = {0};   /* protects the fields below */
+static int ext2_lock_held_ = 0;
+static struct ext2_waiter *ext2_lock_waiters_ = NULL;
+
+/* Caller holds ext2_lock_guard_. */
+static void ext2_waiter_unlink_locked(struct ext2_waiter *w) {
+    struct ext2_waiter **pp = &ext2_lock_waiters_;
+    while (*pp) {
+        if (*pp == w) { *pp = w->next; w->next = NULL; return; }
+        pp = &(*pp)->next;
+    }
+}
+
+static void ext2_lock(void) {
+    struct ext2_waiter w;
+    spin_lock(&ext2_lock_guard_);
+    while (ext2_lock_held_) {
+        w.task    = current;
+        w.next    = ext2_lock_waiters_;
+        w.granted = 0;
+        ext2_lock_waiters_ = &w;
+        /* Atomic "block + leave the ready tree" while the wait list is
+         * locked, so the unlocker can never lose our wakeup (pipe.c
+         * protocol). */
+        task_block_current();
+        spin_unlock(&ext2_lock_guard_);
+        schedule();
+        spin_lock(&ext2_lock_guard_);
+        if (w.granted) {
+            /* ext2_unlock() handed ownership to us; the lock stays held. */
+            spin_unlock(&ext2_lock_guard_);
+            return;
+        }
+        /* Spurious wakeup (e.g. a signal): re-queue and wait again. */
+        ext2_waiter_unlink_locked(&w);
+    }
+    ext2_lock_held_ = 1;
+    spin_unlock(&ext2_lock_guard_);
+}
+
+static void ext2_unlock(void) {
+    spin_lock(&ext2_lock_guard_);
+    struct ext2_waiter *w = ext2_lock_waiters_;
+    if (w) {
+        /* Direct hand-off: ownership passes to the oldest waiter. */
+        ext2_lock_waiters_ = w->next;
+        w->next = NULL;
+        w->granted = 1;
+        spin_unlock(&ext2_lock_guard_);
+        task_wakeup(w->task);
+        return;
+    }
+    ext2_lock_held_ = 0;
+    spin_unlock(&ext2_lock_guard_);
+}
 
 /* ================================================================
  * Block device helpers
@@ -784,40 +882,15 @@ static int ext2_write_data_block(struct ext2_sb_info *sbi,
 }
 
 /*
- * Allocate a new block (simplified: just returns the next free block).
- * In a real implementation this would search the block bitmap.
- * For now, we use a simple counter.
- * Protected by ext2_alloc_lock for SMP safety.
+ * Allocate a new block (simplified: scans the block bitmap of each group).
+ *
+ * FIXED (v4.11.0): P1-20 — no private spinlock is needed (or allowed) any
+ * more: every mutating ext2 entry point (file write, create, unlink, rmdir,
+ * truncate) runs under ext2_lock(), the blocking filesystem mutex, so the
+ * bitmap read-modify-write below is serialized without holding a spinlock
+ * across the device I/O.
  */
-static spinlock_t ext2_alloc_lock_ = {0};
-
-static inline void ext2_alloc_lock(void) {
-    spin_lock(&ext2_alloc_lock_);
-}
-
-static inline void ext2_alloc_unlock(void) {
-    spin_unlock(&ext2_alloc_lock_);
-}
-
-/*
- * FIXED (v4.6.0): RPT-§10.4 — directory mutations (create/unlink/rmdir) were
- * not serialized at all: two SMP writers could split the same slot, append
- * two entries at one offset, or unlink while another writer was compacting
- * the block.  One lock for all on-disk directory updates is enough here
- * (the directory data is tiny and mutations are rare in this kernel).
- */
-static spinlock_t ext2_dir_lock_ = {0};
-
-static inline void ext2_dir_lock(void) {
-    spin_lock(&ext2_dir_lock_);
-}
-
-static inline void ext2_dir_unlock(void) {
-    spin_unlock(&ext2_dir_lock_);
-}
-
 static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
-    ext2_alloc_lock();
     /* Find the last allocated block by scanning block bitmaps */
     /* This is a simplistic approach — for real use, maintain free lists */
     uint32_t group = 0;
@@ -826,11 +899,10 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
             /* Read the block bitmap to find a free block */
             uint32_t bitmap_block = sbi->gd[group].bg_block_bitmap;
             uint8_t *bitmap = (uint8_t *)kmalloc(sbi->block_size);
-            if (!bitmap) { ext2_alloc_unlock(); return 0; }
+            if (!bitmap) { return 0; }
 
             if (read_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
                 kfree(bitmap);
-                ext2_alloc_unlock();
                 return 0;
             }
 
@@ -871,14 +943,12 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
                     (void)ext2_write_sb(sbi);
                     found = group_start + i;
                     kfree(bitmap);
-                    ext2_alloc_unlock();
                     return found;
                 }
             }
             kfree(bitmap);
         }
     }
-    ext2_alloc_unlock();
     return 0; /* no free blocks */
 }
 
@@ -886,17 +956,15 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
  * Allocate a new inode.
  */
 static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
-    ext2_alloc_lock();
     uint32_t group;
     for (group = 0; group < sbi->num_groups; group++) {
         if (sbi->gd[group].bg_free_inodes_count > 0) {
             uint32_t bitmap_block = sbi->gd[group].bg_inode_bitmap;
             uint8_t *bitmap = (uint8_t *)kmalloc(sbi->block_size);
-            if (!bitmap) { ext2_alloc_unlock(); return 0; }
+            if (!bitmap) { return 0; }
 
             if (read_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
                 kfree(bitmap);
-                ext2_alloc_unlock();
                 return 0;
             }
 
@@ -931,14 +999,12 @@ static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
                         sbi->sb_raw->s_free_inodes_count--;
                     (void)ext2_write_sb(sbi);
                     kfree(bitmap);
-                    ext2_alloc_unlock();
                     return group * sbi->inodes_per_group + i + 1;
                 }
             }
             kfree(bitmap);
         }
     }
-    ext2_alloc_unlock();
     return 0;
 }
 
@@ -1336,13 +1402,15 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
     uint32_t block_size = sbi->block_size;
 
     /*
-     * FIXED (v4.2.0): Acquire the per-inode lock to prevent concurrent
-     * writes from corrupting the file.  Without this lock, two processes
-     * writing to the same file could interleave block allocation and
-     * write operations, causing data loss or file corruption.
-     * (BUG-FS-H3)
+     * FIXED (v4.11.0): P1-20 + P2-26 — the old per-inode spinlock was held
+     * across block allocation, read-modify-write and journal commits
+     * (milliseconds of polled device I/O), and it lived in the inode
+     * instance, so a dentry eviction/re-lookup silently split the lock into
+     * two instances for the same (dev,ino).  The blocking filesystem lock
+     * serializes every ext2 writer instead; no spinlock is held over I/O and
+     * there is no per-instance state left to go stale.
      */
-    spin_lock(&info->write_lock);
+    ext2_lock();
 
     /*
      * FIXED (v4.3.4): EXT2-001 — Support writing beyond direct blocks
@@ -1365,14 +1433,14 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
         max_offset = (uint64_t)UINT32_MAX;
 
     if ((uint64_t)(*offset) >= max_offset) {
-        spin_unlock(&info->write_lock);
+        ext2_unlock();
         return -EFBIG;
     }
 
     size_t total_written = 0;
     uint8_t *block_buf = (uint8_t *)kmalloc(block_size);
     if (!block_buf) {
-        spin_unlock(&info->write_lock);
+        ext2_unlock();
         return -ENOMEM;
     }
 
@@ -1388,7 +1456,7 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
         uint32_t phys_block = ext2_alloc_block_indirect(sbi, &info->raw, logical_block);
         if (phys_block == 0) {
             kfree(block_buf);
-            spin_unlock(&info->write_lock);
+            ext2_unlock();
             return total_written > 0 ? (ssize_t)total_written : -ENOSPC;
         }
 
@@ -1396,7 +1464,7 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
         if (block_offset != 0 || count < (size_t)block_size) {
             if (ext2_read_data_block(sbi, &info->raw, logical_block, block_buf) < 0) {
                 kfree(block_buf);
-                spin_unlock(&info->write_lock);
+                ext2_unlock();
                 return total_written > 0 ? (ssize_t)total_written : -EIO;
             }
         }
@@ -1413,7 +1481,7 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
 
         if (ext2_write_data_block(sbi, &info->raw, logical_block, block_buf) < 0) {
             kfree(block_buf);
-            spin_unlock(&info->write_lock);
+            ext2_unlock();
             return total_written > 0 ? (ssize_t)total_written : -EIO;
         }
 
@@ -1443,13 +1511,31 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
     }
 
     kfree(block_buf);
-    spin_unlock(&info->write_lock);
+    ext2_unlock();
     return (ssize_t)total_written;
 }
 
 static int ext2_file_close(struct inode *inode, struct file *filp) {
     (void)inode; (void)filp;
     return 0;
+}
+
+/*
+ * FIXED (v4.11.0): P2-29 — explicit container release callback.
+ *
+ * fs.h requires every filesystem to provide release_inode; ext2 relied on
+ * the VFS generic fallback (name/symlink_target/priv/inode), which is only
+ * "accidentally correct" while ext2_inode_info owns no nested allocation.
+ * Spell the contract out here so any future nested allocation in
+ * ext2_inode_info has an obvious place to be freed, and so the generic
+ * fallback never has to know ext2's layout.
+ */
+static void ext2_release_inode(struct inode *inode) {
+    if (!inode) return;
+    if (inode->symlink_target) kfree(inode->symlink_target);
+    if (inode->priv) kfree(inode->priv);
+    if (inode->name) kfree((void *)inode->name);
+    if (inode->heap_allocated) kfree(inode);
 }
 
 /* Forward declarations */
@@ -1532,8 +1618,9 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
                 memset(child_info, 0, sizeof(*child_info));
                 child_info->inode_num = de->inode;
                 child_info->sbi = sbi;
-                /* FIXED (v4.2.5): BUG-EXT2-WRITELOCK — initialize per-inode write lock */
-                spin_init(&child_info->write_lock);
+                /* FIXED (v4.11.0): P2-26 — the per-inode write_lock field is
+                 * gone; ext2_lock() serializes writers by filesystem, not by
+                 * inode instance, so a rebuilt inode cannot lose exclusion. */
 
                 if (ext2_read_inode_raw(sbi, de->inode, &child_info->raw) < 0) {
                     kfree(child_info);
@@ -1631,7 +1718,7 @@ static int ext2_file_truncate(struct inode *inode) {
     struct ext2_sb_info *sbi = info->sbi;
     if (!sbi) return -EINVAL;
 
-    ext2_dir_lock();
+    ext2_lock();
     /*
      * FIXED (1.0): JOURNAL-SILENT-BYPASS — split "detach the blocks" from
      * "release them".
@@ -1664,7 +1751,7 @@ static int ext2_file_truncate(struct inode *inode) {
         ext2_free_inode_blocks(sbi, &freed);
         inode->size = 0;
     }
-    ext2_dir_unlock();
+    ext2_unlock();
 
     if (ret < 0) return -EIO;
     return 0;
@@ -1677,6 +1764,7 @@ static struct file_ops ext2_file_ops = {
     .close  = ext2_file_close,
     .truncate = ext2_file_truncate,
     .lookup = NULL,
+    .release_inode = ext2_release_inode,   /* FIXED (v4.11.0): P2-29 */
 };
 
 /* Forward declarations for the dir-op adapters (defined after ext2_create) */
@@ -1686,6 +1774,11 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name);
 static int ext2_ops_unlink(struct inode *dir, const char *name);
 static int ext2_ops_rename(struct inode *olddir, const char *oldname,
                            struct inode *newdir, const char *newname);
+/* FIXED (v4.11.0): P2-31 — ext2_create() uses ext2_bmap() (defined later)
+ * to prove that the append slot it is about to allocate is really a hole. */
+static uint32_t ext2_bmap(struct ext2_sb_info *sbi,
+                          const struct ext2_inode *raw,
+                          uint32_t logical_block);
 
 /*
  * FIXED (v4.9.3): C-DIR-ENUM — getdents(2) reaches a filesystem through
@@ -1711,6 +1804,7 @@ static struct file_ops ext2_dir_ops = {
     .rmdir  = ext2_ops_rmdir,
     .unlink = ext2_ops_unlink,
     .rename = ext2_ops_rename,
+    .release_inode = ext2_release_inode,   /* FIXED (v4.11.0): P2-29 */
 };
 
 /* ================================================================
@@ -1728,8 +1822,7 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
     memset(info, 0, sizeof(*info));
     info->inode_num = inum;
     info->sbi = sbi;
-    /* FIXED (v4.2.5): BUG-EXT2-WRITELOCK — initialize per-inode write lock */
-    spin_init(&info->write_lock);
+    /* FIXED (v4.11.0): P2-26 — no per-inode lock to initialise any more. */
 
     if (ext2_read_inode_raw(sbi, inum, &info->raw) < 0) {
         kfree(info);
@@ -1861,10 +1954,12 @@ ssize_t ext2_readdir(struct inode *dir, void *buf, size_t bufsize,
                 return total > 0 ? (ssize_t)total : -EIO;
             }
             if (total + entry_size > bufsize) {
-                /* Buffer full — stop here */
+                /* Buffer full — stop here.  FIXED (v4.11.0): P2-36 — if not
+                 * even ONE record fits, report -EINVAL instead of 0 (0 is
+                 * EOF and made userspace silently drop the rest). */
                 kfree(block_buf);
                 *offset = (off_t)pos;
-                return (ssize_t)total;
+                return total > 0 ? (ssize_t)total : -EINVAL;
             }
 
             /* Copy the entry to user buffer */
@@ -1895,14 +1990,15 @@ ssize_t ext2_readdir(struct inode *dir, void *buf, size_t bufsize,
  * (it advances *offset past the entries it emitted and returns 0 at EOF).
  *
  * count < 16 cannot hold even a minimal record (8-byte header + 1-byte
- * name, 4-byte aligned), so report 0 instead of spinning the caller.
+ * name, 4-byte aligned), so report -EINVAL instead of the old 0 ("EOF",
+ * which silently hid the whole directory).  FIXED (v4.11.0): P2-36.
  */
 static ssize_t ext2_dir_read(struct file *filp, void *buf, size_t count,
                              off_t *offset) {
     if (!filp || !filp->inode || !filp->inode->priv) return -EINVAL;
     if (!filp->inode->is_dir) return -ENOTDIR;
     if (!buf || !offset) return -EINVAL;
-    if (count < 16) return 0;
+    if (count < 16) return -EINVAL;
     return ext2_readdir(filp->inode, buf, count, offset);
 }
 
@@ -1929,7 +2025,7 @@ static struct inode *ext2_create(struct inode *dir,
     if (strlen(name) > 255) return NULL;
 
     /* FIXED (v4.6.0): RPT-§10.4 — serialize all directory mutations. */
-    ext2_dir_lock();
+    ext2_lock();
 
     /* FIXED (v4.6.0): RPT-§10.4 — one crash-atomic transaction for the whole
      * create (inode + directory entry + bitmaps + GD). */
@@ -2035,11 +2131,27 @@ static struct inode *ext2_create(struct inode *dir,
          * the indirect-chain helper: it verifies every intermediate pointer
          * against the filesystem, zero-fills a fresh block and never lets a
          * hole turn into a write to physical block 0. */
+        /*
+         * FIXED (v4.11.0): P2-31 — the append assumes blk_idx is a hole.
+         * If a directory's on-disk i_size disagrees with its block chain
+         * (crash before i_size was committed, or a foreign/corrupt fs), the
+         * block at blk_idx is ALREADY IN USE.  ext2_alloc_block_indirect()
+         * would then return that in-use block and the error rollback below
+         * would ext2_free_block() it, corrupting a live directory.  Prove
+         * the slot is empty first and refuse the append otherwise.
+         */
+        if (ext2_bmap(sbi, &dir_info->raw, blk_idx) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "ext2: create append at block %u of dir inode %u: "
+                       "block already in use (i_size=%u inconsistent) — refusing\n",
+                       blk_idx, dir_info->inode_num, dir_size);
+            goto out_free_inode;
+        }
         uint32_t phys_block = ext2_alloc_block_indirect(sbi, &dir_info->raw,
                                                         blk_idx);
         if (phys_block == 0) goto out_free_inode;
-        /* Only track a block for cleanup when we know it is fresh (no
-         * indirect chain can point at it yet): the first 12 direct slots. */
+        /* The slot was proven to be a hole, so this block is definitely
+         * fresh and safe to release on the error paths below. */
         if (blk_idx < EXT2_NDIR_BLOCKS) {
             new_blk = phys_block;
         }
@@ -2135,7 +2247,7 @@ static struct inode *ext2_create(struct inode *dir,
     /* FIXED (v4.6.0): RPT-§10.4 — commit the creation transaction and drop
      * the directory mutation lock. */
     ext2_txn_end(sbi, txn);
-    ext2_dir_unlock();
+    ext2_unlock();
     return new_inode;
 
 out_free_block:
@@ -2149,7 +2261,7 @@ out_free_inode:
     /* FIXED (v4.6.0): RPT-§10.4 — commit the (now-rolled-forward) partial
      * state as one transaction; allocation and its cleanup stay atomic. */
     ext2_txn_end(sbi, txn);
-    ext2_dir_unlock();
+    ext2_unlock();
     return NULL;
 }
 
@@ -2385,23 +2497,23 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
 
     /* FIXED (v4.6.0): RPT-§10.4 — the whole find/remove/free sequence is
      * serialized against concurrent directory mutation. */
-    ext2_dir_lock();
+    ext2_lock();
 
     uint32_t ino = ext2_find_dir_entry(sbi, di, name);
     if (ino == 0) {
-        ext2_dir_unlock();
+        ext2_unlock();
         return -ENOENT;
     }
 
     struct ext2_inode raw;
     if (ext2_read_inode_raw(sbi, ino, &raw) < 0) {
-        ext2_dir_unlock();
+        ext2_unlock();
         return -EIO;
     }
     /* FIXED (v4.6.0): RPT-§10.4 — unlink must not remove a directory (that
      * is rmdir's job and would leave a dangling subdirectory tree). */
     if (raw.i_mode & EXT2_S_IFDIR) {
-        ext2_dir_unlock();
+        ext2_unlock();
         return -EISDIR;
     }
 
@@ -2420,7 +2532,7 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
     uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
     if (removed == 0 || removed != ino) {
         ext2_txn_end(sbi, txn);
-        ext2_dir_unlock();
+        ext2_unlock();
         return -EIO;
     }
 
@@ -2432,7 +2544,7 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
         raw.i_links_count--;
         if (ext2_write_inode_raw(sbi, ino, &raw) < 0) {
             ext2_txn_end(sbi, txn);
-            ext2_dir_unlock();
+            ext2_unlock();
             return -EIO;
         }
     } else {
@@ -2442,7 +2554,7 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
         raw.i_links_count = 0;
         if (ext2_write_inode_raw(sbi, ino, &raw) < 0) {
             ext2_txn_end(sbi, txn);
-            ext2_dir_unlock();
+            ext2_unlock();
             return -EIO;
         }
         release = 1;
@@ -2454,7 +2566,7 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
         ext2_free_inode_blocks(sbi, &released);
         ext2_free_inode(sbi, ino);
     }
-    ext2_dir_unlock();
+    ext2_unlock();
     return 0;
 }
 
@@ -2468,21 +2580,21 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
     struct ext2_sb_info *sbi = di->sbi;
 
     /* FIXED (v4.6.0): RPT-§10.4 — serialize the emptiness check + removal. */
-    ext2_dir_lock();
+    ext2_lock();
 
     uint32_t ino = ext2_find_dir_entry(sbi, di, name);
     if (ino == 0) {
-        ext2_dir_unlock();
+        ext2_unlock();
         return -ENOENT;
     }
 
     struct ext2_inode raw;
     if (ext2_read_inode_raw(sbi, ino, &raw) < 0) {
-        ext2_dir_unlock();
+        ext2_unlock();
         return -EIO;
     }
     if (!(raw.i_mode & EXT2_S_IFDIR)) {
-        ext2_dir_unlock();
+        ext2_unlock();
         return -ENOTDIR;
     }
 
@@ -2492,7 +2604,7 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
     child_info.inode_num = ino;
     child_info.sbi = sbi;
     if (!ext2_dir_is_empty(sbi, &child_info)) {
-        ext2_dir_unlock();
+        ext2_unlock();
         return -ENOTEMPTY;
     }
 
@@ -2507,7 +2619,7 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
     uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
     if (removed == 0 || removed != ino) {
         ext2_txn_end(sbi, txn);
-        ext2_dir_unlock();
+        ext2_unlock();
         return -EIO;
     }
 
@@ -2528,7 +2640,7 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
     ext2_free_inode_blocks(sbi, &released);
     ext2_free_inode(sbi, ino);
 
-    ext2_dir_unlock();
+    ext2_unlock();
     return 0;
 }
 

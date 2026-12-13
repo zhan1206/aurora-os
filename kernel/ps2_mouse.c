@@ -77,6 +77,14 @@ static uint8_t g_buttons;
  * the IRQ handler, consumed by ps2_mouse_take_buttons() in task context. */
 static volatile uint8_t g_button_presses;
 
+/* FIXED (v4.11.0): P0-8 — pending relative motion.  IRQ12 must not walk the
+ * compositor's window list or touch a client event queue (both are protected
+ * by the GUI lock and may be mid-update in task context); it only accumulates
+ * deltas here.  ps2_mouse_take_motion() is the task-context consumer. */
+static volatile int g_pending_dx;
+static volatile int g_pending_dy;
+#define PS2_MOUSE_MAX_PENDING 100000   /* saturate absurd accumulations */
+
 /* ================================================================
  * i8042 primitives
  * ================================================================ */
@@ -174,8 +182,17 @@ static void ps2_mouse_packet_byte(uint8_t b) {
     int dy = (int)g_packet[2] - ((flags & 0x20) ? 256 : 0);
 
     if (dx || dy) {
-        /* PS/2 reports +y upwards; the compositor's screen y grows downwards. */
-        drm_input_handle_mouse_move(dx, -dy);
+        /* PS/2 reports +y upwards; the compositor's screen y grows downwards.
+         * FIXED (v4.11.0): P0-8 — latch instead of calling the compositor
+         * from IRQ context. */
+        int ndx = g_pending_dx + dx;
+        int ndy = g_pending_dy - dy;
+        if (ndx > PS2_MOUSE_MAX_PENDING) ndx = PS2_MOUSE_MAX_PENDING;
+        if (ndx < -PS2_MOUSE_MAX_PENDING) ndx = -PS2_MOUSE_MAX_PENDING;
+        if (ndy > PS2_MOUSE_MAX_PENDING) ndy = PS2_MOUSE_MAX_PENDING;
+        if (ndy < -PS2_MOUSE_MAX_PENDING) ndy = -PS2_MOUSE_MAX_PENDING;
+        g_pending_dx = ndx;
+        g_pending_dy = ndy;
     }
 
     uint8_t buttons = flags & 0x07;   /* bit0=left, bit1=right, bit2=middle */
@@ -288,6 +305,8 @@ int ps2_mouse_init(void) {
     g_packet_len = 0;
     g_buttons = 0;
     g_button_presses = 0;
+    g_pending_dx = 0;
+    g_pending_dy = 0;
     g_ps2_state = PS2_STATE_READY;
     log_printf(LOG_LEVEL_INFO,
                "ps2: mouse ready (IRQ12 -> vector 0x%x, 3-byte packets)\n",
@@ -308,4 +327,24 @@ uint8_t ps2_mouse_take_buttons(void) {
     g_button_presses = 0;
     irq_restore(flags);
     return pressed;
+}
+
+/*
+ * FIXED (v4.11.0): P0-8 — take (and clear) the accumulated relative motion.
+ *
+ * Task-context only: the compositor cursor/event delivery runs here, not in
+ * IRQ12.  Returns 1 when there was any motion; the deltas are already in
+ * screen orientation (y grows downwards).
+ */
+int ps2_mouse_take_motion(int *dx, int *dy) {
+    uint64_t flags = irq_save();
+    int ddx = g_pending_dx;
+    int ddy = g_pending_dy;
+    g_pending_dx = 0;
+    g_pending_dy = 0;
+    irq_restore(flags);
+
+    if (dx) *dx = ddx;
+    if (dy) *dy = ddy;
+    return (ddx != 0 || ddy != 0) ? 1 : 0;
 }

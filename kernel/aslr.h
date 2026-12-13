@@ -131,6 +131,8 @@ uint64_t aslr_randomize_mmap(void);
  * Returns 0 on success, -1 on invalid parameters.
  */
 int chacha20_random_bytes(uint8_t *out, size_t len);
+/* FIXED (v4.12.0): §6.B B7 — 1 when the pool was seeded from RDRAND. */
+int chacha20_hw_seeded(void);
 
 /*
  * aslr_prng_name: human-readable PRNG name ("ChaCha20 PRNG").

@@ -13,6 +13,7 @@
 #include "vfs.h"
 #include "include/errno.h"  /* FIXED (v4.4.2): BUILD-03 — for EBUSY */
 #include "mem.h"
+#include "mcs_lock.h"     /* FIXED (v4.11.0): P1-24 — spinlock_t module_lock */
 #include "pagetable.h"    /* FIXED (v4.9.1): mark module text executable */
 #include "include/log.h"
 #include "include/kstdio.h"
@@ -40,6 +41,54 @@ static struct module_symbol *kernel_syms = NULL;
  * Module list (linked list)
  * ================================================================ */
 static struct kernel_module *module_head = NULL;
+
+/* ================================================================
+ * FIXED (v4.11.0): P1-24 — module subsystem locking.
+ *
+ * module_head and kernel_syms were plain global linked lists with NO
+ * synchronization at all: two concurrent `mod load`s could cycle or lose
+ * nodes, module_lookup_symbol() could walk a list another CPU was
+ * inserting into, and unload could unlink/free a descriptor a loader was
+ * still traversing.  One lock now covers every list access: symbol
+ * registration and lookup, list/iterators, load insertion and unload
+ * removal, and the dependency walks.
+ *
+ * Discipline: module_lock protects LIST STRUCTURE only.  It is never held
+ * across signature verification, file I/O, ELF parsing/relocation, or a
+ * module's init()/exit() — those are long (and init/exit run arbitrary
+ * module code that may call exported helpers).  A load therefore parses
+ * everything with the lock dropped and takes it only to publish/remove the
+ * descriptor, and unload marks the descriptor MODULE_UNLOADING under the
+ * lock before doing the slow teardown, so lookups already ignore it.
+ * ================================================================ */
+static spinlock_t module_lock = {0};
+
+/* Remove @mod from module_head.  Caller holds module_lock.  Works no matter
+ * where the node currently sits (a concurrent load may have inserted ahead
+ * of ours), which is why the old `module_head = mod->next` error rollbacks
+ * are replaced by this helper. */
+static void module_list_remove_locked(struct kernel_module *mod) {
+    if (!mod) return;
+    if (module_head == mod) {
+        module_head = mod->next;
+        mod->next = NULL;
+        return;
+    }
+    for (struct kernel_module *m = module_head; m; m = m->next) {
+        if (m->next == mod) {
+            m->next = mod->next;
+            mod->next = NULL;
+            return;
+        }
+    }
+}
+
+/* Locked variant used by the load error paths. */
+static void module_list_remove(struct kernel_module *mod) {
+    spin_lock(&module_lock);
+    module_list_remove_locked(mod);
+    spin_unlock(&module_lock);
+}
 
 /* ================================================================
  * Internal helpers
@@ -74,17 +123,29 @@ int module_register_symbol(const char *name, void *addr) {
     if (!sym) return -1;
     sym->name = name;
     sym->addr = addr;
+    sym->next = NULL;
+    /* FIXED (v4.11.0): P1-24 — publish under the module lock. */
+    spin_lock(&module_lock);
     sym->next = kernel_syms;
     kernel_syms = sym;
+    spin_unlock(&module_lock);
     return 0;
 }
 
 void *module_lookup_symbol(const char *name) {
     if (!name) return NULL;
 
+    /* FIXED (v4.11.0): P1-24 — both lists are walked under module_lock so a
+     * concurrent load/unload can neither corrupt nor free nodes mid-walk. */
+    spin_lock(&module_lock);
+
     /* Search kernel symbol table */
     for (struct module_symbol *s = kernel_syms; s; s = s->next) {
-        if (strcmp(s->name, name) == 0) return s->addr;
+        if (strcmp(s->name, name) == 0) {
+            void *addr = s->addr;
+            spin_unlock(&module_lock);
+            return addr;
+        }
     }
 
     /* Search module-local symbol tables.
@@ -93,14 +154,16 @@ void *module_lookup_symbol(const char *name) {
      * the old `m->syms[i]` indexing walked past the first node into
      * adjacent heap memory and then strcmp'd a wild pointer.  Traverse
      * the list instead. */
-    for (struct kernel_module *m = module_head; m; m = m->next) {
+    void *found = NULL;
+    for (struct kernel_module *m = module_head; m && !found; m = m->next) {
         if (m->state != MODULE_LIVE) continue;
         for (struct module_symbol *s = m->syms; s; s = s->next) {
-            if (strcmp(s->name, name) == 0) return s->addr;
+            if (strcmp(s->name, name) == 0) { found = s->addr; break; }
         }
     }
 
-    return NULL;
+    spin_unlock(&module_lock);
+    return found;
 }
 
 /* FIXED (v4.6.0): RPT-§9.4 — release a module export list (one allocation
@@ -115,14 +178,16 @@ static void module_free_symbol_list(struct module_symbol *syms) {
 
 /* ================================================================
  * Module reference counting
+ * FIXED (v4.11.0): P1-24 — atomic, because module_get/put may run on
+ * different CPUs for the same descriptor.
  * ================================================================ */
 
 void module_get(struct kernel_module *mod) {
-    if (mod) mod->refcount++;
+    if (mod) __sync_fetch_and_add(&mod->refcount, 1);
 }
 
 void module_put(struct kernel_module *mod) {
-    if (mod && mod->refcount > 0) mod->refcount--;
+    if (mod && mod->refcount > 0) __sync_fetch_and_sub(&mod->refcount, 1);
 }
 
 /* ================================================================
@@ -130,35 +195,76 @@ void module_put(struct kernel_module *mod) {
  * ================================================================ */
 
 struct kernel_module *module_find(const char *name) {
+    if (!name) return NULL;
+    spin_lock(&module_lock);
+    struct kernel_module *found = NULL;
     for (struct kernel_module *m = module_head; m; m = m->next) {
-        if (strcmp(m->name, name) == 0) return m;
+        if (strcmp(m->name, name) == 0) { found = m; break; }
     }
-    return NULL;
+    spin_unlock(&module_lock);
+    return found;
 }
 
+/* One snapshot row per module for module_list(): the console output is slow
+ * (polled UART) and must not run under module_lock. */
+struct module_snap {
+    char   name[64];
+    int    state;
+    void  *base;
+    size_t size;
+};
+
 void module_list(void) {
-    if (!module_head) {
+    /* FIXED (v4.11.0): P1-24 — copy the list under module_lock, print after
+     * unlocking.  Counting first keeps the snapshot allocation out of the
+     * lock. */
+    int count = 0;
+    spin_lock(&module_lock);
+    for (struct kernel_module *m = module_head; m; m = m->next) count++;
+    spin_unlock(&module_lock);
+
+    if (count == 0) {
         console_write_ansi("\x1b[90m");
         console_write("  No modules loaded.\n");
         console_write_ansi("\x1b[0m");
         return;
     }
 
+    struct module_snap *snap =
+        (struct module_snap *)kmalloc((size_t)count * sizeof(*snap));
+    if (!snap) {
+        console_write("  module_list: out of memory\n");
+        return;
+    }
+    int n = 0;
+    spin_lock(&module_lock);
+    for (struct kernel_module *m = module_head; m && n < count; m = m->next) {
+        size_t i = 0;
+        for (; i < sizeof(snap[n].name) - 1 && m->name[i]; i++)
+            snap[n].name[i] = m->name[i];
+        snap[n].name[i] = '\0';
+        snap[n].state = m->state;
+        snap[n].base  = m->base;
+        snap[n].size  = m->size;
+        n++;
+    }
+    spin_unlock(&module_lock);
+
     console_write_ansi("\x1b[90m");
     console_write("  Name                    State       Base        Size\n");
     console_write_ansi("\x1b[0m");
 
-    for (struct kernel_module *m = module_head; m; m = m->next) {
+    for (int i = 0; i < n; i++) {
         console_write("  ");
-        console_write(m->name);
+        console_write(snap[i].name);
         /* pad name to 24 chars */
         int nlen = 0;
-        for (const char *p = m->name; *p; p++) nlen++;
-        for (int i = nlen; i < 24; i++) console_putc(' ');
+        for (const char *p = snap[i].name; *p; p++) nlen++;
+        for (int j = nlen; j < 24; j++) console_putc(' ');
 
         const char *state_str;
         const char *state_color;
-        switch (m->state) {
+        switch (snap[i].state) {
             case MODULE_LIVE:      state_str = "LIVE";   state_color = "\x1b[32m"; break;
             case MODULE_LOADING:   state_str = "LOADING"; state_color = "\x1b[33m"; break;
             case MODULE_UNLOADING: state_str = "UNLOAD";  state_color = "\x1b[33m"; break;
@@ -171,12 +277,14 @@ void module_list(void) {
 
         char hex[24];
         con_write("0x");
-        uitoa_hex((uint64_t)(uintptr_t)m->base, hex, sizeof(hex));
+        uitoa_hex((uint64_t)(uintptr_t)snap[i].base, hex, sizeof(hex));
         console_write(hex);
         console_write("  ");
-        con_write_uint(m->size);
+        con_write_uint(snap[i].size);
         console_putc('\n');
     }
+
+    kfree(snap);
 }
 
 /* ================================================================
@@ -194,7 +302,52 @@ struct section_info {
                           * index to the loaded copy unambiguously instead
                           * of matching on (size, file_offset). */
     int      alloc;      /* SHF_ALLOC */
+    /* FIXED (v4.11.0): P1-23b — final page permissions come from the ELF
+     * section flags: EXECINSTR pages become RO+X, WRITE pages RW+NX,
+     * everything else RO+NX. */
+    int      exec;       /* SHF_EXECINSTR */
+    int      write;      /* SHF_WRITE */
 };
+
+/* ================================================================
+ * FIXED (v4.11.0): P1-23b — module page permissions (W^X).
+ *
+ * Restore the kernel identity-map default for the module's page run: RW and
+ * non-executable.  Must run before the pages are returned to the buddy
+ * allocator, because alloc_pages() memsets a freshly allocated block through
+ * the identity map — a page left read-only (module .text) would fault.
+ * ================================================================ */
+static void module_restore_identity_pages(void *base, size_t span) {
+    if (!base || span == 0) return;
+    uint64_t start = (uint64_t)(uintptr_t)base & ~0xFFFULL;
+    uint64_t end   = ((uint64_t)(uintptr_t)base + (uint64_t)span + 0xFFFULL)
+                     & ~0xFFFULL;
+    for (uint64_t a = start; a < end; a += PAGE_SIZE)
+        (void)map_page(get_kernel_cr3(), a, a, PTE_PRESENT | PTE_RW | PTE_NX);
+}
+
+/* Apply the final W^X permissions to one module section's page range:
+ * executable sections become read-only+executable, writable sections
+ * read-write+non-executable, everything else read-only+non-executable.
+ * Returns 0 on success, -1 if a mapping could not be updated. */
+static int module_set_section_perms(const struct section_info *sec) {
+    uint64_t start = sec->addr & ~0xFFFULL;
+    uint64_t end   = (sec->addr + sec->size + 0xFFFULL) & ~0xFFFULL;
+
+    uint64_t flags;
+    if (sec->exec) {
+        flags = PTE_PRESENT;                       /* RO + executable */
+    } else if (sec->write) {
+        flags = PTE_PRESENT | PTE_RW | PTE_NX;     /* RW + NX */
+    } else {
+        flags = PTE_PRESENT | PTE_NX;              /* RO + NX */
+    }
+
+    for (uint64_t a = start; a < end; a += PAGE_SIZE) {
+        if (map_page(get_kernel_cr3(), a, a, flags) != 0) return -1;
+    }
+    return 0;
+}
 
 /* ================================================================
  * module_load: Load a relocatable ELF from VFS
@@ -544,7 +697,10 @@ static int module_load_internal(const char *path, int depth) {
     struct section_info secs[MAX_SECTIONS];
     int nsecs = 0;
     size_t total_size = 0;
-    size_t max_align = 1;
+    /* FIXED (v4.11.0): P1-23b — sections are laid out page-aligned, so every
+     * page of the module belongs to exactly one section.  That is what makes
+     * per-section W^X permissions possible without any page mixing module
+     * code with module data (or with unrelated kernel heap). */
 
     /* Also locate symtab and strtab for later.  FIXED (v4.6.0): RPT-§9.4
      * — this scan is independent of the alloc-section cap: previously the
@@ -583,8 +739,23 @@ static int module_load_internal(const char *path, int depth) {
             kfree(shstrtab); kfree(shdrs); kfree(image);
             return -1;
         }
-        if (align < 16) align = 16;
-        if ((size_t)align > max_align) max_align = (size_t)align;
+        /* FIXED (v4.11.0): P1-23b — lay every allocatable section out on a
+         * page boundary (<= 4096 satisfies every legal sh_addralign).  A
+         * page must never contain both executable text and writable data. */
+        align = PAGE_SIZE;
+
+        /* FIXED (v4.11.0): P1-23b — W^X at section granularity: a section
+         * that is both executable and writable cannot be given safe page
+         * permissions, so refuse the module instead of mapping it RWX. */
+        int sec_exec  = (sh_flags & 0x4) != 0;   /* SHF_EXECINSTR */
+        int sec_write = (sh_flags & 0x1) != 0;   /* SHF_WRITE */
+        if (sec_exec && sec_write) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_load: section %d is both writable and executable "
+                       "— refusing W^X violation\n", i);
+            kfree(shstrtab); kfree(shdrs); kfree(image);
+            return -1;
+        }
 
         /* The payload must lie inside the verified image (NOBITS has no
          * file bytes).  Reading sections via vfs_read() re-read the file
@@ -625,6 +796,8 @@ static int module_load_internal(const char *path, int depth) {
         secs[nsecs].type        = shdrs[i].sh_type;
         secs[nsecs].shndx       = (uint32_t)i;
         secs[nsecs].alloc       = 1;
+        secs[nsecs].exec        = sec_exec;
+        secs[nsecs].write       = sec_write;
         nsecs++;
     }
 
@@ -634,32 +807,35 @@ static int module_load_internal(const char *path, int depth) {
         return -1;
     }
 
-    /* Allocate module memory.  FIXED (v4.6.0): RPT-§4.10 — allocate
-     * total_size (+ alignment slack) and align the base so sections with
-     * sh_addralign > 16 are actually aligned; the unaligned original
-     * allocation pointer is kept for kfree(). */
-    size_t alloc_size = total_size;
-    if (max_align > 1) {
-        if (alloc_size > SIZE_MAX - max_align) {
-            kfree(shstrtab); kfree(shdrs); kfree(image);
-            return -1;
-        }
-        alloc_size += max_align;
+    /* FIXED (v4.11.0): P1-23b — round the layout up to a whole number of
+     * pages (the tail of the last section's page is padding). */
+    total_size = align_up(total_size, PAGE_SIZE);
+    if (total_size == 0 ||
+        total_size > MODULE_MAX_IMAGE_SIZE - (size_t)PAGE_SIZE) {
+        log_printf(LOG_LEVEL_ERR,
+                   "module_load: module layout too large (%zu bytes)\n",
+                   total_size);
+        kfree(shstrtab); kfree(shdrs); kfree(image);
+        return -1;
     }
+
+    /* FIXED (v4.11.0): P1-23b — dedicated, page-aligned module memory.
+     *
+     * `total_size` is page-aligned, so adding one page forces kmalloc()'s
+     * large-allocation path (> PAGE_SIZE), which returns a page-aligned,
+     * physically contiguous buddy block instead of a slab object.  Module
+     * pages are therefore never shared with unrelated kernel heap objects —
+     * the old code made a slab page executable and exposed its neighbours.
+     * kfree() recovers the page order from the page descriptor, and the
+     * extra page is allocation slack that is never used as module data. */
+    size_t alloc_size = total_size + PAGE_SIZE;
     void *alloc_base = kmalloc(alloc_size);
     if (!alloc_base) {
         log_printf(LOG_LEVEL_ERR, "module_load: kmalloc failed\n");
         kfree(shstrtab); kfree(shdrs); kfree(image);
         return -1;
     }
-    void *mod_base = (void *)(uintptr_t)align_up((size_t)(uintptr_t)alloc_base,
-                                                 max_align);
-    if ((uintptr_t)mod_base + total_size >
-        (uintptr_t)alloc_base + alloc_size) {
-        log_printf(LOG_LEVEL_ERR, "module_load: module base alignment overflow\n");
-        kfree(alloc_base); kfree(shstrtab); kfree(shdrs); kfree(image);
-        return -1;
-    }
+    void *mod_base = alloc_base;   /* page-aligned by the buddy allocator */
     memset(mod_base, 0, total_size);
 
     /* --- Second pass: assign addresses and copy section data from the
@@ -1087,11 +1263,37 @@ static int module_load_internal(const char *path, int depth) {
     if (meta_desc)    strncpy(mod->description, meta_desc, sizeof(mod->description) - 1);
     if (meta_license) strncpy(mod->license, meta_license, sizeof(mod->license) - 1);
 
-    /* Insert into module list */
+    /* FIXED (v4.11.0): P1-24 — publish the descriptor under module_lock and
+     * refuse a duplicate name.  Two concurrent loads of the same file used to
+     * insert two descriptors (and a later unload could free the wrong one);
+     * now the loser of the race fails cleanly. */
     mod->init = module_init_fn;
     mod->exit = module_exit_fn;
-    mod->next = module_head;
-    module_head = mod;
+    mod->next = NULL;
+    {
+        int duplicate = 0;
+        spin_lock(&module_lock);
+        for (struct kernel_module *m = module_head; m; m = m->next) {
+            if (strcmp(m->name, mod->name) == 0) { duplicate = 1; break; }
+        }
+        if (!duplicate) {
+            mod->next = module_head;
+            module_head = mod;
+        }
+        spin_unlock(&module_lock);
+        if (duplicate) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_load: '%s' is already loaded (duplicate refused)\n",
+                       mod->name);
+            module_free_symbol_list(mod->syms);
+            for (int i = 0; i < num_deps; i++) kfree(dep_names[i]);
+            kfree(dep_names);
+            kfree(mod);
+            kfree(alloc_base);
+            kfree(meta_author); kfree(meta_desc); kfree(meta_license);
+            return -1;
+        }
+    }
 
     /* FIXED (v4.5.1): P1-MOD-DEPS/META — resolve declared dependencies.
      * Already-loaded dependencies are linked directly; missing ones are
@@ -1105,7 +1307,7 @@ static int module_load_internal(const char *path, int depth) {
         if (!mod->deps) {
             log_printf(LOG_LEVEL_ERR, "module_load: OOM resolving deps of %s\n",
                        mod->name);
-            module_head = mod->next;
+            module_list_remove(mod);
             module_free_symbol_list(mod->syms);
             kfree(mod);
             kfree(alloc_base);
@@ -1134,7 +1336,7 @@ static int module_load_internal(const char *path, int depth) {
                 log_printf(LOG_LEVEL_ERR,
                     "module_load: %s depends on %s which is not available\n",
                     mod->name, dep_names[i]);
-                module_head = mod->next;
+                module_list_remove(mod);
                 kfree(mod->deps);
                 module_free_symbol_list(mod->syms);
                 kfree(mod);
@@ -1148,7 +1350,7 @@ static int module_load_internal(const char *path, int depth) {
         if (module_dep_check(mod) != 0) {
             log_printf(LOG_LEVEL_ERR, "module_load: dependency check failed for %s\n",
                        mod->name);
-            module_head = mod->next;
+            module_list_remove(mod);
             kfree(mod->deps);
             module_free_symbol_list(mod->syms);
             kfree(mod);
@@ -1165,11 +1367,18 @@ static int module_load_internal(const char *path, int depth) {
     if (module_version_check(mod) != 0) {
         log_printf(LOG_LEVEL_ERR, "module_load: %s incompatible kernel version\n",
                    mod->name);
-        module_head = mod->next;
+        module_list_remove(mod);
         if (mod->deps) kfree(mod->deps);
         module_free_symbol_list(mod->syms);
         kfree(mod);
         kfree(alloc_base);
+        /* FIXED (v4.11.0): P1-24 — this path leaked the dependency names
+         * (they are owned by mod once deps were resolved; the descriptor is
+         * gone now, so release them here like the other failure paths do). */
+        for (int j = 0; j < num_deps; j++) {
+            if (dep_names && dep_names[j]) kfree(dep_names[j]);
+        }
+        kfree(dep_names);
         kfree(meta_author); kfree(meta_desc); kfree(meta_license);
         return -1;
     }
@@ -1180,6 +1389,7 @@ static int module_load_internal(const char *path, int depth) {
 
     /*
      * FIXED (v4.9.1): module text must be executable.
+     * FIXED (v4.11.0): P1-23b — and module DATA must stay non-executable.
      *
      * The kernel image is mapped W^X (data pages carry PTE_NX) and module
      * sections are kmalloc'd from that same identity-mapped heap, so calling
@@ -1188,16 +1398,38 @@ static int module_load_internal(const char *path, int depth) {
      *   [PF] CR2=0x29f40c0 IP=0x29f40c0 ERR=0x11 (I/D)
      *   PTE=0x80000000029f4063            (bit 63 = NX)
      *
-     * The fault only showed up after KASLR/W^X landed: `mod load` used to
-     * reach init() because the whole image was RWX.  Re-map the module's
-     * pages with execute permission before calling into them.
+     * The original fix re-mapped the WHOLE module page run RW+X.  Because the
+     * run came from the generic heap, unrelated kernel heap objects sharing
+     * those pages became writable+executable too, and module .data became
+     * executable.  Sections are now page-aligned inside a dedicated page run,
+     * so apply per-section permissions: text RO+X, data/bss RW+NX, rodata
+     * RO+NX.  Relocations were already applied while the pages were writable
+     * (fresh allocation), so sealing here is safe.
      */
     {
-        uint64_t start = (uint64_t)(uintptr_t)mod_base & ~0xFFFULL;
-        uint64_t end   = ((uint64_t)(uintptr_t)mod_base + total_size + 0xFFFULL)
-                         & ~0xFFFULL;
-        for (uint64_t a = start; a < end; a += 0x1000ULL) {
-            (void)map_page(get_kernel_cr3(), a, a, PTE_PRESENT | PTE_RW);
+        int perm_ok = 1;
+        for (int i = 0; i < nsecs; i++) {
+            if (module_set_section_perms(&secs[i]) != 0) { perm_ok = 0; break; }
+        }
+        if (!perm_ok) {
+            log_printf(LOG_LEVEL_ERR,
+                       "module_load: cannot apply W^X page permissions for %s\n",
+                       mod->name);
+            /* Put every page back in the identity-map default state and tear
+             * the descriptor down exactly like the other late failures. */
+            module_restore_identity_pages(alloc_base, alloc_size);
+            module_list_remove(mod);
+            if (mod->syms) module_free_symbol_list(mod->syms);
+            if (mod->deps) kfree(mod->deps);
+            if (mod->dep_names) {
+                for (int i = 0; i < mod->num_deps; i++) {
+                    if (mod->dep_names[i]) kfree(mod->dep_names[i]);
+                }
+                kfree(mod->dep_names);
+            }
+            kfree(mod);
+            kfree(alloc_base);
+            return -1;
         }
     }
 
@@ -1219,50 +1451,62 @@ static int module_load_internal(const char *path, int depth) {
 int module_unload(const char *name) {
     if (!name) return -1;
 
-    struct kernel_module *prev = NULL;
-    struct kernel_module *mod = module_head;
-    while (mod) {
-        if (strcmp(mod->name, name) == 0) break;
-        prev = mod;
-        mod = mod->next;
+    struct kernel_module *mod = NULL;
+    const char *used_by = NULL;
+    int busy_refs = 0;
+    int not_live = 0;
+
+    /*
+     * FIXED (v4.11.0): P1-24 — the whole find/validate/mark sequence runs
+     * under module_lock.  The lock is NOT held across exit(), symbol/deps
+     * freeing or the page-permission teardown below: those are long or run
+     * module code.  Marking the descriptor MODULE_UNLOADING inside the lock
+     * is what makes the unlocked teardown safe — lookups ignore non-LIVE
+     * modules and a second unload/load is refused.
+     */
+    spin_lock(&module_lock);
+    for (struct kernel_module *m = module_head; m; m = m->next) {
+        if (strcmp(m->name, name) == 0) { mod = m; break; }
     }
+    if (mod && mod->state != MODULE_LIVE) {
+        not_live = 1;
+    } else if (mod) {
+        /* Check if any other module depends on this one */
+        for (struct kernel_module *m = module_head; m; m = m->next) {
+            if (m == mod || m->state != MODULE_LIVE) continue;
+            for (int i = 0; i < m->num_deps; i++) {
+                if (m->deps && m->deps[i] == mod) { used_by = m->name; break; }
+            }
+            if (used_by) break;
+        }
+        if (!used_by) {
+            /* FIXED (v4.3.1): MOD-001 — refcount check before unload. */
+            if (mod->refcount > 0) busy_refs = mod->refcount;
+            else mod->state = MODULE_UNLOADING;
+        }
+    }
+    spin_unlock(&module_lock);
 
     if (!mod) {
         log_printf(LOG_LEVEL_WARN, "module_unload: %s not found\n", name);
         return -1;
     }
-
-    if (mod->state != MODULE_LIVE) {
+    if (not_live) {
         log_printf(LOG_LEVEL_WARN, "module_unload: %s not live\n", name);
         return -1;
     }
-
-    /* Check if any other module depends on this one */
-    for (struct kernel_module *m = module_head; m; m = m->next) {
-        if (m == mod || m->state != MODULE_LIVE) continue;
-        for (int i = 0; i < m->num_deps; i++) {
-            if (m->deps[i] == mod) {
-                log_printf(LOG_LEVEL_WARN, "module_unload: %s is used by %s\n", name, m->name);
-                return -1;
-            }
-        }
+    if (used_by) {
+        log_printf(LOG_LEVEL_WARN, "module_unload: %s is used by %s\n",
+                   name, used_by);
+        return -1;
     }
-
-    /* FIXED (v4.3.3): MOD-004 — Complete module unload with refcount.
-     * Decrements refcount and unloads when it reaches 0.
-     * Returns -EBUSY if refcount > 0, 0 on successful unload. */
-    /* FIXED (v4.3.1): MOD-001 — Check module reference count before unload.
-     * Return -EBUSY instead of -1 so callers can distinguish "busy" from
-     * other failure modes.  Module unloading depends on refcount tracking
-     * to ensure no code is still executing within the module. */
-    if (mod->refcount > 0) {
-        log_printf(LOG_LEVEL_WARN, "module: %s refcount=%d, cannot unload\n", name, mod->refcount);
+    if (busy_refs > 0) {
+        log_printf(LOG_LEVEL_WARN, "module: %s refcount=%d, cannot unload\n",
+                   name, busy_refs);
         return -EBUSY;  /* FIXED (v4.3.3): MOD-004 */
     }
 
-    mod->state = MODULE_UNLOADING;
-
-    /* Call exit function */
+    /* Call exit function (module code, no lock held) */
     if (mod->exit) {
         mod->exit();
     }
@@ -1281,6 +1525,7 @@ int module_unload(const char *name) {
     /* Free dependency array */
     if (mod->deps) {
         kfree(mod->deps);
+        mod->deps = NULL;
     }
 
     /* Free dependency names */
@@ -1289,51 +1534,64 @@ int module_unload(const char *name) {
             if (mod->dep_names[i]) kfree(mod->dep_names[i]);
         }
         kfree(mod->dep_names);
+        mod->dep_names = NULL;
     }
 
     /*
      * Clean up dependencies: for each module that depends on this module,
      * remove this module from its dependency list.
+     * FIXED (v4.11.0): P1-24 — deps/dep_names are read by the load path
+     * under module_lock, so the mutation must hold it too.
+     * FIXED (v4.11.0): P2-39 — when the removed dependency was the only one,
+     * num_deps drops to 0 and the old `dep_names[num_deps - 1]` wrote 8 bytes
+     * in front of the array.  Guard the post-shift NULL store.
      */
+    spin_lock(&module_lock);
     for (struct kernel_module *m = module_head; m; m = m->next) {
         if (m == mod || m->state != MODULE_LIVE) continue;
         for (int i = 0; i < m->num_deps; i++) {
-            if (m->deps[i] == mod) {
-                /* Shift remaining deps */
+            if (!m->deps || m->deps[i] != mod) continue;
+            /* Shift remaining deps */
+            for (int j = i; j < m->num_deps - 1; j++) {
+                m->deps[j] = m->deps[j + 1];
+            }
+            m->num_deps--;
+            /* Free the dep name if it exists */
+            if (m->dep_names && m->dep_names[i]) {
+                kfree(m->dep_names[i]);
+                /* Shift remaining dep_names: stop at num_deps-1 to avoid
+                 * reading dep_names[j+1] past the array. */
                 for (int j = i; j < m->num_deps - 1; j++) {
-                    m->deps[j] = m->deps[j + 1];
+                    m->dep_names[j] = m->dep_names[j + 1];
                 }
-                m->num_deps--;
-                /* Free the dep name if it exists */
-                if (m->dep_names && m->dep_names[i]) {
-                    kfree(m->dep_names[i]);
-                    /* Shift remaining dep_names: stop at num_deps-1 to
-                     * avoid reading dep_names[j+1] past the array. */
-                    for (int j = i; j < m->num_deps - 1; j++) {
-                        m->dep_names[j] = m->dep_names[j + 1];
-                    }
+                if (m->num_deps > 0) {
                     m->dep_names[m->num_deps - 1] = NULL;
                 }
-                break;
             }
+            break;
         }
     }
+    spin_unlock(&module_lock);
 
     /* Free module memory.
      * FIXED (v4.6.0): RPT-§4.10 — `base` may be an aligned pointer past
-     * the actual allocation; kfree() must receive alloc_base. */
-    if (mod->alloc_base) {
-        kfree(mod->alloc_base);
-    } else if (mod->base) {
-        kfree(mod->base);
+     * the actual allocation; kfree() must receive alloc_base.
+     * FIXED (v4.11.0): P1-23b — restore the identity-map default (RW+NX)
+     * for the whole module page run before freeing: alloc_pages() memsets a
+     * reallocated block through the identity map, which would fault on a
+     * page still mapped read-only/executable by the module W^X pass. */
+    {
+        void *free_base = mod->alloc_base ? mod->alloc_base : mod->base;
+        if (free_base) {
+            module_restore_identity_pages(free_base, mod->size + PAGE_SIZE);
+            kfree(free_base);
+        }
     }
 
-    /* Remove from linked list */
-    if (prev) {
-        prev->next = mod->next;
-    } else {
-        module_head = mod->next;
-    }
+    /* FIXED (v4.11.0): P1-24 — unlink under module_lock (a concurrent load
+     * may have inserted ahead of us; the old prev-pointer walk could not
+     * know that). */
+    module_list_remove(mod);
 
     kfree(mod);
 
@@ -1372,7 +1630,10 @@ void module_init(void) {
 
     {
         int sym_count = 0;
+        /* FIXED (v4.11.0): P1-24 — traverse under the module lock. */
+        spin_lock(&module_lock);
         for (struct module_symbol *s = kernel_syms; s; s = s->next) sym_count++;
+        spin_unlock(&module_lock);
         log_printf(LOG_LEVEL_INFO, "module: subsystem initialized, %d kernel symbols exported\n", sym_count);
     }
 }
@@ -1425,15 +1686,26 @@ int module_version_check(struct kernel_module *mod) {
 int module_dep_check(struct kernel_module *mod) {
     if (!mod) return -1;
 
+    /* FIXED (v4.11.0): P1-24 — a dependency may be unloaded concurrently;
+     * read the state under the module lock. */
+    int failed = 0;
+    const char *dep_name = NULL;
+    spin_lock(&module_lock);
     for (int i = 0; i < mod->num_deps; i++) {
-        if (!mod->deps[i] || mod->deps[i]->state != MODULE_LIVE) {
-            const char *dep_name = (mod->dep_names && mod->dep_names[i])
-                                   ? mod->dep_names[i] : "unknown";
-            log_printf(LOG_LEVEL_WARN,
-                "module_dep_check: %s depends on %s (not loaded)\n",
-                mod->name, dep_name);
-            return -1;
+        if (!mod->deps || !mod->deps[i] || mod->deps[i]->state != MODULE_LIVE) {
+            dep_name = (mod->dep_names && mod->dep_names[i])
+                       ? mod->dep_names[i] : "unknown";
+            failed = 1;
+            break;
         }
+    }
+    spin_unlock(&module_lock);
+
+    if (failed) {
+        log_printf(LOG_LEVEL_WARN,
+            "module_dep_check: %s depends on %s (not loaded)\n",
+            mod->name, dep_name);
+        return -1;
     }
 
     return 0;
@@ -1444,11 +1716,17 @@ int module_dep_check(struct kernel_module *mod) {
  *
  * Returns a linked list of struct module_info, one per loaded module.
  * Caller must free with module_info_free().
+ * FIXED (v4.11.0): P1-24 — a consistent snapshot is taken under module_lock
+ * (the old traversal raced with unload and could copy a freed descriptor).
  * ================================================================ */
 struct module_info *module_export_info(void) {
     struct module_info *head = NULL;
     struct module_info *tail = NULL;
 
+    /* Small per-entry allocations under the lock: the entries are handed to
+     * the caller as individually kfree()able nodes (module_info_free), so an
+     * array snapshot is not an option.  This is /proc-scale work only. */
+    spin_lock(&module_lock);
     for (struct kernel_module *m = module_head; m; m = m->next) {
         struct module_info *info = (struct module_info *)kmalloc(sizeof(*info));
         if (!info) continue;
@@ -1493,6 +1771,7 @@ struct module_info *module_export_info(void) {
             tail = info;
         }
     }
+    spin_unlock(&module_lock);
 
     return head;
 }

@@ -43,9 +43,23 @@ int mkdir(const char *path, int mode);
 int rmdir(const char *path);
 int unlink(const char *path);
 int rename(const char *oldpath, const char *newpath);  /* 1.0 S10: mv */
+int socketpair(int domain, int type, int protocol, int sv[2]);
 int access(const char *path, int mode);
 int fstat(int fd, void *st);
 long lseek(int fd, long offset, int whence);
+
+/* ---- *at() family ----
+ * FIXED (v4.11.0): AUDIT-P0-3/P0-4 — the kernel has always dispatched
+ * symlinkat/readlinkat/fstatat (and the audit found two of them broken in
+ * ring 3), but libc exposed no wrapper, so nothing could exercise them and
+ * the defects stayed invisible.  These are the plain syscall wrappers. */
+#ifndef AT_FDCWD
+#define AT_FDCWD (-100)
+#endif
+int  symlinkat(const char *target, int dirfd, const char *linkpath);
+long readlinkat(int dirfd, const char *path, char *buf, unsigned long size);
+long readlink(const char *path, char *buf, unsigned long size);
+int  fstatat(int dirfd, const char *path, void *st, int flags);
 
 /* ---- L3: windowing (kernel/include/gui.h defines the ABI) ---- */
 struct gui_event;
@@ -98,6 +112,8 @@ int strncmp(const char *a, const char *b, unsigned long n);
 char *strcpy(char *dst, const char *src);
 char *strncpy(char *dst, const char *src, unsigned long n);
 char *strtok(char *str, const char *delim);
+/* FIXED (v4.12.0): §6.A A9 — reentrant tokenizer (see libc.c). */
+char *strtok_r(char *str, const char *delim, char **saveptr);
 void *memset(void *s, int c, unsigned long n);
 void *memcpy(void *dst, const void *src, unsigned long n);
 int atoi(const char *s);

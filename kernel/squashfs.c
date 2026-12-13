@@ -28,6 +28,26 @@
 static struct file_ops squashfs_file_ops;
 static struct file_ops squashfs_dir_ops;
 
+/*
+ * FIXED (v4.11.0): P1-18 — Squashfs 4.0 symlink inode layouts.  The shared
+ * squashfs.h carries the common/basic structures but had no symlink type, so
+ * symlink inodes fell through to the "unknown type" default branch and became
+ * zero-length regular files: `cat <link>` produced nothing and path
+ * resolution through a link reported ENOENT.
+ */
+struct squashfs_symlink_inode {
+    struct squashfs_base_inode base;
+    uint32_t symlink_size;       /* target length including the trailing NUL */
+    /* Followed by char symlink[symlink_size] */
+} __attribute__((packed));
+
+struct squashfs_lsymlink_inode {
+    struct squashfs_base_inode base;
+    uint32_t nlink;
+    uint32_t symlink_size;       /* target length including the trailing NUL */
+    /* Followed by char symlink[symlink_size] then the 32-bit xattr index */
+} __attribute__((packed));
+
 /* ================================================================
  * Bitstream reader for inflate
  * ================================================================ */
@@ -757,7 +777,9 @@ static int squashfs_read_superblock(struct squashfs_sb_info *sbi) {
  */
 static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
                                    uint64_t inode_ref,
-                                   struct squashfs_inode_info *info) {
+                                   struct squashfs_inode_info *info,
+                                   char **out_symlink_target) {
+    if (out_symlink_target) *out_symlink_target = NULL;
     /* FIXED (v4.6.0): RPT-§10.6 — a Squashfs 4.0 inode reference is
      * (metadata-block offset relative to inode_table_start) << 16 |
      * (offset within the *uncompressed* metadata block).  The old code
@@ -959,7 +981,68 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         break;
     }
     case SQUASHFS_SYMLINK_TYPE:
-    case SQUASHFS_LSYMLINK_TYPE:
+    case SQUASHFS_LSYMLINK_TYPE: {
+        /*
+         * FIXED (v4.11.0): P1-18 — parse the symlink target and hand it to the
+         * VFS.  Without this branch SYMLINK/LSYMLINK inodes became empty
+         * regular files (file_size 0, no symlink_target), so open()/readlink()
+         * on any link in the image silently misbehaved.
+         */
+        uint32_t symlink_size = 0;
+        uint32_t hdr_len = 0;
+        if (inode_type == SQUASHFS_SYMLINK_TYPE) {
+            if (avail < sizeof(struct squashfs_symlink_inode)) {
+                kfree(meta);
+                return -EIO;
+            }
+            const struct squashfs_symlink_inode *si =
+                (const struct squashfs_symlink_inode *)inode_data;
+            info->mode = si->base.mode;
+            info->inode_number = si->base.inode_number;
+            symlink_size = si->symlink_size;
+            hdr_len = (uint32_t)sizeof(*si);
+        } else {
+            if (avail < sizeof(struct squashfs_lsymlink_inode)) {
+                kfree(meta);
+                return -EIO;
+            }
+            const struct squashfs_lsymlink_inode *lsi =
+                (const struct squashfs_lsymlink_inode *)inode_data;
+            info->mode = lsi->base.mode;
+            info->inode_number = lsi->base.inode_number;
+            symlink_size = lsi->symlink_size;
+            hdr_len = (uint32_t)sizeof(*lsi);
+        }
+        /* A target cannot be empty and must lie inside the metadata block we
+         * actually read (this driver reads metadata one block at a time; a
+         * target crossing a metadata-block boundary is reported as corrupt
+         * instead of being guessed from bytes that are not there). */
+        if (symlink_size == 0 || symlink_size > 65535u ||
+            (uint64_t)hdr_len + symlink_size > (uint64_t)avail) {
+            kfree(meta);
+            return -EIO;
+        }
+        if (out_symlink_target) {
+            char *target = (char *)kmalloc((size_t)symlink_size + 1);
+            if (!target) {
+                kfree(meta);
+                return -ENOMEM;
+            }
+            memcpy(target, inode_data + hdr_len, symlink_size);
+            target[symlink_size] = '\0';
+            /* The stored length normally includes the NUL; if it does not,
+             * target[symlink_size] above already terminated the string. */
+            *out_symlink_target = target;
+        }
+        info->is_dir = 0;
+        info->file_size = 0;
+        info->start_block = 0;
+        info->block_list = NULL;
+        info->block_count = 0;
+        info->fragment_index = SQUASHFS_FRAGMENT_INDEX_NONE;
+        info->fragment_offset = 0;
+        break;
+    }
     case SQUASHFS_BLKDEV_TYPE:
     case SQUASHFS_LBLKDEV_TYPE:
     case SQUASHFS_CHRDEV_TYPE:
@@ -974,7 +1057,7 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         info->start_block = 0;
         info->block_list = NULL;
         info->block_count = 0;
-        info->fragment_index = 0;
+        info->fragment_index = SQUASHFS_FRAGMENT_INDEX_NONE;
         info->fragment_offset = 0;
         break;
     }
@@ -1176,7 +1259,8 @@ static int squashfs_lookup_cb(const char *name, uint64_t inode_ref,
 static int squashfs_lookup(struct squashfs_sb_info *sbi,
                            struct squashfs_inode_info *dir_info,
                            const char *name,
-                           struct squashfs_inode_info *out_info) {
+                           struct squashfs_inode_info *out_info,
+                           char **out_symlink_target) {
     struct squashfs_lookup_data data;
     data.name = name;
     data.found_info = out_info;
@@ -1189,7 +1273,8 @@ static int squashfs_lookup(struct squashfs_sb_info *sbi,
 
     /* Read the actual inode info */
     out_info->sbi = sbi;
-    return squashfs_read_inode_raw(sbi, out_info->inode_ref, out_info);
+    return squashfs_read_inode_raw(sbi, out_info->inode_ref, out_info,
+                                   out_symlink_target);
 }
 
 /* ================================================================
@@ -1211,6 +1296,7 @@ struct squashfs_dirent_state {
     off_t    stream_pos;   /* position in the virtual record stream */
     off_t    offset;       /* how much of the stream the caller already read */
     int      stop;
+    int      full;         /* stopped because the caller buffer is too small */
 };
 
 /* squashfs inode type -> ext2 directory entry file type. */
@@ -1265,6 +1351,7 @@ static int squashfs_readdir_cb(const char *name, uint64_t inode_ref,
     if (name_len == 0 || name_len > 255) return 0;
     if (squashfs_emit_dirent(st, name, name_len,
                              squashfs_dirent_file_type(type))) {
+        st->full = 1;                         /* buffer too small */
         st->stop = 1;
         return 1;                             /* stop iteration */
     }
@@ -1278,7 +1365,15 @@ static ssize_t squashfs_dir_read(struct file *filp, void *buf, size_t count,
     struct squashfs_inode_info *info =
         (struct squashfs_inode_info *)filp->inode->priv;
     if (!info->is_dir) return -ENOTDIR;
-    if (count < 16) return 0;
+    /*
+     * FIXED (v4.11.0): P2-36 — "buffer too small" used to be reported as 0,
+     * which user space treats as end-of-directory and silently loses entries.
+     * A buffer that cannot hold even one record is EINVAL (getdents64
+     * semantics); a buffer too small for the *next* record while records were
+     * already emitted returns those records (the caller retries with a bigger
+     * buffer).  Returning 0 now means only a true end of stream.
+     */
+    if (count < 16) return -EINVAL;
 
     struct squashfs_dirent_state st;
     memset(&st, 0, sizeof(st));
@@ -1288,14 +1383,23 @@ static ssize_t squashfs_dir_read(struct file *filp, void *buf, size_t count,
                                  * skip what the caller already consumed */
     st.offset     = *offset;
 
-    if (squashfs_emit_dirent(&st, ".", 1, 2)) st.stop = 1;
-    if (!st.stop && squashfs_emit_dirent(&st, "..", 2, 2)) st.stop = 1;
+    if (squashfs_emit_dirent(&st, ".", 1, 2)) { st.stop = 1; st.full = 1; }
+    if (!st.stop && squashfs_emit_dirent(&st, "..", 2, 2)) {
+        st.stop = 1;
+        st.full = 1;
+    }
     if (!st.stop) {
         int ret = squashfs_read_directory(info->sbi, info,
                                           squashfs_readdir_cb, &st);
         if (ret < 0 && st.used == 0) return ret;
     }
     *offset = st.stream_pos;
+    if (st.used == 0) {
+        /* Nothing emitted: either the stream really ended, or the caller's
+         * buffer cannot hold the next record.  Distinguish the two so user
+         * space never mistakes "buffer too small" for EOF. */
+        return st.full ? -EINVAL : 0;
+    }
     return (ssize_t)st.used;
 }
 
@@ -1370,6 +1474,16 @@ static ssize_t squashfs_read_file(struct squashfs_sb_info *sbi,
     /* Offset at which the block list ends and the fragment tail begins. */
     uint64_t data_blocks_bytes = (uint64_t)info->block_count * block_size;
 
+    /*
+     * FIXED (v4.11.0): P3 — the archive offset of the current data block is
+     * maintained incrementally.  The old code re-summed block_list[0..idx]
+     * for every chunk, i.e. O(n^2) block-size additions for a whole file.
+     * block_idx is monotonically non-decreasing here, so one forward pass is
+     * enough and produces exactly the same offsets.
+     */
+    uint64_t block_offset = info->start_block;
+    uint32_t cur_block = 0;
+
     while (total_read < count) {
         uint32_t block_idx = (uint32_t)(offset / block_size);
         uint32_t block_off = (uint32_t)(offset % block_size);
@@ -1415,13 +1529,11 @@ static ssize_t squashfs_read_file(struct squashfs_sb_info *sbi,
         uint32_t csize = info->block_list[block_idx];
         uint32_t uncomp_size;
 
-        /* Calculate the offset of this block in the archive */
-        uint64_t block_offset = info->start_block;
-        for (uint32_t i = 0; i < block_idx; i++) {
-            uint32_t bs = info->block_list[i];
-            if (bs != 0) {
-                block_offset += SQUASHFS_COMPRESSED_SIZE(bs);
-            }
+        /* Advance the cached archive offset to block_idx (monotonic). */
+        while (cur_block < block_idx) {
+            uint32_t bs = info->block_list[cur_block];
+            if (bs != 0) block_offset += SQUASHFS_COMPRESSED_SIZE(bs);
+            cur_block++;
         }
 
         uint8_t *block_data = squashfs_read_data_block(sbi, block_offset,
@@ -1453,7 +1565,8 @@ static ssize_t squashfs_read_file(struct squashfs_sb_info *sbi,
 static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
                                          const char *name,
                                          struct squashfs_inode_info *info,
-                                         struct dentry *dentry) {
+                                         struct dentry *dentry,
+                                         char *symlink_target) {
     struct squashfs_inode_info *priv = (struct squashfs_inode_info *)
         kmalloc(sizeof(*priv));
     if (!priv) return NULL;
@@ -1505,6 +1618,10 @@ static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
     inode->priv   = priv;
     inode->dentry = dentry;
     inode->size   = (size_t)info->file_size;
+    /* FIXED (v4.11.0): P1-18 — ownership of the parsed symlink target is
+     * transferred to the inode; the VFS frees it through release_inode(). */
+    inode->symlink_target = symlink_target;
+    if (symlink_target) inode->size = strlen(symlink_target);
 
     if (info->is_dir) {
         inode->ops    = &squashfs_dir_ops;
@@ -1593,18 +1710,26 @@ static int squashfs_dir_lookup(struct inode *dir, struct dentry *dentry) {
     const char *lookup_name = dentry->name;
 
     struct squashfs_inode_info found_info;
-    int ret = squashfs_lookup(sbi, info, lookup_name, &found_info);
+    /* FIXED (v4.11.0): P1-18 — the parsed symlink target travels out of
+     * lookup and is owned by the new inode. */
+    char *symlink_target = NULL;
+    int ret = squashfs_lookup(sbi, info, lookup_name, &found_info,
+                              &symlink_target);
     if (ret < 0) return ret;
 
     struct inode *child_inode = squashfs_make_inode(sbi, lookup_name,
-                                                    &found_info, dentry);
+                                                    &found_info, dentry,
+                                                    symlink_target);
     /* FIXED (v4.6.0): RPT-§10.6 — make_inode deep-copies block_list; release
      * the parse-time array so every lookup does not leak it. */
     if (found_info.block_list) {
         kfree(found_info.block_list);
         found_info.block_list = NULL;
     }
-    if (!child_inode) return -ENOMEM;
+    if (!child_inode) {
+        if (symlink_target) kfree(symlink_target);
+        return -ENOMEM;
+    }
 
     dentry->inode = child_inode;
     return 0;
@@ -1687,22 +1812,29 @@ struct super_block *squashfs_mount(struct block_device *bdev) {
     memset(&root_info, 0, sizeof(root_info));
     root_info.sbi = sbi;
 
-    int ret = squashfs_read_inode_raw(sbi, sbi->sblk.root_inode, &root_info);
+    /* FIXED (v4.11.0): P1-18 — a (bogus but possible) symlink root inode
+     * yields a target that must be owned by the root inode or freed. */
+    char *root_target = NULL;
+    int ret = squashfs_read_inode_raw(sbi, sbi->sblk.root_inode, &root_info,
+                                      &root_target);
     if (ret < 0) {
         log_printf(LOG_LEVEL_ERR,
                    "squashfs: failed to read root inode\n");
         if (root_info.block_list) kfree(root_info.block_list);
+        if (root_target) kfree(root_target);
         kfree(sbi);
         return NULL;
     }
 
     /* Create the root inode */
-    struct inode *root_inode = squashfs_make_inode(sbi, "/", &root_info, NULL);
+    struct inode *root_inode = squashfs_make_inode(sbi, "/", &root_info, NULL,
+                                                   root_target);
     if (root_info.block_list) kfree(root_info.block_list);
 
     if (!root_inode) {
         log_printf(LOG_LEVEL_ERR,
                    "squashfs: failed to create root inode\n");
+        if (root_target) kfree(root_target);
         kfree(sbi);
         return NULL;
     }
@@ -1710,8 +1842,10 @@ struct super_block *squashfs_mount(struct block_device *bdev) {
     /* Create the super_block */
     struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
     if (!sb) {
-        kfree(root_inode->priv);
-        kfree(root_inode);
+        /* FIXED (v4.11.0): P1-17 — the old failure path leaked inode->name
+         * (and, for a file/symlink root, priv->block_list and
+         * inode->symlink_target).  Release the whole inode container. */
+        squashfs_release_inode(root_inode);
         kfree(sbi);
         return NULL;
     }

@@ -43,7 +43,9 @@
 #include "sched.h"
 #include "perf.h"
 #include "mem.h"
-#include "pagetable.h"
+/* FIXED (v4.11.0): P2-30 — pagetable.h was only needed by the old
+ * page-table walk in read_self_maps(); maps is now rendered from the VMA
+ * list, so the include is gone. */
 #include "cmdline.h"
 #include "efi_runtime.h"      /* S9: /proc/efi runtime-services status */
 #include "include/log.h"
@@ -364,118 +366,85 @@ static int maps_emit(char *buf, size_t size, uint64_t start, uint64_t end,
 
 /*
  * read_self_maps: Returns the memory map of the current process.
- * Walks the page table to find all mapped regions and their permissions.
- * Inspired by CoolPotOS's /proc/<pid>/maps.
+ *
+ * FIXED (v4.11.0): P2-30 — rendered from the task's VMA list instead of the
+ * old page-table walk.
+ *
+ * The previous implementation stepped through the full 128 TiB user address
+ * space 4 KiB at a time (with 512 GiB / 1 GiB / 2 MiB skips for empty
+ * levels) while preemption was disabled, and regenerated the whole file on
+ * every read.  A process with a large populated address space (or merely
+ * many page-table pages) made every /proc/self/maps read an O(address
+ * space) walk with the CPU unable to reschedule; the walk also raced with
+ * concurrent munmap (freed page tables) and reported whatever the PTEs
+ * happened to say rather than the regions the process actually owns.
+ *
+ * The VMA list (task->vm_areas) is the authoritative description of the
+ * user regions and carries the same VM_READ/VM_WRITE/VM_EXEC flags that
+ * were used to build the PTEs, so the file is rendered in O(#VMAs) with no
+ * page-table walking at all.  The list is modified by mmap/munmap/brk/fork
+ * of other threads sharing this address space, so both the traversal and
+ * the output stay inside vma_lock: emitting a maps line is plain string
+ * formatting (no I/O, no allocation), so the critical section is short and
+ * VMA nodes cannot be freed under us (UAF).
+ *
+ * Output is address-ordered like Linux: among the not-yet-emitted VMAs we
+ * repeatedly pick the smallest vm_start greater than the last one emitted
+ * (selection sort, bounded by PROCFS_MAPS_MAX_VMAS).  Empty/degenerate
+ * region entries are skipped.  The kernel identity map is still filtered by
+ * maps_emit().
  */
+#define PROCFS_MAPS_MAX_VMAS 64
+
 static int read_self_maps(char *buf, size_t size) {
     if (size < 512) return -1;
     if (!current) return -1;
 
     int len = 0;
     int truncated = 0;
+    uint64_t last_start = 0;
+    int emitted = 0;
 
-    /* FIXED (v4.6.0): RPT-§10.3 — the page-table walk used to run with
-     * preemption enabled, so the task (and cr3) could change mid-walk.
-     * Pin preemption and snapshot CR3 for the duration; the page tables of
-     * the running task stay alive because the task cannot exit while it is
-     * executing its own /proc/self/maps read. */
-    preempt_disable();
-    uint64_t cr3 = current->cr3;
-    uint64_t *pml4 = phys_to_virt(cr3);
+    spin_lock(&current->vma_lock);
 
-    /* Walk the page table to find contiguous mapped regions */
-    uint64_t region_start = 0;
-    uint64_t region_end = 0;
-    int region_flags = -1;
-    int in_region = 0;
-
-    for (uint64_t va = 0; va < 0x0000800000000000ULL; va += PAGE_SIZE) {
-        uint64_t pml4_idx = (va >> 39) & 0x1FF;
-        if (!(pml4[pml4_idx] & PTE_PRESENT)) {
-            /* Skip the entire 512GB region */
-            va += (1ULL << 39) - PAGE_SIZE;
-            continue;
+    while (emitted < PROCFS_MAPS_MAX_VMAS) {
+        struct vm_area *best = NULL;
+        for (struct vm_area *v = current->vm_areas; v; v = v->next) {
+            if (v->vm_end <= v->vm_start) continue;
+            if (emitted > 0 && v->vm_start <= last_start) continue;
+            if (!best || v->vm_start < best->vm_start) best = v;
         }
+        if (!best) break;
 
-        uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
-        uint64_t pdpt_idx = (va >> 30) & 0x1FF;
-        if (!(pdpt[pdpt_idx] & PTE_PRESENT)) {
-            va += (1ULL << 30) - PAGE_SIZE;
-            continue;
-        }
+        last_start = best->vm_start;
+        emitted++;
 
-        uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
-        uint64_t pd_idx = (va >> 21) & 0x1FF;
-        if (!(pd[pd_idx] & PTE_PRESENT)) {
-            va += (1ULL << 21) - PAGE_SIZE;
-            continue;
-        }
+        int flags = 0;
+        if (best->vm_flags & VM_READ)  flags |= 4;   /* r-- */
+        if (best->vm_flags & VM_WRITE) flags |= 2;   /* -w- */
+        if (best->vm_flags & VM_EXEC)  flags |= 1;   /* --x */
 
-        /* Check if this is a huge page (2MB) */
-        if (pd[pd_idx] & PTE_PS) {
-            uint64_t entry = pd[pd_idx];
-            /* This is a 2MB huge page */
-            if (entry & PTE_PRESENT) {
-                int flags = 4; /* r-- */
-                if (entry & PTE_RW) flags |= 2; /* rw- */
-                if (!(entry & PTE_NX)) flags |= 1; /* rwx */
-
-                if (in_region && flags == region_flags &&
-                    va == region_end) {
-                    region_end = va + (1ULL << 21);
-                } else {
-                    if (in_region) {
-                        /* Output previous region */
-                        len += maps_emit(buf + len, size - (size_t)len,
-                            region_start, region_end, region_flags);
-                        if (len >= (int)size - 1) { truncated = 1; goto done; }
-                    }
-                    region_start = va;
-                    region_end = va + (1ULL << 21);
-                    region_flags = flags;
-                    in_region = 1;
-                }
-            }
-            va += (1ULL << 21) - PAGE_SIZE;
-            continue;
-        }
-
-        uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-        uint64_t pt_idx = (va >> 12) & 0x1FF;
-
-        if (pt[pt_idx] & PTE_PRESENT) {
-            uint64_t entry = pt[pt_idx];
-            int flags = 4; /* r-- */
-            if (entry & PTE_RW) flags |= 2; /* rw- */
-            if (!(entry & PTE_NX)) flags |= 1; /* rwx */
-
-            if (in_region && flags == region_flags &&
-                va == region_end) {
-                /* Extend current region */
-                region_end = va + PAGE_SIZE;
-            } else {
-                if (in_region) {
-                    /* Output previous region */
-                    len += maps_emit(buf + len, size - (size_t)len,
-                        region_start, region_end, region_flags);
-                    if (len >= (int)size - 1) { truncated = 1; goto done; }
-                }
-                region_start = va;
-                region_end = va + PAGE_SIZE;
-                region_flags = flags;
-                in_region = 1;
-            }
-        }
-    }
-
-    /* Output the last region */
-    if (in_region) {
         len += maps_emit(buf + len, size - (size_t)len,
-            region_start, region_end, region_flags);
+                         best->vm_start, best->vm_end, flags);
+        if (len >= (int)size - 1) {
+            truncated = 1;
+            break;
+        }
     }
 
-done:
-    preempt_enable();
+    /* More VMAs than the rendering budget: say so instead of pretending the
+     * list ended here. */
+    if (!truncated && emitted >= PROCFS_MAPS_MAX_VMAS) {
+        struct vm_area *v = current->vm_areas;
+        int total = 0;
+        for (; v; v = v->next) {
+            if (v->vm_end > v->vm_start) total++;
+        }
+        if (total > PROCFS_MAPS_MAX_VMAS) truncated = 1;
+    }
+
+    spin_unlock(&current->vma_lock);
+
     if (truncated && len < (int)size - 1) {
         len += append_str(buf + len, size - (size_t)len, "[truncated]\n");
     }
@@ -1008,6 +977,31 @@ static int read_ps(char *buf, size_t size) {
     return sched_render_task_list(buf, size);
 }
 
+/*
+ * FIXED (v4.12.0): §8 #16 — /proc/tlb exposes the deferred TLB-release
+ * bookkeeping (pagetable.c).  The v4.11.0 repair ledger claimed those counters
+ * were "readable in /proc" but no consumer existed, so the deliberate-leak
+ * safety valve could not be observed on a running system.
+ */
+static int read_tlb(char *buf, size_t size) {
+    extern void pagetable_tlb_defer_stats(uint64_t *leaked, uint64_t *released,
+                                          int *pending, int *capacity);
+    uint64_t leaked = 0, released = 0;
+    int pending = 0, cap = 0;
+    pagetable_tlb_defer_stats(&leaked, &released, &pending, &cap);
+    int n = 0;
+    n += snprintf(buf + n, size - (size_t)n,
+                  "deferred_pending:  %d\n"
+                  "deferred_capacity: %d\n"
+                  "deferred_released: %llu\n"
+                  "deferred_leaked:   %llu\n",
+                  pending, cap,
+                  (unsigned long long)released,
+                  (unsigned long long)leaked);
+    if (n > (int)size) n = (int)size;
+    return n;
+}
+
 static struct procfs_entry procfs_entries[] = {
     { "cpuinfo",     read_cpuinfo,     0 },
     { "meminfo",     read_meminfo,     0 },
@@ -1021,6 +1015,7 @@ static struct procfs_entry procfs_entries[] = {
     { "efi",         read_efi,         0 },  /* S9: runtime services state */
     { "selftest",    read_selftest,    0 },  /* FIXED (v4.4.3): P2-2.2 */
     { "ps",          read_ps,          0 },  /* 1.0 backlog S10 */
+    { "tlb",         read_tlb,         0 },  /* FIXED (v4.12.0): §8 #16 */
     { "self",        NULL,             1 },  /* directory for /proc/self */
     { NULL,          NULL,             0 },  /* sentinel */
 };
@@ -1138,7 +1133,10 @@ static ssize_t procfs_dir_read(struct file *filp, void *buf, size_t count,
                                off_t *offset) {
     if (!filp || !filp->inode || !buf || !offset) return -1;
     if (!filp->inode->is_dir) return -1;
-    if (count < 16) return 0;
+    /* FIXED (v4.11.0): P2-36 — a buffer that cannot hold one record must
+     * fail with EINVAL; returning 0 was indistinguishable from EOF and
+     * silently hid the rest of the directory. */
+    if (count < 16) return -EINVAL;
 
     struct procfs_inode_data *data =
         (struct procfs_inode_data *)filp->inode->priv;
@@ -1173,6 +1171,8 @@ static ssize_t procfs_dir_read(struct file *filp, void *buf, size_t count,
     }
 
     *offset = stream_pos;
+    /* FIXED (v4.11.0): P2-36 — nothing fit but entries remain: -EINVAL. */
+    if (used == 0 && stop) return -EINVAL;
     return (ssize_t)used;
 }
 

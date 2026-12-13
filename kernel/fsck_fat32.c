@@ -85,9 +85,18 @@ static void put_le32(uint8_t *p, uint32_t v) {
 }
 
 static int parse_bpb(struct block_device *bdev, struct fat32_geom *g) {
-    uint8_t *sec = (uint8_t *)kmalloc(512);
+    /*
+     * FIXED (v4.11.0): P0-7 — the BPB probe buffer used to be a hardcoded
+     * 512 bytes.  That is a heap overrun on every FAT volume whose sector is
+     * larger than the device's logical sector (block_dev_read() fills a whole
+     * device sector), and it made a 4K-logical-sector device unprobeable.
+     * Read exactly one device sector, sized by the block device itself.
+     */
+    uint32_t dev_bs = bdev->block_size;
+    if (dev_bs < 512 || (dev_bs & (dev_bs - 1)) != 0) return -EINVAL;
+    uint8_t *sec = (uint8_t *)kmalloc(dev_bs);
     if (!sec) return -ENOMEM;
-    int rc = block_dev_read(bdev, sec, 0, 1, 512);
+    int rc = block_dev_read(bdev, sec, 0, 1, dev_bs);
     if (rc != 0) { kfree(sec); return -EIO; }
 
     /* A FAT32 BPB has a 16-bit "tot_sec16" of 0 and a 32-bit total instead. */
@@ -102,14 +111,68 @@ static int parse_bpb(struct block_device *bdev, struct fat32_geom *g) {
     uint32_t root_cluster = le32(sec + 44);
     uint16_t fsinfo = le16(sec + 48);
 
+    /*
+     * FIXED (v4.11.0): P0-7 — fail closed on a geometry this checker cannot
+     * address.  A FAT sector size different from the device's logical sector
+     * size means every sector number below would mix two units, so a FIX-mode
+     * run would write repairs to the wrong device blocks and corrupt the
+     * volume.  The FAT32 driver already refuses such a volume at mount
+     * (fat32.c: bps != bdev->block_size), and fsck must never repair a volume
+     * the system itself cannot mount.
+     */
+    if (bps != dev_bs) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32fsck: BPB sector size %u != device logical sector %u; "
+                   "refusing to touch the volume\n", bps, dev_bs);
+        kfree(sec);
+        return -EOPNOTSUPP;
+    }
     if (bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) {
         kfree(sec); return -EINVAL;
     }
     if (spc == 0 || (spc & (spc - 1)) != 0) { kfree(sec); return -EINVAL; }
-    if (nfat == 0 || spf == 0 || root_cluster < 2) { kfree(sec); return -EINVAL; }
+    /* Cluster size: the driver accepts at most 64 KiB per cluster. */
+    if ((uint64_t)bps * spc > 65536) { kfree(sec); return -EINVAL; }
+    if (nfat == 0 || nfat > 4 || spf == 0 || rsv == 0 || root_cluster < 2) {
+        kfree(sec); return -EINVAL;
+    }
     if (root_entries != 0 || tot16 != 0) {
         /* FAT12/16 root directory: not this checker's format. */
         kfree(sec); return -EOPNOTSUPP;
+    }
+
+    uint64_t total_sectors = tot32;
+    if (total_sectors == 0) { kfree(sec); return -EINVAL; }
+    /* The volume must fit the device; both values are in `bps`-sized units
+     * now that bps == dev_bs was enforced above. */
+    if (total_sectors > bdev->total_sectors) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32fsck: BPB claims %llu sectors, device has %llu\n",
+                   (unsigned long long)total_sectors,
+                   (unsigned long long)bdev->total_sectors);
+        kfree(sec); return -EINVAL;
+    }
+    uint64_t data_start = (uint64_t)rsv + (uint64_t)nfat * spf;
+    if (data_start >= total_sectors || data_start > UINT32_MAX) {
+        kfree(sec); return -EINVAL;
+    }
+    uint64_t total_clusters = (total_sectors - data_start) / spc;
+    if (total_clusters < 1 || total_clusters > FAT32_MAX_CLUSTERS) {
+        kfree(sec); return -EINVAL;
+    }
+    /* The FAT must really hold an entry for every claimed cluster (+2).  A
+     * forged/truncated FAT would otherwise make every chain walk end early
+     * and the orphan pass "free" clusters that are actually in use. */
+    uint64_t fat_bytes = (uint64_t)spf * bps;
+    if (fat_bytes == 0 || fat_bytes > FAT32_MAX_FAT_BYTES) {
+        kfree(sec); return -EINVAL;
+    }
+    if (fat_bytes / 4 < total_clusters + 2) {
+        log_printf(LOG_LEVEL_ERR,
+                   "fat32fsck: FAT holds %llu entries, volume needs %llu\n",
+                   (unsigned long long)(fat_bytes / 4),
+                   (unsigned long long)(total_clusters + 2));
+        kfree(sec); return -EINVAL;
     }
 
     g->bytes_per_sector = bps;
@@ -118,16 +181,15 @@ static int parse_bpb(struct block_device *bdev, struct fat32_geom *g) {
     g->num_fats = nfat;
     g->sectors_per_fat = spf;
     g->root_cluster = root_cluster;
-    g->total_sectors = tot32 ? tot32 : tot16;
-    g->cluster_bytes = (uint32_t)bps * spc;
+    g->total_sectors = (uint32_t)total_sectors;
+    g->cluster_bytes = (uint32_t)((uint64_t)bps * spc);
     g->fat_start = rsv;
-    g->data_start = rsv + (uint32_t)nfat * spf;
-    if (g->total_sectors <= g->data_start) { kfree(sec); return -EINVAL; }
-    g->total_clusters = (g->total_sectors - g->data_start) / spc;
-    if (g->total_clusters < 1 || g->total_clusters > FAT32_MAX_CLUSTERS) {
-        kfree(sec); return -EINVAL;
-    }
-    g->fsinfo_sector = fsinfo;
+    g->data_start = (uint32_t)data_start;
+    g->total_clusters = (uint32_t)total_clusters;
+    /* The FSInfo sector must live inside the reserved area: FIX mode rewrites
+     * it, and a forged hint pointing at the FAT/boot sector would write over
+     * live metadata.  Out-of-range means "no FSInfo", as in the driver. */
+    g->fsinfo_sector = (fsinfo >= 1 && fsinfo < rsv) ? fsinfo : 0;
     kfree(sec);
     return 0;
 }
@@ -145,6 +207,10 @@ static int fat_load(struct block_device *bdev, const struct fat32_geom *g,
                     struct fat_table *ft) {
     uint32_t bytes = g->sectors_per_fat * g->bytes_per_sector;
     if (bytes == 0 || bytes > FAT32_MAX_FAT_BYTES) return -EINVAL;
+    /* parse_bpb() guarantees bps == bdev->block_size, so the FAT area is a
+     * whole number of device sectors.  Reject anything else instead of
+     * silently truncating (fail closed). */
+    if (bytes % bdev->block_size != 0) return -EINVAL;
 
     uint32_t *buf = (uint32_t *)kmalloc(bytes);
     if (!buf) return -ENOMEM;
@@ -152,10 +218,15 @@ static int fat_load(struct block_device *bdev, const struct fat32_geom *g,
     while (done < bytes) {
         uint32_t chunk = bytes - done;
         if (chunk > 64 * 1024) chunk = 64 * 1024;
-        /* read through a byte pointer so the arithmetic is exact */
+        if (chunk % bdev->block_size != 0) { kfree(buf); return -EINVAL; }
+        /* FIXED (v4.11.0): P0-7 — LBA conversion is byte-level: the FAT start
+         * is a byte offset (fat_start sectors of bps bytes), converted with a
+         * single division by the device sector size.  The old `bps /
+         * block_size` integer quotient was 0 whenever the device sector was
+         * larger than the FAT sector, which read the FAT from LBA 0. */
+        uint64_t byte_off = (uint64_t)g->fat_start * g->bytes_per_sector + done;
         int rc = block_dev_read(bdev, (uint8_t *)buf + done,
-                                (uint64_t)g->fat_start * (g->bytes_per_sector / bdev->block_size)
-                                    + (done / bdev->block_size),
+                                byte_off / bdev->block_size,
                                 (int)(chunk / bdev->block_size), chunk);
         if (rc != 0) { kfree(buf); return -EIO; }
         done += chunk;
@@ -186,15 +257,30 @@ static int fat_set(struct block_device *bdev, const struct fat32_geom *g,
     if (merged == old) return 0;
     ft->entries[cluster] = merged;
 
+    /*
+     * FIXED (v4.11.0): P0-7 — two defects in this read-modify-write:
+     *  (a) the buffer was a hardcoded 512 bytes while `off` ranges up to
+     *      bytes_per_sector-4 (a 1K/2K/4K-sector volume therefore wrote up to
+     *      3.5 KiB past the heap object);
+     *  (b) the FAT sector number was used directly as a device LBA although
+     *      it is expressed in `bytes_per_sector` units.
+     * Allocate one whole sector and convert through a byte offset divided by
+     * the device sector size; bps == bdev->block_size is enforced by
+     * parse_bpb(), so this is exact.
+     */
+    uint32_t sector_bytes = g->bytes_per_sector;
     uint64_t fat_byte = (uint64_t)cluster * 4;
-    uint64_t sector = g->fat_start + fat_byte / g->bytes_per_sector;
-    uint32_t off = (uint32_t)(fat_byte % g->bytes_per_sector);
+    uint64_t byte_off = (uint64_t)g->fat_start * sector_bytes + fat_byte;
+    uint64_t sector = byte_off / bdev->block_size;
+    uint32_t off = (uint32_t)(byte_off % bdev->block_size);
+    if ((uint64_t)off + 4 > sector_bytes) return -EIO;   /* cannot happen, but fail closed */
 
-    uint8_t *sec = (uint8_t *)kmalloc(512);
+    uint8_t *sec = (uint8_t *)kmalloc(sector_bytes);
     if (!sec) return -ENOMEM;
     int rc = 0;
     for (uint8_t copy = 0; copy < g->num_fats && rc == 0; copy++) {
-        uint64_t lba = sector + (uint64_t)copy * g->sectors_per_fat;
+        uint64_t lba = sector +
+            (uint64_t)copy * g->sectors_per_fat * (sector_bytes / bdev->block_size);
         rc = read_sectors(bdev, lba, 1, sec);
         if (rc != 0) break;
         put_le32(sec + off, merged);
@@ -409,19 +495,25 @@ static void update_fsinfo(struct scan_state *s, uint32_t free_clusters) {
     if (!s->g.fsinfo_sector) return;
     if (!(s->flags & FSCK_FLAG_FIX)) return;
 
-    uint8_t *sec = (uint8_t *)kmalloc(512);
+    /*
+     * FIXED (v4.11.0): P0-7 — allocate a whole FS sector (bps bytes, which
+     * parse_bpb() proved equals the device sector size) and address the
+     * FSInfo sector through a byte-level division.  The old code had a fixed
+     * 512-byte heap buffer and multiplied by the `bps / block_size` integer
+     * quotient, both of which break on a volume whose sector size differs
+     * from 512.
+     */
+    uint32_t sector_bytes = s->g.bytes_per_sector;
+    uint64_t byte_off = (uint64_t)s->g.fsinfo_sector * sector_bytes;
+    uint64_t lba = byte_off / s->bdev->block_size;
+
+    uint8_t *sec = (uint8_t *)kmalloc(sector_bytes);
     if (!sec) return;
-    if (read_sectors(s->bdev,
-                     s->g.fsinfo_sector *
-                         (s->g.bytes_per_sector / s->bdev->block_size),
-                     1, sec) == 0) {
+    if (read_sectors(s->bdev, lba, 1, sec) == 0) {
         if (le32(sec + 0) == 0x41615252u && le32(sec + 484) == 0x61417272u) {
             put_le32(sec + 488, free_clusters);
             put_le32(sec + 492, 0xFFFFFFFFu);      /* "unknown next free" */
-            (void)write_sectors(s->bdev,
-                                s->g.fsinfo_sector *
-                                    (s->g.bytes_per_sector / s->bdev->block_size),
-                                1, sec);
+            (void)write_sectors(s->bdev, lba, 1, sec);
             s->st->fsinfo_updated = 1;
         }
     }

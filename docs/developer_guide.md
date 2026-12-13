@@ -55,7 +55,7 @@ python3 scripts/regression_test.py   # 引导日志 + 交互命令回归（输�
 | `make iso` / `make run` | 内核+混合 ISO / 构建并在 QEMU 运行 |
 | `make modules` | 构建示例模块 `build/modules/mod_hello.ko` |
 | `make userspace` / `make embed` | 构建用户态 6 程序 / 生成嵌入源码并进 ramfs |
-| `make uefi` | 构建实验性自研 EFI loader（未在固件下验证） |
+| `make uefi` | 构建自研 EFI loader（OVMF + FAT ESP 实测启动；v4.11.0 起签名链 fail-closed 与校验/加载 TOCTOU 加固） |
 | `make clean` | 清 `build/`、`build/debug/`、`os.iso`、`iso/`、用户态二进制、`kernel/embedded_files.c` |
 | `make distclean` | clean + 删除 `iso/` 等全部生成物 |
 | `SOURCE_DATE_EPOCH=0 make` | 同日可复现构建（Makefile 未注入 BUILD_DATE，跨日会变） |
@@ -156,7 +156,7 @@ auroraos console=tty0 root=/dev/ram0 quiet [loglevel=0..3]
 | fsck 故障注入 | selftest 输出 `[PASS] fsck fault: superblock corruption detected and recovered`、`inode corruption detected` |
 | 用户态 shell | ushell_test.sh 标记 `AuroraOS Userspace Shell v3.0` |
 | 动态链接 | ushell_test.sh 标记 `dynhello: dynamic link OK (libdyn.so)` + `linked against libdyn.so v1.0` |
-| 系统调用面 | ushell_test.sh 标记 `SYSCALL-TEST: all passed`（38 项断言） |
+| 系统调用面 | ushell_test.sh 标记 `SYSCALL-TEST: all passed`（46 项断言，v4.11.0 起含 P0 回归） |
 | 模块签名 | 主机 `python3 tools/module_sign.py self-test` → `SELFTEST OK` |
 | 零崩溃 | ushell_test.sh `=== 故障检查 === 0` |
 

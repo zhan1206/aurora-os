@@ -160,6 +160,34 @@ static void irq_default_handler(void *frame) {
     outb(0xA0, 0x20);
 }
 
+/*
+ * FIXED (v4.11.0): P1-30 — LAPIC spurious-interrupt vector.
+ *
+ * lapic_init() programs SVR.SV = 0xFF, so a spurious interrupt is delivered
+ * on vector 0xFF.  Per the x86 architectural definition a spurious interrupt
+ * is not in service: writing EOI for it can drop a lower-priority real
+ * interrupt out of the ISR and lose it (a level-triggered keyboard/mouse
+ * line then never re-delivers).  The old code routed 0xFF to
+ * irq_default_handler, which EOI'd both the LAPIC and the 8259s.
+ *
+ * A separate handler now discards the event without any EOI.  It logs the
+ * first few occurrences only: a legitimately spurious interrupt is harmless
+ * and must not turn into a console storm.
+ */
+static volatile unsigned int irq_spurious_count = 0;
+
+__attribute__((interrupt))
+static void irq_spurious_handler(void *frame) {
+    (void)frame;
+    unsigned int n = __sync_fetch_and_add(&irq_spurious_count, 1) + 1U;
+    if (n <= 4U) {
+        log_printf(LOG_LEVEL_DEBUG,
+                   "irq: spurious LAPIC interrupt (vector 0xFF, n=%u) — no EOI\n",
+                   n);
+    }
+    /* Deliberately NO lapic_eoi(): the spurious interrupt is not in service. */
+}
+
 void irq_init(void) {
     /* Fill IDT gates at runtime (avoids assembler relocation issues) */
     idt_set_gate(0,  (uint64_t)(uintptr_t)exc_handler_0,  0x08, 0, 0x8E);
@@ -222,7 +250,7 @@ void irq_init(void) {
             if (i == 0x2C) continue;   /* IRQ12 stub, set below */
             idt_set_gate(i, (uint64_t)(uintptr_t)&irq_default_handler, 0x08, 0, 0x8E);
         }
-        idt_set_gate(0xFF, (uint64_t)(uintptr_t)&irq_default_handler, 0x08, 0, 0x8E);
+        idt_set_gate(0xFF, (uint64_t)(uintptr_t)&irq_spurious_handler, 0x08, 0, 0x8E);
     }
 
     /* S1 (1.0 backlog): IRQ12 (PS/2 auxiliary mouse) at vector 44 (0x2C).

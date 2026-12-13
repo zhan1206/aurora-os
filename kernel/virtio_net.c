@@ -85,6 +85,17 @@ struct virtio_net_dev {
     int have_mtu;
     spinlock_t tx_lock;
     spinlock_t rx_lock;
+    /*
+     * FIXED (v4.11.0): P1-28 / P2-55 — tx_lock only protects the ownership
+     * flag below now instead of serialising the whole submit + device poll
+     * (which held a spinlock for up to 5 s and, because it was a plain
+     * spin_lock, relied on MCS same-task recursion semantics if the send
+     * path was ever reached from IRQ context).  The flag sections use
+     * irqsave, and a re-entrant submission from the same execution context
+     * is detected and refused.
+     */
+    volatile int tx_busy;   /* 1 = one caller owns the TX virtqueue */
+    void        *tx_owner;  /* execution context that owns it */
     int dead;
 
     /* Receive buffers, indexed by the descriptor id currently holding
@@ -180,6 +191,91 @@ static inline void cfg_write32(struct virtio_net_dev *d, uint32_t off, uint32_t 
 }
 
 /* ================================================================
+ * DMA address discipline (P2-44, v4.11.0)
+ *
+ * Descriptors carry physical addresses.  Every kernel allocation comes from
+ * the 1 GiB identity-mapped window (alloc_pages() refuses memory at/above
+ * KERNEL_PHYS_MAX and the slab heap is built from those pages), so VA==PA
+ * below KERNEL_PHYS_MAX.  Validate that invariant at every descriptor
+ * address and fail closed instead of programming a bogus DMA address.
+ * Returns 0 and sets *pa_out, or -EINVAL.
+ * ================================================================ */
+static int virtio_net_dma_phys(const void *va, uint64_t *pa_out) {
+    uintptr_t p = (uintptr_t)va;
+    if (p >= KERNEL_PHYS_MAX) return -EINVAL;
+    if (pa_out) *pa_out = (uint64_t)p;
+    return 0;
+}
+
+/*
+ * FIXED (v4.11.0): P1-28 / P2-55 — acquire exclusive ownership of the TX
+ * virtqueue with a short irqsave-guarded flag update instead of holding
+ * tx_lock across the device poll.  The wait up to the device timeout now
+ * runs with interrupts enabled, so a timer tick can preempt the sender and
+ * no other CPU spins with IF=0 competing for the same lock.  Same-context
+ * re-entry is refused rather than self-deadlocking (the old plain
+ * spin_lock relied on MCS task-recursion to "pass", which would have put two
+ * contexts into the same queue bookkeeping).
+ */
+#define VIRTIO_NET_GATE_TIMEOUT_MS (2U * VIRTIO_TIMEOUT_MS)
+
+static int virtio_net_tx_acquire(struct virtio_net_dev *dev) {
+    void *me = mcs_current_owner(mcs_lock_cpu_id());
+    uint64_t start = virtio_rdtsc();
+
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave_ex(&dev->tx_lock);
+        if (!dev->tx_busy) {
+            if (dev->dead) {
+                spin_unlock_irqrestore_ex(&dev->tx_lock, flags);
+                return -EIO;
+            }
+            dev->tx_busy  = 1;
+            dev->tx_owner = me;
+            spin_unlock_irqrestore_ex(&dev->tx_lock, flags);
+            return 0;
+        }
+        int reentrant = (me != NULL && dev->tx_owner == me);
+        int dead = dev->dead;
+        spin_unlock_irqrestore_ex(&dev->tx_lock, flags);
+
+        if (reentrant) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-net: recursive TX submission refused\n");
+            return -EBUSY;
+        }
+        if (dead) return -EIO;
+        if (virtio_deadline_expired(start, VIRTIO_NET_GATE_TIMEOUT_MS)) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-net: TX ownership wait timed out\n");
+            return -ETIMEDOUT;
+        }
+        asm volatile ("pause" ::: "memory");
+    }
+}
+
+static void virtio_net_tx_release(struct virtio_net_dev *dev) {
+    uint64_t flags = spin_lock_irqsave_ex(&dev->tx_lock);
+    dev->tx_busy  = 0;
+    dev->tx_owner = NULL;
+    spin_unlock_irqrestore_ex(&dev->tx_lock, flags);
+}
+
+/*
+ * FIXED (v4.11.0): P3 — parse_caps() records the ISR capability but the
+ * polling driver never acknowledged it.  Reading the virtio ISR status byte
+ * clears the pending interrupt; without it a device that asserted its
+ * level-triggered INTx line would hold it forever.  Called from the poll
+ * loops.
+ */
+static void virtio_net_ack_isr(struct virtio_net_dev *dev) {
+    if (!dev->isr_cfg) return;
+    __sync_synchronize();
+    (void)*(volatile uint8_t *)dev->isr_cfg;
+    __sync_synchronize();
+}
+
+/* ================================================================
  * VirtIO PCI Transport Helpers
  * ================================================================ */
 
@@ -247,8 +343,28 @@ static int virtio_pci_setup_virtqueue(struct virtio_net_dev *dev,
         outw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_SELECT),
              queue_idx);
         queue_size = inw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_NUM));
-        if (queue_size == 0 || queue_size > VIRTIO_VQ_MAX_SIZE) {
+        /*
+         * FIXED (v4.11.0): P1-33 — clamp the ring depth to the driver's own
+         * array size AND write the chosen depth back to the device; leaving
+         * a larger advertised size let the device write used-ring entries
+         * past the end of the driver's arrays (heap corruption).  QueueNum
+         * is read/write on the legacy transport.  A device that reports
+         * 0/1 offers no usable queue: reject it.
+         */
+        if (queue_size < 2) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-net: legacy queue %u unavailable (size=%u)\n",
+                       (unsigned)queue_idx, (unsigned)queue_size);
+            return -EINVAL;
+        }
+        if (queue_size > VIRTIO_VQ_MAX_SIZE) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-net: legacy queue %u depth %u clamped to %u\n",
+                       (unsigned)queue_idx, (unsigned)queue_size,
+                       (unsigned)VIRTIO_VQ_MAX_SIZE);
             queue_size = VIRTIO_VQ_MAX_SIZE;
+            outw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_NUM),
+                 (uint16_t)queue_size);
         }
 
         if (virtq_init(vq, queue_size) != 0) return -ENOMEM;
@@ -268,7 +384,21 @@ static int virtio_pci_setup_virtqueue(struct virtio_net_dev *dev,
                    (unsigned)queue_idx, (unsigned)queue_size);
         return -EINVAL;
     }
-    if (queue_size > VIRTIO_VQ_MAX_SIZE) queue_size = VIRTIO_VQ_MAX_SIZE;
+    /*
+     * FIXED (v4.11.0): P1-33 — write the depth the driver actually
+     * allocated back into QUEUE_SIZE (read/write per VirtIO 1.0
+     * §4.1.4.3.2).  Leaving a larger advertised size let the device write
+     * used-ring entries past the end of the driver's arrays.  Must happen
+     * before QUEUE_ENABLE.
+     */
+    if (queue_size > VIRTIO_VQ_MAX_SIZE) {
+        log_printf(LOG_LEVEL_WARN,
+                   "virtio-net: queue %u depth %u clamped to %u\n",
+                   (unsigned)queue_idx, (unsigned)queue_size,
+                   (unsigned)VIRTIO_VQ_MAX_SIZE);
+        queue_size = VIRTIO_VQ_MAX_SIZE;
+        cfg_write16(dev, VIRTIO_PCI_COMMON_QUEUE_SIZE, (uint16_t)queue_size);
+    }
 
     if (virtq_init(vq, queue_size) != 0) return -ENOMEM;
     vq->queue_index = queue_idx;
@@ -518,6 +648,15 @@ static int virtio_net_device_init(struct virtio_net_dev *dev) {
         void *buf = kmalloc(dev->hdr_len + VIRTIO_NET_MAX_PACKET);
         if (!buf) break;
 
+        /* FIXED (v4.11.0): P2-44 — descriptor addresses are physical. */
+        uint64_t dma_pa;
+        if (virtio_net_dma_phys(buf, &dma_pa) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-net: RX buffer outside the identity-mapped DMA window\n");
+            kfree(buf);
+            break;
+        }
+
         int idx = virtq_add_descriptor(&dev->rx_vq,
                                        (uint64_t)(uintptr_t)buf,
                                        dev->hdr_len + VIRTIO_NET_MAX_PACKET,
@@ -559,19 +698,40 @@ static int virtio_net_send(struct net_device *netdev, const void *data,
     memset(pkt_buf, 0, dev->hdr_len);
     memcpy((uint8_t *)pkt_buf + dev->hdr_len, data, (size_t)len);
 
+    /* FIXED (v4.11.0): P2-44 — the descriptor address is programmed as a
+     * physical address; validate the identity-map invariant before use. */
+    {
+        uint64_t dma_pa;
+        if (virtio_net_dma_phys(pkt_buf, &dma_pa) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-net: TX buffer outside the identity-mapped DMA window\n");
+            kfree(pkt_buf);
+            return -EIO;
+        }
+    }
+
     /*
      * FIXED (v4.6.0): RPT-§10.7 — serialize submit/poll, and wait for the
      * completion whose descriptor head is ours.  The old code accepted any
      * completion and freed its own (still device-owned) buffer if another
      * sender's request completed first.
+     *
+     * FIXED (v4.11.0): P1-28 / P2-55 — ownership is now a separately tracked
+     * gate (short irqsave sections) and the device poll runs outside the
+     * spinlock with interrupts enabled instead of holding tx_lock for up to
+     * 5 s.
      */
-    spin_lock(&dev->tx_lock);
+    int ret = virtio_net_tx_acquire(dev);
+    if (ret < 0) {
+        kfree(pkt_buf);
+        return ret;
+    }
 
     int idx = virtq_add_descriptor(&dev->tx_vq,
                                    (uint64_t)(uintptr_t)pkt_buf,
                                    (uint32_t)total, 0);
     if (idx < 0) {
-        spin_unlock(&dev->tx_lock);
+        virtio_net_tx_release(dev);
         kfree(pkt_buf);
         return -EIO;
     }
@@ -597,10 +757,9 @@ static int virtio_net_send(struct net_device *netdev, const void *data,
             ++spins > VIRTIO_SPIN_MAX_ITER) {
             break;
         }
+        virtio_net_ack_isr(dev);
         asm volatile ("pause" ::: "memory");
     }
-
-    spin_unlock(&dev->tx_lock);
 
     if (!completed) {
         /*
@@ -610,11 +769,13 @@ static int virtio_net_send(struct net_device *netdev, const void *data,
          */
         dev->dead = 1;
         dev->tx_ready = 0;
+        virtio_net_tx_release(dev);
         log_printf(LOG_LEVEL_ERR,
                    "virtio_net: tx timeout; device marked dead, buffer leaked\n");
         return -ETIMEDOUT;
     }
 
+    virtio_net_tx_release(dev);
     kfree(pkt_buf);
     return 0;
 }
@@ -630,6 +791,7 @@ static int virtio_net_recv(struct net_device *netdev, void *buf, int max_len) {
     int used_idx = virtq_get_buf(&dev->rx_vq, &used_len);
     if (used_idx < 0) {
         spin_unlock(&dev->rx_lock);
+        virtio_net_ack_isr(dev);   /* FIXED (v4.11.0): P3 — clear pending ISR */
         return 0;  /* No data available */
     }
 

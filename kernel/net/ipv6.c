@@ -126,60 +126,105 @@ static spinlock_t ipv6_iface_lock;
  * IPv6 Address Helpers
  * ================================================================ */
 
+/*
+ * FIXED (v4.11.0): P1-34 — parse the textual IPv6 address form correctly.
+ *
+ * The old loop skipped the ':' that terminates a group and then expected a
+ * fresh group at the next character.  That worked for the fully expanded
+ * form ("0:0:0:0:0:0:0:1") and for a LEADING "::" ("::1"), but for the most
+ * common compressed form the second ':' of "::" was left as the first
+ * character of the next group, so the digit collector saw zero digits and
+ * rejected the address: "2001:db8::1" and "fe80::1" both returned -1
+ * (verified at runtime by ping6 in the audit).  "::1" only worked because
+ * the whole "::" is consumed at the very start of the string.
+ *
+ * The parser is now explicit instead of relying on happenstance:
+ *   - the leading "::" case is consumed once, before the group loop;
+ *   - after a group, ':' followed by ':' is the single legal "::" and any
+ *     second "::" in the same address is rejected;
+ *   - a single ':' must be followed by another group ("1:" and "1::2:"
+ *     are invalid), and "::" compresses at least one group ("1:2:3:4:5:6:7:8::"
+ *     is rejected because it would compress zero groups);
+ *   - every group has 1..4 hex digits and the total number of explicit
+ *     groups is at most 8.
+ * The group is assembled in a temporary array, then expanded into the
+ * output, which also makes the "::" position bookkeeping obvious.
+ */
 int ipv6_addr_from_str(const char *str, ipv6_addr_t *addr) {
     if (!str || !addr) return -1;
 
+    uint16_t groups[8];
+    int ngroups = 0;
+    int compress_at = -1;   /* group index where "::" appears, -1 = none */
+    const char *p = str;
+
     memset(addr, 0, sizeof(*addr));
 
-    /* Handle "::" shorthand */
-    const char *p = str;
-    int group = 0;
-    int colon_colon = -1;  /* position of "::" */
+    /* A leading "::" is the only way the address may start with ':'. */
+    if (p[0] == ':') {
+        if (p[1] != ':') return -1;
+        compress_at = 0;
+        p += 2;
+        if (*p == '\0') return 0;   /* "::" = all zeroes */
+    }
 
-    while (*p && group < 8) {
-        if (*p == ':' && *(p + 1) == ':') {
-            colon_colon = group;
-            p += 2;
-            if (*p == '\0') break;
-            continue;
-        }
+    for (;;) {
+        if (ngroups >= 8) return -1;
 
         uint32_t val = 0;
         int digits = 0;
         while (*p && *p != ':') {
             char c = *p;
-            val <<= 4;
-            if (c >= '0' && c <= '9')      val += (uint32_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') val += (uint32_t)(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') val += (uint32_t)(c - 'A' + 10);
+            uint32_t nib;
+            if (c >= '0' && c <= '9')      nib = (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') nib = (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') nib = (uint32_t)(c - 'A' + 10);
             else return -1;
+            if (digits >= 4) return -1;   /* more than 16 bits in a group */
+            val = (val << 4) | nib;
             digits++;
             p++;
         }
         if (digits == 0) return -1;
+        groups[ngroups++] = (uint16_t)val;
 
-        addr->addr[group * 2]     = (uint8_t)((val >> 8) & 0xFF);
-        addr->addr[group * 2 + 1] = (uint8_t)(val & 0xFF);
-        group++;
-
-        if (*p == ':') p++;
         if (*p == '\0') break;
+
+        /* *p == ':' here. */
+        p++;
+        if (*p == ':') {
+            /* "::" — exactly one per address, and it must compress at
+             * least one group. */
+            if (compress_at >= 0) return -1;
+            compress_at = ngroups;
+            p++;
+            if (*p == '\0') break;
+        } else if (*p == '\0') {
+            return -1;   /* trailing single ':' */
+        }
     }
 
-    if (colon_colon >= 0 && group < 8) {
-        /* Expand "::" */
-        int shift = 8 - group;
-        int i;
-        for (i = 7; i >= colon_colon + shift; i--) {
-            addr->addr[i * 2]     = addr->addr[(i - shift) * 2];
-            addr->addr[i * 2 + 1] = addr->addr[(i - shift) * 2 + 1];
+    int i;
+    if (compress_at < 0) {
+        if (ngroups != 8) return -1;   /* must be fully expanded */
+        for (i = 0; i < 8; i++) {
+            addr->addr[i * 2]     = (uint8_t)(groups[i] >> 8);
+            addr->addr[i * 2 + 1] = (uint8_t)(groups[i] & 0xFF);
         }
-        for (i = colon_colon; i < colon_colon + shift; i++) {
-            addr->addr[i * 2]     = 0;
-            addr->addr[i * 2 + 1] = 0;
-        }
+        return 0;
     }
 
+    int zeros = 8 - ngroups;
+    if (zeros < 1) return -1;   /* "::" with all 8 groups explicit */
+    for (i = 0; i < compress_at; i++) {
+        addr->addr[i * 2]     = (uint8_t)(groups[i] >> 8);
+        addr->addr[i * 2 + 1] = (uint8_t)(groups[i] & 0xFF);
+    }
+    for (i = compress_at; i < ngroups; i++) {
+        int out = i + zeros;
+        addr->addr[out * 2]     = (uint8_t)(groups[i] >> 8);
+        addr->addr[out * 2 + 1] = (uint8_t)(groups[i] & 0xFF);
+    }
     return 0;
 }
 
@@ -1386,6 +1431,77 @@ int ipv6_selftest(void) {
     IPV6_TEST_CHECK("ipv6: ping6 ::1 transmits and receives 4/4",
                     st.transmitted == 4 && st.received == 4 &&
                     st.got[0] && st.got[3]);
+
+    /* ---- (d) textual address parser (FIXED (v4.11.0): P1-34) ----
+     * The compressed "X::Y" form is the one every real address uses; the
+     * old parser rejected all of them (the runtime ping6 evidence in the
+     * audit: only "::1" and the fully expanded form worked). */
+    {
+        static const struct {
+            const char *text;
+            uint8_t     bytes[16];
+        } valid[] = {
+            { "::1",              { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 } },
+            { "0:0:0:0:0:0:0:1",  { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 } },
+            { "2001:db8::1",      { 0x20,0x01,0x0d,0xb8,0,0,0,0,
+                                    0,0,0,0,0,0,0,1 } },
+            { "fe80::1",          { 0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,1 } },
+            { "1::",              { 0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0 } },
+            { "::",               { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 } },
+            { "1:2:3:4:5:6:7:8",  { 0,1,0,2,0,3,0,4,0,5,0,6,0,7,0,8 } },
+            { "1:2:3:4:5:6:7::",  { 0,1,0,2,0,3,0,4,0,5,0,6,0,7,0,0 } },
+            { "ABCD::EF01",       { 0xab,0xcd,0,0,0,0,0,0,0,0,0,0,0,0,
+                                    0xef,0x01 } },
+        };
+        static const char *invalid[] = {
+            "2001:db8:::1",     /* three colons */
+            "1::2::3",          /* two "::" */
+            ":",                /* bare colon */
+            "1:",               /* trailing single colon */
+            "1:2:3:4:5:6:7",    /* 7 groups, no "::" */
+            "1:2:3:4:5:6:7:8:9",/* 9 groups */
+            "12345::1",         /* >4 hex digits in a group */
+            "1:2:3:4:5:6:7:8::",/* "::" compresses nothing */
+            "g::1",             /* not hex */
+            "fe80::1%eth0",     /* zone id is not part of the address */
+        };
+
+        int parser_ok = 1;
+        ipv6_addr_t parsed;
+        for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+            memset(&parsed, 0xFF, sizeof(parsed));
+            if (ipv6_addr_from_str(valid[i].text, &parsed) != 0 ||
+                memcmp(parsed.addr, valid[i].bytes, 16) != 0) {
+                log_printf(LOG_LEVEL_ERR,
+                           "ipv6: parser rejected/misparsed '%s'\n",
+                           valid[i].text);
+                parser_ok = 0;
+            }
+        }
+        IPV6_TEST_CHECK("ipv6: parses compressed/full address forms", parser_ok);
+
+        int reject_ok = 1;
+        for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            memset(&parsed, 0, sizeof(parsed));
+            if (ipv6_addr_from_str(invalid[i], &parsed) == 0) {
+                log_printf(LOG_LEVEL_ERR,
+                           "ipv6: parser accepted malformed '%s'\n",
+                           invalid[i]);
+                reject_ok = 0;
+            }
+        }
+        IPV6_TEST_CHECK("ipv6: rejects malformed addresses", reject_ok);
+
+        /* Round trip through the canonical printer. */
+        char text[64];
+        ipv6_addr_from_str("2001:db8::1", &parsed);
+        ipv6_addr_to_str(&parsed, text, sizeof(text));
+        ipv6_addr_t reparsed;
+        IPV6_TEST_CHECK("ipv6: from_str/to_str/from_str round trip",
+                        strcmp(text, "2001:db8:0:0:0:0:0:1") == 0 &&
+                        ipv6_addr_from_str(text, &reparsed) == 0 &&
+                        memcmp(reparsed.addr, parsed.addr, 16) == 0);
+    }
 
 #undef IPV6_TEST_CHECK
 

@@ -11,8 +11,8 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      10
-#define AURORAOS_PATCH      1
+#define AURORAOS_MINOR      12
+#define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
  * /proc/version.  Keep it in sync with CHANGELOG.md and the
@@ -87,8 +87,57 @@
  * handled COW fault (now behind PF_RAW_DIAG), the doc-check WARN residue,
  * and the v4.6 SMP exec-frame race that could permanently lose a CPU
  * (user_trampoline hlt loop with IF=0) on roughly one in four -smp 4 boots.
- * Source annotations for this batch read "FIXED (v4.10.1)". */
-#define AURORAOS_VERSION    "AuroraOS v4.10.1"
+ * Source annotations for this batch read "FIXED (v4.10.1)".
+ * v4.11.0 repairs the 2026-12-12 independent deep audit (12 P0 / 42 P1 /
+ * 65 P2 / ~95 P3): the pipe() EFAULT rollback and half-failure paths that
+ * double-freed pipe inodes (P0-1/P0-2), the user-pointer dereferences in
+ * symlinkat/newfstatat (P0-3/P0-4), the TLB-shootdown give-up path that
+ * freed pages a remote CPU still translated (P0-5, plus an exception-table
+ * fixup layer so user copies can no longer panic the kernel on a racing
+ * munmap), the panic-frame enum that had been two slots behind the assembly
+ * frame since v4.9.3 (P0-6), fsck_fat32's fixed 512-byte sector buffer and
+ * LBA arithmetic (P0-7), the lock-less GUI compositor (P0-8), xHCI timeout /
+ * USB unplug lifespans (P0-9/P0-10), the unlocked shared fd-table mutations
+ * (P0-11) and the leaked Secure Boot platform test keys (P0-12).  The P1
+ * batch fixes the poll/EINTR, rlimit, journal-owner, FAT32/EXT2 lock scope,
+ * W^X, module-lock, IPv6 parser, TCP reliability, ld.so slot and kernel
+ * shell borrowed-inode defects; P2/P3 items are listed in the changelog.
+ * Source annotations for this batch read "FIXED (v4.11.0)".
+ * v4.12.0 closes everything the 2026-12-12 verification of that batch left
+ * open.  Of its §8 list ("problems introduced or exposed by the repair
+ * itself") all 16 items are addressed: the vfork lost-wakeup window made
+ * sharper by the v4.11.0 reordering (task_block_current_unless() re-tests the
+ * handshake inside the rq->lock critical section that publishes BLOCKED, and
+ * the wakeup is gated on the pid of the child this vfork is actually waiting
+ * for), the last raw stac/memcpy user write (signal.c's sigframe now goes
+ * through the exception-table primitive), the four FAT32 spinlocks that
+ * spanned sleepable disk I/O (replaced by a shared blocking sleep_mutex_t,
+ * which also turned block_dev's LIFO waiter list into a FIFO one), the
+ * Secure Boot toolchain's rotate-without-payload hole (revocation entries
+ * now carry the certificate themselves and enroll fails closed instead of
+ * emitting a dbx.auth that silently omits a revocation), recv()/recvfrom()
+ * false EOFs, the two contradictory irqsave orderings (unified on CLI-first;
+ * "lock then cli" lets an IRQ be mistaken for recursion and walk into the
+ * critical section), the dropped FIN when the TX queue was full, the global
+ * task ceiling that let one process starve the system (per-thread-group cap,
+ * EAGAIN vs ENOMEM), fd_udp_set_port's unlocked slot write, the misleading
+ * compositor "damage consumed" comment, and the deferred-TLB counters that
+ * the ledger claimed were visible in /proc (now /proc/tlb).  The five items
+ * the verifier downgraded to "partially fixed" (P1-1, P1-9, P1-20, P1-36,
+ * P2-15) are finished.  P3 work in the same pass: FIONREAD reports real
+ * available bytes, kill(-pgid)/kill(0)/kill(-1) and the kill(pid,0) liveness
+ * probe follow POSIX (with per-target authority checks), strtok_r(), the dead
+ * UDP fd-encoding macros are gone, /dev/random is a genuinely blocking device
+ * over the ChaCha20 pool instead of a second name for /dev/urandom (and no
+ * longer a TSC-seeded xorshift), the lock screen requires a passphrase,
+ * dynamic exec forwards argv, PAGE_SIZE has one definition, the MCS holder
+ * frames are stamped before a diagnostic can read them as all-zero, and
+ * kmalloc carries the malloc attribute.  Structural refactors the report asks
+ * for (fs lookup dual-write, the fs.h/fat32.h reshape, the seven emit_dirent
+ * copies, the ECDSA/ASN.1/RFC-6979 hardening) remain registered as open work
+ * in LIMITATIONS.md rather than being claimed as done.
+ * Source annotations for this batch read "FIXED (v4.12.0)". */
+#define AURORAOS_VERSION    "AuroraOS v4.12.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

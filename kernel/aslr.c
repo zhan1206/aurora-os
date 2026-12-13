@@ -267,6 +267,19 @@ static uint64_t collect_boot_entropy(int *out_rdrand_ok) {
 }
 
 /* Seed the PRNG state from @entropy.  Caller holds chacha_lock. */
+/*
+ * FIXED (v4.12.0): §6.B B7 — remember whether the pool ever received hardware
+ * entropy.  /dev/random uses this to decide between "already strong, serve
+ * immediately" and "no entropy source exists on this CPU, wait a bounded
+ * amount and say so".  Without the flag the two random devices could only be
+ * distinguished by a log string.
+ */
+static int chacha_hw_seeded_flag = 0;
+
+int chacha20_hw_seeded(void) {
+    return __atomic_load_n(&chacha_hw_seeded_flag, __ATOMIC_ACQUIRE);
+}
+
 static void chacha_seed_locked(uint64_t tsc, uint64_t entropy, int rdrand_ok,
                                uint64_t rdrand_val) {
     for (int i = 0; i < 4; i++) chacha_state[i] = chacha20_const[i];
@@ -277,6 +290,7 @@ static void chacha_seed_locked(uint64_t tsc, uint64_t entropy, int rdrand_ok,
     uint64_t e3 = mix_entropy(entropy ^ 0x3333333333333333ULL, ~tsc);
 
     if (rdrand_ok) {
+        __atomic_store_n(&chacha_hw_seeded_flag, 1, __ATOMIC_RELEASE);
         e0 = mix_entropy(e0, rdrand_val);
         e1 = mix_entropy(e1, rdrand_val ^ 0xFFFFFFFFFFFFFFFFULL);
         e2 = mix_entropy(e2, ~rdrand_val);

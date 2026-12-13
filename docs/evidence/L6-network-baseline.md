@@ -6,11 +6,11 @@ TCP/UDP stack -> kernel echo server -> back.
 
 | stage | metric | value |
 |---|---|---|
-| TCP throughput | 4 MiB echoed | 0.170 MiB/s (23.58 s) |
-| TCP latency (64 B) | p50 / p95 / p99 | 0.2 / 170.7 / 172.7 ms |
-| TCP latency | max | 212.7 ms |
-| TCP concurrency | 4 sessions | 29.4 roundtrips/s |
-| UDP | 400 x 512 B | 400 delivered, 0.0% loss, p95 191.36 ms |
+| TCP throughput | 4 MiB echoed | 1.277 MiB/s (3.13 s) |
+| TCP latency (64 B) | p50 / p95 / p99 | 0.2 / 1.0 / 55.5 ms |
+| TCP latency | max | 2869.7 ms |
+| TCP concurrency | 4 sessions | 14.1 roundtrips/s |
+| UDP | 400 x 512 B | 400 delivered, 0.0% loss, p95 189.18 ms |
 
 Environment: accel=tcg, smp=1, chunk=32768 B.
 

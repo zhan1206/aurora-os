@@ -17,15 +17,18 @@
  *    code accepted kernel identity-mapped addresses (physical 0-1GiB shared
  *    into user address spaces), so a process could route kernel heap memory
  *    through the VFS.  No filesystem is ever handed a user pointer.
- *  - the copy is done page by page with the mapping re-validated before each
- *    chunk, shrinking the validate-then-copy (TOCTOU) window to one page and
- *    making an unmapping race fail the copy instead of faulting in kernel
- *    mode.
+ *  - the copy validates every page of the range up front, so an obviously
+ *    unmapped buffer fails before any data is moved.
  *
- * Remaining limitation (documented, not hidden): the kernel has no page
- * pinning mechanism, so a concurrent unmap of the very page being copied can
- * still race the memcpy.  All in-tree unmappers serialise on the task's
- * vma_lock / page-table lock, and the window is now a single page.
+ * FIXED (v4.11.0): P2-15 — the former TOCTOU limitation is gone.  The
+ * staging copy used to be a validated page-by-page memcpy(), so a concurrent
+ * unmap of the page being copied produced a KERNEL-mode not-present #PF and
+ * a panic.  The copy now goes through ucopy_from_user()/ucopy_to_user(),
+ * whose faulting instructions are registered in __ex_table: a mapping that
+ * disappears after validation is fixed up and fails the copy with -EFAULT
+ * (the iobuf contract — kernel staging buffer in, -1 on error — is
+ * unchanged).  No page pinning is required for memory safety; a racing
+ * unmap can still lose the copy, which is exactly EFAULT.
  */
 #ifndef VFS_SAFE_COPY_H
 #define VFS_SAFE_COPY_H
@@ -79,56 +82,34 @@ static inline void vfs_iobuf_free(struct vfs_iobuf *buf) {
 
 /*
  * vfs_copy_from_user_safe: Copy from user space into the kernel iobuf.
- * Validates the address range and every page mapping, page by page.
- * Returns 0 on success, -1 if the user range is invalid or unmapped.
+ * Validates the address range and every page mapping, then copies through
+ * the exception-table protected primitive.
+ * Returns 0 on success, -1 if the user range is invalid, unmapped, or was
+ * unmapped while the copy ran (FIXED (v4.11.0): P2-15 — no kernel #PF).
  */
 static inline int vfs_copy_from_user_safe(struct vfs_iobuf *buf,
                                            const void *src, size_t len) {
     if (!buf || !buf->data || !src || len == 0) return -1;
     if (len > buf->size) return -1;
     if (!user_addr_range_ok(src, len)) return -1;
-
-    uint8_t *d = (uint8_t *)buf->data;
-    const uint8_t *s = (const uint8_t *)src;
-    size_t done = 0;
-    while (done < len) {
-        uint64_t va = (uint64_t)(uintptr_t)(s + done);
-        size_t chunk = (size_t)(0x1000 - (va & 0xFFF));
-        if (chunk > len - done) chunk = len - done;
-        if (!user_page_present(va & ~0xFFFULL)) return -1;
-        stac();
-        memcpy(d + done, s + done, chunk);
-        clac();
-        done += chunk;
-    }
-    return 0;
+    if (!user_pages_mapped(src, len)) return -1;
+    return ucopy_from_user(buf->data, src, len);
 }
 
 /*
  * vfs_copy_to_user_safe: Copy from the kernel iobuf to user space.
- * Validates the address range and every page mapping, page by page.
- * Returns 0 on success, -1 if the user range is invalid or unmapped.
+ * Validates the address range and every page mapping, then copies through
+ * the exception-table protected primitive.
+ * Returns 0 on success, -1 if the user range is invalid, unmapped, or was
+ * unmapped while the copy ran (FIXED (v4.11.0): P2-15 — no kernel #PF).
  */
 static inline int vfs_copy_to_user_safe(void *dst, struct vfs_iobuf *buf,
                                          size_t len) {
     if (!buf || !buf->data || !dst || len == 0) return -1;
     if (len > buf->size) return -1;
     if (!user_addr_range_ok(dst, len)) return -1;
-
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)buf->data;
-    size_t done = 0;
-    while (done < len) {
-        uint64_t va = (uint64_t)(uintptr_t)(d + done);
-        size_t chunk = (size_t)(0x1000 - (va & 0xFFF));
-        if (chunk > len - done) chunk = len - done;
-        if (!user_page_present(va & ~0xFFFULL)) return -1;
-        stac();
-        memcpy(d + done, s + done, chunk);
-        clac();
-        done += chunk;
-    }
-    return 0;
+    if (!user_pages_mapped(dst, len)) return -1;
+    return ucopy_to_user(dst, buf->data, len);
 }
 
 #endif /* VFS_SAFE_COPY_H */

@@ -110,6 +110,15 @@ int cap_can_kill(struct task_struct *caller, int target_pid) {
     if (!caller) return 0;
     if (caller->euid == 0) return 1;
     if (target_pid == caller->pid) return 1;
+    /*
+     * FIXED (v4.12.0): §6.A A3 — a non-positive pid is a process-group (or
+     * broadcast) request.  find_task_by_pid() cannot resolve it, and the old
+     * "no such task -> allow" fallback would have let any user signal any
+     * group.  The verdict is therefore deferred: do_sys_kill() applies THIS
+     * function to every group leader it actually targets, so the per-target
+     * euid rule still decides.
+     */
+    if (target_pid <= 0) return 1;
 
     /*
      * FIXED (1.0): CAP-KILL-REFLEAK — find_task_by_pid() bumps ref_count
@@ -169,13 +178,18 @@ int cap_can_chown(struct task_struct *caller, const char *path, int uid, int gid
 /* FIXED (v4.3.2): CAP-001 — Check if current task has a capability.
  * Returns 1 if the task has the capability, 0 otherwise.
  * FIXED (v4.6.0): RPT-§9.2 — reject capability numbers outside 0..63;
- * `1ULL << cap` was undefined behaviour for cap >= 64 (and negative). */
+ * `1ULL << cap` was undefined behaviour for cap >= 64 (and negative).
+ * FIXED (v4.11.0): P2-24 — permission checks use the EFFECTIVE set only, as
+ * on Linux.  The old fallback to cap_permitted meant a task that dropped a
+ * capability from its effective set (capset may lower effective while keeping
+ * permitted) still passed every capability-gated check: e.g. capset(eff=0,
+ * perm=full incl. CAP_SETUID) then setuid(0) did not go through the effective
+ * gate at all.  cap_permitted's real meaning is "the upper bound capset may
+ * put back into effective" (Linux semantics), not "currently authorised". */
 int cap_has_capability(int cap) {
     if (!current) return 0;
     if (cap < 0 || cap > 63) return 0;
-    if (current->cap_effective & (1ULL << cap)) return 1;
-    if (current->cap_permitted & (1ULL << cap)) return 1;
-    return 0;
+    return (current->cap_effective & (1ULL << cap)) ? 1 : 0;
 }
 
 /* FIXED (v4.6.0): RPT-§4.2 — drop the privilege capabilities whenever

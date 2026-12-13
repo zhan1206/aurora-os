@@ -47,10 +47,14 @@ static uint8_t dns_server_ip[4] = { 8, 8, 8, 8 };  /* Default: Google DNS */
 /* FIXED (v4.5.0): P0-24 — per-query ephemeral source port.  A fixed
  * static source port made concurrent resolvers' replies ambiguous.
  * FIXED (v4.6.0): RPT-§11.5 — wrap the counter inside the ephemeral
- * range instead of reusing ports already in flight, and pick the next
- * free port. */
+ * range.
+ * FIXED (v4.11.0): P2-59/§6.B — the comment claimed "pick the next free
+ * port" but the generator only incremented a counter; the query path now
+ * retries the bind on a port that udp_socket_bind() reports as taken, so
+ * the claim is true. */
 #define DNS_EPHEMERAL_BASE 49152
 #define DNS_EPHEMERAL_END  65535
+#define DNS_EPHEMERAL_TRIES 64
 static uint16_t dns_ephemeral_port_counter = DNS_EPHEMERAL_BASE;
 
 static uint16_t dns_ephemeral_port(void) {
@@ -289,14 +293,31 @@ static int dns_send_query(const char *hostname, uint16_t *src_port_out,
     int total_len = (int)sizeof(struct dns_header) + name_len + 4;
 
     /* Bind a UDP socket to the ephemeral port BEFORE sending, so the
-     * reply is delivered into our queue. */
+     * reply is delivered into our queue.
+     *
+     * FIXED (v4.11.0): P2-59 — udp_socket_bind() now rejects a port that
+     * another live socket already owns, so genuinely pick the next free
+     * candidate instead of trusting the counter (concurrent resolvers and
+     * the fixed DHCP/echo ports make collisions possible). */
     int sock = udp_socket_create();
     if (sock < 0) {
         kfree(pkt);
         return -1;
     }
-    uint16_t src_port = dns_ephemeral_port();
-    udp_socket_bind(sock, src_port);
+    uint16_t src_port = 0;
+    for (int attempt = 0; attempt < DNS_EPHEMERAL_TRIES; attempt++) {
+        uint16_t candidate = dns_ephemeral_port();
+        if (udp_socket_bind(sock, candidate) == 0) {
+            src_port = candidate;
+            break;
+        }
+    }
+    if (src_port == 0) {
+        log_printf(LOG_LEVEL_ERR, "dns: no free ephemeral UDP port\n");
+        udp_socket_close(sock);
+        kfree(pkt);
+        return -1;
+    }
     if (src_port_out) *src_port_out = src_port;
 
     int ret = udp_send(src_port, dns_server_ip, DNS_PORT, pkt,

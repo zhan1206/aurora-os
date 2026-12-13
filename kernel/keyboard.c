@@ -16,11 +16,27 @@
 #include "console.h"
 #include "sched.h"
 #include "signal.h"
+#include "pagetable.h"   /* FIXED (v4.11.0): P2-43 — get_kernel_cr3() */
 #include "perf.h"
 #include "drm.h"
 #include "include/gui.h"   /* L3: GUI_KEY_* / GUI_MOD_* */
 #include <stdint.h>
 #include <string.h>
+
+/* FIXED (v4.11.0): P2-43 — foreground-job inputs, consumed in task context. */
+extern int console_get_reader_pid(void);
+/* FIXED (v4.11.0): P0-8 — compositor key routing in one critical section
+ * (implemented in drm.c; drm.h is not extended to keep the change local). */
+extern int drm_input_queue_key(int key_code, int key_modifiers);
+
+/*
+ * Deferred IRQ-side work (P2-43/P0-8).  IRQ1 must stay minimal: it latches
+ * these and the idle-loop input poll (gui_input.c) performs the actual
+ * compositor repaint and signal delivery in task context.
+ */
+static volatile int g_sigint_pending;      /* Ctrl+C pressed */
+static volatile int g_sigint_target_pid;   /* task running at that moment */
+static volatile int g_alt_tab_pending;     /* Alt+Tab focus cycle requested */
 
 /* ================================================================
  * Modifier key state
@@ -250,8 +266,12 @@ void keyboard_c_handler(void *stack) {
      * that the console path below would produce.  Extended (E0-prefixed)
      * navigation keys carry GUI_KEY_* codes because they have no ASCII
      * representation.
+     *
+     * FIXED (v4.11.0): P0-8 — drm_input_queue_key() performs the focus check
+     * and the queue push in ONE compositor critical section, so a window
+     * destroyed between the two can never be dereferenced by IRQ1.
      */
-    if (drm_keyboard_focus_owned()) {
+    {
         int gk = 0;
         if (e0_prefix) {
             switch (make_code) {
@@ -276,17 +296,12 @@ void keyboard_c_handler(void *stack) {
             }
         }
         if (gk) {
-            struct drm_input_event ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.type = DRM_EV_KEY;
-            ev.key_code = gk;
-            ev.key_modifiers =
+            int gmods =
                 (((modifiers & (MOD_LSHIFT | MOD_RSHIFT)) ? GUI_MOD_SHIFT : 0) |
                  ((modifiers & (MOD_LCTRL | MOD_RCTRL)) ? GUI_MOD_CTRL : 0) |
                  ((modifiers & (MOD_LALT | MOD_RALT)) ? GUI_MOD_ALT : 0) |
                  (caps_lock_on ? GUI_MOD_CAPS : 0));
-            drm_input_dispatch_event(&ev);
-            goto done;
+            if (drm_input_queue_key(gk, gmods)) goto done;
         }
     }
 
@@ -300,43 +315,29 @@ void keyboard_c_handler(void *stack) {
         } else if (ch >= '[' && ch <= '_') {
             ch = ch - '[' + 27;  /* Ctrl+[ = ESC (27) */
         }
-        /* Ctrl+C → send SIGINT to foreground process */
+        /* Ctrl+C → SIGINT for the foreground job.
+         *
+         * FIXED (v4.11.0): P2-43 — IRQ1 only latches the request (and the pid
+         * that was running when the key was pressed); the signal delivery is
+         * deferred to task context by keyboard_poll_deferred().  The old code
+         * decided the target by searching for "shell" as a substring of
+         * current->name and then called do_sys_kill() from the interrupt
+         * handler: the name match is both racy (a task may be exiting while
+         * its name is read) and semantically wrong (kernel threads are named
+         * "kthread"/"shell" by accident of who created them), and signal
+         * delivery takes scheduler/signal locks that do not belong in IRQ1. */
         if (ch == 3) {
-            log_printf(LOG_LEVEL_DEBUG, "keyboard: Ctrl+C pressed\n");
-            /*
-             * Send SIGINT to the first user process (not the shell).
-             * In this simple kernel, iterate through PIDs to find
-             * a non-shell task to interrupt.
-             */
-            if (current) {
-                /* Skip if current is the shell (PID 1) */
-                /*
-                 * FIXED (v4.9.3): D-KBD-OOB — bound the scan by the ARRAY, not
-                 * by a magic 27 that only happened to leave the 5-byte compare
-                 * inside `char name[32]`.  The ordering also evaluated
-                 * name[i] before the bound check.
-                 */
-                int is_shell = 0;
-                for (int i = 0;
-                     (size_t)i + 5 <= sizeof(current->name) && current->name[i];
-                     i++) {
-                    if (current->name[i] == 's' && current->name[i+1] == 'h' &&
-                        current->name[i+2] == 'e' && current->name[i+3] == 'l' &&
-                        current->name[i+4] == 'l') {
-                        is_shell = 1;
-                        break;
-                    }
-                }
-                if (!is_shell) {
-                    do_sys_kill(current->pid, SIGINT);
-                }
-            }
+            g_sigint_target_pid = current ? current->pid : 0;
+            __sync_synchronize();
+            g_sigint_pending = 1;
         }
     }
 
-    /* GUI (v4.2.6) — Alt+Tab: cycle window focus */
+    /* GUI (v4.2.6) — Alt+Tab: cycle window focus.
+     * FIXED (v4.11.0): P0-8 — raising a window and repainting the whole
+     * screen must not run in IRQ1; latch it for keyboard_poll_deferred(). */
     if ((modifiers & (MOD_LALT | MOD_RALT)) && make_code == 0x0F) {
-        drm_input_cycle_focus();
+        g_alt_tab_pending = 1;
         goto done;
     }
 
@@ -347,10 +348,52 @@ done:
     e0_prefix = 0;  /* reset prefix state */
 }
 
+/* ================================================================
+ * FIXED (v4.11.0): P2-43 — deferred IRQ-side actions
+ *
+ * Everything that needs the compositor, the scheduler or the signal code is
+ * deferred out of IRQ1 into task context.  gui_input.c's drm_input_poll()
+ * (idle loop, interrupts on) calls this once per poll.
+ *
+ * SIGINT target selection is pid-based: the foreground job is the task that
+ * registered as the console's input consumer (the process reading fd 0) if
+ * there is one, otherwise the task that was running when Ctrl+C was pressed.
+ * Kernel tasks (the shell, idle/kthreads) run on the kernel page tables and
+ * are not killable foreground jobs — that replaces the old name-substring
+ * shell test with a structural test.
+ * ================================================================ */
+void keyboard_poll_deferred(void) {
+    if (__sync_lock_test_and_set(&g_alt_tab_pending, 0)) {
+        drm_input_cycle_focus();
+    }
+
+    if (!__sync_lock_test_and_set(&g_sigint_pending, 0)) return;
+
+    int target = g_sigint_target_pid;
+    int pid = console_get_reader_pid();
+    if (pid <= 0) pid = target;
+    if (pid <= 0) return;
+
+    struct task_struct *t = task_get_by_pid(pid);
+    if (!t) return;
+
+    /* Kernel tasks live on the kernel page tables; never signal them from a
+     * Ctrl+C (the shell would die at its own prompt). */
+    int is_kernel_task = (t->cr3 == 0) || (t->cr3 == get_kernel_cr3());
+    if (!is_kernel_task) {
+        log_printf(LOG_LEVEL_INFO, "keyboard: Ctrl+C -> SIGINT pid %d\n", pid);
+        do_sys_kill(pid, SIGINT);
+    }
+    task_put(t);
+}
+
 void keyboard_init(void) {
     modifiers = 0;
     caps_lock_on = 0;
     e0_prefix = 0;
     e1_remaining = 0;
+    g_sigint_pending = 0;
+    g_sigint_target_pid = 0;
+    g_alt_tab_pending = 0;
     log_printf(LOG_LEVEL_INFO, "keyboard: initialized (modifier keys + E0 prefix support)\n");
 }

@@ -79,6 +79,15 @@ int vfs_list_mounts(char *buf, size_t size);
 int vfs_mkdir(const char *path);
 
 /*
+ * vfs_symlink: create a symbolic link at @linkpath pointing at @target.
+ * Both paths are KERNEL pointers (@target length excludes the NUL).
+ * FIXED (v4.11.0): AUDIT-FOLLOWUP — the symlink syscalls previously built
+ * the inode through vfs_open(O_CREAT), which cannot create, so creating a
+ * link always failed with EACCES.  Returns 0 on success, -1 with errno.
+ */
+int vfs_symlink(const char *target, int tlen, const char *linkpath);
+
+/*
  * vfs_rmdir: Remove an empty directory.
  * Returns 0 on success, -1 on failure.
  */

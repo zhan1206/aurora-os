@@ -45,10 +45,22 @@
 #include "elf.h"
 #include "seccomp.h"   /* FIXED (v4.6.0): RPT-§4.20 — BPF boundary regression test */
 #include "smp.h"       /* FIXED (v4.3.8): SMP-003 — for num_cpus, current_cpu_id */
+#include "perf.h"      /* FIXED (v4.11.0): AUDIT-§6.B — perf_get_count() fold */
 #include "fb_format.h"   /* FIXED (v4.7.9): GOP pixel-format tests */
 #include "efi_runtime.h" /* FIXED (v4.7.9): UEFI runtime-services tests */
 #include <string.h>
 #include <stdint.h>
+
+/*
+ * FIXED (v4.11.0): AUDIT-§6.B — the syscall accounting is done by the
+ * syscall entry wrapper (syscall_trap()), not by handle_syscall(), so the
+ * performance-counter test drives the real entry with a kernel-built
+ * trapframe to observe current->syscall_count advancing.  The symbol is
+ * normally reached only from arch/x86_64/syscall.S and has no header
+ * declaration; this local prototype keeps the self-test honest about which
+ * function it exercises.
+ */
+extern void syscall_trap(struct trapframe *tf);
 
 /*
  * FIXED (v4.7.9): subsystem self-tests implemented next to the subsystem
@@ -99,6 +111,64 @@ extern int tcp_rst_selftest(void)        __attribute__((weak));  /* M2 */
 extern int tcp_loopback_selftest(void)   __attribute__((weak));  /* P2-1 */
 extern int unix_m3_selftest(void)        __attribute__((weak));  /* M3 */
 extern int pipe_lifetime_selftest(void)  __attribute__((weak));  /* M5 */
+/* v4.11.0 (AUDIT-P0-6): panic-frame decode regression test lives next to the
+ * exception entry code it guards. */
+extern int exc_frame_selftest(void)      __attribute__((weak));
+/* v4.11.0 (P2-15): user-copy exception table fixup regression test. */
+extern int user_copy_fixup_selftest(void) __attribute__((weak));
+/* v4.12.0 (P1-20 / §8 #11): blocking-mutex protocol regression test. */
+extern int sleep_mutex_selftest(void) __attribute__((weak));
+
+/*
+ * This file owns the selftest result table (struct selftest_result below), so
+ * it cannot include include/selftest.h (that header defines the same struct
+ * for out-of-file test code); declare the shared recorder directly to keep
+ * -Wimplicit-function-declaration quiet for the v4.11.0 P1-4 regression check.
+ */
+int selftest_check(const char *name, int passed);
+
+/* ================================================================
+ * FIXED (v4.11.0): P1-4 regression — a multi-page kmalloc buffer must be
+ * mappable page by page as PTE_USER.
+ *
+ * This is exactly the GUI_MAP framebuffer path: drm window buffers are
+ * kmalloc'd and larger than one page, and sys_gui_map() maps every page of
+ * one.  The first version of the P1-4 paddr check resolved interior pages by
+ * masking the PHYSICAL address, but the buddy allocator aligns blocks in PFN
+ * space relative to phys_mem_base (1 MiB), so an order-n block's head is not
+ * necessarily aligned as a physical address while the low bits are used as
+ * the page-table page-size field.  Every >1 MiB buffer therefore failed from
+ * its second page onwards (userspace `edit` reported "gui_map failed (-1)").
+ * This check runs on the real map_page() path and keeps the PFN-space rule
+ * covered; the same buffer shape is what the GUI client mapping uses.
+ * ================================================================ */
+static int user_mapping_multipage_selftest(void) {
+    int ok = 1;
+    const size_t need = 3 * PAGE_SIZE + 123;   /* forces an order >= 2 block */
+    const uint64_t uva = 0x70500000ULL;        /* above the 1 GiB identity map */
+    void *buf = kmalloc(need);
+    if (!buf) {
+        selftest_check("P1-4: multi-page kmalloc buffer maps page-by-page as user",
+                       0);
+        return 0;
+    }
+    uint64_t phys = (uint64_t)(uintptr_t)buf;
+    uint64_t pages = (need + PAGE_SIZE - 1) / PAGE_SIZE;
+    for (uint64_t i = 0; i < pages; i++) {
+        if (map_page(get_kernel_cr3(), uva + i * PAGE_SIZE,
+                     phys + i * PAGE_SIZE,
+                     PTE_PRESENT | PTE_RW | PTE_USER) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    for (uint64_t i = 0; i < pages; i++)
+        unmap_page(get_kernel_cr3(), uva + i * PAGE_SIZE);
+    kfree(buf);
+    selftest_check("P1-4: multi-page kmalloc buffer maps page-by-page as user",
+                   ok);
+    return ok;
+}
 
 static void selftest_run_1_0_hooks(void) {
     static int (*const hooks[])(void) = {
@@ -120,6 +190,14 @@ static void selftest_run_1_0_hooks(void) {
         pipe_lifetime_selftest,
         /* 1.0 acceptance follow-up */
         tcp_loopback_selftest,
+        /* v4.11.0 audit follow-up */
+        exc_frame_selftest,
+        /* v4.11.0 (P2-15): user-copy exception table fixup */
+        user_copy_fixup_selftest,
+        /* v4.11.0 (P1-4): multi-page kmalloc buffer user mapping (GUI_MAP) */
+        user_mapping_multipage_selftest,
+        /* v4.12.0 (P1-20 / §8 #11): sleep_mutex held/transfer/FIFO protocol */
+        sleep_mutex_selftest,
     };
     for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         if (hooks[i]) (void)hooks[i]();
@@ -859,11 +937,53 @@ static void test_dentry_cache(void) {
 static void test_signal_kill_edge(void) {
     log_printf(LOG_LEVEL_INFO, "--- Signal Kill Edge Case Tests ---\n");
 
-    /* kill with invalid signal */
-    if (do_sys_kill(1, 0) == 0) TEST_FAIL("kill with sig=0 should fail");
+    /*
+     * FIXED (v4.12.0): §6.A A3 — the argument rules changed with the
+     * process-group work, and so must these assertions.
+     *
+     *   sig < 0 or sig >= NSIG        -> EINVAL
+     *   sig == 0                      -> the POSIX "does this target exist and
+     *                                    may I signal it" probe: success with no
+     *                                    delivery (kill(pid, 0) was previously
+     *                                    rejected, which broke every shell and
+     *                                    library that probes liveness this way)
+     *   pid <= 0                      -> process group / broadcast (was EINVAL)
+     *
+     * The old test asserted that kill(-1, SIGKILL) must FAIL — the new
+     * semantics broadcast, so keeping that assertion would require the test to
+     * send SIGKILL to the whole system to observe a success.  The group path is
+     * verified with SIGCONT (benign: resumes a stopped task, no-op otherwise)
+     * and the ESRCH case is verified against a group that cannot exist.
+     */
+    if (do_sys_kill(1, -1) == 0 || current->t_errno != EINVAL) {
+        TEST_FAIL("kill with negative signal must be EINVAL");
+    }
     if (do_sys_kill(1, NSIG) == 0) TEST_FAIL("kill with sig=NSIG should fail");
-    if (do_sys_kill(-1, SIGKILL) == 0) TEST_FAIL("kill with pid=-1 should fail");
+
+    /* sig == 0 is an existence/permission probe, not an error. */
+    if (do_sys_kill(1, 0) != 0) {
+        TEST_FAIL("kill(1, 0) liveness probe must succeed");
+    }
+    if (do_sys_kill(99999, 0) == 0 || current->t_errno != ESRCH) {
+        TEST_FAIL("kill(nonexistent pid, 0) must be ESRCH");
+    }
+
+    /* Process-group delivery: own group, explicit -pgid, and broadcast. */
+    if (do_sys_kill(0, SIGCONT) != 0) {
+        TEST_FAIL("kill(0, SIGCONT) must reach the caller's process group");
+    }
+    if (do_sys_kill(-(current ? current->pgid : 1), SIGCONT) != 0) {
+        TEST_FAIL("kill(-pgid, SIGCONT) must reach the caller's process group");
+    }
+    if (do_sys_kill(-1, SIGCONT) != 0) {
+        TEST_FAIL("kill(-1, SIGCONT) broadcast must succeed");
+    }
+    /* A pgid no task can own (pids are capped at 8192). */
+    if (do_sys_kill(-4000000, SIGCONT) == 0 || current->t_errno != ESRCH) {
+        TEST_FAIL("kill() on an empty process group must be ESRCH");
+    }
     TEST_PASS("kill invalid args rejected");
+    TEST_PASS("kill sig=0 liveness probe + process-group delivery");
 
     /* FIXED (v4.3.5): BUG-NEW-03 — Never send SIGKILL to init (pid=1).
      * Killing init hangs the entire system.  Test with SIGUSR1 instead,
@@ -1049,6 +1169,36 @@ static void test_fsck(void) {
                stats.dirs_checked, stats.dirs_errors, stats.dirs_fixed);
 }
 
+/*
+ * FIXED (v4.11.0): AUDIT-§6.B — the old test snapshotted four per-process
+ * counters and then compared each one with itself: NOTHING ran between the
+ * two reads, so the only "assertion" was `x < x` — a tautology that PASSed
+ * even if a counter was never incremented at all (and it PASSed whatever
+ * the scheduler fault injection below did).  The test now drives the real
+ * accounting paths and asserts observable deltas:
+ *
+ *   - current->syscall_count: N dispatches through syscall_trap() (the same
+ *     entry arch/x86_64/syscall.S calls) must add exactly N, and every
+ *     dispatch must return this process's pid;
+ *   - the global PERF_SYSCALL_COUNT folded across all per-CPU slots
+ *     (perf_get_count()) must grow by exactly the same N — handle_syscall()
+ *     does that accounting;
+ *   - current->cpu_ticks: one real schedule_tick() (the PIT/APIC tick
+ *     handler body, including its CPU-ownership and preempt guards) must
+ *     charge the running task at least one tick.  Waiting for a 10 ms wall
+ *     tick would make the test timing-dependent, so the handler is invoked
+ *     directly instead of sleeping;
+ *   - current->cswitch_count: a voluntary yield() must be counted when the
+ *     task is switched back in.
+ *
+ * page_fault_count is the one counter that cannot be driven deterministically
+ * from kernel context: the only fault a kernel task may take on purpose is
+ * the user-copy exception-table fixup (P2-15), which by design bypasses
+ * pf_handler_c() — and therefore the per-task accounting — while a real
+ * unbudgeted kernel fault panics.  It keeps the "never goes backwards"
+ * regression guard below; its accounting is exercised by real user-mode
+ * faults (userspace fault_test / fork COW), not by this kernel-only test.
+ */
 static void test_perf_counters(void) {
     log_printf(LOG_LEVEL_INFO, "--- Process Performance Counter Tests ---\n");
 
@@ -1062,27 +1212,57 @@ static void test_perf_counters(void) {
     uint64_t ticks_before = current->cpu_ticks;
     uint64_t cswitch_before = current->cswitch_count;
 
-    /* Just read some info from sysfs - counts increment */
-    /* Verify counters are incrementing */
-    if (current->syscall_count < syscalls_before) {
-        TEST_FAIL("syscall_count should monotonically increase");
-    }
-    if (current->page_fault_count < pf_before) {
-        TEST_FAIL("page_fault_count should monotonically increase");
-    }
-    if (current->cpu_ticks < ticks_before) {
-        TEST_FAIL("cpu_ticks should monotonically increase");
-    }
-    if (current->cswitch_count < cswitch_before) {
-        TEST_FAIL("cswitch_count should monotonically increase");
+    /* ---- syscall_count + PERF_SYSCALL_COUNT: N real dispatches ---- */
+    {
+        enum { PERF_SYSCALL_PROBES = 8 };
+        int pid = current->pid;
+        uint64_t global_before = perf_get_count(PERF_SYSCALL_COUNT);
+        int ok = 1;
+
+        for (int i = 0; i < PERF_SYSCALL_PROBES; i++) {
+            struct trapframe tf;
+            memset(&tf, 0, sizeof(tf));
+            tf.rax = SYS_GETPID;
+            syscall_trap(&tf);              /* result is placed in tf.rax */
+            if ((int)tf.rax != pid) ok = 0;
+        }
+        ok = ok && current->syscall_count ==
+                       syscalls_before + (uint64_t)PERF_SYSCALL_PROBES;
+        selftest_check("perf: syscall_count counts 8 real syscall dispatches", ok);
+
+        uint64_t global_delta =
+            perf_get_count(PERF_SYSCALL_COUNT) - global_before;
+        selftest_check("perf: PERF_SYSCALL_COUNT counts the same 8 dispatches",
+                       global_delta == (uint64_t)PERF_SYSCALL_PROBES);
     }
 
-    /* Verify non-zero for current process after a few syscalls */
-    if (current->syscall_count == 0) {
-        log_printf(LOG_LEVEL_INFO, "  [WARN] syscall_count is zero (could be okay if this is the first process)");
+    /* ---- cpu_ticks: drive the real tick accounting once ---- */
+    {
+        schedule_tick();
+        selftest_check("perf: cpu_ticks charged by a real schedule_tick()",
+                       current->cpu_ticks >= ticks_before + 1);
     }
 
-    TEST_PASS("performance counters monotonicity");
+    /* ---- cswitch_count: a voluntary yield() round-trip must be counted ---- */
+    {
+        int grew = 0;
+        for (int spin = 0; spin < 8 && !grew; spin++) {
+            yield();
+            grew = current->cswitch_count > cswitch_before;
+        }
+        selftest_check("perf: cswitch_count counts a voluntary yield()", grew);
+    }
+
+    /* ---- Regression guard: no counter may move backwards during the real
+     * accounting work above.  This replaces the old tautology; it is now a
+     * sanity net rather than the whole test. */
+    if (current->syscall_count < syscalls_before ||
+        current->page_fault_count < pf_before ||
+        current->cpu_ticks < ticks_before ||
+        current->cswitch_count < cswitch_before) {
+        TEST_FAIL("performance counters moved backwards during real work");
+    }
+    TEST_PASS("perf: counters monotonic across real accounting work");
 }
 
 /* ================================================================
@@ -1871,27 +2051,49 @@ static void test_regression(void) {
  * syscall paths to detect races, deadlocks, and TOCTOU issues.
  *
  * Test plan:
- *   1. Create 4 concurrent tasks
- *   2. Each task calls a mix of: getpid, write, read, getcwd, brk,
- *      nanosleep in a loop
+ *   1. Create max(CONCURRENT_TASK_COUNT, num_cpus) concurrent tasks, so an
+ *      SMP boot always has at least one worker per online CPU
+ *   2. Each task calls a mix of: getpid, write, open/close, getcwd, brk
+ *      in a loop
  *   3. All tasks must complete without crash, hang, or corruption
- *   4. Verify no memory leaks via kmalloc/kfree tracking
+ *   4. The aggregate iteration count and every worker's exit status are
+ *      asserted (not just "no error flag was set")
+ *
+ * FIXED (v4.11.0): AUDIT-§6.B — this test used to spin on
+ * waitpid(..., WNOHANG) while ignoring BOTH its return value and the exit
+ * status, and it ended with an unconditional PASS as long as no worker had
+ * bumped g_concurrent_errors: a scheduler that never ran a single worker
+ * still PASSed after 5000 pointless yield() calls.  Completion is now
+ * asserted through shared atomic counters (a bounded yield() wait — no
+ * sleep-based polling, and the bound makes a broken scheduler FAIL instead
+ * of hanging the boot), every worker is reaped and its exit status checked,
+ * and the total number of iterations the workers actually executed must
+ * match workers * CONCURRENT_ITERATIONS.
  */
 
 #define CONCURRENT_TASK_COUNT 4
 #define CONCURRENT_ITERATIONS 100
+#define CONCURRENT_MAX_WORKERS MAX_CPUS      /* one worker per CPU at most */
+#define CONCURRENT_WAIT_YIELDS 20000         /* bounded completion wait */
+#define CONCURRENT_REAP_YIELDS 2000          /* bounded per-worker reap wait */
 
-static volatile int g_concurrent_done = 0;
-static volatile int g_concurrent_errors = 0;
+static int g_concurrent_done = 0;            /* atomic: workers finished */
+static int g_concurrent_errors = 0;          /* atomic: worker-side errors */
+static int g_concurrent_iters = 0;           /* atomic: iterations run */
 
 static void concurrent_worker(void) {
     int id = (int)current->pid;
     char buf[64];
+    int iters = 0;
 
-    for (int i = 0; i < CONCURRENT_ITERATIONS && !g_concurrent_errors; i++) {
+    for (int i = 0; i < CONCURRENT_ITERATIONS &&
+                    !__atomic_load_n(&g_concurrent_errors, __ATOMIC_RELAXED); i++) {
         /* Mix of harmless syscalls */
         int p = (int)current->pid;
-        if (p <= 0) { g_concurrent_errors++; do_exit_current(1); return; }
+        if (p <= 0) {
+            __atomic_add_fetch(&g_concurrent_errors, 1, __ATOMIC_SEQ_CST);
+            break;
+        }
 
         /* Write to /dev/null or a pipe */
         struct file *fd = vfs_open("/dev/null", 0);
@@ -1908,47 +2110,83 @@ static void concurrent_worker(void) {
             cwd[sizeof(cwd) - 1] = '\0';
         }
 
-        /* Small sleep to yield */
+        /* Small delay so the workers interleave */
         for (volatile int j = 0; j < 1000; j++) asm volatile("pause");
 
         /* brk - query current break */
         (void)current->brk;
+        iters++;
     }
-    g_concurrent_done++;
-    do_exit_current(0);
+
+    __atomic_add_fetch(&g_concurrent_iters, iters, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_concurrent_done, 1, __ATOMIC_SEQ_CST);
+    /* Exit status only says "this worker ran its whole loop": the parent
+     * asserts both the status and the aggregate iteration count. */
+    do_exit_current(iters == CONCURRENT_ITERATIONS ? 0 : 1);
 }
 
 static void test_concurrent_stress(void) {
-    log_printf(LOG_LEVEL_INFO, "selftest: concurrent stress test (%d tasks x %d iters)...\n",
-               CONCURRENT_TASK_COUNT, CONCURRENT_ITERATIONS);
+    int ncpu = (num_cpus > 0) ? num_cpus : 1;
+    if (ncpu > CONCURRENT_MAX_WORKERS) ncpu = CONCURRENT_MAX_WORKERS;
+    int workers = (CONCURRENT_TASK_COUNT > ncpu) ? CONCURRENT_TASK_COUNT : ncpu;
 
-    g_concurrent_done = 0;
-    g_concurrent_errors = 0;
+    log_printf(LOG_LEVEL_INFO,
+               "selftest: concurrent stress test (%d tasks x %d iters, %d CPU(s))...\n",
+               workers, CONCURRENT_ITERATIONS, ncpu);
 
-    int pids[CONCURRENT_TASK_COUNT];
-    for (int i = 0; i < CONCURRENT_TASK_COUNT; i++) {
+    __atomic_store_n(&g_concurrent_done, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_concurrent_errors, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_concurrent_iters, 0, __ATOMIC_SEQ_CST);
+
+    int pids[CONCURRENT_MAX_WORKERS];
+    int created = 0;
+    for (int i = 0; i < workers; i++) {
         struct task_struct *t = create_task(concurrent_worker);
-        if (!t) {
-            TEST_FAIL("concurrent task creation failed");
-            return;
+        if (!t) break;
+        pids[created++] = t->pid;
+    }
+    if (created != workers) {
+        /* Reap the workers that do exist so they cannot outlive the test. */
+        for (int i = 0; i < created; i++) {
+            int status = 0;
+            for (int spin = 0; spin < CONCURRENT_REAP_YIELDS; spin++) {
+                yield();
+                if (waitpid(pids[i], &status, WNOHANG) == pids[i]) break;
+            }
         }
-        pids[i] = t->pid;
+        TEST_FAIL("concurrent stress test: task creation failed");
     }
 
-    /* Wait for all tasks */
-    for (int i = 0; i < CONCURRENT_TASK_COUNT; i++) {
-        int status;
-        for (int spin = 0; spin < 5000; spin++) {
+    /* Wait for completion on the shared counter: yield() is a real context
+     * switch (no wall-clock sleep), and the bound turns "workers never ran"
+     * into a FAIL instead of a hung boot. */
+    for (int spin = 0; spin < CONCURRENT_WAIT_YIELDS; spin++) {
+        if (__atomic_load_n(&g_concurrent_done, __ATOMIC_ACQUIRE) >= workers) break;
+        yield();
+    }
+
+    int reaped = 0, bad_status = 0;
+    for (int i = 0; i < workers; i++) {
+        int status = -1;
+        int got = -1;
+        for (int spin = 0; spin < CONCURRENT_REAP_YIELDS; spin++) {
             yield();
-            if (waitpid(pids[i], &status, WNOHANG) == pids[i]) break;
+            got = waitpid(pids[i], &status, WNOHANG);
+            if (got == pids[i]) break;
+        }
+        if (got == pids[i]) {
+            reaped++;
+            if (status != 0) bad_status++;
         }
     }
 
-    if (g_concurrent_errors > 0) {
-        TEST_FAIL("concurrent stress test had errors");
-    } else {
-        TEST_PASS("concurrent stress test");
-    }
+    selftest_check("concurrent stress: all workers completed and were reaped",
+                   __atomic_load_n(&g_concurrent_done, __ATOMIC_ACQUIRE) == workers &&
+                   reaped == workers && bad_status == 0 &&
+                   __atomic_load_n(&g_concurrent_errors, __ATOMIC_ACQUIRE) == 0);
+    selftest_check("concurrent stress: every worker executed all iterations",
+                   __atomic_load_n(&g_concurrent_iters, __ATOMIC_ACQUIRE) ==
+                   workers * CONCURRENT_ITERATIONS);
 }
 
 /* ================================================================

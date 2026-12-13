@@ -44,6 +44,7 @@
 #include "sysv_ipc.h"
 #include "mem.h"
 #include "pagetable.h"
+#include "smp.h"               /* FIXED (v4.11.0): P0-5 — smp_tlb_shootdown_ex */
 #include "aslr.h"              /* ASLR_MMAP_BASE / ASLR_MMAP_LIMIT */
 #include "signal.h"
 #include "perf.h"
@@ -98,6 +99,69 @@ static void ipc_perm_init(struct ipc_perm *perm, int key, int mode) {
 }
 
 /* ================================================================
+ * FIXED (v4.11.0): P0-5 closure — confirmed release of SHM page references.
+ *
+ * Every shmat() installs PTEs for the segment's pages and unmap_page() (in
+ * shmdt / task exit / rollback) invalidates them, but unmap_page()'s
+ * single-page TLB shootdown result is not visible to this file: the old code
+ * dropped the page references unconditionally.  If that shootdown hit one of
+ * the give-up paths (TLB mailbox busy / ACK timeout), a remote CPU may still
+ * translate the old attach address to the page; once the last reference is
+ * dropped (shm_release_segment after IPC_RMID / last detach) the page goes
+ * back to the buddy allocator while that stale translation is live →
+ * cross-process UAF.
+ *
+ * Same policy as syscall.c/swap.c: one full-flush broadcast (a superset of
+ * every single-page invalidation) is issued and the references are dropped
+ * only when every online CPU confirmed it.  When it cannot be confirmed the
+ * references are deliberately LEAKED (rate-limited WARN) — a leak can never
+ * be a UAF.  A single retry covers the transient give-up paths.
+ *
+ * NOTE: this helper is also used by shm_release_segment(), the only place a
+ * segment page can actually reach ref_count 0 and be freed.  Held shm_lock is
+ * not a problem: the TLB IPI handler takes no locks, and no IRQ-context path
+ * acquires shm_lock.
+ * ================================================================ */
+static uint64_t shm_tlb_leaked_refs;   /* rate limit + diagnostics */
+
+static int shm_tlb_full_flush_confirmed(struct tlb_flush_fail *fail) {
+    memset(fail, 0, sizeof(*fail));
+    if (smp_tlb_shootdown_ex(1, 0, fail) == 0) return 1;
+    /* Give-up paths are transient; one more attempt with a fresh request. */
+    memset(fail, 0, sizeof(*fail));
+    return smp_tlb_shootdown_ex(1, 0, fail) == 0;
+}
+
+/* Drop one reference for each non-NULL page in @pages[].
+ * The caller must have already unmapped the corresponding PTEs. */
+static void shm_tlb_confirmed_putrefs(void *const *pages, uint32_t n,
+                                      const char *where) {
+    if (!pages || n == 0) return;
+
+    struct tlb_flush_fail fail;
+    if (shm_tlb_full_flush_confirmed(&fail)) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (pages[i]) (void)page_ref_dec((uint64_t)(uintptr_t)pages[i]);
+        }
+        return;
+    }
+
+    uint32_t leaked = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (pages[i]) leaked++;
+    }
+    shm_tlb_leaked_refs += leaked;
+    if (shm_tlb_leaked_refs <= 4 || (shm_tlb_leaked_refs & 0x3F) == 0) {
+        log_printf(LOG_LEVEL_WARN,
+                   "shm: TLB full flush unconfirmed (mask=0x%x) in %s; leaking "
+                   "%u page ref(s) instead of freeing them below a live remote "
+                   "translation (total leaked=%llu)\n",
+                   (unsigned)fail.mask, where ? where : "shm",
+                   (unsigned)leaked, (unsigned long long)shm_tlb_leaked_refs);
+    }
+}
+
+/* ================================================================
  * Shared memory
  * ================================================================ */
 
@@ -118,10 +182,14 @@ static void shm_release_segment(struct shm_segment *seg) {
     if (*pp) *pp = seg->next;
 
     if (seg->pages) {
-        for (uint32_t i = 0; i < seg->num_pages; i++) {
-            if (seg->pages[i])
-                (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[i]);
-        }
+        /* FIXED (v4.11.0): P0-5 closure — a concurrently detached attach may
+         * have hit an unconfirmed TLB shootdown, in which case its mapping
+         * reference was deliberately leaked (see shm_tlb_confirmed_putrefs).
+         * Releasing the segment's own references only after a confirmed
+         * full flush keeps the "no freed page below a live remote
+         * translation" invariant here as well. */
+        shm_tlb_confirmed_putrefs(seg->pages, seg->num_pages,
+                                  "shm_release_segment");
         kfree(seg->pages);
     }
     kfree(seg);
@@ -293,8 +361,11 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
          * segment (with its pages) leaked forever.  Roll the mapping back. */
         for (uint32_t j = 0; j < npages; j++) {
             unmap_page(current->cr3, map_va + (uint64_t)j * PAGE_SIZE);
-            (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[j]);
         }
+        /* FIXED (v4.11.0): P0-5 closure — the loop above installed and then
+         * unmapped these PTEs, so the TLB invalidation must be confirmed
+         * before the references taken at line ~342 are dropped. */
+        shm_tlb_confirmed_putrefs(seg->pages, npages, "shmat rollback");
         spin_unlock(&shm_lock);
         current->t_errno = ENOMEM;
         return -1;
@@ -318,11 +389,14 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
 static void shm_detach(struct shm_attach *att, struct shm_attach *prev) {
     for (uint32_t i = 0; i < att->num_pages; i++) {
         unmap_page(att->task->cr3, att->va + (uint64_t)i * PAGE_SIZE);
-        /* FIXED (v4.6.0): RPT-§4.5/§5.2 — drop the mapping reference; the
-         * segment keeps its own reference until shm_release_segment(). */
-        if (att->seg && att->seg->pages)
-            (void)page_ref_dec((uint64_t)(uintptr_t)att->seg->pages[i]);
     }
+    /* FIXED (v4.6.0): RPT-§4.5/§5.2 — drop the mapping references; the
+     * segment keeps its own reference until shm_release_segment().
+     * FIXED (v4.11.0): P0-5 closure — only after the unmaps above have been
+     * confirmed on every CPU; otherwise the references are leaked on purpose
+     * (a leak can never be a UAF). */
+    if (att->seg && att->seg->pages)
+        shm_tlb_confirmed_putrefs(att->seg->pages, att->num_pages, "shmdt");
 
     /* Unlink the exact VMA for this attach. */
     spin_lock(&att->task->vma_lock);
@@ -364,8 +438,12 @@ long sys_shmdt(const void *shmaddr) {
 long sys_shmctl(int shmid, int cmd, void *buf) {
     spin_lock(&shm_lock);
     struct shm_segment *seg;
+    /* FIXED (v4.11.0): P2-23 — do not resolve a segment already marked
+     * IPC_RMID.  shmat()/shmdt() filtered `deleted`, shmctl() did not, so
+     * IPC_STAT/IPC_SET and a second IPC_RMID could still operate on a
+     * destroyed id (and stat it as if it were live). */
     for (seg = shm_list; seg; seg = seg->next)
-        if (seg->id == shmid) break;
+        if (seg->id == shmid && !seg->deleted) break;
     if (!seg) { spin_unlock(&shm_lock); current->t_errno = EINVAL; return -1; }
 
     switch (cmd) {
@@ -441,9 +519,11 @@ void sysv_ipc_exit(struct task_struct *t) {
              * map the page keep their own reference). */
             for (uint32_t i = 0; i < att->num_pages; i++) {
                 unmap_page(t->cr3, att->va + (uint64_t)i * PAGE_SIZE);
-                if (seg && seg->pages)
-                    (void)page_ref_dec((uint64_t)(uintptr_t)seg->pages[i]);
             }
+            /* FIXED (v4.11.0): P0-5 closure — same policy as shm_detach(). */
+            if (seg && seg->pages)
+                shm_tlb_confirmed_putrefs(seg->pages, att->num_pages,
+                                          "exit");
             seg->nattch--;
             seg->dtime = perf.uptime_ticks;
             if (prev) prev->next = next; else shm_attach_list = next;

@@ -52,6 +52,28 @@ static volatile uint32_t ap_online_count = 0;
  * per CPU; they are only used by critical exception handlers. */
 static uint8_t ap_ist_stacks[MAX_CPUS][3][4096] __attribute__((aligned(16)));
 
+/*
+ * FIXED (v4.11.0): P1-3 — dedicated ring-0 (RSP0) interrupt stack for each
+ * AP, 16 KiB like the BSP's `int_stack` in arch/x86_64/tss.S.
+ *
+ * The AP TSS used to point RSP0 and IST1 (#DF) at the SAME 4 KiB stack top
+ * in ap_ist_stacks[].  A ring-3 interrupt taken on an AP grows the interrupt
+ * frame down from RSP0; if the handler then faults in a way that raises #DF,
+ * the CPU switches to IST1 — the same address — and its frame overwrites the
+ * in-progress interrupt frame, so the handler returns into a destroyed
+ * context.  The 4 KiB size also made an ordinary nested interrupt easily
+ * overflow into the neighbouring per-CPU stacks.  RSP0 is now independent
+ * and 16 KiB (matches the BSP layout); the IST stacks stay separate and are
+ * only used by #DF/NMI/#MC.
+ *
+ * Static BSS on purpose: the stacks must be valid from the AP's very first
+ * ring-0 transition, before any allocator guarantee (smp_init early-boot
+ * allocation order must not matter here).
+ */
+#define AP_RSP0_STACK_SIZE (16 * 1024)
+static uint8_t ap_rsp0_stacks[MAX_CPUS][AP_RSP0_STACK_SIZE]
+    __attribute__((aligned(16)));
+
 /* Write a 64-bit value at a byte offset in the 104-byte TSS (unaligned
  * offsets are legal on x86; memcpy keeps the store type-safe). */
 static void tss_write64(uint8_t *tss, unsigned off, uint64_t value) {
@@ -235,91 +257,21 @@ extern void ap_entry(void);
  *   [0x03F0] Data fields: PML4 pointer, stack pointer, cpu_id, entry point
  * ================================================================ */
 
-/*
- * Build the trampoline code as a byte array.
- * This is hand-assembled x86 machine code because the trampoline
- * starts in 16-bit real mode, which the compiler can't target.
- */
-
 /* Offsets for data fields in trampoline page */
 #define TRAMP_DATA_PML4     0x03F0
 #define TRAMP_DATA_STACK    0x03F8
 #define TRAMP_DATA_ENTRY    0x03E8  /* ap_entry address (before PML4, no overlap) */
 
-static const uint8_t trampoline_code[] __attribute__((unused)) = {
-    /* ============================================
-     * Offset 0x0000: 16-bit real mode code
-     * ============================================ */
-    /* Disable interrupts */
-    0xFA,                         /* cli */
-    /* Clear direction flag */
-    0xFC,                         /* cld */
-    /* Set DS to 0 */
-    0x31, 0xC0,                   /* xor %ax, %ax */
-    0x8E, 0xD8,                   /* mov %ax, %ds */
-    0x8E, 0xC0,                   /* mov %ax, %es */
-    0x8E, 0xD0,                   /* mov %ax, %ss */
-    /* Load temporary GDT pointer (located at 0x8000 + 0x0300) */
-    /* lgdt [gdt_desc] */
-    0x66, 0x0F, 0x01, 0x16,       /* lgdtl [xxxx] */
-    0x00, 0x03,                   /* offset 0x0300 (relative to DS=0) */
-    0x00, 0x00,                   /* base = 0x8000, so [0x8300] */
-    /* Actually, lgdt in real mode: the offset in the GDT descriptor
-     * is the linear address. We need to put the right value in the
-     * GDT descriptor. Let's use a different approach: set the GDT
-     * descriptor at 0x83F0 with the correct linear address. */
-    /* Let's just hardcode the lgdt with a 6-byte descriptor at 0x83F8 */
-    /* We'll pre-fill the descriptor at runtime. Skip this for now. */
-
-    /* Enable A20 line via keyboard controller */
-    0xE4,                         /* in $0x64, %al */
-    0xA8, 0x02,                   /* test $2, %al */
-    0x75, 0xFA,                   /* jnz -6 (wait for input buffer empty) */
-    0xB0, 0xD1,                   /* mov $0xD1, %al */
-    0xE6, 0x64,                   /* out %al, $0x64 */
-    0xE4, 0x64,                   /* in $0x64, %al */
-    0xA8, 0x02,                   /* test $2, %al */
-    0x75, 0xFA,                   /* jnz -6 */
-    0xB0, 0xDF,                   /* mov $0xDF, %al */
-    0xE6, 0x60,                   /* out %al, $0x60 */
-    0xE4, 0x64,                   /* in $0x64, %al */
-    0xA8, 0x02,                   /* test $2, %al */
-    0x75, 0xFA,                   /* jnz -6 */
-
-    /* Load GDT descriptor (linear address = 0x8300, limit = 0x0027) */
-    /* The GDT descriptor is at 0x83F8, which we fill at runtime */
-    0x0F, 0x01, 0x16,             /* lgdt [0x83F8] */
-    0xF8, 0x83,
-
-    /* Set PE bit in CR0 */
-    0x0F, 0x20, 0xC0,             /* mov %cr0, %eax */
-    0x66, 0x83, 0xC8, 0x01,       /* or $1, %eax */
-    0x0F, 0x22, 0xC0,             /* mov %eax, %cr0 */
-
-    /* Far jump to 32-bit code segment (selector 0x10) */
-    0x66, 0xEA,                   /* ljmp $0x0010, $prot32_start */
-    0x00, 0x01, 0x00, 0x00,       /* offset = 0x0100 */
-    0x10, 0x00,                   /* selector = 0x10 */
-
-    /*
-     * PAD to 0x0100
-     */
-};
-
-/* We need to build the trampoline dynamically at runtime because
- * the GDT descriptor contains the linear address and the 64-bit
- * entry address varies. Let's use a simpler approach: write the
- * trampoline as a function that gets compiled with the kernel,
- * and just copy it to 0x8000. But it needs to be 16-bit code...
- *
- * Best approach: use a minimal 16-bit trampoline in raw bytes,
- * with the variable parts (GDT base, PML4, stack, entry) filled
- * at runtime. The rest of the trampoline is static.
- *
- * Actually, let's take an even simpler approach: the trampoline
- * code is small enough that we can write it all in C as inline
- * data, with the 16-bit part handling the mode switch and the
- * 64-bit part being a simple jump to the C entry point.
+/*
+ * FIXED (v4.12.0): §6.B B9 — a `static const uint8_t trampoline_code[]` used
+ * to sit here: a hand-assembled prototype of the AP startup code that nothing
+ * ever read (build_trampoline() emits the real bytes below, one opcode at a
+ * time, because the variable fields are patched at runtime).  It carried an
+ * __attribute__((unused)) and a long, half-written commentary about an
+ * approach that was abandoned ("Let's just hardcode... Skip this for now.").
+ * A reader could not tell which of the two representations was authoritative,
+ * and the dead one contained an lgdt that was never correct.  Deleted; the
+ * live builder's comments describe the layout.
  */
 
 /*
@@ -379,16 +331,20 @@ static void build_trampoline(uint64_t pml4_phys) {
     /* mov %ax, %ss */
     tramp[off++] = 0x8E; tramp[off++] = 0xD0;
 
-    /* DBG-MARKER-1: entered 16-bit trampoline (write 1 to 0x4F4) */
-    tramp[off++] = 0xC6; tramp[off++] = 0x06; tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x01;
+    /* DBG-MARKER-1: entered 16-bit trampoline (marker = 1).
+     * FIXED (v4.11.0): P2-10 — the progress marker used to live at physical
+     * 0x4F4, inside the BIOS Data Area (a firmware-reserved region on real
+     * hardware).  It now lives in this trampoline page's own data area at
+     * offset 0x03D8, which every mode can address directly. */
+    tramp[off++] = 0xC6; tramp[off++] = 0x06; tramp[off++] = 0xD8; tramp[off++] = 0x83; tramp[off++] = 0x01;
 
     /* Enable A20 via fast method (port 0x92) */
     tramp[off++] = 0xE4; tramp[off++] = 0x92;  /* in $0x92, %al */
     tramp[off++] = 0x0C; tramp[off++] = 0x02;  /* or $2, %al */
     tramp[off++] = 0xE6; tramp[off++] = 0x92;  /* out %al, $0x92 */
 
-    /* DBG-MARKER-2: A20 done, about to load GDT + set PE (write 2 to 0x4F4) */
-    tramp[off++] = 0xC6; tramp[off++] = 0x06; tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x02;
+    /* DBG-MARKER-2: A20 done, about to load GDT + set PE (marker = 2) */
+    tramp[off++] = 0xC6; tramp[off++] = 0x06; tramp[off++] = 0xD8; tramp[off++] = 0x83; tramp[off++] = 0x02;
 
     /* Load GDT descriptor: lgdt [cs:0x83F8] — 0x66 0x0F 0x01 0x16 0xF8 0x83 */
     /* Actually, in 16-bit mode: 0F 01 /2 = lgdt m16&32 */
@@ -420,9 +376,12 @@ static void build_trampoline(uint64_t pml4_phys) {
      * ============================================ */
     off = 0x0100;
 
-    /* DBG-MARKER-3: entered 32-bit protected mode (write 3 to 0x4F4) */
+    /* DBG-MARKER-3: entered 32-bit protected mode (marker = 3).
+     * mov byte ptr [0x83D8], 3 — absolute addressing is valid in 32-bit
+     * compatibility mode (the 64-bit RIP-relative form only starts after
+     * the far jump below). */
     tramp[off++] = 0xC6; tramp[off++] = 0x05;   /* mov byte ptr [disp32], imm8 */
-    tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* addr 0x4F4 */
+    tramp[off++] = 0xD8; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;  /* addr 0x83D8 */
     tramp[off++] = 0x03;  /* imm8 = 3 */
 
     /* Load data segments with 32-bit data selector (0x18) */
@@ -469,10 +428,11 @@ static void build_trampoline(uint64_t pml4_phys) {
     tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x00; tramp[off++] = 0x80;
     tramp[off++] = 0x0F; tramp[off++] = 0x22; tramp[off++] = 0xC0;  /* mov %eax, %cr0 */
 
-    /* DBG-MARKER-4: paging enabled, long mode active (write 4 to 0x4F4).
-     * Code is identical in 16/32/64-bit modes: C6 05 disp32 imm8. */
+    /* DBG-MARKER-4: paging enabled, long mode active (marker = 4).
+     * Still 32-bit compatibility mode here, so C6 05 disp32 imm8 is an
+     * absolute store to the trampoline page's marker slot (0x83D8). */
     tramp[off++] = 0xC6; tramp[off++] = 0x05;
-    tramp[off++] = 0xF4; tramp[off++] = 0x04; tramp[off++] = 0x00; tramp[off++] = 0x00;
+    tramp[off++] = 0xD8; tramp[off++] = 0x83; tramp[off++] = 0x00; tramp[off++] = 0x00;
     tramp[off++] = 0x04;
 
     /* Far jump to 64-bit code (selector 0x20 = 64-bit code) */
@@ -888,22 +848,32 @@ void ap_entry(void) {
  * ================================================================ */
 
 /* ================================================================
- * AP-startup progress marker (physical 0x4F4)
+ * AP-startup progress marker (trampoline page, offset 0x03D8)
  *
  * Written by the 16/32-bit trampoline as it climbs through real mode,
  * protected mode and long mode, then read by the BSP to see how far an
- * AP got.  The address is routed through a volatile integer before the
- * dereference: GCC's -Warray-bounds otherwise treats the hardcoded
- * constant as dereferencing a zero-sized object at address zero and
- * emits a false positive ("source object is likely at address zero").
+ * AP got.
+ *
+ * FIXED (v4.11.0): P2-10 — the marker used to be physical 0x4F4, which is
+ * inside the BIOS Data Area (EBDA/low-memory firmware state).  Writing
+ * there can corrupt firmware-owned data on real hardware and is outside the
+ * trampoline block this kernel owns.  The marker now lives in the
+ * trampoline page itself (TRAMPOLINE_ADDR + 0x03D8, the 8 spare bytes
+ * between the AP stack-top field at 0x03D0 and the GS-base field at
+ * 0x03E0), so the trampoline no longer touches firmware memory at all.
+ *
+ * The address is routed through a volatile integer before the dereference
+ * for the same -Warray-bounds reason as before.
  * ================================================================ */
+#define AP_MARKER_PHYS (TRAMPOLINE_ADDR + 0x03D8ULL)
+
 static uint8_t ap_marker_get(void) {
-    volatile uintptr_t a = 0x4F4;
+    volatile uintptr_t a = (uintptr_t)AP_MARKER_PHYS;
     return *(volatile uint8_t *)a;
 }
 
 static void ap_marker_set(uint8_t v) {
-    volatile uintptr_t a = 0x4F4;
+    volatile uintptr_t a = (uintptr_t)AP_MARKER_PHYS;
     *(volatile uint8_t *)a = v;
 }
 
@@ -916,10 +886,18 @@ static void smp_init_percpu(int cpu_id) {
     /* FIXED (v4.6.0): RPT-§8.3 — program this CPU's TSS before it is
      * loaded with `ltr`: RSP0 (ring-0 stack for privilege transitions),
      * IST1 (#DF), IST2 (NMI) and IST3 (#MC).  All four point into the
-     * per-CPU IST stack block; the AP runs no user task today, but a
-     * ring-3 interrupt (or any IST exception) must never load RSP=0. */
+     * per-CPU stack block; the AP runs no user task today, but a
+     * ring-3 interrupt (or any IST exception) must never load RSP=0.
+     *
+     * FIXED (v4.11.0): P1-3 — RSP0 gets its OWN 16 KiB stack.  It used to
+     * share ap_ist_stacks[cpu_id][0] with IST1 (#DF), so a #DF raised while
+     * an interrupt frame was being built on RSP0 overwrote that frame (and
+     * 4 KiB was easy to overflow).  RSP0 is re-programmed per task by
+     * schedule() once this CPU runs user code; this is the safe value for
+     * the window before the first task switch. */
     tss_write64(cpu->tss, 0x04,
-                (uint64_t)(uintptr_t)&ap_ist_stacks[cpu_id][0][0] + 4096); /* RSP0 */
+                (uint64_t)(uintptr_t)&ap_rsp0_stacks[cpu_id][0] +
+                AP_RSP0_STACK_SIZE); /* RSP0 */
     tss_write64(cpu->tss, 0x24,
                 (uint64_t)(uintptr_t)&ap_ist_stacks[cpu_id][0][0] + 4096); /* IST1 (#DF) */
     tss_write64(cpu->tss, 0x2C,
@@ -1457,14 +1435,21 @@ void smp_init(void *mb_info) {
                   i, (unsigned)ap_gs_base, (unsigned)ap_stack_top);
         lapic_start_ap(apic_ids[i], (uint32_t)TRAMPOLINE_ADDR);
         g_apic_step = 11;
-        log_trace("SMPS: lapic_start_ap returned, 0x4F4=0x%x\n",
+        log_trace("SMPS: lapic_start_ap returned, marker=0x%x\n",
                   (unsigned)ap_marker_get());
         log_printf(LOG_LEVEL_INFO, "smp: lapic_start_ap returned (step=%d)\n", g_apic_step);
 
-        /* Wait for AP to come online (with timeout) */
-        /* FIXED (v4.3.0): NEW-27 AP-TIMEOUT — timeout prevents infinite
-         * hang if AP never starts. */
-        int timeout = 10000;  /* reduced for debug (was 1000000) */
+        /* Wait for AP to come online (with timeout).
+         * FIXED (v4.3.0): NEW-27 AP-TIMEOUT — timeout prevents infinite
+         * hang if AP never starts.
+         * FIXED (v4.11.0): P2-6 — 10,000 (a debug leftover from
+         * v4.10.x, originally 1,000,000) is far too short under TCG or on a
+         * slow machine: the AP has to climb the real-mode/protected-mode/
+         * long-mode trampoline and initialise its LAPIC/IDT first, so a
+         * healthy but slow AP could be misreported as "failed to start".
+         * Restore the 1,000,000-iteration budget (still bounded, so a truly
+         * dead AP only delays boot instead of hanging it). */
+        int timeout = 1000000;  /* bounded; was reduced to 10000 for debug */
         while (ap_online_count <= (uint32_t)i && timeout > 0) {
             timeout--;
             /* Small delay */
@@ -1484,8 +1469,8 @@ void smp_init(void *mb_info) {
         if (timeout <= 0) {
             log_printf(LOG_LEVEL_WARN, "smp: CPU %d failed to start (timeout)\n", i);
             log_printf(LOG_LEVEL_WARN,
-                       "smp: trampoline phase marker at 0x4F4 = %d\n",
-                       ap_marker_get());
+                       "smp: trampoline phase marker at 0x%llx = %d\n",
+                       (unsigned long long)AP_MARKER_PHYS, ap_marker_get());
         }
     }
 
@@ -1593,8 +1578,32 @@ struct tlb_mailbox {
 
 static struct tlb_mailbox tlb_mbox[MAX_CPUS];
 #define TLB_FLAG_ALL      1u
-#define TLB_BUSY_SPINS    2000000u   /* ~ms on TCG: give up acquiring a busy mailbox */
+/*
+ * FIXED (v4.11.0): P0-5 — the busy-acquire budget is now the same order of
+ * magnitude as the ACK budget.  An in-flight request only holds a mailbox
+ * for the duration of one remote flush plus its own ACK wait, so giving up
+ * after ~1/10 of the ACK budget was far too eager: two CPUs doing page-table
+ * work could occupy each other's mailboxes for a moment and the loser
+ * silently skipped the invalidation (audit finding: "mailbox CPU N busy,
+ * skip").  A skipped target can never be confirmed, so it now also feeds the
+ * deferred-free queue instead of freeing the page.
+ */
+#define TLB_BUSY_SPINS    20000000u  /* same order as TLB_ACK_SPINS */
 #define TLB_ACK_SPINS     20000000u  /* bounded wait so a wedged CPU cannot hang us */
+
+/*
+ * FIXED (v4.11.0): P0-5 — highest request generation this CPU is known to
+ * have executed as a FULL TLB flush.  A full flush is a superset of any
+ * single-page invalidation, so it also retires every deferred page whose
+ * failed request targeted this CPU with an older generation.
+ *
+ * Written in two places:
+ *   - the remote IPI handler, after it actually performed the flush (this
+ *     also covers a late ACK of a request the sender already abandoned);
+ *   - the sender, after it observed the ACK (covers a handler that ran
+ *     before this bookkeeping existed in the sender path).
+ */
+static volatile uint32_t tlb_full_gen[MAX_CPUS];
 
 static int tlb_mbox_acquire(int cpu) {
     uint32_t spins = 0;
@@ -1622,22 +1631,44 @@ static void tlb_flush_local(int all, uint64_t vaddr) {
 }
 
 /*
+ * smp_tlb_fullflush_gen: newest FULL TLB flush this CPU is known to have
+ * executed (see the tlb_full_gen comment above).  Read by the deferred-free
+ * drain in the page-table layer.
+ */
+uint32_t smp_tlb_fullflush_gen(int cpu) {
+    if (cpu < 0 || cpu >= MAX_CPUS) return 0;
+    return __atomic_load_n(&tlb_full_gen[cpu], __ATOMIC_ACQUIRE);
+}
+
+/*
  * Common implementation of both public entry points.  @all: flush the whole
  * TLB on every CPU; otherwise invalidate the single page @vaddr.
  * @vaddr == 0 means "nothing to do locally" for the single-page case.
+ * @fail (optional): receives the set of CPUs whose invalidation could not be
+ * confirmed plus the generation a later full flush must reach for each.
+ * Returns 0 when every online target confirmed the invalidation, -1
+ * otherwise.
  */
-static void tlb_shootdown_common(int all, uint64_t vaddr) {
+static int tlb_shootdown_common(int all, uint64_t vaddr,
+                                struct tlb_flush_fail *fail) {
     int my_cpu = smp_get_cpu_id();
     if (my_cpu < 0 || my_cpu >= MAX_CPUS) my_cpu = 0;
 
+    if (fail) {
+        fail->mask = 0;
+        for (int c = 0; c < TLB_FLUSH_FAIL_MAX_CPUS; c++) fail->gen[c] = 0;
+    }
+
     if (num_cpus <= 1) {
         tlb_flush_local(all, vaddr);
-        return;
+        return 0;
     }
 
     int targets = 0;
+    int unconfirmed = 0;
     int cpus[MAX_CPUS];
     uint32_t gens[MAX_CPUS];
+    int was_all[MAX_CPUS];
 
     /* Publish requests and send IPIs with interrupts disabled so this CPU
      * cannot be preempted between the mailbox write and the IPI. */
@@ -1646,8 +1677,23 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
         if (i == my_cpu) continue;
         if (!cpu_data[i].online) continue;
         if (tlb_mbox_acquire(i) != 0) {
-            /* Another shootdown has been in flight on that target for an
-             * implausibly long time: skip it rather than deadlock. */
+            /*
+             * Another shootdown has been in flight on that target for an
+             * implausibly long time (the budget now matches the ACK budget):
+             * skip it rather than deadlock, but mark the target UNCONFIRMED —
+             * the caller must not release a page on the strength of this
+             * call.  The in-flight request has generation g and was
+             * published before this CPU needed the invalidation, and it may
+             * already have been executed earlier; only a strictly newer FULL
+             * flush proves the target re-executed the invalidation after our
+             * need, hence g + 1.
+             */
+            uint32_t g = __atomic_load_n(&tlb_mbox[i].gen, __ATOMIC_ACQUIRE);
+            if (fail) {
+                fail->mask |= (1u << i);
+                fail->gen[i] = g + 1u;
+            }
+            unconfirmed = 1;
             log_printf(LOG_LEVEL_WARN, "tlb: mailbox CPU %d busy, skip\n", i);
             continue;
         }
@@ -1655,11 +1701,14 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
         tlb_mbox[i].flags = all ? TLB_FLAG_ALL : 0u;
         __sync_synchronize();                    /* publish before gen */
         gens[targets] = __sync_add_and_fetch(&tlb_mbox[i].gen, 1u);
+        was_all[targets] = all;
         cpus[targets] = i;
         targets++;
         smp_send_ipi(i, IPI_TLB_VECTOR);
     }
-    /* Local invalidation happens before waiting for the ACKs. */
+    /* Local invalidation happens before waiting for the ACKs.  It runs even
+     * when every mailbox acquisition failed above, so this CPU's own view is
+     * never stale. */
     tlb_flush_local(all, vaddr);
 
     /*
@@ -1686,7 +1735,8 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
         int cpu = cpus[k];
         uint32_t spins = 0;
         int retry = 0;
-        while (__sync_fetch_and_add(&tlb_mbox[cpu].ack, 0u) != gens[k]) {
+        int gave_up = 0;
+        while (__atomic_load_n(&tlb_mbox[cpu].ack, __ATOMIC_ACQUIRE) != gens[k]) {
             asm volatile ("pause" ::: "memory");
             if (++spins > TLB_ACK_SPINS) {
                 /*
@@ -1726,6 +1776,7 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
                                tgt_depth, tgt_lock, tgt_op);
                     tlb_mbox[cpu].vaddr = 0;
                     tlb_mbox[cpu].flags = TLB_FLAG_ALL;
+                    was_all[k] = 1;      /* retries are always full flushes */
                     __sync_synchronize();
                     gens[k] = __sync_add_and_fetch(&tlb_mbox[cpu].gen, 1u);
                     smp_send_ipi(cpu, IPI_TLB_VECTOR);
@@ -1752,40 +1803,110 @@ static void tlb_shootdown_common(int all, uint64_t vaddr) {
                 {
                     uint32_t used = __atomic_load_n(&mcs_slot_used[cpu],
                                                     __ATOMIC_ACQUIRE);
+                    int printed = 0;
                     for (int si = 0; si < MCS_SLOTS_PER_CPU; si++) {
                         if (!(used & (1u << si))) continue;
+                        /* FIXED (v4.12.0): §11.2 — suppress the all-zero line.
+                         * mcs_slot_alloc() now publishes lock/caller before the
+                         * used bit, so a fully-zero frame can no longer be a
+                         * normal transient; if one is seen it is a real
+                         * corruption report, not breadcrumb noise.  Mapping
+                         * the slot index to its node also tells the reader
+                         * whether it was still queued or already handed over. */
+                        if (mcs_holders[cpu][si].lock == 0 &&
+                            mcs_holders[cpu][si].caller == 0) continue;
                         log_printf(LOG_LEVEL_ERR,
-                                   "tlb:  target CPU %d holds lock %p "
+                                   "tlb:  target CPU %d slot %d holds lock %p "
                                    "(caller %p, enqueued=%u)\n",
-                                   cpu,
+                                   cpu, si,
                                    (void *)(uintptr_t)mcs_holders[cpu][si].lock,
                                    mcs_holders[cpu][si].caller,
                                    (unsigned)mcs_holders[cpu][si].enqueued);
+                        printed = 1;
+                    }
+                    if (!printed) {
+                        int nslots = 0;
+                        for (uint32_t m = used; m; m >>= 1) nslots += (int)(m & 1u);
+                        log_printf(LOG_LEVEL_ERR,
+                                   "tlb:  target CPU %d has %d holder slot(s) "
+                                   "but none identify a lock (frames being "
+                                   "released)\n",
+                                   cpu, nslots);
                     }
                 }
+                /*
+                 * FIXED (v4.11.0): P0-5 — record the give-up.  The last
+                 * request published to this target was a FULL flush with
+                 * generation gens[k]; if the target ever executes it (its
+                 * ACK may simply be late) the remote handler publishes
+                 * tlb_full_gen = gens[k], which retires the deferred page.
+                 * A later full flush with a newer generation also retires it.
+                 */
+                if (fail) {
+                    fail->mask |= (1u << cpu);
+                    fail->gen[cpu] = gens[k];
+                }
+                unconfirmed = 1;
+                gave_up = 1;
                 break;
+            }
+        }
+        if (!gave_up) {
+            /*
+             * FIXED (v4.11.0): P0-5 — remember that this CPU completed a
+             * FULL flush at this generation, so deferred pages that were
+             * waiting on an older full-flush request can be released.
+             */
+            if (was_all[k]) {
+                __atomic_store_n(&tlb_full_gen[cpu], gens[k], __ATOMIC_RELEASE);
             }
         }
         tlb_mbox_release(cpu);
     }
 
+    /*
+     * FIXED (v4.11.0): P0-5 — retry deferred page releases.
+     *
+     * A confirmed full flush obviously retires entries for that CPU.  But a
+     * target can also execute an abandoned FULL-flush request LATE: its IPI
+     * handler publishes tlb_full_gen then, yet no sender observes that ACK,
+     * so a "drain only when this call confirmed a full flush" rule would
+     * leave those entries queued indefinitely (bounded leak; never a UAF).
+     * tlb_shootdown_common() runs in task context with no mailbox held, so
+     * it is a safe place to retry: the drain is O(queue length) and the
+     * queue is almost always empty.
+     */
+    pagetable_tlb_deferred_drain();
+
     /* Restore the caller's original interrupt state. */
     irq_restore(caller_flags);
+    return unconfirmed ? -1 : 0;
 }
 
 /*
  * smp_tlb_shootdown: Invalidate one page on every online CPU.
- * Signature frozen: mem-core calls this from 14+ page-table modification
- * sites; only the implementation changed.
+ *
+ * FIXED (v4.11.0): P0-5 — returns 0 only when every online target confirmed
+ * the invalidation.  A negative return means at least one CPU may still hold
+ * the stale translation; callers that are about to release the old physical
+ * page must not do so (the page-table layer queues such releases and retires
+ * them through pagetable_tlb_deferred_drain()).
  */
-void smp_tlb_shootdown(uint64_t vaddr) {
-    tlb_shootdown_common(0, vaddr);
+int smp_tlb_shootdown(uint64_t vaddr) {
+    return tlb_shootdown_common(0, vaddr, NULL);
 }
 
 /* FIXED (v4.3.9): BUILD-06 — full TLB flush on every online CPU, with the
- * same real delivery + ACK barrier as the single-page variant. */
-void smp_tlb_shootdown_all(void) {
-    tlb_shootdown_common(1, 0);
+ * same real delivery + ACK barrier as the single-page variant.
+ * FIXED (v4.11.0): same confirmed/unconfirmed status as above. */
+int smp_tlb_shootdown_all(void) {
+    return tlb_shootdown_common(1, 0, NULL);
+}
+
+/* FIXED (v4.11.0): P0-5 — variant that reports which CPUs missed the
+ * invalidation, for the deferred-release queue. */
+int smp_tlb_shootdown_ex(int all, uint64_t vaddr, struct tlb_flush_fail *fail) {
+    return tlb_shootdown_common(all, vaddr, fail);
 }
 
 /*
@@ -1803,18 +1924,34 @@ void smp_tlb_handle_ipi(void) {
     if (mcs_gs_is_live()) cpu = this_cpu()->cpu_id;
     if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
 
-    uint32_t gen = tlb_mbox[cpu].gen;   /* volatile load */
-    __sync_synchronize();               /* acquire: gen before payload */
-    if (gen == tlb_mbox[cpu].ack) return;
+    /*
+     * FIXED (v4.11.0): P2-5 — use an explicit acquire load for the request
+     * generation.  The previous "volatile load, full barrier, payload
+     * load" sequence happens to be correct on x86-TSO (loads are not
+     * reordered with loads) but relies on that accident; the acquire load
+     * orders the payload reads after the generation on every architecture
+     * the port targets (the riscv64 skeleton in this tree has a weak memory
+     * model).  Reads of the payload are plain: the acquire already orders
+     * them against gen.
+     */
+    uint32_t gen = __atomic_load_n(&tlb_mbox[cpu].gen, __ATOMIC_ACQUIRE);
+    if (gen == __atomic_load_n(&tlb_mbox[cpu].ack, __ATOMIC_ACQUIRE)) return;
 
-    if (tlb_mbox[cpu].flags & TLB_FLAG_ALL) {
+    uint32_t mflags = __atomic_load_n(&tlb_mbox[cpu].flags, __ATOMIC_RELAXED);
+    if (mflags & TLB_FLAG_ALL) {
         tlb_flush_local(1, 0);
+        /*
+         * FIXED (v4.11.0): P0-5 — publish the confirmed full flush on this
+         * CPU.  The sender may already have given up on this ACK, in which
+         * case the deferred page release waits for exactly this value.
+         */
+        __atomic_store_n(&tlb_full_gen[cpu], gen, __ATOMIC_RELEASE);
     } else {
-        uint64_t va = tlb_mbox[cpu].vaddr;
+        uint64_t va = __atomic_load_n(&tlb_mbox[cpu].vaddr, __ATOMIC_RELAXED);
         if (va) asm volatile ("invlpg (%0)" :: "r"(va) : "memory");
     }
-    __sync_synchronize();
-    tlb_mbox[cpu].ack = gen;            /* publish ACK */
+    /* Release: the payload reads above must not be reordered after the ACK. */
+    __atomic_store_n(&tlb_mbox[cpu].ack, gen, __ATOMIC_RELEASE);
 }
 
 /* FIXED (v4.3.9): BUILD-06 — smp_get_cpu_id implementation */

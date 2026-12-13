@@ -96,6 +96,9 @@ uint8_t console_get_attr(void);
 void console_input_char(char c);
 int  console_getline(char *buf, size_t buflen);
 int  console_has_input(void);
+/* FIXED (v4.12.0): §6.A A1 — bytes the console can hand out now (queued line
+ * lengths + the line under edit).  FIONREAD reports this instead of 0/1. */
+int  console_available_bytes(void);
 void console_poll_serial(void); /* FIXED (v4.5.1): P0-USHELL — feed serial RX into the editor */
 
 /*

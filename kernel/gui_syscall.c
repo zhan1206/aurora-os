@@ -19,6 +19,22 @@
  * Lifecycle: every window records its owner pid.  gui_release_pid() is
  * called from the task-exit path, so a crashed or exiting application never
  * leaves a zombie window (or a mapped buffer pointing at freed heap).
+ *
+ * FIXED (v4.11.0): P1-29 — the client-slot table g_wins[] and the per-window
+ * event queues used to be read/written with no lock: gui_input_push() (an IRQ
+ * producer) could enqueue into a slot that sys_gui_create()/gui_release_pid()
+ * were memset()ing at that very moment.  All client-side state is now
+ * protected by the compositor's single GUI lock (g_gui_lock, defined in
+ * drm.c), the same lock that protects window lifetime.  One lock means one
+ * order: no gui_syscall->drm lock nesting inversion is possible.
+ *
+ * Locking rules for this file:
+ *   - never hold g_gui_lock across a user-memory copy (safe_copy_from_user/
+ *     to_user may fault and take the page-fault path) nor across page-table
+ *     work (map_page/unmap_page/vma_* can take pt_lock and wait for TLB
+ *     shootdown ACKs).  Both are done after dropping the lock.
+ *   - every mutation/read of g_wins[], g_gui_ready and a window's state is
+ *     inside gui_lock()/gui_unlock().
  */
 #include "include/gui.h"
 #include "aslr.h"          /* ASLR_MMAP_BASE / ASLR_MMAP_LIMIT */
@@ -32,14 +48,23 @@
 #include "include/user_access.h"
 #include "include/string.h"
 
+/* FIXED (v4.11.0): P0-8/P1-29 — the one compositor lock (defined in drm.c). */
+extern spinlock_t g_gui_lock;
+
+static inline uint64_t gui_lock(void) {
+    return spin_lock_irqsave_ex(&g_gui_lock);
+}
+static inline void gui_unlock(uint64_t flags) {
+    spin_unlock_irqrestore_ex(&g_gui_lock, flags);
+}
+
 struct gui_win {
     int  used;
     int  wid;
     int  pid;
     struct drm_window *win;
 
-    /* client input queue (single producer: the input path, single consumer:
-     * the owning task) */
+    /* client input queue (all producers/consumers hold g_gui_lock) */
     struct drm_input_event evq[GUI_EVENT_QUEUE];
     volatile uint32_t q_head;      /* consumer */
     volatile uint32_t q_tail;      /* producer */
@@ -56,18 +81,20 @@ static struct gui_win g_wins[GUI_MAX_WINDOWS];
 static int g_gui_ready;
 
 void gui_syscall_init(void) {
+    uint64_t flags = gui_lock();
     memset(g_wins, 0, sizeof(g_wins));
     g_gui_ready = 1;
+    gui_unlock(flags);
     log_printf(LOG_LEVEL_INFO,
                "gui: window syscalls ready (%d client slots, keys/mouse routed)\n",
                GUI_MAX_WINDOWS);
 }
 
 /* ================================================================
- * Helpers
+ * Helpers (caller holds g_gui_lock)
  * ================================================================ */
 
-static struct gui_win *gui_find_by_wid(int wid) {
+static struct gui_win *gui_find_by_wid_locked(int wid) {
     if (wid <= 0 || wid > GUI_MAX_WINDOWS) return NULL;
     struct gui_win *g = &g_wins[wid - 1];
     if (!g->used || g->wid != wid) return NULL;
@@ -75,32 +102,28 @@ static struct gui_win *gui_find_by_wid(int wid) {
 }
 
 /* Only the owning task may touch a window. */
-static struct gui_win *gui_find_owned(int wid) {
-    struct gui_win *g = gui_find_by_wid(wid);
+static struct gui_win *gui_find_owned_locked(int wid) {
+    struct gui_win *g = gui_find_by_wid_locked(wid);
     if (!g) return NULL;
     if (!current || g->pid != current->pid) return NULL;
     return g;
 }
 
-static void gui_unmap(struct gui_win *g) {
-    if (!g->map_va) return;
+/*
+ * Drop a client buffer mapping.  FIXED (v4.11.0): P0-8 — must be called
+ * WITHOUT g_gui_lock: map_page()/unmap_page() take pt_lock and can wait for
+ * TLB-shootdown ACKs from other CPUs, so doing this under the GUI lock would
+ * invert the GUI->pt_lock order against a page-table holder waiting for this
+ * CPU's ACK.
+ */
+static void gui_unmap_range(uint64_t map_va, uint64_t map_start,
+                            uint64_t map_len) {
+    if (!map_va || !map_len) return;
     if (current && current->cr3) {
-        for (uint64_t off = 0; off < g->map_len; off += PAGE_SIZE)
-            unmap_page(current->cr3, g->map_start + off);
-        vma_unmap_range(current, g->map_start, g->map_start + g->map_len);
+        for (uint64_t off = 0; off < map_len; off += PAGE_SIZE)
+            unmap_page(current->cr3, map_start + off);
+        vma_unmap_range(current, map_start, map_start + map_len);
     }
-    g->map_va = 0;
-    g->map_start = 0;
-    g->map_len = 0;
-}
-
-static void gui_destroy_locked(struct gui_win *g) {
-    gui_unmap(g);
-    if (g->win) {
-        drm_window_destroy(g->win);
-        g->win = NULL;
-    }
-    memset(g, 0, sizeof(*g));
 }
 
 /* ================================================================
@@ -116,6 +139,7 @@ static long sys_gui_create(int x, int y, int w, int h,
     if (x < 0) x = 0;
     if (y < 0) y = 0;
 
+    /* User-memory copy happens before the lock is taken. */
     char title[GUI_MAX_TITLE + 1];
     memset(title, 0, sizeof(title));
     if (utitle) {
@@ -126,42 +150,97 @@ static long sys_gui_create(int x, int y, int w, int h,
         memcpy(title, "window", 7);
     }
 
+    /* Reserve the client slot first (short critical section). */
+    uint64_t flags = gui_lock();
+    if (!g_gui_ready) {
+        gui_unlock(flags);
+        return -ENODEV;
+    }
     int slot = -1;
     for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
         if (!g_wins[i].used) { slot = i; break; }
     }
-    if (slot < 0) return -EMFILE;
-
-    struct drm_window *win = drm_window_create(x, y, w, h, title);
-    if (!win) return -ENOMEM;
-
+    if (slot < 0) {
+        gui_unlock(flags);
+        return -EMFILE;
+    }
     struct gui_win *g = &g_wins[slot];
     memset(g, 0, sizeof(*g));
-    g->used = 1;
+    g->used = 1;                 /* reserved until drm_window_create returns */
     g->wid = slot + 1;
     g->pid = current->pid;
+    int wid = g->wid;
+    gui_unlock(flags);
+
+    /*
+     * Create the compositor window WITHOUT the GUI lock: drm_window_create()
+     * allocates and clears the client framebuffer (up to GUI_MAX_DIM^2 * 4
+     * bytes), which must not run with interrupts off.
+     */
+    struct drm_window *win = drm_window_create(x, y, w, h, title);
+
+    flags = gui_lock();
+    if (!win) {
+        memset(g, 0, sizeof(*g));
+        gui_unlock(flags);
+        return -ENOMEM;
+    }
     g->win = win;
+    gui_unlock(flags);
 
     log_printf(LOG_LEVEL_INFO, "gui: window %d \"%s\" %dx%d created for pid %d\n",
-               g->wid, win->title, w, h, g->pid);
-    return g->wid;
+               wid, title, w, h, current ? current->pid : 0);
+    return wid;
 }
 
 static long sys_gui_destroy(int wid) {
-    struct gui_win *g = gui_find_owned(wid);
-    if (!g) return -ESRCH;
-    gui_destroy_locked(g);
+    uint64_t map_va = 0, map_start = 0, map_len = 0;
+    struct drm_window *win = NULL;
+
+    uint64_t flags = gui_lock();
+    struct gui_win *g = gui_find_owned_locked(wid);
+    if (!g) {
+        gui_unlock(flags);
+        return -ESRCH;
+    }
+    map_va = g->map_va;
+    map_start = g->map_start;
+    map_len = g->map_len;
+    win = g->win;
+    memset(g, 0, sizeof(*g));
+    gui_unlock(flags);
+
+    /* Address-space work and window teardown happen outside the GUI lock. */
+    gui_unmap_range(map_va, map_start, map_len);
+    if (win) drm_window_destroy(win);
     return 0;
 }
 
 static long sys_gui_map(int wid) {
-    struct gui_win *g = gui_find_owned(wid);
-    if (!g || !g->win) return -ESRCH;
-    if (g->map_va) return (long)g->map_va;
+    uint32_t w, h;
+    uint64_t fb;
+    uint64_t existing;
 
-    uint32_t w = (uint32_t)g->win->width;
-    uint32_t h = (uint32_t)g->win->height;
-    uint64_t fb = (uint64_t)(uintptr_t)g->win->framebuffer;
+    uint64_t flags = gui_lock();
+    if (!g_gui_ready) {
+        gui_unlock(flags);
+        return -ENODEV;
+    }
+    struct gui_win *g = gui_find_owned_locked(wid);
+    if (!g || !g->win) {
+        gui_unlock(flags);
+        return -ESRCH;
+    }
+    existing = g->map_va;
+    if (existing) {
+        gui_unlock(flags);
+        return (long)existing;
+    }
+    w = (uint32_t)g->win->width;
+    h = (uint32_t)g->win->height;
+    fb = (uint64_t)(uintptr_t)g->win->framebuffer;
+    gui_unlock(flags);
+
     if (!fb) return -ENOMEM;
 
     uint64_t fb_off = fb & (PAGE_SIZE - 1);
@@ -190,36 +269,78 @@ static long sys_gui_map(int wid) {
     }
 
     current->mmap_base = start + len;
-    g->map_start = start;
-    g->map_len = len;
-    g->fb_phys = fb & ~(PAGE_SIZE - 1);
-    g->fb_off = (uint32_t)fb_off;
-    g->map_va = start + fb_off;
+
+    /* Publish the mapping.  Only the owning task can destroy/replace its
+     * window, so the slot is still ours; the lock still keeps the fields
+     * consistent for any concurrent GUI_POLL/input producer. */
+    flags = gui_lock();
+    g = gui_find_owned_locked(wid);
+    if (g && g->win) {
+        g->map_start = start;
+        g->map_len = len;
+        g->fb_phys = fb & ~(PAGE_SIZE - 1);
+        g->fb_off = (uint32_t)fb_off;
+        g->map_va = start + fb_off;
+        existing = g->map_va;
+    }
+    gui_unlock(flags);
+
+    if (!existing) {
+        /* The window disappeared between the two critical sections (only a
+         * bogus caller can do that); roll the mapping back. */
+        for (uint64_t i = 0; i < pages; i++)
+            unmap_page(current->cr3, start + i * PAGE_SIZE);
+        vma_unmap_range(current, start, start + len);
+        return -ESRCH;
+    }
 
     log_printf(LOG_LEVEL_DEBUG,
                "gui: window %d buffer %p mapped at %p (%llu pages)\n",
-               wid, (void *)fb, (void *)g->map_va, (unsigned long long)pages);
-    return (long)g->map_va;
+               wid, (void *)fb, (void *)existing, (unsigned long long)pages);
+    return (long)existing;
 }
 
 static long sys_gui_present(int wid) {
-    struct gui_win *g = gui_find_owned(wid);
-    if (!g || !g->win) return -ESRCH;
-    drm_window_mark_dirty(g->win);
+    struct drm_window *win = NULL;
+
+    uint64_t flags = gui_lock();
+    if (!g_gui_ready) {
+        gui_unlock(flags);
+        return -ENODEV;
+    }
+    struct gui_win *g = gui_find_owned_locked(wid);
+    if (g && g->win) win = g->win;
+    gui_unlock(flags);
+
+    if (!win) return -ESRCH;
+    drm_window_mark_dirty(win);
     drm_compositor_render();
     drm_compositor_swap();
     return 0;
 }
 
 static long sys_gui_poll(int wid, struct gui_event __user *uev) {
-    struct gui_win *g = gui_find_owned(wid);
-    if (!g || !uev) return -EINVAL;
+    if (!uev) return -EINVAL;
 
+    struct drm_input_event ev;
+    uint64_t flags = gui_lock();
+    if (!g_gui_ready) {
+        gui_unlock(flags);
+        return -ENODEV;
+    }
+    struct gui_win *g = gui_find_owned_locked(wid);
+    if (!g) {
+        gui_unlock(flags);
+        return -EINVAL;
+    }
     uint32_t head = g->q_head;
-    if (head == g->q_tail) return 0;          /* no event pending */
-
-    struct drm_input_event ev = g->evq[head % GUI_EVENT_QUEUE];
+    if (head == g->q_tail) {
+        gui_unlock(flags);
+        return 0;          /* no event pending */
+    }
+    ev = g->evq[head % GUI_EVENT_QUEUE];
     g->q_head = head + 1;
+    gui_unlock(flags);
 
     struct gui_event out;
     memset(&out, 0, sizeof(out));
@@ -236,10 +357,10 @@ static long sys_gui_poll(int wid, struct gui_event __user *uev) {
 
 static long sys_gui_text(int wid, int x, int y, const char __user *utext,
                          uint32_t fg, uint32_t bg) {
-    struct gui_win *g = gui_find_owned(wid);
-    if (!g || !g->win) return -ESRCH;
     if (!utext) return -EINVAL;
 
+    /* Copy the user string first: the GUI lock must not be held across a
+     * potentially faulting user access. */
     char line[256];
     memset(line, 0, sizeof(line));
     size_t n = 0;
@@ -253,15 +374,47 @@ static long sys_gui_text(int wid, int x, int y, const char __user *utext,
     line[n] = '\0';
     if (n == 0) return 0;
 
-    drm_buf_draw_text(g->win->framebuffer, g->win->width * 4,
-                      g->win->width, g->win->height, x, y, line, fg, bg);
-    drm_window_mark_dirty(g->win);
+    void *fb;
+    uint32_t win_w, win_h;
+    struct drm_window *win;
+
+    uint64_t flags = gui_lock();
+    if (!g_gui_ready) {
+        gui_unlock(flags);
+        return -ENODEV;
+    }
+    struct gui_win *g = gui_find_owned_locked(wid);
+    if (!g || !g->win) {
+        gui_unlock(flags);
+        return -ESRCH;
+    }
+    win = g->win;
+    fb = win->framebuffer;
+    win_w = (uint32_t)win->width;
+    win_h = (uint32_t)win->height;
+    gui_unlock(flags);
+
+    if (!fb) return -ENODEV;
+    drm_buf_draw_text(fb, (int)win_w * 4, (int)win_w, (int)win_h,
+                      x, y, line, fg, bg);
+    drm_window_mark_dirty(win);
     return (long)n;
 }
 
 static long sys_gui_fill(int wid, int x, int y, int w, int h, uint32_t color) {
-    struct gui_win *g = gui_find_owned(wid);
-    if (!g || !g->win) return -ESRCH;
+    void *fb;
+    int sw, sh;
+
+    uint64_t flags = gui_lock();
+    if (!g_gui_ready) {
+        gui_unlock(flags);
+        return -ENODEV;
+    }
+    struct gui_win *g = gui_find_owned_locked(wid);
+    if (!g || !g->win) {
+        gui_unlock(flags);
+        return -ESRCH;
+    }
     /*
      * FIXED (1.0): GUI-FILL-OOB — x/y/w/h are userspace-controlled and the
      * window framebuffer is a kmalloc block.  drm_fill_rect() cannot clip
@@ -269,21 +422,34 @@ static long sys_gui_fill(int wid, int x, int y, int w, int h, uint32_t color) {
      * wrote past the allocation through the kernel heap.  Clip against the
      * real window dimensions first; the bounded helper re-checks anyway.
      */
-    if (!g->win->framebuffer) return -ENODEV;
-    int sw = g->win->width;
-    int sh = g->win->height;
+    fb = g->win->framebuffer;
+    sw = g->win->width;
+    sh = g->win->height;
+    struct drm_window *win = g->win;
+    gui_unlock(flags);
+
+    if (!fb) return -ENODEV;
     if (sw <= 0 || sh <= 0) return -EINVAL;
     if (w <= 0 || h <= 0) return 0;            /* nothing to draw */
-    drm_fill_rect_bounded(g->win->framebuffer, g->win->width * 4, sw, sh,
-                          x, y, w, h, color);
-    drm_window_mark_dirty(g->win);
+    drm_fill_rect_bounded(fb, sw * 4, sw, sh, x, y, w, h, color);
+    drm_window_mark_dirty(win);
     return 0;
 }
 
 static long sys_gui_move(int wid, int x, int y) {
-    struct gui_win *g = gui_find_owned(wid);
-    if (!g || !g->win) return -ESRCH;
-    drm_window_move(g->win, x, y);
+    struct drm_window *win = NULL;
+
+    uint64_t flags = gui_lock();
+    if (!g_gui_ready) {
+        gui_unlock(flags);
+        return -ENODEV;
+    }
+    struct gui_win *g = gui_find_owned_locked(wid);
+    if (g && g->win) win = g->win;
+    gui_unlock(flags);
+
+    if (!win) return -ESRCH;
+    drm_window_move(win, x, y);
     return 0;
 }
 
@@ -314,27 +480,42 @@ long gui_syscall_dispatch(long num, uint64_t a1, uint64_t a2, uint64_t a3,
 /* 1 when @win is owned by a user-space client (used for keyboard focus). */
 int gui_window_has_client(struct drm_window *win) {
     if (!win) return 0;
+    int owned = 0;
+    uint64_t flags = gui_lock();
     for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
-        if (g_wins[i].used && g_wins[i].win == win) return g_wins[i].pid != 0;
+        if (g_wins[i].used && g_wins[i].win == win) {
+            owned = g_wins[i].pid != 0;
+            break;
+        }
     }
-    return 0;
+    gui_unlock(flags);
+    return owned;
 }
 
 /* ================================================================
  * Input routing
  * ================================================================ */
+
+/* FIXED (v4.11.0): P1-29 — the IRQ producer and sys_gui_poll()/create()/
+ * release() now share g_gui_lock, so an event can no longer be queued into a
+ * slot that is being created, cleared or reused. */
 void gui_input_push(struct drm_window *win, const struct drm_input_event *ev) {
     if (!win || !ev) return;
+
+    uint64_t flags = gui_lock();
     for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
         struct gui_win *g = &g_wins[i];
         if (!g->used || g->win != win) continue;
         uint32_t tail = g->q_tail;
-        if (tail - g->q_head >= GUI_EVENT_QUEUE) return;   /* full: drop */
+        if (tail - g->q_head >= GUI_EVENT_QUEUE) {
+            gui_unlock(flags);
+            return;   /* full: drop */
+        }
         g->evq[tail % GUI_EVENT_QUEUE] = *ev;
-        __sync_synchronize();
         g->q_tail = tail + 1;
-        return;
+        break;
     }
+    gui_unlock(flags);
 }
 
 /* ================================================================
@@ -342,15 +523,28 @@ void gui_input_push(struct drm_window *win, const struct drm_input_event *ev) {
  * ================================================================ */
 void gui_release_pid(int pid) {
     if (!g_gui_ready) return;
+
+    struct drm_window *dead[GUI_MAX_WINDOWS];
+    int dead_wid[GUI_MAX_WINDOWS];
+    int ndead = 0;
+
+    uint64_t flags = gui_lock();
     for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
         struct gui_win *g = &g_wins[i];
         if (!g->used || g->pid != pid) continue;
-        log_printf(LOG_LEVEL_INFO, "gui: releasing window %d of pid %d\n",
-                   g->wid, pid);
+        dead[ndead] = g->win;
+        dead_wid[ndead] = g->wid;
+        ndead++;
         /* The address space is going away; drop the window (and its buffer)
          * without touching the dying page tables. */
-        if (g->win) drm_window_destroy(g->win);
         memset(g, 0, sizeof(*g));
+    }
+    gui_unlock(flags);
+
+    for (int i = 0; i < ndead; i++) {
+        log_printf(LOG_LEVEL_INFO, "gui: releasing window %d of pid %d\n",
+                   dead_wid[i], pid);
+        if (dead[i]) drm_window_destroy(dead[i]);
     }
 }
 
@@ -401,6 +595,7 @@ int gui_selftest(void) {
      * queue path was never exercised at all.  Register a client slot for the
      * duration of the check and assert on the real queue contents. */
     int slot = -1;
+    uint64_t flags = gui_lock();
     for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
         if (!g_wins[i].used) { slot = i; break; }
     }
@@ -412,6 +607,7 @@ int gui_selftest(void) {
         g->pid  = current ? current->pid : 0;
         g->win  = w;
     }
+    gui_unlock(flags);
 
     struct drm_input_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -420,10 +616,12 @@ int gui_selftest(void) {
     gui_input_push(w, &ev);
     int delivered = 0;
     if (slot >= 0) {
+        flags = gui_lock();
         struct gui_win *g = &g_wins[slot];
         delivered = (g->q_tail - g->q_head) == 1 &&
                     g->evq[g->q_head % GUI_EVENT_QUEUE].key_code == 'x';
         memset(g, 0, sizeof(*g));          /* drop the temporary slot */
+        gui_unlock(flags);
     }
     fails += !selftest_check("gui: input events are queued per window",
                              delivered == 1);

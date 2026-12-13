@@ -23,6 +23,15 @@ int usb_storage_probe(struct usb_device *udev);
 /* Probe every device currently known to the USB core. */
 void usb_storage_probe_all(void);
 
+/*
+ * FIXED (v4.11.0): P2-48 — detach the medium that belongs to a USB device
+ * which is being removed (hot-unplug).  Called by the USB core before the
+ * struct usb_device is freed.  The medium is unlinked from the driver's list
+ * and its block-device callbacks become fail-closed, so I/O through a stale
+ * /dev/sdN or through a FAT32 mount can never reach the released xHCI slot.
+ */
+void usb_storage_detach(struct usb_device *udev);
+
 /* Nth attached medium as a block device (NULL when out of range). */
 struct block_device *usb_storage_block_device(int index);
 

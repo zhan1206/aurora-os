@@ -372,6 +372,35 @@ void hid_probe(struct usb_device *dev) {
 }
 
 /* ================================================================
+ * Detach a removed USB device
+ *
+ * FIXED (v4.11.0): P0-10 — the USB core used to free the struct usb_device on
+ * hot-unplug while hid_device_list still held a hid_device pointing at it;
+ * the next hid_poll() dereferenced freed memory (hid->usb_dev->hc) and then
+ * submitted transfers on the released slot - a user unplugging a USB keyboard
+ * or mouse triggered a deterministic UAF.  The core now calls this hook before
+ * the device memory goes away, so the dangling pointer never exists.
+ * ================================================================ */
+void hid_device_remove(struct usb_device *dev) {
+    if (!dev) return;
+    struct hid_device **link = &hid_device_list;
+    while (*link) {
+        struct hid_device *hid = *link;
+        if (hid->usb_dev == dev) {
+            *link = hid->next;
+            if (hid->report_buf) {
+                kfree(hid->report_buf);
+                hid->report_buf = NULL;
+            }
+            hid->initialized = 0;
+            kfree(hid);
+            continue;   /* defensively handle duplicate entries */
+        }
+        link = &hid->next;
+    }
+}
+
+/* ================================================================
  * Poll HID Devices for Reports
  *
  * FIXED (v4.6.0): RPT-§12.1 — an xHCI interrupt IN endpoint never pushes

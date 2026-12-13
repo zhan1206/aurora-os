@@ -10,6 +10,8 @@
 #include "xhci.h"
 #include "xhci_dma.h"  /* XHCI_DMA (v4.2.7) */
 #include "usb.h"
+#include "hid.h"       /* FIXED (v4.11.0): P0-10 — class-driver detach hooks */
+#include "storage.h"   /* FIXED (v4.11.0): P0-10/P2-48 */
 #include "../pci.h"
 #include "../include/log.h"
 #include "../include/string.h"
@@ -24,6 +26,18 @@
 static struct xhci_controller *xhci_ctrl_list = NULL;
 static struct usb_device      *usb_dev_list     = NULL;
 static struct usb_device      *usb_dev_tail     = NULL;
+
+/*
+ * FIXED (v4.11.0): P0-10 — forward declarations for the teardown helpers.
+ * usb_device_remove_dev() must detach the class drivers (HID, mass storage)
+ * before the usb_device memory goes away, and xhci_release_slot() must drop
+ * stale routed events / interrupt-IN bounce entries for the slot it releases.
+ */
+static void usb_device_remove_dev(struct usb_device *dev);
+static void xhci_event_records_drop_slot(struct xhci_controller *hc,
+                                         uint8_t slot_id);
+static void xhci_int_in_bounce_drop_slot(struct xhci_controller *hc,
+                                         uint8_t slot_id, int free_dma);
 
 /*
  * FIXED (v4.5.2): R-02 — real init outcome for the boot log.
@@ -47,6 +61,13 @@ static spinlock_t xhci_event_lock = {0};
  * telling the controller (no Disable Slot command), leaving it with a
  * stale slot and the DCBAA entry pointing at freed memory.  Send the
  * command first, then clear DCBAA and free.
+ *
+ * FIXED (v4.11.0): P0-9 — a slot is only freed when the Disable Slot command
+ * actually completed.  Without that completion the controller may still be
+ * reading the device context and the endpoint rings; freeing them would hand
+ * live DMA memory back to the allocator, and the device (or a malicious
+ * USB device) could then DMA into unrelated kernel objects.  In that case the
+ * controller is marked dead and the slot's DMA memory is leaked on purpose.
  */
 static void xhci_release_slot(struct xhci_controller *hc, uint8_t slot_id) {
     if (!hc || slot_id == 0 || slot_id > hc->max_slots) return;
@@ -58,7 +79,25 @@ static void xhci_release_slot(struct xhci_controller *hc, uint8_t slot_id) {
     memset(&cmd, 0, sizeof(cmd));
     cmd.control = (uint32_t)(XHCI_TRB_DISABLE_SLOT << XHCI_TRB_TYPE_SHIFT)
                 | ((uint32_t)slot_id << 24);
-    (void)xhci_send_command(hc, &cmd);
+    int disabled = hc->dead ? -1 : xhci_send_command(hc, &cmd);
+
+    if (disabled != 0) {
+        hc->dead = 1;
+        log_printf(LOG_LEVEL_ERR,
+                   "xHCI: slot %u could not be disabled; controller marked dead,"
+                   " slot DMA memory intentionally leaked\n", slot_id);
+        /* Stop using the slot, but keep the pointers (the memory is leaked,
+         * never freed).  memset()ing the slot would hide the leak and the
+         * state from later diagnostics. */
+        slot->enabled = 0;
+        slot->addressed = 0;
+        slot->configured = 0;
+        /* Stale completions for this slot must never be matched by the next
+         * device that happens to be assigned the same slot ID. */
+        xhci_event_records_drop_slot(hc, slot_id);
+        xhci_int_in_bounce_drop_slot(hc, slot_id, 0);
+        return;
+    }
 
     if (hc->dcbaa) hc->dcbaa[slot_id] = 0;
     if (slot->ctx) {
@@ -71,6 +110,10 @@ static void xhci_release_slot(struct xhci_controller *hc, uint8_t slot_id) {
             slot->ep_ring[ep].trbs = NULL;
         }
     }
+    /* The slot is disabled: the controller no longer owns this slot's rings
+     * or the interrupt-IN bounce buffers it was DMAing into. */
+    xhci_event_records_drop_slot(hc, slot_id);
+    xhci_int_in_bounce_drop_slot(hc, slot_id, 1);
     memset(slot, 0, sizeof(*slot));
 }
 
@@ -94,26 +137,19 @@ struct usb_device *usb_device_list(void) {
 
 /* FIXED (v4.2.7): BUG-XHCI-HOTPLUG — Remove a USB device from the tracking
  * list when it is physically disconnected.  Searches by root_port and
- * controller pointer, then unlinks the device from the global list. */
+ * controller pointer, then unlinks the device from the global list.
+ *
+ * FIXED (v4.11.0): P0-10 — this exported entry point used to duplicate the
+ * (broken) removal logic: it freed the usb_device without detaching the HID
+ * and mass-storage class drivers that still pointed at it.  It now goes
+ * through the one removal path, usb_device_remove_dev(). */
 void usb_device_remove(struct xhci_controller *hc, uint32_t port) {
-    struct usb_device *prev = NULL;
     struct usb_device *dev = usb_dev_list;
     while (dev) {
         if (dev->hc == hc && dev->root_port == (uint8_t)(port + 1)) {
-            if (prev) {
-                prev->next = dev->next;
-            } else {
-                usb_dev_list = dev->next;
-            }
-            if (usb_dev_tail == dev) {
-                usb_dev_tail = prev;
-            }
-            log_printf(LOG_LEVEL_INFO, "xHCI: device removed from port %d\n", port);
-            xhci_release_slot(hc, dev->slot_id);
-            kfree(dev);
+            usb_device_remove_dev(dev);
             return;
         }
-        prev = dev;
         dev = dev->next;
     }
 }
@@ -149,6 +185,19 @@ struct usb_device *usb_find_by_class(uint8_t class_code) {
 #define XHCI_TIMEOUT_MS           5000U
 #define XHCI_TSC_CYCLES_PER_MS    4000000ULL
 #define XHCI_SPIN_MAX_ITER        200000000U
+/* FIXED (v4.11.0): P2-51 — port reset waits used a fixed iteration count.
+ * A real wall-clock bound means a slow CPU cannot turn the wait into tens of
+ * seconds and a fast CPU cannot declare a valid reset dead early. */
+#define XHCI_PORT_RESET_TIMEOUT_MS 1000U
+
+/*
+ * FIXED (v4.11.0): P0-9 / P1-31 — outcome of xhci_wait_transfer().  The
+ * timeout case is distinct from a failed completion because only the former
+ * may leave the controller owning the TD's DMA buffer.
+ */
+#define XHCI_XFER_OK        0
+#define XHCI_XFER_ERROR    (-1)
+#define XHCI_XFER_TIMEOUT  (-2)
 
 static inline uint64_t xhci_rdtsc(void) {
     uint32_t lo, hi;
@@ -184,9 +233,7 @@ static uint8_t xhci_port_speed_id_to_speed(uint32_t speed_id) {
     }
 }
 
-static struct xhci_trb *xhci_ring_enqueue(struct xhci_transfer_ring *ring);
 static void xhci_event_dispatch(struct xhci_controller *hc);
-static void xhci_event_pump(struct xhci_controller *hc);
 static void xhci_update_erdp(struct xhci_controller *hc);
 static void xhci_handle_port_status_change(struct xhci_controller *hc,
                                            uint32_t port_id);
@@ -300,8 +347,11 @@ static void xhci_ring_init(struct xhci_transfer_ring *ring, uint32_t size) {
     ring->enqueue = 0;
     ring->dequeue = 0;
 
-    /* Link TRB at the end points back to the segment start.  TC tells the
-     * controller to toggle its cycle state after following it. */
+    /* The last TRB of the segment is the Link TRB.  It is not valid until a
+     * TD reservation wraps the ring (xhci_ring_reserve_td() publishes it with
+     * the current producer cycle and toggles the PCS); a TD therefore never
+     * straddles the segment boundary.  TC tells the controller to toggle its
+     * cycle state after following it. */
     struct xhci_trb *link = &ring->trbs[size - 1];
     link->parameter = ring->phys_addr;
     link->status = 0;
@@ -309,8 +359,117 @@ static void xhci_ring_init(struct xhci_transfer_ring *ring, uint32_t size) {
                   | XHCI_TRB_TC;
 }
 
-static struct xhci_trb *xhci_ring_enqueue(struct xhci_transfer_ring *ring) {
-    if (!ring || !ring->trbs || ring->size < 2) return NULL;
+/*
+ * FIXED (v4.11.0): P1-31 — the transfer rings had no producer/consumer
+ * synchronisation.  ring->dequeue was updated by nobody and xhci_ring_enqueue()
+ * wrapped around and overwrote TRBs the controller had not consumed yet: after
+ * one timed-out TD (whose TRB stayed live in the ring) a few more TDs walked
+ * over it and the controller fetched a mix of old and new cycle bits.  The
+ * model is now explicit:
+ *
+ *   - at most one TD is in flight per endpoint (ring->pending);
+ *   - a TD is enqueued only after xhci_ring_reserve_td() proved that the whole
+ *     TD fits in the current segment (wrapping early via the Link TRB, so a TD
+ *     never crosses the segment boundary);
+ *   - the Transfer Event for the TD means the controller consumed *all* of
+ *     its TRBs, so xhci_ring_td_complete() can advance dequeue to enqueue;
+ *   - a timeout sets ring->dead and the endpoint is not enqueued again until
+ *     the slot/endpoint is re-initialised.
+ */
+static int xhci_ring_reserve_td(struct xhci_transfer_ring *ring, uint32_t ntrbs) {
+    if (!ring || !ring->trbs || ring->size < 2) return -1;
+    if (ring->dead || ring->pending) return -1;
+
+    uint32_t usable = ring->size - 1;      /* last slot is the Link TRB */
+    if (ntrbs == 0 || ntrbs > usable) return -1;
+
+    if (ring->enqueue + ntrbs > usable) {
+        /*
+         * Not enough room before the Link TRB: the TD must not straddle it.
+         * Fill the remaining TRBs of this segment with No-Op TDs, publish the
+         * link for the current cycle, toggle the producer cycle state and
+         * start the TD at slot 0.  The No-Ops matter: the controller's dequeue
+         * is at ring->enqueue (the previous TD completed), so it has to walk
+         * *through* the gap to reach the link instead of seeing a cycle
+         * mismatch and stopping.
+         */
+        for (uint32_t i = ring->enqueue; i < usable; i++) {
+            struct xhci_trb *gap = &ring->trbs[i];
+            gap->parameter = 0;
+            gap->status = 0;
+            gap->control = (uint32_t)(XHCI_TRB_NOOP << XHCI_TRB_TYPE_SHIFT)
+                         | ring->pcs;
+        }
+        struct xhci_trb *link = &ring->trbs[usable];
+        link->control = (link->control & ~XHCI_TRB_C) | ring->pcs;
+        ring->pcs ^= 1;
+        ring->enqueue = 0;
+    }
+    return 0;
+}
+
+/* Append one TRB to a TD previously reserved with xhci_ring_reserve_td(). */
+static void xhci_ring_td_enqueue(struct xhci_transfer_ring *ring,
+                                 const struct xhci_trb *trb) {
+    if (!ring || !trb || !ring->trbs || ring->size < 2) return;
+    if (ring->enqueue >= ring->size - 1) return;   /* reserved: never wrap here */
+    struct xhci_trb *dst = &ring->trbs[ring->enqueue++];
+    dst->parameter = trb->parameter;
+    dst->status = trb->status;
+    dst->control = (trb->control & ~XHCI_TRB_C) | ring->pcs;
+}
+
+/* The controller reported completion of the whole TD: every TRB that was
+ * queued for it (and nothing else) has been consumed, so the ring is empty
+ * again. */
+static void xhci_ring_td_complete(struct xhci_transfer_ring *ring) {
+    if (!ring) return;
+    ring->dequeue = ring->enqueue;
+    ring->pending = 0;
+    ring->pending_len = 0;
+}
+
+/* Mark the endpoint unusable after the controller's ownership became
+ * ambiguous (timeout) or it reported a transfer error (halted endpoint). */
+static void xhci_ring_td_fail(struct xhci_transfer_ring *ring, int timed_out) {
+    if (!ring) return;
+    ring->dead = 1;
+    if (!timed_out) {
+        ring->dequeue = ring->enqueue;
+        ring->pending = 0;
+        ring->pending_len = 0;
+    }
+}
+
+/*
+ * FIXED (v4.11.0): P1-31 — prepare a transfer ring for re-initialisation
+ * (endpoint (re)configuration / re-addressing).  A ring with a TD in flight
+ * must not be replaced.  A ring whose endpoint was declared dead may still be
+ * owned by the controller (that is what dead means), so its backing page is
+ * leaked instead of freed; only a clean ring is returned to the allocator.
+ * Returns 0 on success (ring may be xhci_ring_init()ed), -1 if the caller
+ * must not proceed.
+ */
+static int xhci_ring_prepare_reinit(struct xhci_transfer_ring *ring) {
+    if (!ring) return -1;
+    if (ring->pending) return -1;
+    if (!ring->trbs) return 0;
+    if (ring->dead) return 1;           /* leak: the controller may still use it */
+    free_page(ring->trbs);
+    ring->trbs = NULL;
+    ring->size = 0;
+    return 0;
+}
+
+/*
+ * Command ring producer.  FIXED (v4.11.0): P1-27 — kept separate from the
+ * transfer-TD path: commands are single-TRBs that may be in flight
+ * concurrently, so the wrap is handled exactly as before while
+ * hc->cmd_outstanding (not ring->pending) bounds the number of live TRBs.
+ */
+static uint64_t xhci_cmd_ring_enqueue_trb(struct xhci_transfer_ring *ring,
+                                          const struct xhci_trb *trb) {
+    if (!ring || !trb || !ring->trbs || ring->size < 2) return 0;
 
     uint32_t idx = ring->enqueue;
     if (idx >= ring->size - 1) {
@@ -322,15 +481,7 @@ static struct xhci_trb *xhci_ring_enqueue(struct xhci_transfer_ring *ring) {
         idx = 0;
     }
     ring->enqueue = idx + 1;
-    return &ring->trbs[idx];
-}
-
-static uint64_t xhci_ring_enqueue_trb(struct xhci_transfer_ring *ring,
-                                      struct xhci_trb *trb) {
-    if (!ring || !trb) return 0;
-    struct xhci_trb *dst = xhci_ring_enqueue(ring);
-    if (!dst) return 0;
-    /* The cycle bit of the *new* segment is the PCS after a possible wrap. */
+    struct xhci_trb *dst = &ring->trbs[idx];
     dst->parameter = trb->parameter;
     dst->status = trb->status;
     dst->control = (trb->control & ~XHCI_TRB_C) | ring->pcs;
@@ -444,6 +595,25 @@ static int xhci_event_record_pop_cmd(struct xhci_controller *hc,
     return found;
 }
 
+/*
+ * FIXED (v4.11.0): P0-10/P1-31 — drop every routed completion that belongs to
+ * a slot which is being torn down.  Without this a late Transfer Event from
+ * the removed device stayed queued, and the next device assigned the same
+ * slot ID (or a retried enumeration) could consume it as its own completion.
+ */
+static void xhci_event_records_drop_slot(struct xhci_controller *hc,
+                                         uint8_t slot_id) {
+    if (!hc) return;
+    uint64_t irq_flags = irq_save();
+    spin_lock(&xhci_event_lock);
+    for (uint32_t i = 0; i < XHCI_PENDING_EVENTS; i++) {
+        struct xhci_event_record *r = &hc->pending[i];
+        if (r->valid && r->slot_id == slot_id) r->valid = 0;
+    }
+    spin_unlock(&xhci_event_lock);
+    irq_restore(irq_flags);
+}
+
 /* Consume the next event from the ring and route it. */
 static void xhci_event_dispatch(struct xhci_controller *hc) {
     struct xhci_trb *ring_evt = xhci_event_ring_dequeue_raw(hc);
@@ -480,15 +650,6 @@ static void xhci_event_dispatch(struct xhci_controller *hc) {
         log_printf(LOG_LEVEL_DEBUG, "xHCI: event type %u (cc=%u) ignored\n",
                    (unsigned)type, (unsigned)cc);
         break;
-    }
-}
-
-/* Drain everything currently available from the event ring. */
-static void xhci_event_pump(struct xhci_controller *hc) {
-    for (int i = 0; i < XHCI_EVENT_RING_SIZE; i++) {
-        struct xhci_trb *evt = &hc->event_ring[hc->event_ring_dequeue];
-        if ((evt->control & XHCI_TRB_C) != hc->event_ring_ccs) break;
-        xhci_event_dispatch(hc);
     }
 }
 
@@ -536,23 +697,54 @@ static void xhci_update_erdp(struct xhci_controller *hc) {
  * lock, the wait has a real (TSC-based) deadline, and the completion is
  * matched by its slot/type through the routed-event queue instead of
  * "first event wins" (which could be somebody else's transfer event).
- * slot_filter == 0 skips slot matching (Enable Slot).
+ *
+ * FIXED (v4.11.0): P1-27 — the submit and the completion wait are now two
+ * separate phases.  The old code held cmd_lock with interrupts disabled for
+ * the whole wait: up to 5 s of lost timer ticks on this CPU, and every other
+ * CPU trying to issue an xHCI command spun with IF=0 for the same window
+ * (hotplug processing could do that 8 times in a row and freeze the box).
+ * Reserving the command-ring slot and ringing the doorbell still happen
+ * under cmd_lock, so the producer side stays serialized; the completion is
+ * then polled with interrupts enabled and no lock held.  A timeout marks the
+ * controller dead (the ring state is unknown from then on) instead of
+ * trying again and again with a wedged controller.
  */
 static int xhci_command_execute(struct xhci_controller *hc,
                                 struct xhci_trb *cmd_trb,
                                 uint8_t slot_filter,
                                 struct xhci_event_record *out) {
     if (!hc || !cmd_trb || !hc->cmd_ring.trbs) return -1;
+    if (hc->dead) return -1;
     /* Completion matching is by command-TRB address; the slot hint is kept
      * for the callers' convenience and logging only. */
     (void)slot_filter;
 
     uint64_t flags = spin_lock_irqsave_ex(&hc->cmd_lock);
-
-    uint64_t cmd_phys = xhci_ring_enqueue_trb(&hc->cmd_ring, cmd_trb);
+    if (hc->dead) {                 /* re-check under the lock */
+        spin_unlock_irqrestore_ex(&hc->cmd_lock, flags);
+        return -1;
+    }
+    uint32_t usable = hc->cmd_ring.size > 1 ? hc->cmd_ring.size - 1 : 0;
+    if (usable == 0 || hc->cmd_outstanding >= usable) {
+        /* Producer-side space check: the outstanding commands must never
+         * overlap the TRB slot we are about to write. */
+        spin_unlock_irqrestore_ex(&hc->cmd_lock, flags);
+        log_printf(LOG_LEVEL_ERR,
+                   "xHCI: command ring exhausted (%u outstanding); controller marked dead\n",
+                   (unsigned)hc->cmd_outstanding);
+        hc->dead = 1;
+        return -1;
+    }
+    uint64_t cmd_phys = xhci_cmd_ring_enqueue_trb(&hc->cmd_ring, cmd_trb);
+    if (cmd_phys == 0) {
+        spin_unlock_irqrestore_ex(&hc->cmd_lock, flags);
+        return -1;
+    }
+    hc->cmd_outstanding++;
     __sync_synchronize();
     xhci_write_doorbell(hc, 0, 0);
     __sync_synchronize();
+    spin_unlock_irqrestore_ex(&hc->cmd_lock, flags);
 
     uint64_t start_tsc = xhci_rdtsc();
     uint64_t spins = 0;
@@ -565,6 +757,10 @@ static int xhci_command_execute(struct xhci_controller *hc,
          * Matching on it (instead of type+slot only) is what keeps a stale
          * completion from a previous command from being consumed here. */
         if (xhci_event_record_pop_cmd(hc, cmd_phys, &rec)) {
+            /* The controller consumed the command TRB: one slot is free. */
+            uint64_t lock_flags = spin_lock_irqsave_ex(&hc->cmd_lock);
+            if (hc->cmd_outstanding) hc->cmd_outstanding--;
+            spin_unlock_irqrestore_ex(&hc->cmd_lock, lock_flags);
             if (rec.cc == XHCI_CC_SUCCESS) {
                 if (out) *out = rec;
                 result = 0;
@@ -577,7 +773,17 @@ static int xhci_command_execute(struct xhci_controller *hc,
         }
         if (xhci_deadline_expired(start_tsc, XHCI_TIMEOUT_MS) ||
             ++spins > XHCI_SPIN_MAX_ITER) {
-            log_printf(LOG_LEVEL_WARN, "xHCI: command timed out\n");
+            /*
+             * FIXED (v4.11.0): P0-9/P1-27 — the command TRB is already in the
+             * controller's hands and the ring state is unknowable when no
+             * completion arrives.  Never assume it is finished: mark the
+             * controller dead so nothing else is submitted and the DMA memory
+             * its callers own is leaked instead of freed (see the callers).
+             */
+            log_printf(LOG_LEVEL_ERR,
+                       "xHCI: command timed out; controller marked dead"
+                       " (command ring state unknown)\n");
+            hc->dead = 1;
             result = -1;
             break;
         }
@@ -586,7 +792,6 @@ static int xhci_command_execute(struct xhci_controller *hc,
 
     xhci_update_erdp(hc);
     xhci_clear_interrupt_pending(hc);
-    spin_unlock_irqrestore_ex(&hc->cmd_lock, flags);
     return result;
 }
 
@@ -605,7 +810,7 @@ int xhci_send_command(struct xhci_controller *hc, struct xhci_trb *cmd_trb) {
  * Scanning the array is fragile because the array may have stale entries
  * or the hardware may assign a slot ID other than the first free slot. */
 int xhci_enable_slot(struct xhci_controller *hc) {
-    if (!hc) return -1;
+    if (!hc || hc->dead) return -1;
 
     struct xhci_trb cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -652,7 +857,7 @@ int xhci_enable_slot(struct xhci_controller *hc) {
  * ================================================================ */
 int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
                         uint8_t root_port, uint8_t speed) {
-    if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (!hc || hc->dead || slot_id == 0 || slot_id > hc->max_slots) return -1;
 
     struct xhci_device_slot *slot = &hc->slots[slot_id];
     if (!slot->enabled || !slot->ctx) return -1;
@@ -705,7 +910,22 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
                | ((uint32_t)XHCI_EP_TYPE_CONTROL << 3)
                | (3U << 1);            /* CErr = 3 */
 
-    /* Allocate transfer ring for EP0 */
+    /* Allocate transfer ring for EP0.
+     * FIXED (v4.11.0): P1-31 — never free a ring that is in flight or dead:
+     * xhci_ring_prepare_reinit() leaks it instead when the controller may
+     * still own it. */
+    {
+        int rr = xhci_ring_prepare_reinit(&slot->ep_ring[1]);
+        if (rr < 0) {
+            free_page(ictx);
+            return -1;
+        }
+        if (rr > 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "xHCI: re-addressing slot %u over a dead EP0 ring;"
+                       " old ring DMA memory leaked\n", slot_id);
+        }
+    }
     xhci_ring_init(&slot->ep_ring[1], 16);
     if (!slot->ep_ring[1].trbs) {
         free_page(ictx);
@@ -735,7 +955,26 @@ int xhci_address_device(struct xhci_controller *hc, uint8_t slot_id,
         slot->address = (uint8_t)(slot->ctx->slot.ctx_3 & XHCI_SLOT_CTX_ADDR_MASK);
     }
 
+    /*
+     * FIXED (v4.11.0): P0-9 — the input context is DMA memory the controller
+     * may still be reading if the Address Device command never completed.
+     * Leak it (and the EP0 ring) when the controller was declared dead rather
+     * than freeing memory a live DMA engine can still write.
+     */
+    if (hc->dead) {
+        log_printf(LOG_LEVEL_ERR,
+                   "xHCI: address device failed with controller dead;"
+                   " input context and EP0 ring intentionally leaked\n");
+        return result;
+    }
     free_page(ictx);
+    if (result != 0) {
+        /* The command completed (with an error): the controller is done with
+         * both the input context and the freshly initialised EP0 ring. */
+        free_page(slot->ep_ring[1].trbs);
+        slot->ep_ring[1].trbs = NULL;
+        slot->ep_ring[1].size = 0;
+    }
     return result;
 }
 
@@ -748,17 +987,31 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
     /* FIXED (v4.7.0): MaxBurst is a real context field (DW1[23:16]);
      * interrupt and bulk endpoints use burst 0 on this driver's transfers. */
     uint32_t max_burst = 0;
-    if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (!hc || hc->dead || slot_id == 0 || slot_id > hc->max_slots) return -1;
     if (ep_id < 0 || ep_id > 31) return -1;
 
     struct xhci_device_slot *slot = &hc->slots[slot_id];
     if (!slot->enabled) return -1;
 
-    /* FIXED (v4.2.7): BUG-XHCI-EPRING-LEAK - Free old TRB array before
-     * overwriting the ep_ring.  Without this, re-configuring an endpoint
-     * leaks the previously-allocated TRB array. */
-    if (slot->ep_ring[ep_id].trbs) {
-        free_page(slot->ep_ring[ep_id].trbs);   /* page-backed TRB ring */
+    /*
+     * FIXED (v4.2.7): BUG-XHCI-EPRING-LEAK - Free the old TRB array before
+     * overwriting the ep_ring, but never when it is active or dead (see
+     * xhci_ring_prepare_reinit()): freeing a ring the controller still owns
+     * is a DMA-into-freed-memory bug (P1-31).
+     */
+    {
+        int rr = xhci_ring_prepare_reinit(&slot->ep_ring[ep_id]);
+        if (rr < 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "xHCI: endpoint %d has a transfer in flight; cannot reconfigure\n",
+                       ep_id);
+            return -1;
+        }
+        if (rr > 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "xHCI: slot %u ep %d was dead; old ring DMA memory leaked\n",
+                       slot_id, ep_id);
+        }
     }
     /* Allocate transfer ring for this endpoint */
     xhci_ring_init(&slot->ep_ring[ep_id], 32);
@@ -820,6 +1073,17 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
 
     int result = xhci_send_command(hc, &cmd);
 
+    /*
+     * FIXED (v4.11.0): P0-9 — never free the input context while a dead
+     * controller might still be reading it.  On a normal error completion the
+     * controller has consumed it and the caller's failure path can clean up.
+     */
+    if (hc->dead) {
+        log_printf(LOG_LEVEL_ERR,
+                   "xHCI: configure endpoint failed with controller dead;"
+                   " input context intentionally leaked\n");
+        return result;
+    }
     free_page(ictx);
     return result;
 }
@@ -835,7 +1099,7 @@ uint32_t xhci_get_port_status(struct xhci_controller *hc, uint32_t port_index) {
  * Reset Port
  * ================================================================ */
 int xhci_reset_port(struct xhci_controller *hc, uint32_t port_index) {
-    if (port_index >= hc->num_ports) return -1;
+    if (!hc || hc->dead || port_index >= hc->num_ports) return -1;
 
     uint32_t portsc = xhci_read_port(hc, port_index);
 
@@ -854,17 +1118,26 @@ int xhci_reset_port(struct xhci_controller *hc, uint32_t port_index) {
     portsc |= XHCI_PORTSC_PR;
     xhci_write_port(hc, port_index, portsc);
 
-    /* Wait for reset to complete */
-    int timeout = 1000000;
-    while (timeout-- > 0) {
+    /*
+     * Wait for reset to complete.
+     * FIXED (v4.11.0): P2-51 — the wait used a fixed iteration count
+     * (1e6 * 1000 pauses), so a slow CPU could stall for tens of seconds and
+     * a fast CPU could give up on a reset that was still in progress.  Bound
+     * it by the invariant TSC wall clock instead, like the other waits.
+     */
+    uint64_t reset_start = xhci_rdtsc();
+    int reset_done = 0;
+    for (;;) {
         portsc = xhci_read_port(hc, port_index);
-        if (!(portsc & XHCI_PORTSC_PR)) break;
-        for (volatile int i = 0; i < 1000; i++) {
-            asm volatile ("pause" ::: "memory");
+        if (!(portsc & XHCI_PORTSC_PR)) {
+            reset_done = 1;
+            break;
         }
+        if (xhci_deadline_expired(reset_start, XHCI_PORT_RESET_TIMEOUT_MS)) break;
+        asm volatile ("pause" ::: "memory");
     }
 
-    if (timeout <= 0) {
+    if (!reset_done) {
         log_printf(LOG_LEVEL_WARN, "xHCI: port %d reset timed out\n", port_index);
         return -1;
     }
@@ -904,6 +1177,11 @@ int xhci_reset_port(struct xhci_controller *hc, uint32_t port_index) {
 
 /* ================================================================
  * Transfer completion wait (routed events)
+ *
+ * FIXED (v4.11.0): P0-9/P1-31 — returns XHCI_XFER_TIMEOUT, not just -1, when
+ * the deadline expired without a Transfer Event.  Only this outcome means the
+ * controller may still own the TD and its DMA buffer; a completion with an
+ * error code means the TD was consumed and the buffer can be freed.
  * ================================================================ */
 static int xhci_wait_transfer(struct xhci_controller *hc, uint8_t slot_id,
                               uint8_t ep_id, uint32_t timeout_ms,
@@ -920,10 +1198,10 @@ static int xhci_wait_transfer(struct xhci_controller *hc, uint8_t slot_id,
                 log_printf(LOG_LEVEL_WARN,
                            "xHCI: transfer failed on slot %u ep %u (cc=%u)\n",
                            (unsigned)slot_id, (unsigned)ep_id, (unsigned)rec.cc);
-                return -1;
+                return XHCI_XFER_ERROR;
             }
             if (residual) *residual = rec.residual;
-            return 0;
+            return XHCI_XFER_OK;
         }
         if (xhci_deadline_expired(start_tsc, timeout_ms) ||
             ++spins > XHCI_SPIN_MAX_ITER) {
@@ -931,7 +1209,7 @@ static int xhci_wait_transfer(struct xhci_controller *hc, uint8_t slot_id,
                        "xHCI: transfer timed out on slot %u ep %u\n",
                        (unsigned)slot_id, (unsigned)ep_id);
             xhci_update_erdp(hc);
-            return -1;
+            return XHCI_XFER_TIMEOUT;
         }
         asm volatile ("pause" ::: "memory");
     }
@@ -943,12 +1221,14 @@ static int xhci_wait_transfer(struct xhci_controller *hc, uint8_t slot_id,
 int xhci_get_descriptor(struct xhci_controller *hc, uint8_t slot_id,
                         uint8_t type, uint8_t index, uint8_t lang_id_lo,
                         uint8_t lang_id_hi, void *buf, uint16_t len) {
-    if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (!hc || hc->dead || !buf || len == 0 || slot_id == 0 ||
+        slot_id > hc->max_slots) return -1;
 
     struct xhci_device_slot *slot = &hc->slots[slot_id];
     if (!slot->addressed || !slot->ep_ring[1].trbs) return -1;
 
     struct xhci_transfer_ring *ring = &slot->ep_ring[1];
+    if (ring->dead || ring->pending) return -1;
 
     /* Build Setup Stage TRB */
     struct xhci_trb setup_trb;
@@ -997,31 +1277,71 @@ int xhci_get_descriptor(struct xhci_controller *hc, uint8_t slot_id,
     status_trb.control = (XHCI_TRB_STATUS_STAGE << XHCI_TRB_TYPE_SHIFT)
                        | XHCI_TRB_IOC;
 
-    /* Enqueue setup + data + status */
-    xhci_ring_enqueue_trb(ring, &setup_trb);
-    xhci_ring_enqueue_trb(ring, &data_trb);
-    xhci_ring_enqueue_trb(ring, &status_trb);
+    /* Enqueue setup + data + status as one TD.
+     * FIXED (v4.11.0): P1-31 — reserve the whole TD first (and refuse to
+     * queue when a previous TD is still in flight), so the producer can never
+     * overwrite a TRB the controller has not consumed yet. */
+    if (xhci_ring_reserve_td(ring, 3) != 0) {
+        xhci_dma_free(data_buf);
+        return -1;
+    }
+    xhci_ring_td_enqueue(ring, &setup_trb);
+    xhci_ring_td_enqueue(ring, &data_trb);
+    xhci_ring_td_enqueue(ring, &status_trb);
+    ring->pending = 1;
+    ring->pending_len = len;
 
     /* Ring doorbell for EP0 */
+    __sync_synchronize();
     xhci_ring_doorbell(hc, slot_id, 1);
 
     /* Wait for this slot's EP0 transfer event. */
     uint32_t residual = 0;
-    if (xhci_wait_transfer(hc, slot_id, 1, XHCI_TIMEOUT_MS, &residual) != 0) {
-        log_printf(LOG_LEVEL_WARN, "xHCI: get descriptor timed out\n");
+    int wait_rc = xhci_wait_transfer(hc, slot_id, 1, XHCI_TIMEOUT_MS, &residual);
+    if (wait_rc != XHCI_XFER_OK) {
+        if (wait_rc == XHCI_XFER_TIMEOUT) {
+            /*
+             * FIXED (v4.11.0): P0-9 — no completion means the TD (and this
+             * bounce buffer) may still be owned by the controller.  Leak the
+             * buffer and take the endpoint/controller out of service: freeing
+             * memory that a USB device can still DMA into would corrupt
+             * whatever the slab hands out next.
+             */
+            xhci_ring_td_fail(ring, 1);
+            log_printf(LOG_LEVEL_ERR,
+                       "xHCI: get descriptor timed out on slot %u; bounce buffer"
+                       " leaked and EP0 taken out of service\n", slot_id);
+            return -1;
+        }
+        /* A failed completion means the controller consumed the TD: the
+         * buffer is safe to free, but the halted endpoint stays out of
+         * service (a later TD would only time out as well). */
+        xhci_ring_td_fail(ring, 0);
         xhci_dma_free(data_buf);
         return -1;
     }
+    xhci_ring_td_complete(ring);
 
-    /* Copy the (possibly short) result back to the caller. */
-    memcpy(buf, data_buf, len);
+    /*
+     * FIXED (v4.11.0): P3 — honour the Transfer Event residual.  A short
+     * packet is legal (the device may return fewer bytes than requested); the
+     * old code ignored it and copied the whole buffer, exposing stale/unmapped
+     * bounce contents to the caller.  Only the transferred bytes are copied
+     * back and the rest of the caller's buffer is zeroed so a caller that
+     * ignores the short return value still gets deterministic data.
+     */
+    if (residual > len) residual = len;
+    uint32_t got = (uint32_t)len - residual;
+    memset(buf, 0, len);
+    if (got > 0) memcpy(buf, data_buf, (size_t)got);
     xhci_dma_free(data_buf);
 
     /* NOTE: the endpoint transfer ring is circular and the controller keeps
-     * its own dequeue pointer in the endpoint context; never reset the
-     * software enqueue/cycle state between transfers. */
+     * its own dequeue pointer in the endpoint context; xhci_ring_td_complete()
+     * only advances the software consumer position after a completion, so the
+     * producer/consumer pair stays consistent across transfers. */
 
-    return (int)len;
+    return (int)got;
 }
 
 /* ================================================================
@@ -1029,12 +1349,13 @@ int xhci_get_descriptor(struct xhci_controller *hc, uint8_t slot_id,
  * ================================================================ */
 int xhci_set_configuration(struct xhci_controller *hc, uint8_t slot_id,
                            uint8_t config_value) {
-    if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (!hc || hc->dead || slot_id == 0 || slot_id > hc->max_slots) return -1;
 
     struct xhci_device_slot *slot = &hc->slots[slot_id];
     if (!slot->addressed || !slot->ep_ring[1].trbs) return -1;
 
     struct xhci_transfer_ring *ring = &slot->ep_ring[1];
+    if (ring->dead || ring->pending) return -1;
 
     struct xhci_trb setup_trb;
     memset(&setup_trb, 0, sizeof(setup_trb));
@@ -1063,16 +1384,25 @@ int xhci_set_configuration(struct xhci_controller *hc, uint8_t slot_id,
                        | XHCI_TRB_DIR_IN
                        | XHCI_TRB_IOC;
 
-    xhci_ring_enqueue_trb(ring, &setup_trb);
-    xhci_ring_enqueue_trb(ring, &status_trb);
+    /* FIXED (v4.11.0): P1-31 — reserve the TD, then enqueue setup + status. */
+    if (xhci_ring_reserve_td(ring, 2) != 0) return -1;
+    xhci_ring_td_enqueue(ring, &setup_trb);
+    xhci_ring_td_enqueue(ring, &status_trb);
+    ring->pending = 1;
+    ring->pending_len = 0;
 
+    __sync_synchronize();
     xhci_ring_doorbell(hc, slot_id, 1);
 
     uint32_t residual = 0;
-    if (xhci_wait_transfer(hc, slot_id, 1, XHCI_TIMEOUT_MS, &residual) != 0) {
-        log_printf(LOG_LEVEL_WARN, "xHCI: set configuration timed out\n");
+    int wait_rc = xhci_wait_transfer(hc, slot_id, 1, XHCI_TIMEOUT_MS, &residual);
+    if (wait_rc != XHCI_XFER_OK) {
+        xhci_ring_td_fail(ring, wait_rc == XHCI_XFER_TIMEOUT);
+        log_printf(LOG_LEVEL_WARN, "xHCI: set configuration failed (timeout=%d)\n",
+                   wait_rc == XHCI_XFER_TIMEOUT);
         return -1;
     }
+    xhci_ring_td_complete(ring);
 
     slot->configured = 1;
     return 0;
@@ -1087,6 +1417,18 @@ int xhci_set_configuration(struct xhci_controller *hc, uint8_t slot_id,
 /* FIXED (v4.4.0): renamed from usb_device_remove to avoid duplicate definition */
 static void usb_device_remove_dev(struct usb_device *dev) {
     if (!dev) return;
+
+    /*
+     * FIXED (v4.11.0): P0-10 — detach the class drivers *before* the
+     * usb_device is freed.  hid_device_list and g_storage_list used to keep
+     * pointers to the freed usb_device, so the next hid_poll() dereferenced
+     * freed memory and issued transfers on the released slot (user unplugging
+     * a keyboard was enough to trigger it); the storage side additionally
+     * left its block device and FAT32 mount pointing at the reused slot.
+     * Both hooks are idempotent and only touch their own lists.
+     */
+    hid_device_remove(dev);
+    usb_storage_detach(dev);
 
     /* Remove from the global linked list */
     if (usb_dev_list == dev) {
@@ -1107,7 +1449,8 @@ static void usb_device_remove_dev(struct usb_device *dev) {
         dev->hid_desc = NULL;
     }
 
-    /* Free the slot resources (Disable Slot + context/ring release) */
+    /* Free the slot resources (Disable Slot + context/ring release).  On a
+     * dead controller this intentionally leaks the slot's DMA memory. */
     if (dev->hc && dev->slot_id > 0) {
         xhci_release_slot(dev->hc, dev->slot_id);
     }
@@ -1127,7 +1470,7 @@ static void usb_device_remove_dev(struct usb_device *dev) {
  *      this port, remove it from the device list, free resources.
  * ================================================================ */
 static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t port_id) {
-    if (!hc || port_id >= hc->num_ports) return;
+    if (!hc || hc->dead || port_id >= hc->num_ports) return;
 
     /* Step 1: Read and clear port change bits */
     uint32_t portsc = xhci_read_port(hc, port_id);
@@ -1268,15 +1611,43 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
                             }
                             kfree(cfg_buf);
 
-                            /* L2: hot-plugged mass storage is attached right
-                             * here, mirroring the boot-time probe. */
-                            {
-                                extern int usb_storage_probe(struct usb_device *);
-                                (void)usb_storage_probe(udev);
-                            }
+                            /*
+                             * L2: hot-plugged mass storage is attached right
+                             * here, mirroring the boot-time probe.
+                             * FIXED (v4.11.0): P0-10 — the same is now true for
+                             * HID: without this probe a hot-plugged keyboard or
+                             * mouse never appeared in hid_device_list (so it did
+                             * not work at all), and the unplug path had no entry
+                             * to detach in a plug->unplug cycle.
+                             */
+                            hid_probe(udev);
+                            (void)usb_storage_probe(udev);
                         }
                     }
+                } else {
+                    /*
+                     * FIXED (v4.11.0): P1-31 — an enumeration that cannot
+                     * allocate its tracking structure must not leave the
+                     * enabled slot behind: every retry would allocate another
+                     * slot and its context/rings until the controller runs
+                     * out of slots.
+                     */
+                    log_printf(LOG_LEVEL_WARN,
+                               "xHCI: no memory for device on slot %d; releasing slot\n",
+                               slot_id);
+                    xhci_release_slot(hc, (uint8_t)slot_id);
                 }
+            } else {
+                /*
+                 * FIXED (v4.11.0): P0-9 — a device whose descriptor cannot be
+                 * read (e.g. its EP0 timed out and was taken out of service)
+                 * must not keep its slot allocated; release it so the 8-retry
+                 * hotplug budget cannot accumulate dead slots.
+                 */
+                log_printf(LOG_LEVEL_WARN,
+                           "xHCI: device descriptor unreadable on slot %d; releasing slot\n",
+                           slot_id);
+                xhci_release_slot(hc, (uint8_t)slot_id);
             }
         } else {
             log_printf(LOG_LEVEL_WARN, "xHCI: hotplug port %d — reset failed\n", port_id);
@@ -1310,7 +1681,7 @@ static void xhci_handle_port_status_change(struct xhci_controller *hc, uint32_t 
  * reset/enumerate work, which issues xHCI commands of its own.
  * ================================================================ */
 void xhci_process_port_changes(struct xhci_controller *hc) {
-    if (!hc) return;
+    if (!hc || hc->dead) return;
     for (uint32_t port = 0; port < hc->num_ports && port < XHCI_MAX_PORTS; port++) {
         if (!hc->pending_port_change[port]) continue;
         hc->pending_port_change[port] = 0;
@@ -1323,41 +1694,78 @@ void xhci_process_port_changes(struct xhci_controller *hc) {
     }
 }
 
-/* ================================================================
- * Interrupt Handler
- * ================================================================ */
-void xhci_interrupt_handler(void *stack) {
-    (void)stack;
-
-    struct xhci_controller *hc = xhci_ctrl_list;
-    while (hc) {
-        /* Check USBSTS for interrupt status */
-        uint32_t usbsts = xhci_read_op(hc, XHCI_REG_USBSTS);
-        if (usbsts & XHCI_STS_EINT) {
-            /*
-             * FIXED (v4.6.0): RPT-§12.1 — route every pending event through
-             * the single dispatcher.  Command/transfer completions are
-             * queued for their waiters instead of being consumed and
-             * dropped here; port-status-change events are handled in place.
-             */
-            xhci_event_pump(hc);
-            xhci_update_erdp(hc);
-            xhci_clear_interrupt_pending(hc);
-            xhci_write_op(hc, XHCI_REG_USBSTS, XHCI_STS_EINT);
-        }
-
-        /* Clear port change bits */
-        if (usbsts & XHCI_STS_PCD) {
-            xhci_write_op(hc, XHCI_REG_USBSTS, XHCI_STS_PCD);
-        }
-
-        hc = hc->next;
-    }
-}
+/*
+ * FIXED (v4.11.0): P2-52 — the xhci_interrupt_handler()/xhci_event_pump()
+ * pair was dead code: no IDT vector was ever registered for the controller
+ * (INTE/IMAN.IE are deliberately left clear; the driver polls the event ring
+ * from the idle loop and from the transfer/command waiters).  Wiring it up
+ * would introduce a second event-ring consumer next to the pollers without a
+ * per-controller locking/EOI design, so it is deleted instead of left as a
+ * trap.  If the controller IRQ is ever enabled, it must route events through
+ * the existing locked dispatcher and take cmd_lock/event_lock ordering into
+ * account - see the comment in xhci_init_controller() near INTE/IMAN.
+ */
 
 /* ================================================================
  * Controller Initialization
  * ================================================================ */
+
+/*
+ * FIXED (v4.11.0): P2-45/P2-46 — one complete teardown for every
+ * xhci_init_controller() failure path.  The old paths freed only the
+ * resources allocated so far (some forgot the BAR failure's hc, the
+ * scratchpad array and the scratchpad buffers entirely), leaking a 65-slot
+ * controller structure and up to 32 page-aligned scratchpad pages per
+ * failed probe.  This function is only called while the controller has not
+ * been published in xhci_ctrl_list, so it may free without command traffic.
+ */
+static void xhci_controller_cleanup(struct xhci_controller *hc) {
+    if (!hc) return;
+
+    for (uint32_t s = 1; s <= hc->max_slots && s <= XHCI_MAX_SLOTS; s++) {
+        if (hc->slots[s].ctx) {
+            free_page(hc->slots[s].ctx);
+            hc->slots[s].ctx = NULL;
+        }
+        for (int ep = 0; ep < 32; ep++) {
+            if (hc->slots[s].ep_ring[ep].trbs) {
+                free_page(hc->slots[s].ep_ring[ep].trbs);
+                hc->slots[s].ep_ring[ep].trbs = NULL;
+            }
+        }
+    }
+    if (hc->scratchpad_bufs) {
+        for (uint32_t s = 0; s < hc->num_scratchpads; s++) {
+            if (hc->scratchpad_bufs[s]) free_page(hc->scratchpad_bufs[s]);
+        }
+        kfree(hc->scratchpad_bufs);
+        hc->scratchpad_bufs = NULL;
+    }
+    if (hc->scratchpad_buf_array) {
+        free_pages(hc->scratchpad_buf_array, hc->scratchpad_array_order);
+        hc->scratchpad_buf_array = NULL;
+    }
+    if (hc->event_ring) {
+        free_page(hc->event_ring);
+        hc->event_ring = NULL;
+    }
+    if (hc->erst) {
+        free_page(hc->erst);
+        hc->erst = NULL;
+    }
+    if (hc->cmd_ring.trbs) {
+        free_page(hc->cmd_ring.trbs);
+        hc->cmd_ring.trbs = NULL;
+    }
+    if (hc->dcbaa) {
+        free_page(hc->dcbaa);
+        hc->dcbaa = NULL;
+    }
+    /* NOTE: the MMIO BAR mapping has no unmap counterpart in the PCI layer;
+     * it stays mapped (a virtual range, not DMA memory) - see P2-45. */
+    kfree(hc);
+}
+
 static int xhci_init_controller(struct pci_device *pci_dev) {
     if (!pci_dev) return -1;
 
@@ -1383,7 +1791,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
                                       pci_dev->function, PCI_CONFIG_BAR0);
     if (bar0 == 0 || (bar0 & PCI_BAR_IO)) {
         log_printf(LOG_LEVEL_WARN, "xHCI: BAR0 is not a valid MMIO BAR\n");
-        kfree(hc);
+        xhci_controller_cleanup(hc);      /* FIXED (v4.11.0): P2-45 */
         return -1;
     }
 
@@ -1417,9 +1825,14 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
         uint64_t bar_size = 0;
         void *mapped = pci_map_bar_mmio(pci_dev, 0, &bar_size);
         if (!mapped) {
-            log_printf(LOG_LEVEL_ERR, "xHCI: cannot map BAR0 (phys 0x%llx)",
+            /*
+             * FIXED (v4.11.0): P2-45 — this path returned without freeing the
+             * controller structure (65 slots plus port tables), leaking it for
+             * every controller whose BAR cannot be mapped.
+             */
+            log_printf(LOG_LEVEL_ERR, "xHCI: cannot map BAR0 (phys 0x%llx)\n",
                        (unsigned long long)mmio_phys);
-            log_printf(LOG_LEVEL_ERR, "\n");
+            xhci_controller_cleanup(hc);
             return -1;
         }
         hc->mmio_base = (volatile uint32_t *)mapped;
@@ -1483,7 +1896,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     }
     if (timeout <= 0) {
         log_printf(LOG_LEVEL_ERR, "xHCI: controller reset timed out\n");
-        kfree(hc);
+        xhci_controller_cleanup(hc);
         return -1;
     }
     log_printf(LOG_LEVEL_INFO, "xHCI: controller reset complete\n");
@@ -1491,7 +1904,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     /* ---- Allocate DCBAA (64-byte aligned: one page) ---- */
     hc->dcbaa = (uint64_t *)alloc_page();
     if (!hc->dcbaa) {
-        kfree(hc);
+        xhci_controller_cleanup(hc);
         return -1;
     }
     hc->dcbaa_phys = (uint64_t)(uintptr_t)hc->dcbaa;
@@ -1499,31 +1912,46 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     /* Set DCBAAP */
     xhci_write_op64(hc, XHCI_REG_DCBAAP_LO, hc->dcbaa_phys);
 
-    /* ---- Scratchpad buffers ---- */
+    /* ---- Scratchpad buffers ----
+     * FIXED (v4.11.0): P2-46 — honour the controller's own count.  The old
+     * code silently clamped it to 32 while the controller kept indexing the
+     * buffer-pointer array past that point (DMA into whatever followed the
+     * single page).  The array is 8 bytes per entry and must stay physically
+     * contiguous for the controller, so it is allocated as one buddy block of
+     * 1 << order zeroed pages and its order is recorded for the teardown. */
     uint32_t hcsparams2 = xhci_read32((volatile uint32_t *)((uintptr_t)hc->mmio_base + XHCI_REG_HCSPARAMS2));
     uint32_t num_sp = (((hcsparams2 >> 21) & 0x1FU) << 5) | ((hcsparams2 >> 27) & 0x1FU);
-    if (num_sp > XHCI_MAX_SCRATCHPAD_BUFFERS) num_sp = XHCI_MAX_SCRATCHPAD_BUFFERS;
+    if (num_sp > XHCI_MAX_SCRATCHPAD_BUFFERS) {
+        /* Impossible with the two 5-bit fields, but never truncate silently. */
+        log_printf(LOG_LEVEL_ERR,
+                   "xHCI: controller requests %u scratchpad buffers (max %u)\n",
+                   num_sp, (unsigned)XHCI_MAX_SCRATCHPAD_BUFFERS);
+        xhci_controller_cleanup(hc);
+        return -1;
+    }
     if (num_sp > 0) {
-        hc->scratchpad_buf_array = (uint64_t *)alloc_page();
+        hc->scratchpad_bufs = (void **)kmalloc((size_t)num_sp * sizeof(void *));
+        if (!hc->scratchpad_bufs) {
+            xhci_controller_cleanup(hc);
+            return -1;
+        }
+        memset(hc->scratchpad_bufs, 0, (size_t)num_sp * sizeof(void *));
+
+        uint32_t array_pages = (uint32_t)(((size_t)num_sp * sizeof(uint64_t)
+                                           + PAGE_SIZE - 1) / PAGE_SIZE);
+        uint32_t order = 0;
+        while ((1U << order) < array_pages) order++;
+        hc->scratchpad_array_order = order;
+        hc->scratchpad_buf_array = (uint64_t *)alloc_pages_zero(order);
         if (!hc->scratchpad_buf_array) {
-            free_page(hc->dcbaa);
-            hc->dcbaa = NULL;
-            kfree(hc);
+            xhci_controller_cleanup(hc);
             return -1;
         }
         hc->scratchpad_buf_array_phys = (uint64_t)(uintptr_t)hc->scratchpad_buf_array;
         for (uint32_t s = 0; s < num_sp; s++) {
             void *sp_page = alloc_page();
             if (!sp_page) {
-                for (uint32_t j = 0; j < s; j++) {
-                    free_page(hc->scratchpad_bufs[j]);
-                    hc->scratchpad_bufs[j] = NULL;
-                }
-                free_page(hc->scratchpad_buf_array);
-                hc->scratchpad_buf_array = NULL;
-                free_page(hc->dcbaa);
-                hc->dcbaa = NULL;
-                kfree(hc);
+                xhci_controller_cleanup(hc);
                 return -1;
             }
             hc->scratchpad_bufs[s] = sp_page;
@@ -1542,9 +1970,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     /* ---- Allocate Command Ring ---- */
     xhci_ring_init(&hc->cmd_ring, XHCI_CMD_RING_SIZE);
     if (!hc->cmd_ring.trbs) {
-        free_page(hc->dcbaa);
-        hc->dcbaa = NULL;
-        kfree(hc);
+        xhci_controller_cleanup(hc);
         return -1;
     }
 
@@ -1555,10 +1981,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     /* ---- Allocate Event Ring and ERST (both 64-byte aligned) ---- */
     hc->event_ring = (struct xhci_trb *)alloc_page();
     if (!hc->event_ring) {
-        free_page(hc->cmd_ring.trbs);
-        free_page(hc->dcbaa);
-        hc->dcbaa = NULL;
-        kfree(hc);
+        xhci_controller_cleanup(hc);
         return -1;
     }
     memset(hc->event_ring, 0, PAGE_SIZE);
@@ -1568,12 +1991,7 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
 
     hc->erst = (struct xhci_erst_entry *)alloc_page();
     if (!hc->erst) {
-        free_page(hc->event_ring);
-        hc->event_ring = NULL;
-        free_page(hc->cmd_ring.trbs);
-        free_page(hc->dcbaa);
-        hc->dcbaa = NULL;
-        kfree(hc);
+        xhci_controller_cleanup(hc);
         return -1;
     }
     memset(hc->erst, 0, PAGE_SIZE);
@@ -1599,9 +2017,13 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
 
     /*
      * ---- Interrupts ----
-     * This driver polls the event ring; the controller IRQ is not routed to
-     * an interrupt handler yet, so INTE/IMAN.IE stay clear and the ISR does
-     * the right thing (route events, clear IMAN.IP) if it is installed later.
+     * FIXED (v4.11.0): P2-52 — this driver is poll-only: INTE/IMAN.IE stay
+     * clear and the event ring is drained by xhci_poll() from the idle loop
+     * plus the transfer/command waiters.  The unregistered
+     * xhci_interrupt_handler()/xhci_event_pump() pair was dead code (a second
+     * unlocked event-ring consumer); it is deleted.  Enabling the interrupter
+     * later requires a real IDT handler with EOI and the existing
+     * event_lock/cmd_lock discipline.
      */
     xhci_write_runtime(hc, XHCI_IMAN(0), 0);
     xhci_write_runtime(hc, XHCI_IMOD(0), 0);  /* No moderation */
@@ -1627,28 +2049,10 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
         log_printf(LOG_LEVEL_ERR, "xHCI: controller failed to start\n");
         /* FIXED (v4.2.7): BUG-XHCI-INIT-LEAK — Free all allocated resources
          * on the error path (slots, contexts, endpoint rings, scratchpads,
-         * event ring, command ring, DCBAA, ERST). */
-        for (uint32_t s = 1; s <= hc->max_slots; s++) {
-            if (hc->slots[s].ctx) {
-                free_page(hc->slots[s].ctx);
-                hc->slots[s].ctx = NULL;
-            }
-            for (int ep = 0; ep < 32; ep++) {
-                if (hc->slots[s].ep_ring[ep].trbs) {
-                    free_page(hc->slots[s].ep_ring[ep].trbs);
-                    hc->slots[s].ep_ring[ep].trbs = NULL;
-                }
-            }
-        }
-        for (uint32_t s = 0; s < hc->num_scratchpads; s++) {
-            if (hc->scratchpad_bufs[s]) free_page(hc->scratchpad_bufs[s]);
-        }
-        if (hc->scratchpad_buf_array) free_page(hc->scratchpad_buf_array);
-        if (hc->event_ring) free_page(hc->event_ring);
-        if (hc->erst) free_page(hc->erst);
-        if (hc->cmd_ring.trbs) free_page(hc->cmd_ring.trbs);
-        if (hc->dcbaa) free_page(hc->dcbaa);
-        kfree(hc);
+         * event ring, command ring, DCBAA, ERST).  FIXED (v4.11.0): P2-45/
+         * P2-46 — the shared cleanup also releases the dynamic scratchpad
+         * buffer array/buffers and honours the buddy order. */
+        xhci_controller_cleanup(hc);
         return -1;
     }
     log_printf(LOG_LEVEL_INFO, "xHCI: controller started\n");
@@ -1783,10 +2187,42 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
                                 kfree(cfg_buf);
                             }
                         }
+                    } else {
+                        /* FIXED (v4.11.0): P1-31 — no tracking structure means
+                         * no slot owner: release it instead of leaking an
+                         * enabled slot and its context/rings. */
+                        log_printf(LOG_LEVEL_WARN,
+                                   "xHCI: no memory for device on slot %d; releasing slot\n",
+                                   slot_id);
+                        xhci_release_slot(hc, (uint8_t)slot_id);
                     }
+                } else {
+                    /* FIXED (v4.11.0): P0-9 — descriptor read failed (possibly
+                     * a timed-out EP0): release the slot instead of leaving it
+                     * allocated and unusable. */
+                    log_printf(LOG_LEVEL_WARN,
+                               "xHCI: device descriptor unreadable on slot %d; releasing slot\n",
+                               slot_id);
+                    xhci_release_slot(hc, (uint8_t)slot_id);
                 }
             }
         }
+    }
+
+    /*
+     * FIXED (v4.11.0): P0-9 — if a command timed out while probing the
+     * attached devices the controller is already marked dead.  Do not publish
+     * it as a working controller (the boot log would say "xHCI USB OK" while
+     * every transfer fails) and do not free anything: the controller may still
+     * own the rings/contexts, so they are leaked on purpose.  The half-created
+     * usb_device entries keep a valid pointer to the leaked controller and all
+     * their transfers fail cleanly through the dead flag.
+     */
+    if (hc->dead) {
+        log_printf(LOG_LEVEL_ERR,
+                   "xHCI: controller died during device enumeration; leaving it"
+                   " out of service (DMA memory intentionally leaked)\n");
+        return -1;
     }
 
     hc->initialized = 1;
@@ -1866,16 +2302,44 @@ static void xhci_int_in_bounce_release(struct xhci_int_in_bounce *b) {
     memset(b, 0, sizeof(*b));
 }
 
+/*
+ * FIXED (v4.11.0): P0-10 — forget every interrupt-IN bounce entry of a slot
+ * that is being released.  The caller decides whether the DMA buffers may be
+ * freed: with free_dma != 0 the Disable Slot command completed and the
+ * controller no longer owns them; with free_dma == 0 the controller is dead
+ * and the buffers are intentionally leaked (the bounce table entry is still
+ * invalidated so no stale user_buf pointer survives).
+ */
+static void xhci_int_in_bounce_drop_slot(struct xhci_controller *hc,
+                                         uint8_t slot_id, int free_dma) {
+    if (!hc) return;
+    for (int i = 0; i < XHCI_INT_IN_BOUNCE_MAX; i++) {
+        struct xhci_int_in_bounce *b = &int_in_bounce[i];
+        if (!b->used || b->hc != hc || b->slot_id != slot_id) continue;
+        if (free_dma) {
+            xhci_int_in_bounce_release(b);
+        } else {
+            if (b->dma_buf) {
+                log_printf(LOG_LEVEL_WARN,
+                           "xHCI: interrupt-IN bounce buffer for slot %u leaked"
+                           " (controller may still DMA it)\n", slot_id);
+            }
+            memset(b, 0, sizeof(*b));   /* forget user_buf, keep the leak */
+        }
+    }
+}
+
 int xhci_interrupt_in_submit(struct xhci_controller *hc, uint8_t slot_id,
                              uint8_t ep_id, void *buf, uint16_t len) {
-    if (!hc || !buf || len == 0 || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (!hc || hc->dead || !buf || len == 0 || slot_id == 0 ||
+        slot_id > hc->max_slots) return -1;
     if (ep_id == 0 || ep_id > 31) return -1;
 
     struct xhci_device_slot *slot = &hc->slots[slot_id];
     if (!slot->addressed) return -1;
 
     struct xhci_transfer_ring *ring = &slot->ep_ring[ep_id];
-    if (!ring->trbs) return -1;
+    if (!ring->trbs || ring->dead) return -1;
     if (ring->pending) return 0;    /* one transfer in flight per endpoint */
 
     /* FIXED (v4.9.3): XHCI-BOUNCE-IN — DMA-safe bounce buffer instead of
@@ -1904,10 +2368,12 @@ int xhci_interrupt_in_submit(struct xhci_controller *hc, uint8_t slot_id,
     trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
                 | XHCI_TRB_IOC;
 
-    if (xhci_ring_enqueue_trb(ring, &trb) == 0) {
+    /* FIXED (v4.11.0): P1-31 — reserve the TD before writing it. */
+    if (xhci_ring_reserve_td(ring, 1) != 0) {
         xhci_int_in_bounce_release(b);
         return -1;
     }
+    xhci_ring_td_enqueue(ring, &trb);
     ring->pending = 1;
     ring->pending_len = len;
 
@@ -1918,11 +2384,15 @@ int xhci_interrupt_in_submit(struct xhci_controller *hc, uint8_t slot_id,
 
 int xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,
                            uint8_t ep_id, uint32_t *transferred) {
-    if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (!hc || hc->dead || slot_id == 0 || slot_id > hc->max_slots) return -1;
     if (ep_id == 0 || ep_id > 31) return -1;
 
     struct xhci_transfer_ring *ring = &hc->slots[slot_id].ep_ring[ep_id];
     if (!ring->trbs || !ring->pending) return 0;
+
+    /* The completion length is bookkeeping of the TD being reaped: save it
+     * before xhci_ring_td_complete() resets the field. */
+    uint32_t pending_len = ring->pending_len;
 
     xhci_event_dispatch(hc);
 
@@ -1933,7 +2403,9 @@ int xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,
 
     xhci_update_erdp(hc);
     xhci_clear_interrupt_pending(hc);
-    ring->pending = 0;
+    /* FIXED (v4.11.0): P1-31 — completion means the controller consumed the
+     * whole TD, so the producer/consumer positions can be reconciled. */
+    xhci_ring_td_complete(ring);
 
     /* FIXED (v4.9.3): XHCI-BOUNCE-IN — find and release the bounce entry
      * that _submit() parked for this endpoint. */
@@ -1944,12 +2416,13 @@ int xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,
                    "xHCI: interrupt-IN failed on slot %u ep %u (cc=%u)\n",
                    (unsigned)slot_id, (unsigned)ep_id, (unsigned)rec.cc);
         xhci_int_in_bounce_release(b);
+        xhci_ring_td_fail(ring, 0);   /* halted endpoint: stop re-arming it */
         return -1;
     }
 
     uint32_t residual = rec.residual;
-    if (residual > ring->pending_len) residual = ring->pending_len;
-    uint32_t moved = ring->pending_len - residual;
+    if (residual > pending_len) residual = pending_len;
+    uint32_t moved = pending_len - residual;
     if (b) {
         if (moved > (uint32_t)b->len) moved = (uint32_t)b->len;
         if (moved > 0 && b->user_buf && b->dma_buf) {
@@ -1972,7 +2445,7 @@ int xhci_interrupt_in_poll(struct xhci_controller *hc, uint8_t slot_id,
 int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
                        uint8_t ep_id, void *buf, uint32_t len,
                        uint32_t timeout_ms, uint32_t *transferred) {
-    if (!hc || slot_id == 0 || slot_id > hc->max_slots) return -1;
+    if (!hc || hc->dead || slot_id == 0 || slot_id > hc->max_slots) return -1;
     if (ep_id == 0 || ep_id > 31) return -1;
     if (len && !buf) return -1;
 
@@ -1980,7 +2453,7 @@ int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
     if (!slot->addressed) return -1;
 
     struct xhci_transfer_ring *ring = &slot->ep_ring[ep_id];
-    if (!ring->trbs) return -1;
+    if (!ring->trbs || ring->dead) return -1;
     if (ring->pending) return 0;          /* one TD in flight per endpoint */
     if (len > XHCI_TRB_LEN_MASK) return -1;
 
@@ -2004,43 +2477,50 @@ int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
         if (!is_in) memcpy(dma_buf, buf, (size_t)len);
     }
 
-    if (len) {
-        struct xhci_trb trb;
-        memset(&trb, 0, sizeof(trb));
-        trb.parameter = dma_phys;
-        trb.status = len & XHCI_TRB_LEN_MASK;
-        trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
-                    | XHCI_TRB_IOC;
-        xhci_ring_enqueue_trb(ring, &trb);
-        ring->pending = 1;
-        ring->pending_len = len;
-        __sync_synchronize();
-        xhci_ring_doorbell(hc, slot_id, ep_id);
-    } else {
-        /* Zero-length packet (BOT uses one for the CSW stage on some
-         * devices); a NORMAL TRB with length 0 and IOC is enough. */
-        struct xhci_trb trb;
-        memset(&trb, 0, sizeof(trb));
-        trb.parameter = 0;
-        trb.status = 0;
-        trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
-                    | XHCI_TRB_IOC;
-        xhci_ring_enqueue_trb(ring, &trb);
-        ring->pending = 1;
-        ring->pending_len = 0;
-        __sync_synchronize();
-        xhci_ring_doorbell(hc, slot_id, ep_id);
-    }
+    struct xhci_trb trb;
+    memset(&trb, 0, sizeof(trb));
+    trb.parameter = dma_phys;
+    trb.status = len & XHCI_TRB_LEN_MASK;
+    trb.control = (uint32_t)(XHCI_TRB_TRANSFER_NORMAL << XHCI_TRB_TYPE_SHIFT)
+                | XHCI_TRB_IOC;
 
-    uint32_t residual = 0;
-    if (xhci_wait_transfer(hc, slot_id, ep_id,
-                           timeout_ms ? timeout_ms : XHCI_TIMEOUT_MS,
-                           &residual) != 0) {
-        ring->pending = 0;
+    /* FIXED (v4.11.0): P1-31 — reserve the TD before writing it. */
+    if (xhci_ring_reserve_td(ring, 1) != 0) {
         if (dma_buf) xhci_dma_free(dma_buf);
         return -1;
     }
-    ring->pending = 0;
+    xhci_ring_td_enqueue(ring, &trb);
+    ring->pending = 1;
+    ring->pending_len = len;
+    __sync_synchronize();
+    xhci_ring_doorbell(hc, slot_id, ep_id);
+
+    uint32_t residual = 0;
+    int wait_rc = xhci_wait_transfer(hc, slot_id, ep_id,
+                                     timeout_ms ? timeout_ms : XHCI_TIMEOUT_MS,
+                                     &residual);
+    if (wait_rc != XHCI_XFER_OK) {
+        if (wait_rc == XHCI_XFER_TIMEOUT) {
+            /*
+             * FIXED (v4.11.0): P0-9 — the TD is still in the controller's
+             * hands.  Never free its bounce buffer on this path: leak it and
+             * take the endpoint out of service, otherwise a late DMA write
+             * lands in whatever the allocator handed out next.
+             */
+            xhci_ring_td_fail(ring, 1);
+            log_printf(LOG_LEVEL_ERR,
+                       "xHCI: bulk transfer timed out on slot %u ep %u;"
+                       " bounce buffer leaked and endpoint taken out of service\n",
+                       (unsigned)slot_id, (unsigned)ep_id);
+            return -1;
+        }
+        /* Failed completion: the controller consumed the TD, so the buffer is
+         * safe to free, but the endpoint is halted and is not re-armed. */
+        xhci_ring_td_fail(ring, 0);
+        if (dma_buf) xhci_dma_free(dma_buf);
+        return -1;
+    }
+    xhci_ring_td_complete(ring);
 
     if (residual > len) residual = len;
     uint32_t moved = len - residual;
@@ -2057,6 +2537,10 @@ int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
  * ================================================================ */
 void xhci_poll(void) {
     for (struct xhci_controller *hc = xhci_ctrl_list; hc; hc = hc->next) {
+        /* FIXED (v4.11.0): P1-27/P0-9 — a dead controller accepts no more
+         * commands; draining its event ring and re-running port changes would
+         * only spin the idle loop. */
+        if (hc->dead) continue;
         xhci_event_dispatch(hc);
         xhci_process_port_changes(hc);
     }

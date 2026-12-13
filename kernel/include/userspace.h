@@ -24,13 +24,25 @@
  *      (physical 0-1GiB is the kernel identity map, never user memory);
  *   2. every page of the range must be mapped with the USER bit set in the
  *      current address space (user_page_present());
- *   3. the copy runs page by page with the mapping re-validated before each
- *      chunk, and each chunk is bracketed by STAC/CLAC, so a mapping change
- *      between validation and copy can at worst fail the current chunk
- *      instead of letting the kernel touch an unrelated page.
+ *   3. the actual data movement goes through the exception-table protected
+ *      primitives in arch/x86_64/user_copy.S (STAC/CLAC bracketed), so a
+ *      mapping change between the validation and the copy is no longer a
+ *      kernel #PF: the fault is fixed up and the call returns -EFAULT.
+ *
+ * FIXED (v4.11.0): P2-15 — steps 1+2 alone were still a validate-then-copy
+ * TOCTOU: a concurrent munmap() (or SysV SHM detach) of the page being
+ * copied made the kernel touch an unmapped page, which is a KERNEL-mode
+ * not-present #PF, and pf_handler_c() treats that as a kernel bug and
+ * panics — one racing syscall could take the machine down (P0-3/P0-4
+ * failure class).  ucopy_from_user()/ucopy_to_user()/ustrncpy_from_user()
+ * now have every faulting instruction registered in __ex_table; the #PF
+ * entry rewrites RIP to the fixup label and the primitive returns -EFAULT.
+ * The per-page validation below is kept only as a cheap fast-fail path for
+ * obviously unmapped/foreign pointers; it is no longer what makes the copy
+ * safe.
  *
  * Returns 0 on success, -EFAULT (-1) if any byte is in kernel space or
- * unmapped.
+ * unmapped (including a mapping removed during the copy).
  */
 #ifndef USERSPACE_H
 #define USERSPACE_H
@@ -55,6 +67,7 @@
 /* Forward declarations */
 #include <string.h>
 #include "../pagetable.h"
+#include "../user_copy.h"   /* FIXED (v4.11.0): P2-15 — protected ucopy_*() API */
 
 /* Validate that a buffer [addr, addr+size) is entirely in user space.
  * size == 0 is a valid empty range as long as addr is a canonical address;
@@ -92,60 +105,45 @@ static inline int user_pages_mapped(const void *addr, size_t size) {
 }
 
 /*
- * Copy data from user space to kernel buffer, one page at a time.
+ * Copy data from user space to kernel buffer.
  * @dst:  kernel buffer (must be valid kernel memory).
  * @src:  user space pointer (validated).
  * @size: number of bytes to copy.
  * Returns 0 on success, -1 if the range is invalid or unmapped.
+ *
+ * FIXED (v4.11.0): P2-15 — the copy runs inside the exception-table
+ * protected primitive.  If @src's mapping disappears between the
+ * user_pages_mapped() check and the memory access, the #PF is fixed up and
+ * ucopy_from_user() returns -1 instead of panicking the kernel.
  */
 static inline int copy_from_user(void *dst, const void *src, size_t size) {
     if (!dst || !src) return -1;
     if (!user_addr_range_ok(src, size)) return -1;
     if (size == 0) return 0;
 
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    size_t done = 0;
-    while (done < size) {
-        uint64_t va = (uint64_t)(uintptr_t)(s + done);
-        size_t chunk = (size_t)(0x1000 - (va & 0xFFF));
-        if (chunk > size - done) chunk = size - done;
-        /* Re-validate the mapping for this page immediately before use. */
-        if (!user_page_present(va & ~0xFFFULL)) return -1;
-        stac();
-        memcpy(d + done, s + done, chunk);
-        clac();
-        done += chunk;
-    }
-    return 0;
+    /* Fast-fail path for pointers that are not user pages at all; this is
+     * no longer what makes the copy safe (see the FIXED note above). */
+    if (!user_pages_mapped(src, size)) return -1;
+    return ucopy_from_user(dst, src, size);
 }
 
 /*
- * Copy data from kernel buffer to user space, one page at a time.
+ * Copy data from kernel buffer to user space.
  * @dst:  user space pointer (validated).
  * @src:  kernel buffer.
  * @size: number of bytes to copy.
  * Returns 0 on success, -1 if the range is invalid or unmapped.
+ *
+ * FIXED (v4.11.0): P2-15 — same exception-table protection as
+ * copy_from_user(); a write to a page unmapped mid-copy returns -EFAULT.
  */
 static inline int copy_to_user(void *dst, const void *src, size_t size) {
     if (!dst || !src) return -1;
     if (!user_addr_range_ok(dst, size)) return -1;
     if (size == 0) return 0;
 
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    size_t done = 0;
-    while (done < size) {
-        uint64_t va = (uint64_t)(uintptr_t)(d + done);
-        size_t chunk = (size_t)(0x1000 - (va & 0xFFF));
-        if (chunk > size - done) chunk = size - done;
-        if (!user_page_present(va & ~0xFFFULL)) return -1;
-        stac();
-        memcpy(d + done, s + done, chunk);
-        clac();
-        done += chunk;
-    }
-    return 0;
+    if (!user_pages_mapped(dst, size)) return -1;
+    return ucopy_to_user(dst, src, size);
 }
 
 /*
@@ -159,32 +157,20 @@ static inline int copy_to_user(void *dst, const void *src, size_t size) {
  * to be mapped even though a short string may end in the first page.  It now
  * validates each page as it walks the string (fail-closed per page), so a
  * string ending before an unmapped page is copied correctly.
+ *
+ * FIXED (v4.11.0): P2-15 — the string walk now uses the exception-table
+ * protected primitive: if a page is unmapped between two characters (or was
+ * unmapped after this header's range check) the fault is fixed up and the
+ * call returns -1 instead of panicking.  The historical return contract is
+ * unchanged: the count INCLUDES the terminating NUL, and a string that does
+ * not fit in @max characters is truncated and NUL-terminated.
  */
 static inline int strncpy_from_user(char *dst, const char *src, size_t max) {
     if (!dst || !src || max == 0) return -1;
     if (!user_addr_range_ok(src, max < 0x1000 ? max : 0x1000)) return -1;
 
-    size_t i = 0;
-    uint64_t checked_page = ~0ULL;
-    while (i < max - 1) {
-        uint64_t va = (uint64_t)(uintptr_t)(src + i);
-        uint64_t page = va & ~0xFFFULL;
-        if (page != checked_page) {
-            /* Validate the whole page as user space, then its mapping. */
-            if (!user_addr_range_ok((const void *)(uintptr_t)page, 0x1000)) return -1;
-            if (!user_page_present(page)) return -1;
-            checked_page = page;
-        }
-        char c;
-        stac();
-        c = src[i];
-        clac();
-        dst[i] = c;
-        if (c == '\0') return (int)(i + 1);
-        i++;
-    }
-    dst[i] = '\0';
-    return (int)(i + 1);
+    long copied = ustrncpy_from_user(dst, src, max);
+    return copied < 0 ? -1 : (int)copied;
 }
 
 #endif /* USERSPACE_H */

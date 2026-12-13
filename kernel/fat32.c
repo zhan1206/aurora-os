@@ -14,12 +14,15 @@
  */
 #include "include/fat32.h"
 #include "fs.h"
+#include "vfs.h"             /* FIXED (v4.11.0): P1-17 — vfs_iput() release path */
 #include "block_dev.h"
 #include "include/log.h"
 #include "include/errno.h"
 #include "include/string.h"
 #include "mem.h"
 #include "smp.h"
+#include "sched.h"           /* FIXED (v4.11.0): P1-20 — current/yield for the I/O lock */
+#include "sleep_mutex.h"     /* FIXED (v4.12.0): P1-20 — blocking mutex over disk I/O */
 
 /* FIXED (v4.6.0): RPT-§10.5 — the old hard cap of 4096 chain clusters made
  * every file larger than 2 MiB (512-byte clusters) unreadable/unwritable and
@@ -292,30 +295,87 @@ static int fat32_set_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
  * this lock, two concurrent allocations could find the same free
  * cluster and both try to use it, corrupting the FAT chain.
  * (BUG-FS-H4 / Top 10 #7)
+ *
+ * FIXED (v4.12.0): P1-20 (FAT32 half) — this used to be a plain spinlock.
+ * fat32_find_free_cluster() holds it while calling fat32_get_cluster() /
+ * fat32_set_cluster(), each of which performs read_sectors()/write_sectors().
+ * Since v4.11.0 the block-device request slot is a BLOCKING mutex, so those
+ * calls sleep — i.e. the critical section was a spinlock held across a sleep,
+ * the single pattern mcs_lock.h forbids ("holder may be preempted" storms;
+ * only the MCS budget-expiry yield kept it from livelocking).  The four FAT32
+ * locks are now blocking mutexes (kernel/sleep_mutex.h), which is the correct
+ * primitive for a critical section that waits on I/O.
  */
-static spinlock_t fat32_alloc_lock_ = {0};
-#define fat32_alloc_lock()   spin_lock(&fat32_alloc_lock_)
-#define fat32_alloc_unlock() spin_unlock(&fat32_alloc_lock_)
+static sleep_mutex_t fat32_alloc_lock_ = SLEEP_MUTEX_INIT("fat32_alloc");
+#define fat32_alloc_lock()   sleep_mutex_lock(&fat32_alloc_lock_)
+#define fat32_alloc_unlock() sleep_mutex_unlock(&fat32_alloc_lock_)
 
 /*
  * FIXED (v4.2.5): Protect cluster chain traversal/modification against
  * concurrent access.  Without this lock, fat32_free_cluster_chain can
  * race with another thread also freeing or traversing the same chain,
  * causing doubled frees or corrupted FAT entries.  (BUG-FAT32-LOCK)
+ * FIXED (v4.12.0): P1-20 — blocking mutex (chain walk reads/writes the FAT).
  */
-static spinlock_t fat32_chain_lock = {0};
-#define fat32_chain_lock_acq()   spin_lock(&fat32_chain_lock)
-#define fat32_chain_lock_rel()   spin_unlock(&fat32_chain_lock)
+static sleep_mutex_t fat32_chain_lock = SLEEP_MUTEX_INIT("fat32_chain");
+#define fat32_chain_lock_acq()   sleep_mutex_lock(&fat32_chain_lock)
+#define fat32_chain_lock_rel()   sleep_mutex_unlock(&fat32_chain_lock)
 
 /*
  * FIXED (v4.6.0): RPT-§10.5 — directory mutations (create/mkdir/rmdir/unlink)
  * were completely unsynchronized: two writers could reserve the same free
  * slot, or one could delete an entry while another appended to the same
  * cluster.  A single lock serializes all on-disk directory updates.
+ * FIXED (v4.12.0): P1-20 — blocking mutex: every directory mutation writes
+ * sectors (and may allocate a cluster) inside the critical section.
  */
-static spinlock_t fat32_dir_lock_ = {0};
-#define fat32_dir_lock_acq()   spin_lock(&fat32_dir_lock_)
-#define fat32_dir_lock_rel()   spin_unlock(&fat32_dir_lock_)
+static sleep_mutex_t fat32_dir_lock_ = SLEEP_MUTEX_INIT("fat32_dir");
+#define fat32_dir_lock_acq()   sleep_mutex_lock(&fat32_dir_lock_)
+#define fat32_dir_lock_rel()   sleep_mutex_unlock(&fat32_dir_lock_)
+
+/*
+ * FIXED (v4.11.0): P1-25 — FSInfo is a read-modify-write sector adjusted by
+ * two different paths (allocation under fat32_alloc_lock, freeing under
+ * fat32_chain_lock).  Both used to read/modify/write it with no common lock,
+ * so a concurrent alloc+free lost one update and the free-cluster counter
+ * drifted away from the FAT (the whole point of the M6 FSInfo work).  The
+ * adjust helper now serializes its own RMW under this lock; both callers
+ * invoke it after releasing their own lock, so no lock-order nesting is
+ * introduced.
+ * FIXED (v4.12.0): P1-20 — the RMW itself is a sector read + write, so this
+ * must be a blocking mutex too.
+ */
+static sleep_mutex_t fat32_fsinfo_lock = SLEEP_MUTEX_INIT("fat32_fsinfo");
+
+/*
+ * FIXED (v4.11.0): P1-20 — per-inode write serialization without a spinlock.
+ *
+ * fat32_transfer_file() performs the entire transfer through the polled block
+ * layer: cluster allocation, FAT read-modify-write and cluster data I/O, i.e.
+ * milliseconds per call on real hardware.  Holding the per-inode MCS spinlock
+ * across that made every other CPU spin on the lock word for the whole
+ * transfer (and MCS diagnostics reported "holder may be preempted" storms),
+ * which is exactly the long-critical-section pattern mcs_lock.h forbids.
+ * Mutual exclusion is preserved, but a contended writer now yields the CPU
+ * (letting the holder run and finish its I/O) instead of burning it.
+ *
+ * The lock is never acquired recursively by this driver (read and write are
+ * the only two users and neither calls the other), so the yield loop cannot
+ * self-deadlock.  Before the scheduler exists (pid 0 boot context, e.g. the
+ * timezone file write during fs_init) contention is impossible in practice;
+ * fall back to the blocking acquisition there instead of yielding a context
+ * that cannot be scheduled.
+ */
+static void fat32_inode_io_lock(struct fat32_inode_info *info) {
+    /* FIXED (v4.12.0): P1-20 — the trylock+yield loop is gone: sleep_mutex
+     * parks the waiter properly (and in FIFO order), so a contended writer
+     * costs a scheduler sleep instead of a stream of yield() calls. */
+    sleep_mutex_lock(&info->write_lock);
+}
+
+static void fat32_inode_io_unlock(struct fat32_inode_info *info) {
+    sleep_mutex_unlock(&info->write_lock);
+}
 
 
 /*
@@ -403,12 +463,26 @@ static void fat32_fsinfo_adjust(struct fat32_sb_info *sbi, int32_t delta_free,
 
     uint8_t *buf = (uint8_t *)kmalloc(sbi->bytes_per_sector);
     if (!buf) return;
+
+    /*
+     * FIXED (v4.11.0): P1-25 — the whole read-modify-write is serialized by
+     * one FSInfo lock.  Allocation and freeing used to update the sector from
+     * under two unrelated locks (fat32_alloc_lock / fat32_chain_lock), so a
+     * concurrent alloc+free read the same value and one update was lost; the
+     * free-cluster count then drifted from the FAT.  The buffer allocation is
+     * done outside the lock; the sector arithmetic is not reentrant anyway.
+     * FIXED (v4.12.0): P1-20 — blocking mutex, not a spinlock: the critical
+     * section is a sector read plus a sector write.
+     */
+    sleep_mutex_lock(&fat32_fsinfo_lock);
     if (read_sectors(sbi->bdev, sbi->fsinfo_sector, 1, buf,
                      sbi->bytes_per_sector) < 0) {
+        sleep_mutex_unlock(&fat32_fsinfo_lock);
         kfree(buf);
         return;
     }
     if (memcmp(buf, "RRaA", 4) != 0 || memcmp(buf + 484, "rrAa", 4) != 0) {
+        sleep_mutex_unlock(&fat32_fsinfo_lock);
         kfree(buf);          /* signatures absent: not an FSInfo sector */
         return;
     }
@@ -425,6 +499,7 @@ static void fat32_fsinfo_adjust(struct fat32_sb_info *sbi, int32_t delta_free,
     }
     (void)write_sectors(sbi->bdev, sbi->fsinfo_sector, 1, buf,
                         sbi->bytes_per_sector);
+    sleep_mutex_unlock(&fat32_fsinfo_lock);
     kfree(buf);
 }
 
@@ -1305,22 +1380,20 @@ int fat32_write_lfn(struct fat32_sb_info *sbi, uint32_t dir_cluster,
      * entries, so a short 8.3 name got a stray LFN block and the slot run
      * it reserved could be shorter than what was written. */
     uint8_t short_name[11];
+    /*
+     * FIXED (v4.11.0): P1-19 — the long-name alias hardcoded ".TXT", so
+     * "verylongname.c" was stored as "VERYLO~1.TXT" and two long names that
+     * differ only in their extension collided in the 8.3 namespace.
+     * fat32_shortname_from_lfn() already implements the FAT alias rule
+     * (tilde shortening + the real extension); reuse it for both cases.
+     */
+    if (fat32_shortname_from_lfn(name, short_name) != 0)
+        return -ENAMETOOLONG;
     int fits_83 = (fat32_str_to_short_name(name, short_name) == 0);
     int lfn_entries = 0;
     if (!fits_83) {
         lfn_entries = (name_len + 12) / 13;
         if (lfn_entries > 20) return -ENAMETOOLONG;
-        /* Generate a fallback short name */
-        int i;
-        for (i = 0; i < 6 && name[i] != '\0' && name[i] != '.'; i++) {
-            char c = name[i];
-            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-            short_name[i] = (uint8_t)c;
-        }
-        short_name[i++] = '~';
-        short_name[i++] = '1';
-        while (i < 8) short_name[i++] = ' ';
-        short_name[8] = 'T'; short_name[9] = 'X'; short_name[10] = 'T';
     }
 
     uint8_t checksum = fat32_checksum(short_name);
@@ -1667,7 +1740,8 @@ static struct inode *fat32_make_inode(struct fat32_sb_info *sbi,
     info->file_size = file_size;
     info->attributes = attr;
     info->is_dir = (uint8_t)is_dir;
-    spin_init(&info->write_lock);  /* FIXED (v4.2.2): per-file write lock (BUG-FS-M4) */
+    sleep_mutex_init(&info->write_lock, "fat32_inode");
+    /* FIXED (v4.2.2): per-file write lock (BUG-FS-M4); blocking since v4.12.0 */
 
     struct inode *inode = (struct inode *)kmalloc(sizeof(*inode));
     if (!inode) {
@@ -1777,14 +1851,68 @@ static ssize_t fat32_file_read(struct file *filp, void *buf, size_t count,
     struct fat32_sb_info *sbi = info->sbi;
 
     /* FIXED (v4.2.2): Per-file lock to protect concurrent reads/writes
-     * from corrupting file data and cluster chains.  (BUG-FS-M4) */
-    spin_lock(&info->write_lock);
+     * from corrupting file data and cluster chains.  (BUG-FS-M4)
+     * FIXED (v4.11.0): P1-20 — the transfer performs polled device I/O, so
+     * the per-inode lock is the cooperative (non-spinning) flavour. */
+    fat32_inode_io_lock(info);
     ssize_t ret = fat32_transfer_file(sbi, info->first_cluster, info->file_size,
                                       (uint8_t *)buf, count, (uint64_t)(*offset),
                                       0, NULL);
     if (ret > 0) *offset += (off_t)ret;
-    spin_unlock(&info->write_lock);
+    fat32_inode_io_unlock(info);
     return ret;
+}
+
+/* ================================================================
+ * FIXED (v4.11.0): P2-38 — pending file-size persistence.
+ *
+ * A write updates the FAT chain and the in-memory size first, then rewrites
+ * the 8.3 directory entry.  When that last step failed the old code only
+ * logged a warning and forgot about it: the volume silently kept a stale
+ * size forever (wrong `ls -l`, truncated `cat`) with no retry.  Remember the
+ * inode as "size not persisted" and retry in fat32_file_close(), the last
+ * point that still owns the inode.  The table is bounded; if it is full the
+ * write path still logs the error (fail visible, not silent).
+ * ================================================================ */
+#define FAT32_DIRTY_SIZE_SLOTS 16
+static struct fat32_inode_info *fat32_dirty_size[FAT32_DIRTY_SIZE_SLOTS];
+static spinlock_t fat32_dirty_size_lock = {0};
+
+static void fat32_mark_size_dirty(struct fat32_inode_info *info) {
+    if (!info) return;
+    spin_lock(&fat32_dirty_size_lock);
+    for (int i = 0; i < FAT32_DIRTY_SIZE_SLOTS; i++) {
+        if (fat32_dirty_size[i] == info) {
+            spin_unlock(&fat32_dirty_size_lock);
+            return;
+        }
+    }
+    for (int i = 0; i < FAT32_DIRTY_SIZE_SLOTS; i++) {
+        if (!fat32_dirty_size[i]) {
+            fat32_dirty_size[i] = info;
+            spin_unlock(&fat32_dirty_size_lock);
+            return;
+        }
+    }
+    spin_unlock(&fat32_dirty_size_lock);
+    log_printf(LOG_LEVEL_ERR,
+               "fat32: size-persist retry table full; stale directory size "
+               "will remain for this inode\n");
+}
+
+/* Returns 1 when the inode had a pending size persist (and clears it). */
+static int fat32_take_size_dirty(struct fat32_inode_info *info) {
+    if (!info) return 0;
+    spin_lock(&fat32_dirty_size_lock);
+    for (int i = 0; i < FAT32_DIRTY_SIZE_SLOTS; i++) {
+        if (fat32_dirty_size[i] == info) {
+            fat32_dirty_size[i] = NULL;
+            spin_unlock(&fat32_dirty_size_lock);
+            return 1;
+        }
+    }
+    spin_unlock(&fat32_dirty_size_lock);
+    return 0;
 }
 
 static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count,
@@ -1798,8 +1926,11 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
     struct fat32_sb_info *sbi = info->sbi;
 
     /* FIXED (v4.2.2): Per-file lock to protect concurrent writes
-     * from corrupting file data and cluster chains.  (BUG-FS-M4) */
-    spin_lock(&info->write_lock);
+     * from corrupting file data and cluster chains.  (BUG-FS-M4)
+     * FIXED (v4.11.0): P1-20 — see fat32_inode_io_lock: the whole write
+     * (cluster allocation + FAT RMW + data I/O) used to run inside an MCS
+     * spinlock, so every other CPU spun for the duration of the transfer. */
+    fat32_inode_io_lock(info);
 
     /* FIXED (v4.6.0): RPT-§10.5 — a file created by another FAT
      * implementation can have first_cluster==0.  Allocate its first cluster
@@ -1808,12 +1939,12 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
     if (count > 0 && !fat32_cluster_ok(sbi, info->first_cluster)) {
         uint32_t nc = fat32_find_free_cluster(sbi);
         if (nc == 0) {
-            spin_unlock(&info->write_lock);
+            fat32_inode_io_unlock(info);
             return -ENOSPC;
         }
         if (fat32_store_dir_entry(sbi, info, info->file_size, nc) < 0) {
             fat32_free_cluster_chain(sbi, nc);
-            spin_unlock(&info->write_lock);
+            fat32_inode_io_unlock(info);
             return -EIO;
         }
         info->first_cluster = nc;
@@ -1830,18 +1961,35 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
 
         /* Bug #20: Update the directory entry with the new file size. */
         if (fat32_store_dir_entry(sbi, info, (uint32_t)new_size, 0) < 0) {
+            /* FIXED (v4.11.0): P2-38 — do not lose this: retry at close. */
             log_printf(LOG_LEVEL_WARN,
-                       "fat32: could not persist file size for inode (parent=%u off=%u)\n",
+                       "fat32: could not persist file size for inode (parent=%u off=%u); "
+                       "will retry on close\n",
                        info->parent_cluster, info->dir_entry_offset);
+            fat32_mark_size_dirty(info);
         }
     }
-    spin_unlock(&info->write_lock);
+    fat32_inode_io_unlock(info);
     return ret;
 }
 
 static int fat32_file_close(struct inode *inode, struct file *filp) {
-    (void)inode;
     (void)filp;
+    if (!inode || !inode->priv) return 0;
+    struct fat32_inode_info *info = (struct fat32_inode_info *)inode->priv;
+    /* FIXED (v4.11.0): P2-38 — retry the directory-entry size persist that a
+     * previous write could not complete, so a transient I/O error does not
+     * leave the on-disk size permanently stale. */
+    if (fat32_take_size_dirty(info)) {
+        if (fat32_store_dir_entry(info->sbi, info, info->file_size, 0) < 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "fat32: file size still not persisted at close "
+                       "(parent=%u off=%u, size=%u)\n",
+                       info->parent_cluster, info->dir_entry_offset,
+                       info->file_size);
+            return -EIO;
+        }
+    }
     return 0;
 }
 
@@ -2126,7 +2274,12 @@ static ssize_t fat32_dir_read(struct file *filp, void *buf, size_t count,
     struct fat32_inode_info *info = (struct fat32_inode_info *)filp->inode->priv;
     if (!info->is_dir) return -1;
     struct fat32_sb_info *sbi = info->sbi;
-    if (count < 16) return 0;
+    /*
+     * FIXED (v4.11.0): P2-36 — a buffer that cannot hold a single record is
+     * EINVAL (getdents64 semantics), and "no room" must never be reported as
+     * 0/EOF: user space would silently lose the rest of the directory.
+     */
+    if (count < 16) return -EINVAL;
 
     uint32_t cluster_size = sbi->cluster_size;
     uint32_t entries_per_cluster = cluster_size / sizeof(struct fat32_dir_entry);
@@ -2137,15 +2290,20 @@ static ssize_t fat32_dir_read(struct file *filp, void *buf, size_t count,
     size_t used = 0;
     off_t stream_pos = 0;
     int stop = 0;
+    int full = 0;       /* stopped because the caller buffer is too small */
 
     fat32_dir_lock_acq();
 
     /* "." and ".." (EXT2_FT_DIR = 2) */
-    if (fat32_emit_dirent(out, &used, count, &stream_pos, *offset, ".", 1, 2))
+    if (fat32_emit_dirent(out, &used, count, &stream_pos, *offset, ".", 1, 2)) {
         stop = 1;
+        full = 1;
+    }
     if (!stop &&
-        fat32_emit_dirent(out, &used, count, &stream_pos, *offset, "..", 2, 2))
+        fat32_emit_dirent(out, &used, count, &stream_pos, *offset, "..", 2, 2)) {
         stop = 1;
+        full = 1;
+    }
 
     struct fat32_lfn_entry lfn_buf[20];
     int lfn_count = 0;
@@ -2195,8 +2353,10 @@ static ssize_t fat32_dir_read(struct file *filp, void *buf, size_t count,
 
             uint8_t ftype = (attr & ATTR_DIRECTORY) ? 2 : 1;
             if (fat32_emit_dirent(out, &used, count, &stream_pos, *offset,
-                                  name, (size_t)nl, ftype))
+                                  name, (size_t)nl, ftype)) {
                 stop = 1;
+                full = 1;
+            }
         }
 
         cluster = fat32_next_cluster(sbi, cluster);
@@ -2205,6 +2365,12 @@ static ssize_t fat32_dir_read(struct file *filp, void *buf, size_t count,
     kfree(cluster_buf);
     fat32_dir_lock_rel();
     *offset = stream_pos;
+    if (used == 0) {
+        /* Nothing emitted: a true end-of-directory stream returns 0; a buffer
+         * too small for the next record returns -EINVAL so the caller never
+         * mistakes "no room" for EOF. */
+        return full ? -EINVAL : 0;
+    }
     return (ssize_t)used;
 }
 
@@ -2449,8 +2615,11 @@ struct super_block *fat32_mount(struct block_device *bdev) {
             /* FIXED (v4.6.0): RPT-§4.12 — an unreadable root chain means the
              * FAT/geometry is inconsistent; do not mount a broken volume. */
             log_printf(LOG_LEVEL_ERR, "fat32: root directory chain unreadable\n");
-            kfree(root_inode->priv);
-            kfree(root_inode);
+            /* FIXED (v4.11.0): P1-17 — drop the creator reference through the
+             * inode protocol instead of freeing priv+inode by hand: make_inode
+             * also kmalloc()s inode->name, which the old code leaked on every
+             * failed mount. */
+            vfs_iput(root_inode);
             goto fail;
         }
         root_inode->size = (size_t)root_size;
@@ -2459,8 +2628,8 @@ struct super_block *fat32_mount(struct block_device *bdev) {
         /* Create the super_block */
         struct super_block *sb = (struct super_block *)kmalloc(sizeof(*sb));
         if (!sb) {
-            kfree(root_inode->priv);
-            kfree(root_inode);
+            /* FIXED (v4.11.0): P1-17 — same complete release as above. */
+            vfs_iput(root_inode);
             goto fail;
         }
         memset(sb, 0, sizeof(*sb));

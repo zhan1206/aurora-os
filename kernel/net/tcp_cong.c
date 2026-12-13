@@ -6,14 +6,22 @@
  *   - Congestion Avoidance (cwnd increases linearly)
  *   - Fast Retransmit (3 duplicate ACKs trigger retransmission)
  *   - Fast Recovery (RFC 5681)
- *   - RTT estimation using Karn's algorithm
- *   - TCP Window Scale option (RFC 1323)
+ *   - RTT/RTO estimation per RFC 6298 (SRTT/RTTVAR, Karn's rule against
+ *     using retransmitted segments), with exponential timeout backoff
+ *
+ * FIXED (v4.11.0): P2-58 — the header used to advertise RFC 1323 window
+ * scaling that was never negotiated (window_scale stayed 0) and a Karn
+ * algorithm whose entry points nothing ever called.  The RTT hooks are now
+ * wired into net.c's transmit/ACK/timeout paths (see tcp_retransmit_timer);
+ * the window-scale accessors remain storage only, which this comment now
+ * states instead of claiming otherwise.
  */
 #include "net.h"
 #include "log.h"
 #include "string.h"
 #include "../smp.h"
 #include "../mem.h"   /* FIXED (v4.5.1): P2-TCP-DYNAMIC — kmalloc/kfree */
+#include "../perf.h"  /* FIXED (v4.11.0): P2-58 — RTT timestamps (100 Hz) */
 #include <stdint.h>
 
 /* ================================================================
@@ -26,8 +34,8 @@
 /* RTT estimation constants (RFC 6298) */
 #define TCP_RTT_ALPHA       7         /* Alpha = 1/8 (in 1/8 units: 1) */
 #define TCP_RTT_BETA        3         /* Beta  = 1/4 (in 1/4 units: 1) */
-#define TCP_RTO_INITIAL     1000      /* Initial RTO in ms */
-#define TCP_RTO_MIN         200       /* Minimum RTO in ms */
+#define TCP_RTO_INITIAL     1000      /* Initial RTO in ms (RFC 6298 §2.1) */
+#define TCP_RTO_MIN         1000      /* Minimum RTO in ms (RFC 6298 §2.4) */
 #define TCP_RTO_MAX         60000     /* Maximum RTO in ms */
 
 /* ================================================================
@@ -402,6 +410,12 @@ uint32_t tcp_cong_get_rto(int sock) {
 
 /* ================================================================
  * Start RTT measurement for a sequence number
+ *
+ * FIXED (v4.11.0): P2-58 — this used to store the literal 0 as the
+ * timestamp, so any completed measurement would have produced a bogus
+ * sample; it also had no caller.  net.c now starts a measurement for every
+ * first-transmission data segment (never for a retransmission: Karn's
+ * rule), and the completion side computes the real elapsed time.
  * ================================================================ */
 void tcp_cong_start_rtt_measure(int sock, uint32_t seq) {
     uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
@@ -409,26 +423,30 @@ void tcp_cong_start_rtt_measure(int sock, uint32_t seq) {
     if (cd && !cd->rtt_measuring) {
         cd->rtt_seq = seq;
         cd->rtt_measuring = 1;
-        /* Use a simple counter as timestamp proxy */
-        cd->rtt_ts = 0;
+        /* 100 Hz tick counter → milliseconds.  One sample in flight at a
+         * time is enough for RFC 6298 (net.c only starts one per ACK gap). */
+        cd->rtt_ts = (uint32_t)(perf.uptime_ticks * 10u);
     }
     spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);
 }
 
 /* ================================================================
  * Complete RTT measurement when ACK is received
+ *
+ * FIXED (v4.11.0): P2-58 — the old body ignored `ack_seq` and took the RTT
+ * as a caller-supplied argument that no caller ever provided.  Now the
+ * sample is only taken when the ACK actually acknowledges the timed
+ * sequence number (ACK covers seq+1), so a later ACK cannot report a
+ * shorter-than-real RTT; retransmission clears rtt_measuring in
+ * tcp_cong_on_timeout(), which implements Karn's rule.
  * ================================================================ */
-void tcp_cong_complete_rtt_measure(int sock, uint32_t ack_seq,
-                                    uint32_t measured_rtt) {
-    /* ack_seq anchors the measurement window in the API; the stored
-     * rtt_sample_seq is updated by the caller. */
-    (void)ack_seq;
+void tcp_cong_complete_rtt_measure(int sock, uint32_t ack_seq) {
     uint64_t cflags = spin_lock_irqsave_ex(&tcp_cong_lock);
     struct tcp_cong_data *cd = tcp_cong_find_slot(sock);
-    if (cd && cd->rtt_measuring) {
-        /* Karn's algorithm: only update RTT for non-retransmitted segments */
-        /* For simplicity, we assume the measurement is valid */
-        tcp_cong_update_rtt(cd, measured_rtt);
+    if (cd && cd->rtt_measuring && cong_seq_gt(ack_seq, cd->rtt_seq)) {
+        uint32_t now_ms = (uint32_t)(perf.uptime_ticks * 10u);
+        uint32_t sample = now_ms - cd->rtt_ts;
+        tcp_cong_update_rtt(cd, sample);
         cd->rtt_measuring = 0;
     }
     spin_unlock_irqrestore_ex(&tcp_cong_lock, cflags);

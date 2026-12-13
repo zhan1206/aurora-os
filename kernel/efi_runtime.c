@@ -635,7 +635,16 @@ int efi_runtime_selftest(void) {
                 if (!EFI_ERROR(status)) {
                     char shown[65];
                     unsigned k = 0;
-                    while (probe_name[k] && k < (unsigned)sizeof(shown) - 1) {
+                    /* FIXED (v4.11.0): cppcheck arrayIndexThenCheck — the
+                     * loop used probe_name[k] before checking k against the
+                     * destination bound.  probe_name[] is a fixed firmware
+                     * buffer here, so the old order was not an out-of-bounds
+                     * read, but the bound must be checked before the index is
+                     * used (defence in depth, and the terminator write below
+                     * must not depend on evaluation order to stay inside
+                     * shown[]). */
+                    while (k < (unsigned)sizeof(shown) - 1 &&
+                           probe_name[k] != 0) {
                         shown[k] = (char)(probe_name[k] & 0x7F);
                         k++;
                     }

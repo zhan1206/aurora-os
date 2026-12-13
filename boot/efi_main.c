@@ -182,6 +182,12 @@ static const EFI_GUID gFileInfoGuid = EFI_FILE_INFO_GUID;
 static const EFI_GUID gSfsGuid =
     {0x964E5B22, 0x6459, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 
+/* The UEFI global variable namespace: SecureBoot, SetupMode, PK, KEK and the
+ * AuroraDbxRev marker all live here (db/dbx use their own image-security
+ * GUID, see gImageSecurityDbGuid below). */
+static const EFI_GUID gGlobalVariableGuid =
+    {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
+
 /* ================================================================
  * Helpers
  * ================================================================ */
@@ -786,62 +792,246 @@ static uint64_t pick_kernel_slide(uint64_t image_span) {
     return floor + pick;
 }
 
-static int read_secure_boot_variable(EFI_RUNTIME_SERVICES *rt) {
+/*
+ * Firmware security state (Secure Boot / Setup Mode).
+ *
+ * FIXED (v4.11.0): AUDIT-6D-SB-FAILOPEN — the Secure Boot state used to be a
+ * plain boolean: any GetVariable() failure meant "Secure Boot is off", so a
+ * firmware that could not answer silently disabled the kernel-image signature
+ * policy.  The state is now classified explicitly, and only an explicit 0
+ * turns enforcement off:
+ *
+ *   SB_VAR_ON      variable present, value 1 -> the firmware is enforcing
+ *   SB_VAR_OFF     variable present, value 0 -> the firmware is not
+ *   SB_VAR_ABSENT  EFI_NOT_FOUND -> the platform does not implement Secure
+ *                  Boot at all (the UEFI spec only defines the variable when
+ *                  the feature exists).  That is a defined state, reported as
+ *                  "not supported", not a read failure.
+ *   SB_VAR_UNKNOWN any other error -> state cannot be determined; the caller
+ *                  fails closed (enforces the signature policy) unless
+ *                  SetupMode=1 proves that enforcement is impossible.
+ */
+#define SB_VAR_ON       1
+#define SB_VAR_OFF      0
+#define SB_VAR_ABSENT (-1)
+#define SB_VAR_UNKNOWN (-2)
+
+/* Compare an EFI_STATUS with a bare status code.  Real firmware returns the
+ * bit-63-encoded form (0x8000...000E for EFI_NOT_FOUND); some parts of this
+ * tree compare the bare value, so accept both. */
+static int efi_status_is(uint64_t status, uint64_t code) {
+    return status == code || status == (EFI_ERROR_BIT | code);
+}
+
+/*
+ * Read a UINT8-valued firmware variable and classify it (see the SB_VAR_*
+ * states above).  @raw_status receives the exact EFI_STATUS for diagnostics;
+ * it is 0 on success.
+ */
+static int read_firmware_bool(EFI_RUNTIME_SERVICES *rt, const CHAR16 *name,
+                              const EFI_GUID *guid, uint64_t *raw_status) {
+    uint8_t value = 0;
+    uint64_t size = sizeof(value);
+    EFI_STATUS st;
+
+    if (raw_status) *raw_status = 0;
+    if (!rt || !rt->GetVariable) {
+        if (raw_status) *raw_status = ~0ULL;   /* no runtime services at all */
+        return SB_VAR_UNKNOWN;
+    }
+    st = rt->GetVariable((CHAR16 *)name, (EFI_GUID *)guid, (void *)0, &size,
+                         &value);
+    if (!EFI_ERROR(st)) {
+        if (size != sizeof(value)) return SB_VAR_UNKNOWN;   /* malformed */
+        return value ? SB_VAR_ON : SB_VAR_OFF;
+    }
+    if (raw_status) *raw_status = (uint64_t)st;
+    if (efi_status_is((uint64_t)st, EFI_NOT_FOUND)) return SB_VAR_ABSENT;
+    return SB_VAR_UNKNOWN;
+}
+
+static int read_secure_boot_variable(EFI_RUNTIME_SERVICES *rt,
+                                     uint64_t *raw_status) {
     static CHAR16 var_name[] = {
         'S','e','c','u','r','e','B','o','o','t', 0
     };
-    static const EFI_GUID global_variable_guid =
-        {0x8BE4DF61, 0x93CA, 0x11D2,
-         {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
-    uint8_t value = 0;
-    uint64_t size = sizeof(value);
-    uint32_t attributes = 0;
-
-    if (!rt || !rt->GetVariable) return 0;
-    EFI_STATUS st = rt->GetVariable(var_name, (EFI_GUID *)&global_variable_guid,
-                                    &attributes, &size, &value);
-    if (EFI_ERROR(st)) return 0;   /* variable absent: no Secure Boot configured */
-    return value ? 1 : 0;
+    return read_firmware_bool(rt, var_name, &gGlobalVariableGuid, raw_status);
 }
 
-/* Stream the whole kernel file through SHA-256 (file position is rewound). */
-static int hash_kernel_file(EFI_FILE_PROTOCOL *file,
-                            uint8_t out[SB_SHA256_DIGEST_SIZE]) {
-    static uint8_t chunk[16384];
-    struct sb_sha256_ctx ctx;
+static int read_setup_mode_variable(EFI_RUNTIME_SERVICES *rt,
+                                    uint64_t *raw_status) {
+    static CHAR16 var_name[] = {'S','e','t','u','p','M','o','d','e', 0};
+    return read_firmware_bool(rt, var_name, &gGlobalVariableGuid, raw_status);
+}
 
-    if (!file || EFI_ERROR(file->SetPosition(file, 0))) return 0;
+/* Presence query for a variable whose payload size is unknown (PK holds a
+ * signature list, not a UINT8).  EFI_BUFFER_TOO_SMALL is a positive answer:
+ * the variable exists and its data simply does not fit the one-byte probe. */
+#define VAR_PRESENT   1
+#define VAR_ABSENT    0
+#define VAR_UNKNOWN (-1)
 
-    sb_sha256_init(&ctx);
-    for (;;) {
-        uint64_t n = sizeof(chunk);
-        EFI_STATUS st = file->Read(file, &n, chunk);
-        if (EFI_ERROR(st)) return 0;
-        if (n == 0) break;
-        sb_sha256_update(&ctx, chunk, n);
-        if (n < sizeof(chunk)) break;
+static int read_variable_presence(EFI_RUNTIME_SERVICES *rt, const CHAR16 *name,
+                                  const EFI_GUID *guid, uint64_t *raw_status) {
+    uint8_t probe = 0;
+    uint64_t size = sizeof(probe);
+    EFI_STATUS st;
+
+    if (raw_status) *raw_status = 0;
+    if (!rt || !rt->GetVariable) {
+        if (raw_status) *raw_status = ~0ULL;
+        return VAR_UNKNOWN;
     }
-    sb_sha256_final(&ctx, out);
+    st = rt->GetVariable((CHAR16 *)name, (EFI_GUID *)guid, (void *)0, &size,
+                         &probe);
+    if (!EFI_ERROR(st)) return VAR_PRESENT;          /* fits in one byte */
+    if (raw_status) *raw_status = (uint64_t)st;
+    if (efi_status_is((uint64_t)st, EFI_BUFFER_TOO_SMALL)) return VAR_PRESENT;
+    if (efi_status_is((uint64_t)st, EFI_NOT_FOUND)) return VAR_ABSENT;
+    return VAR_UNKNOWN;
+}
+
+/* Size of an open file, through the same two-call GetInfo() idiom (a NULL
+ * buffer returns EFI_BUFFER_TOO_SMALL plus the required size) that
+ * aurora_read_file() already uses for the enrollment blobs on OVMF.  The
+ * EFI_FILE_INFO layout in boot/uefi.h models the two leading UINT64 fields
+ * (Size, FileSize) correctly, which is all this loader reads. */
+static int efi_file_size(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *file,
+                         uint64_t *out) {
+    uint64_t info_size = 0;
+    EFI_FILE_INFO *info = (void *)0;
+    EFI_STATUS st;
+
+    if (out) *out = 0;
+    if (!bs || !bs->AllocatePool || !bs->FreePool || !file || !file->GetInfo ||
+        !out)
+        return 0;
+
+    st = file->GetInfo(file, (EFI_GUID *)&gFileInfoGuid, &info_size,
+                       (void *)0);
+    if (EFI_ERROR(st) && !efi_status_is((uint64_t)st, EFI_BUFFER_TOO_SMALL))
+        return 0;
+    if (info_size < 2u * sizeof(uint64_t) || info_size > 4096u) return 0;
+
+    if (EFI_ERROR(bs->AllocatePool(EfiLoaderData, info_size,
+                                   (void **)&info)) || !info)
+        return 0;
+    st = file->GetInfo(file, (EFI_GUID *)&gFileInfoGuid, &info_size, info);
+    if (!EFI_ERROR(st) && info_size >= 2u * sizeof(uint64_t))
+        *out = info->FileSize;
+    bs->FreePool(info);
+    return *out != 0 ? 1 : 0;
+}
+
+/* ================================================================
+ * The kernel image is read exactly ONCE into loader-owned memory.
+ *
+ * FIXED (v4.11.0): AUDIT-6D-TOCTOU — the loader used to hash the kernel file
+ * in Step 3b and then read the very same file again in Steps 4/5 to copy the
+ * PT_LOAD segments and the symbol table.  Anything able to write the volume
+ * between those two reads (a DMA-capable device, a second OS, firmware) could
+ * change the image after its signature had been checked: verification and use
+ * were not coupled.  Everything below - the digest, the signature check, the
+ * segment copy and the symbol/relocation tables - now comes from this single
+ * buffer, so whatever was hashed is exactly what gets executed.
+ * ================================================================ */
+#define KERNEL_IMAGE_MAX_SIZE (64ULL * 1024 * 1024)
+
+struct kernel_image {
+    uint8_t *data;   /* AllocatePool(EfiLoaderData), owned by this struct */
+    uint64_t size;
+};
+
+static void kernel_image_release(EFI_BOOT_SERVICES *bs,
+                                 struct kernel_image *img) {
+    if (!img) return;
+    if (img->data && bs && bs->FreePool) bs->FreePool(img->data);
+    img->data = (uint8_t *)0;
+    img->size = 0;
+}
+
+static int kernel_image_load(EFI_BOOT_SERVICES *bs, EFI_FILE_PROTOCOL *file,
+                             struct kernel_image *img) {
+    uint8_t *buf = (void *)0;
+    uint64_t size = 0;
+    EFI_STATUS st;
+
+    zero_mem(img, sizeof(*img));
+    if (!bs || !file || !file->SetPosition || !file->Read) return 0;
+    if (!efi_file_size(bs, file, &size)) return 0;
+    if (size < sizeof(Elf64_Ehdr) || size > KERNEL_IMAGE_MAX_SIZE) return 0;
+
+    st = file->SetPosition(file, 0);
+    if (EFI_ERROR(st)) return 0;
+    st = bs->AllocatePool(EfiLoaderData, size, (void **)&buf);
+    if (EFI_ERROR(st) || !buf) return 0;
+
+    uint64_t got = size;
+    st = file->Read(file, &got, buf);
+    if (EFI_ERROR(st) || got != size) {
+        bs->FreePool(buf);
+        return 0;
+    }
+    img->data = buf;
+    img->size = size;
     return 1;
+}
+
+/* Copy [off, off+len) out of the buffered image.  The bounds check is what
+ * keeps a corrupt/truncated ELF from making the loader read past the pool
+ * block (a firmware Read() used to fail with a short count instead). */
+static int kernel_image_read(const struct kernel_image *img, uint64_t off,
+                             uint64_t len, void *dst) {
+    if (!img || !img->data || !dst) return 0;
+    if (off > img->size || len > img->size - off) return 0;
+    memcpy(dst, img->data + off, len);
+    return 1;
+}
+
+/* SHA-256 over the buffered image: the same bytes that are loaded below. */
+static void hash_kernel_image(const struct kernel_image *img,
+                              uint8_t out[SB_SHA256_DIGEST_SIZE]) {
+    struct sb_sha256_ctx ctx;
+    sb_sha256_init(&ctx);
+    sb_sha256_update(&ctx, img->data, img->size);
+    sb_sha256_final(&ctx, out);
 }
 
 /*
  * Read and parse "<kernel_path>.sig" from the same volume.
  * Returns 1 = valid signature file, 0 = file missing, -1 = present but invalid.
  */
-static int load_kernel_signature(EFI_FILE_PROTOCOL *root, const char *kernel_path,
+static int load_kernel_signature(EFI_BOOT_SERVICES *bs,
+                                 EFI_FILE_PROTOCOL *root, const char *kernel_path,
                                  struct sb_signature_header *out) {
     uint8_t raw[SB_SIGNATURE_FILE_SIZE];
     char sig_path[KERNEL_PATH_MAX + 8];
     CHAR16 wpath[KERNEL_PATH_MAX + 8];
     EFI_FILE_PROTOCOL *file = (void *)0;
+    uint64_t file_size = 0;
 
-    if (!root || !kernel_path) return 0;
+    if (!bs || !root || !kernel_path) return 0;
     str_copy_cat(sig_path, kernel_path, ".sig", sizeof(sig_path));
     ascii_to_wide(wpath, sig_path);
 
     EFI_STATUS st = root->Open(root, &file, wpath, EFI_FILE_MODE_READ, 0);
     if (EFI_ERROR(st) || !file) return 0;          /* no signature file */
+
+    /*
+     * FIXED (v4.11.0): AUDIT-6D-SIGTRAIL — the .sig file is a fixed 312-byte
+     * record.  Reading exactly 312 bytes cannot tell a 312-byte file from a
+     * longer one whose prefix is valid, so the appended bytes used to be
+     * ignored.  Ask the filesystem for the real size and require it to be
+     * exact: shorter and longer signature files are both rejected.
+     */
+    if (!efi_file_size(bs, file, &file_size)) {
+        file->Close(file);
+        return -1;
+    }
+    if (file_size != SB_SIGNATURE_FILE_SIZE) {
+        file->Close(file);
+        return -1;
+    }
 
     zero_mem(raw, sizeof(raw));
     uint64_t size = sizeof(raw);
@@ -1118,8 +1308,8 @@ static void ldr_trace_hex(uint64_t value) {
 #define AURORA_EFI_VAR_AT       0x00000020u   /* time-based authenticated */
 #define AURORA_EFI_VAR_APPEND   0x00000040u
 
-static const EFI_GUID gGlobalVariableGuid =
-    {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
+/* (gGlobalVariableGuid is defined with the other GUIDs near the top of the
+ * file; PK/KEK and the SecureBoot/SetupMode state variables all use it.) */
 
 /* db / dbx are NOT global variables: UEFI keeps the image security database
  * under its own vendor GUID.  Writing "db" with the global GUID is an unknown
@@ -1204,15 +1394,43 @@ static const EFI_GUID gOvmfConfigGuid =
 
 static void aurora_enable_secureboot(EFI_RUNTIME_SERVICES *rt,
                                      EFI_SYSTEM_TABLE *st) {
-    uint8_t value = 0;
-    uint64_t size = sizeof(value);
+    uint64_t raw_status = 0;
+    int state;
 
     if (!rt || !rt->GetVariable || !rt->SetVariable) return;
-    if (!EFI_ERROR(rt->GetVariable((CHAR16 *)L"SecureBootEnable",
-                                   (EFI_GUID *)&gOvmfConfigGuid,
-                                   (void *)0, &size, &value)) && value)
-        return;                                  /* already enabled */
 
+    state = read_firmware_bool(rt, L"SecureBootEnable", &gOvmfConfigGuid,
+                               &raw_status);
+    if (state == SB_VAR_ON) return;               /* already enabled */
+
+    if (state == SB_VAR_OFF) {
+        /*
+         * FIXED (v4.11.0): AUDIT-6D-SB-OVERRIDE — a present-and-zero knob is
+         * an explicit operator decision (e.g. run.sh / firmware configuration
+         * with secureboot=0); the loader used to overwrite it with 1 on every
+         * boot.  Zero is not "unset": OVMF's control variable is only absent
+         * when it was never configured.  Respect the decision and say so.
+         */
+        ldr_trace("LDR:enableSB skip: explicitly disabled (0)\r\n");
+        conout(st, (CHAR16 *)L"Secure Boot: SecureBootEnable is explicitly 0; not overriding it\r\n");
+        return;
+    }
+
+    if (state == SB_VAR_UNKNOWN) {
+        /*
+         * The knob exists but cannot be read: do not poke a variable whose
+         * state is unknown (and the later Secure Boot state read will fail
+         * closed on its own).  Report it.
+         */
+        ldr_trace("LDR:enableSB skip: read status=");
+        ldr_trace_hex(raw_status);
+        ldr_trace("\r\n");
+        conout(st, (CHAR16 *)L"Secure Boot: cannot read SecureBootEnable; not modifying it\r\n");
+        return;
+    }
+
+    /* SB_VAR_ABSENT: first boot / knob not created yet.  Provision it so the
+     * next boot can enter Setup Mode and accept the authenticated PK write. */
     uint8_t one = 1;
     EFI_STATUS status = rt->SetVariable(
         (CHAR16 *)L"SecureBootEnable", (EFI_GUID *)&gOvmfConfigGuid,
@@ -1226,36 +1444,46 @@ static void aurora_enable_secureboot(EFI_RUNTIME_SERVICES *rt,
     }
 }
 
+/*
+ * Setup Mode: 1 = setup mode (provisionable), 0 = user mode (a PK exists or
+ * enforcement is on), -1 = state cannot be determined.
+ *
+ * FIXED (v4.11.0): AUDIT-6D-SB-FAILOPEN — the old fallback treated every
+ * failed SetupMode read as "provisionable" and attempted authenticated writes.
+ * Enrollment is now only attempted on a positive determination: SetupMode=1,
+ * or SetupMode unavailable *and* the PK variable is positively absent.  If
+ * neither state variable can be read, the loader reports that and does not
+ * provision anything (fail-closed).
+ */
 static int aurora_setup_mode(EFI_RUNTIME_SERVICES *rt) {
-    uint8_t value = 0;
-    uint64_t size = sizeof(value);
-    EFI_STATUS status;
+    uint64_t raw_status = 0;
+    uint64_t pk_status = 0;
+    int setup;
 
-    if (!rt || !rt->GetVariable) return 0;
-    status = rt->GetVariable((CHAR16 *)L"SetupMode",
-                             (EFI_GUID *)&gGlobalVariableGuid,
-                             (void *)0, &size, &value);
-    if (!EFI_ERROR(status)) {
+    if (!rt || !rt->GetVariable) return -1;
+    setup = read_setup_mode_variable(rt, &raw_status);
+    if (setup == SB_VAR_ON || setup == SB_VAR_OFF) {
         ldr_trace("LDR:setupvar=");
-        ldr_trace_hex((uint64_t)value);
+        ldr_trace_hex((uint64_t)(setup == SB_VAR_ON));
         ldr_trace("\r\n");
-        return value != 0;
+        return setup == SB_VAR_ON ? 1 : 0;
     }
 
     /* A virgin variable store may not expose SetupMode yet (it is derived
      * state).  "No Platform Key enrolled" means provisionable either way. */
     ldr_trace("LDR:setupvar status=");
-    ldr_trace_hex((uint64_t)status);
+    ldr_trace_hex(raw_status);
     ldr_trace("\r\n");
 
-    uint8_t pk_probe = 0;
-    uint64_t pk_size = sizeof(pk_probe);
-    status = rt->GetVariable((CHAR16 *)L"PK", (EFI_GUID *)&gGlobalVariableGuid,
-                             (void *)0, &pk_size, &pk_probe);
+    int pk_state = read_variable_presence(rt, L"PK", &gGlobalVariableGuid,
+                                          &pk_status);
     ldr_trace("LDR:pk status=");
-    ldr_trace_hex((uint64_t)status);
+    ldr_trace_hex(pk_status);
     ldr_trace("\r\n");
-    return EFI_ERROR(status) ? 1 : 0;
+
+    if (pk_state == VAR_ABSENT) return 1;      /* positively no PK: setup mode */
+    if (pk_state == VAR_PRESENT) return 0;     /* a PK exists: not setup mode */
+    return -1;                                 /* unreadable: do not claim it */
 }
 
 static void aurora_enroll_one(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
@@ -1340,15 +1568,26 @@ static void aurora_apply_dbx(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
  * Returns 1 when keys were enrolled (the next boot is enforced). */
 static int aurora_try_enroll(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
                              EFI_SYSTEM_TABLE *st) {
+    int setup = aurora_setup_mode(rt);
+
     ldr_trace("LDR:rt=");
     ldr_trace_hex((uint64_t)(uintptr_t)rt);
     ldr_trace(" setvar=");
     ldr_trace_hex(rt ? (uint64_t)(uintptr_t)rt->SetVariable : 0);
     ldr_trace(" setup=");
-    ldr_trace_hex((uint64_t)aurora_setup_mode(rt));
+    ldr_trace_hex((uint64_t)(setup > 0 ? 1u : 0u));
     ldr_trace("\r\n");
 
-    if (!rt || !rt->SetVariable || !aurora_setup_mode(rt)) return 0;
+    if (!rt || !rt->SetVariable) return 0;
+    if (setup != 1) {
+        /* FIXED (v4.11.0): AUDIT-6D-SB-FAILOPEN — only a positive Setup Mode
+         * determination may trigger authenticated writes; "unknown" is not
+         * Setup Mode. */
+        if (setup < 0) {
+            conout(st, (CHAR16 *)L"Secure Boot: cannot determine Setup Mode; not provisioning platform keys\r\n");
+        }
+        return 0;
+    }
 
     conout(st, (CHAR16 *)L"Secure Boot: Setup Mode - provisioning platform keys\r\n");
     aurora_enroll_one(bs, rt, st, L"PK",  "\\EFI\\AURORA\\enroll\\PK.auth");
@@ -1371,6 +1610,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     Elf64_Shdr *shdrs = (void *)0;
     Elf64_Sym  *syms  = (void *)0;
     char       *strs  = (void *)0;
+
+    /* FIXED (v4.11.0): AUDIT-6D-TOCTOU — the single in-memory copy of the
+     * kernel image used for authentication and for loading (see
+     * kernel_image_load()). */
+    struct kernel_image kernel_image = { (uint8_t *)0, 0 };
 
     /* FIXED (v4.7.0): uefi_kernel_entry() is declared __attribute__((ms_abi))
      * (arguments in RCX/RDX).  A plain C function pointer generates SysV
@@ -1573,13 +1817,30 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     /* ============================================================
-     * Step 3: Read and validate the ELF header
+     * Step 3: Read the whole kernel image once and validate its ELF header.
+     *
+     * FIXED (v4.11.0): AUDIT-6D-TOCTOU — the digest used for authentication
+     * (Step 3b) and the bytes copied into memory (Steps 4/5) used to come
+     * from two independent reads of the same volume file, so anything able
+     * to write that volume in between could swap the image after it had been
+     * verified.  The file is now read exactly once into loader-owned memory
+     * and every later step uses that single buffer (see
+     * kernel_image_load()): verification and use are the same bytes.
      * ============================================================ */
     {
-        uint64_t fsize = sizeof(Elf64_Ehdr);
+        if (!kernel_image_load(BS, KernelFile, &kernel_image)) {
+            conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot read the kernel image into memory\r\n");
+            status = EFI_LOAD_ERROR;
+            goto fail;
+        }
+        /* The image is fully buffered; the volume file handle is closed now
+         * and never trusted again.  Root stays open until the detached
+         * signature has been read in Step 3b. */
+        KernelFile->Close(KernelFile);
+        KernelFile = (void *)0;
+
         zero_mem(&ehdr, sizeof(ehdr));
-        status = KernelFile->Read(KernelFile, &fsize, &ehdr);
-        if (EFI_ERROR(status) || fsize != sizeof(Elf64_Ehdr)) {
+        if (!kernel_image_read(&kernel_image, 0, sizeof(ehdr), &ehdr)) {
             conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot read kernel ELF header\r\n");
             status = EFI_LOAD_ERROR;
             goto fail;
@@ -1620,8 +1881,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * Secure Boot / signed loading.  The policy is: if the firmware reports
      * SecureBoot=1 (or this loader was built with -DLOADER_FORCE_SB=1 for
      * testing), the kernel must carry a valid detached signature; otherwise
-     * refuse to hand off.  When Secure Boot is off the signature is still
-     * checked (and reported) when present, but absence is not fatal.
+     * refuse to hand off.  When Secure Boot is positively off the signature
+     * is still checked (and reported) when present, but absence is not fatal.
+     *
+     * FIXED (v4.11.0): AUDIT-6D-SB-FAILOPEN — the firmware state is no longer
+     * "off unless proven on".  Only a successfully read SecureBoot=0 (or a
+     * platform that does not implement Secure Boot at all) turns enforcement
+     * off; an unreadable state fails closed and enforces the signature
+     * policy, unless SetupMode=1 proves enforcement is impossible.
      *
      * Self-written crypto: SHA-256 over the whole ELF + RSA-2048 PKCS#1 v1.5
      * verification (boot/sb_sha256.c, boot/sb_rsa.c, boot/sb_verify.c).
@@ -1629,7 +1896,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * Secure Boot; this closes the kernel-image link of the chain.
      * ============================================================ */
     {
-        int secure = read_secure_boot_variable(RT);
+        uint64_t sb_state_status = 0;
+        int sb_state = read_secure_boot_variable(RT, &sb_state_status);
         int forced = 0;
 #ifdef LOADER_FORCE_SB
         forced = 1;
@@ -1637,30 +1905,64 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         int have_sig = 0;
         int verified = 0;
 
-        sb_secure_boot = (secure > 0) ? 1 : 0;
+        if (sb_state == SB_VAR_ON) {
+            sb_secure_boot = 1;
+        } else if (sb_state == SB_VAR_OFF) {
+            sb_secure_boot = 0;
+        } else if (sb_state == SB_VAR_ABSENT) {
+            /* EFI_NOT_FOUND: this platform does not implement UEFI Secure
+             * Boot at all (the variable only exists when the feature does).
+             * A defined "not supported" state, reported honestly - not a
+             * read failure silently treated as off. */
+            sb_secure_boot = 0;
+            ldr_trace("LDR:sbstate=absent\r\n");
+            conout(SystemTable, (CHAR16 *)L"SECBOOT: firmware exposes no SecureBoot variable (platform does not implement UEFI Secure Boot)\r\n");
+        } else {
+            /* FAIL-CLOSED: the Secure Boot state could not be read.  A
+             * firmware that cannot answer must never downgrade the policy.
+             * The only way back out is a positive proof that enforcement is
+             * impossible: SetupMode=1 means no Platform Key is enrolled. */
+            uint64_t setup_status = 0;
+            int setup = read_setup_mode_variable(RT, &setup_status);
+
+            ldr_trace("LDR:sbstate=readerror status=");
+            ldr_trace_hex(sb_state_status);
+            ldr_trace(" setup=");
+            ldr_trace_hex(setup_status);
+            ldr_trace("\r\n");
+
+            if (setup == SB_VAR_ON) {
+                sb_secure_boot = 0;
+                conout(SystemTable, (CHAR16 *)L"SECBOOT: WARNING: SecureBoot variable is unreadable but SetupMode=1 (no PK enrolled), so Secure Boot cannot be enforcing; continuing unenforced\r\n");
+            } else {
+                /* Publish the conservative assumption this boot enforces,
+                 * not a fabricated "off". */
+                sb_secure_boot = 1;
+                conout(SystemTable, (CHAR16 *)L"SECBOOT: WARNING: cannot determine Secure Boot state (firmware read failed); treating it as ENABLED (fail-closed)\r\n");
+            }
+        }
         sb_policy = (sb_secure_boot || forced) ? 1 : 0;
 
-        if (KernelFile && Root) {
+        {
             uint8_t digest[SB_SHA256_DIGEST_SIZE];
             struct sb_signature_header sig;
+            int ls;
 
-            if (!hash_kernel_file(KernelFile, digest)) {
-                sb_fail_reason = 5u;   /* kernel file could not be hashed */
-            } else {
-                int ls = load_kernel_signature(Root, chosen_path_str, &sig);
-                if (ls == 1) {
-                    have_sig = 1;
-                    if (!bytes_equal(sig.sha256, digest, SB_SHA256_DIGEST_SIZE)) {
-                        sb_fail_reason = 3u;   /* file digest mismatch */
-                    } else if (!sb_verify_digest(&sig, digest)) {
-                        sb_fail_reason = 4u;   /* RSA verification failed */
-                    } else {
-                        verified = 1;
-                        sb_fail_reason = 0;
-                    }
+            /* Hash the SAME buffered bytes that Steps 4/5 load (TOCTOU fix). */
+            hash_kernel_image(&kernel_image, digest);
+            ls = Root ? load_kernel_signature(BS, Root, chosen_path_str, &sig) : 0;
+            if (ls == 1) {
+                have_sig = 1;
+                if (!bytes_equal(sig.sha256, digest, SB_SHA256_DIGEST_SIZE)) {
+                    sb_fail_reason = 3u;   /* file digest mismatch */
+                } else if (!sb_verify_digest(&sig, digest)) {
+                    sb_fail_reason = 4u;   /* RSA verification failed */
                 } else {
-                    sb_fail_reason = (ls == 0) ? 1u : 2u;
+                    verified = 1;
+                    sb_fail_reason = 0;
                 }
+            } else {
+                sb_fail_reason = (ls == 0) ? 1u : 2u;
             }
         }
         sb_verified = verified;
@@ -1684,6 +1986,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             status = EFI_STATUS_SECURITY_VIOLATION;
             goto fail;
         }
+    }
+
+    /* The detached signature has been consumed and the kernel image is in
+     * loader memory: the volume handle is no longer needed (and closing it
+     * here, before the memory map is sampled, keeps the EBS map key stable). */
+    if (Root) {
+        Root->Close(Root);
+        Root = (void *)0;
     }
 
     /* ============================================================
@@ -1712,21 +2022,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             goto fail;
         }
 
-        status = KernelFile->SetPosition(KernelFile, ehdr.e_phoff);
-        if (EFI_ERROR(status)) {
-            conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot seek to kernel program headers\r\n");
+        /* The program header table comes from the authenticated in-memory
+         * image; kernel_image_read() rejects a table that lies outside it. */
+        zero_mem(phdrs, phdr_size);
+        if (!kernel_image_read(&kernel_image, ehdr.e_phoff, phdr_size, phdrs)) {
+            conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel program headers lie outside the image\r\n");
             status = EFI_LOAD_ERROR;
             goto fail;
-        }
-        {
-            uint64_t to_read = phdr_size;
-            zero_mem(phdrs, phdr_size);
-            status = KernelFile->Read(KernelFile, &to_read, phdrs);
-            if (EFI_ERROR(status) || to_read != phdr_size) {
-                conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot read kernel program headers\r\n");
-                status = EFI_LOAD_ERROR;
-                goto fail;
-            }
         }
 
         /* ------------------------------------------------------------
@@ -1796,17 +2098,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 zero_mem((void *)(uintptr_t)alloc_addr, ph->p_memsz);
 
                 if (ph->p_filesz > 0) {
-                    status = KernelFile->SetPosition(KernelFile, ph->p_offset);
-                    if (EFI_ERROR(status)) {
-                        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot seek to kernel segment\r\n");
-                        status = EFI_LOAD_ERROR;
-                        goto fail;
-                    }
-                    uint64_t to_read = ph->p_filesz;
-                    status = KernelFile->Read(KernelFile, &to_read,
-                                              (void *)(uintptr_t)alloc_addr);
-                    if (EFI_ERROR(status) || to_read != ph->p_filesz) {
-                        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot read kernel segment data\r\n");
+                    /* Copy out of the authenticated in-memory image (the
+                     * bytes that were hashed), not from the volume. */
+                    if (!kernel_image_read(&kernel_image, ph->p_offset,
+                                           ph->p_filesz,
+                                           (void *)(uintptr_t)alloc_addr)) {
+                        conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel segment data lies outside the image\r\n");
                         status = EFI_LOAD_ERROR;
                         goto fail;
                     }
@@ -1867,14 +2164,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             status = EFI_OUT_OF_RESOURCES;
             goto fail;
         }
-        status = KernelFile->SetPosition(KernelFile, ehdr.e_shoff);
-        if (!EFI_ERROR(status)) {
-            uint64_t to_read = shdr_size;
-            zero_mem(shdrs, shdr_size);
-            status = KernelFile->Read(KernelFile, &to_read, shdrs);
-        }
-        if (EFI_ERROR(status)) {
-            conout(SystemTable, (CHAR16 *)L"\r\nERROR: cannot read kernel section headers\r\n");
+        /* Section headers come from the same authenticated buffer. */
+        zero_mem(shdrs, shdr_size);
+        if (!kernel_image_read(&kernel_image, ehdr.e_shoff, shdr_size, shdrs)) {
+            conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel section headers lie outside the image\r\n");
             status = EFI_LOAD_ERROR;
             goto fail;
         }
@@ -1916,20 +2209,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             goto fail;
         }
 
-        status = KernelFile->SetPosition(KernelFile, symtab->sh_offset);
-        if (!EFI_ERROR(status)) {
-            uint64_t to_read = symtab->sh_size;
-            status = KernelFile->Read(KernelFile, &to_read, syms);
-        }
-        if (!EFI_ERROR(status)) {
-            status = KernelFile->SetPosition(KernelFile, strtab->sh_offset);
-            if (!EFI_ERROR(status)) {
-                uint64_t to_read = strtab->sh_size;
-                status = KernelFile->Read(KernelFile, &to_read, strs);
-            }
-        }
-        if (EFI_ERROR(status)) {
-            conout(SystemTable, (CHAR16 *)L"\r\nERROR: cannot read kernel symbol table\r\n");
+        if (!kernel_image_read(&kernel_image, symtab->sh_offset,
+                               symtab->sh_size, syms) ||
+            !kernel_image_read(&kernel_image, strtab->sh_offset,
+                               strtab->sh_size, strs)) {
+            conout(SystemTable, (CHAR16 *)L"\r\nERROR: kernel symbol table lies outside the image\r\n");
             status = EFI_LOAD_ERROR;
             goto fail;
         }
@@ -2015,20 +2299,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
 
-    /* The kernel file is no longer needed.  Close it now (before EBS) and
-     * make sure no error path can close it a second time.
+    /* FIXED (v4.11.0): AUDIT-6D-TOCTOU — every consumer of the kernel image
+     * (digest, PT_LOAD segments, section and symbol tables) has run from the
+     * single in-memory copy; release it now, before the boot-services memory
+     * map is sampled.  The volume handles were already closed in Steps 3/3b,
+     * so no handle is open past this point either.
      *
-     * FIXED (v4.6.0): RPT-§13.2 — the root volume handle is closed here as
-     * well, i.e. *before* the memory map is sampled, because closing a file
-     * handle frees pool memory and therefore changes the map key that
-     * ExitBootServices() validates.  Closing after GetMemoryMap() would
-     * guarantee a first EBS failure. */
-    KernelFile->Close(KernelFile);
-    KernelFile = (void *)0;
-    if (Root) {
-        Root->Close(Root);
-        Root = (void *)0;
-    }
+     * FIXED (v4.6.0): RPT-§13.2 — closing handles frees pool memory and
+     * therefore changes the map key that ExitBootServices() validates, so all
+     * of it happens before GetMemoryMap(). */
+    kernel_image_release(BS, &kernel_image);
 
     /* ============================================================
      * Step 6: Get GOP framebuffer info (Boot Services active)
@@ -2416,6 +2696,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 fail:
     /* Every error path above runs with Boot Services still active. */
     if (volumes_allocated && volumes) BS->FreePool(volumes);
+    kernel_image_release(BS, &kernel_image);
     if (KernelFile) KernelFile->Close(KernelFile);
     if (Root) Root->Close(Root);
     if (syms) BS->FreePool(syms);

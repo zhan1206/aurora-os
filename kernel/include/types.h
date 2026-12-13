@@ -21,6 +21,14 @@ typedef long ssize_t;
 typedef long long off_t;
 
 /* FIXED (v4.3.8): MAGIC-001 — Named constants to replace magic numbers. */
+/* FIXED (v4.12.0): §6.E E4 — one definition of the page size for the whole
+ * kernel.  mem.h and pagetable.h each spelled out their own `#define
+ * PAGE_SIZE 4096ULL` (and a third magic 4096 lived here under a different
+ * name), so "what is a page?" had three answers that could drift apart in a
+ * tree that supports 2 MiB pages as well.  This is the low-level header both
+ * of them already include; each keeps a guarded alias for source
+ * compatibility. */
+#define PAGE_SIZE       4096ULL
 #define PAGE_SIZE_4K    4096
 #define FS_BLOCK_SIZE   1024
 #define MAX_PATH_LEN    256

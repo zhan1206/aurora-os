@@ -37,6 +37,13 @@
 /* Producers implemented in ps2_mouse.c / the USB HID stack. */
 extern int ps2_mouse_init(void);
 extern uint8_t ps2_mouse_take_buttons(void);
+/* FIXED (v4.11.0): P0-8 — IRQ12 only latches motion; task context applies it. */
+extern int ps2_mouse_take_motion(int *dx, int *dy);
+/* FIXED (v4.11.0): P2-43 — Ctrl+C/Alt+Tab are latched by IRQ1 and executed
+ * here (task context) by keyboard.c. */
+extern void keyboard_poll_deferred(void);
+/* FIXED (v4.11.0): P0-8 — locked compositor-state snapshot (drm.c). */
+extern int drm_compositor_snapshot(struct drm_compositor *out);
 
 /* Last rendered GUI state - used to avoid re-rendering (and wiping the
  * console) when no input actually changed anything. */
@@ -89,6 +96,11 @@ static void gui_input_handle_hid_event(const struct hid_event *ev) {
 /*
  * Poll every input source and repaint the compositor when the visible GUI
  * state changed.  Called from the idle loop (task context, interrupts on).
+ *
+ * FIXED (v4.11.0): P0-8 — none of the hardware IRQ paths touch the compositor
+ * any more: IRQ1 latches Ctrl+C/Alt+Tab, IRQ12 latches motion/buttons.  This
+ * poll is the single task-context consumer that applies them, so every
+ * compositor access happens under the GUI lock without long IRQ-off sections.
  */
 void drm_input_poll(void) {
     /* The PS/2 probe runs lazily: the idle loop is the first context that
@@ -97,6 +109,19 @@ void drm_input_poll(void) {
     if (!g_ps2_probe_done) {
         g_ps2_probe_done = 1;
         (void)ps2_mouse_init();
+    }
+
+    /* FIXED (v4.11.0): P2-43 — deferred IRQ1 actions (Ctrl+C signal, Alt+Tab
+     * focus cycle).  Both need scheduler/compositor locking and must not run
+     * inside the keyboard interrupt. */
+    keyboard_poll_deferred();
+
+    /* PS/2 motion: IRQ12 accumulated the deltas; apply them here so the
+     * cursor and the focused client's event queue are only touched from task
+     * context (P0-8). */
+    int mdx = 0, mdy = 0;
+    if (ps2_mouse_take_motion(&mdx, &mdy)) {
+        drm_input_handle_mouse_move(mdx, mdy);
     }
 
     /* PS/2 button presses: apply them in task context so the focus-change
@@ -112,23 +137,25 @@ void drm_input_poll(void) {
         gui_input_handle_hid_event(&ev);
     }
 
-    /* Repaint only when there is a GUI and something visible changed. */
-    struct drm_compositor *c = drm_get_compositor();
-    if (!c || !c->windows) {
+    /* Repaint only when there is a GUI and something visible changed.
+     * FIXED (v4.11.0): P0-8 — read the compositor state through the locked
+     * snapshot helper instead of racing a create/destroy on another CPU. */
+    struct drm_compositor snap;
+    if (!drm_compositor_snapshot(&snap) || !snap.windows) {
         g_last_cursor_x = -1;
         g_last_cursor_y = -1;
         g_last_active = 0;
         g_last_z_order = -1;
         return;
     }
-    if (c->cursor_x != g_last_cursor_x ||
-        c->cursor_y != g_last_cursor_y ||
-        c->active_window != g_last_active ||
-        c->next_z_order != g_last_z_order) {
-        g_last_cursor_x = c->cursor_x;
-        g_last_cursor_y = c->cursor_y;
-        g_last_active = c->active_window;
-        g_last_z_order = c->next_z_order;
+    if (snap.cursor_x != g_last_cursor_x ||
+        snap.cursor_y != g_last_cursor_y ||
+        snap.active_window != g_last_active ||
+        snap.next_z_order != g_last_z_order) {
+        g_last_cursor_x = snap.cursor_x;
+        g_last_cursor_y = snap.cursor_y;
+        g_last_active = snap.active_window;
+        g_last_z_order = snap.next_z_order;
         drm_compositor_render();
         drm_compositor_swap();
     }

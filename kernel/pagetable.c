@@ -57,6 +57,18 @@ static uint64_t kernel_cr3_guard = 0xDEADBEEFCAFEC3EULL;
  * lock, concurrent page table walks on different CPUs can observe
  * partially-updated intermediate entries, leading to page table
  * corruption.  (BUG 4.1)
+ *
+ * FIXED (v4.11.0): lock order documented and enforced by inspection:
+ *
+ *     pt_lock  ->  tlb_defer_lock  ->  buddy_lock (mem.c)
+ *
+ * A pt_lock holder may drop page references (alloc_table_page(),
+ * page_ref_dec(), the deferred-free drain), which takes the buddy lock;
+ * the reverse order is forbidden everywhere (nothing in mem.c calls into
+ * the page-table layer).  Every pt_lock acquisition happens with
+ * interrupts ENABLED first and masks them only after the lock is held
+ * (the v4.7.5 discipline) so a CPU queued on pt_lock can still service a
+ * TLB-shootdown IPI.
  */
 static spinlock_t pt_lock = {0};
 
@@ -191,6 +203,29 @@ void kernel_window_init(void) {
                        "entry code\n", (unsigned long long)KERNEL_WINDOW_BASE);
             return;
         }
+    }
+
+    /*
+     * FIXED (v4.11.0): P1-5 — this C fallback is only safe before SMP
+     * bring-up.
+     *
+     * It maps into the shared kernel page table through map_huge_page_2mb(),
+     * which takes pt_lock and broadcasts TLB invalidations.  The calls below
+     * implicitly relied on num_cpus == 0 (so smp_tlb_shootdown_all() degrades
+     * to a local flush): main.c calls page_table_init() long before
+     * irq_init()/smp_init(), and if anyone reordered those, the broadcast
+     * would send IPIs through an IDT that is not loaded yet (or wait for
+     * ACKs from CPUs that are still in the trampoline).  Make the
+     * precondition explicit instead of relying on call order; the normal
+     * boot path never reaches this code because entry.S already installs the
+     * window.
+     */
+    if (num_cpus > 1) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: kernel_window_init: C fallback must run before "
+                   "SMP bring-up (num_cpus=%d); refusing to broadcast TLB "
+                   "invalidations this early\n", num_cpus);
+        return;
     }
 
     int mapped = 0;
@@ -379,6 +414,248 @@ static inline void release_table_page(uint64_t pa) {
     if (pa) (void)page_ref_dec(pa);
 }
 
+/* ================================================================
+ * FIXED (v4.11.0): P0-5 — bounded delayed-release queue for physical pages
+ * whose TLB invalidation could NOT be confirmed.
+ *
+ * map_page()/map_huge_page_2mb() install the replacement PTE first and only
+ * then drop the old page's mapping reference, so that "a stale translation
+ * can never point at a page that is already released".  That invariant only
+ * holds when the invalidating shootdown was confirmed on every online CPU.
+ * Both give-up paths of the shootdown protocol (mailbox busy, ACK timeout)
+ * used to be silent and the caller released the old page anyway: a remote
+ * CPU could keep translating the VA through its stale TLB entry while the
+ * page was already back in the buddy allocator and reused (cross-process
+ * UAF / data corruption).  The ACK-timeout path really does execute during
+ * an ordinary -smp 4 boot (see LIMITATIONS.md), so this is not theoretical.
+ *
+ * A page that missed its flush is queued here instead of being released.
+ * Each entry remembers the CPUs that missed the ACK and the generation of
+ * the last FULL-flush request published to them.  smp_tlb_shootdown_ex()
+ * escalates retries to a full flush, and a full flush is a superset of the
+ * single-page invalidation we failed to deliver, so the page may be
+ * released as soon as every such CPU's confirmed full-flush generation
+ * (smp_tlb_fullflush_gen(), advanced by the remote IPI handler even when
+ * the sender already gave up) reaches the recorded value.
+ *
+ * The queue is static/bounded; an entry that is never confirmed is a
+ * deliberate, counted leak (safe: a leak can never be a UAF).  It must be
+ * usable from the page-fault path, so it never allocates.
+ *
+ * Lock ordering: pt_lock -> tlb_defer_lock -> buddy_lock.  Never the other
+ * way round; in particular no path may take pt_lock while holding
+ * tlb_defer_lock (nothing here does).
+ * ================================================================ */
+#define TLB_DEFER_MAX 256
+struct tlb_defer_entry {
+    uint64_t pa;                  /* physical address to page_ref_dec() */
+    uint32_t wait_mask;           /* CPUs that still owe a full flush */
+    uint32_t wait_gen[MAX_CPUS];  /* required full-flush generation per CPU */
+};
+static struct tlb_defer_entry tlb_defer_q[TLB_DEFER_MAX];
+static int tlb_defer_count;
+static spinlock_t tlb_defer_lock = {0};
+static uint64_t tlb_defer_leaked;      /* dropped because the queue was full */
+static uint64_t tlb_defer_released;    /* eventually released to the buddy */
+static uint64_t tlb_defer_warned;      /* rate limit for "deferred" reports */
+
+/* Queue @pa for release once every CPU in @fail->mask has proved a full
+ * flush at the recorded generation.  Caller does NOT keep a reference: this
+ * takes over the page_ref_dec() the immediate path would have done. */
+static void tlb_defer_enqueue(uint64_t pa, const struct tlb_flush_fail *fail) {
+    if (!pa || !fail || fail->mask == 0) return;
+
+    /* v4.7.5 lock discipline: wait for the lock with interrupts enabled,
+     * mask them only inside the critical section. */
+    spin_lock(&tlb_defer_lock);
+    uint64_t irq = irq_save();
+    if (tlb_defer_count >= TLB_DEFER_MAX) {
+        tlb_defer_leaked++;
+        uint64_t leaked = tlb_defer_leaked;
+        spin_unlock(&tlb_defer_lock);
+        irq_restore(irq);
+        /* Report the first few leaks and then a periodic summary: a full
+         * queue is a correctness-vs-liveness trade (leak, never UAF), but it
+         * must never be silent. */
+        if (leaked <= 4 || (leaked & 0x3F) == 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "pagetable: deferred-free queue full, leaking page %p "
+                       "(total leaked=%llu) to keep it out of the buddy allocator\n",
+                       (void *)(uintptr_t)pa, (unsigned long long)leaked);
+        }
+        return;
+    }
+    struct tlb_defer_entry *e = &tlb_defer_q[tlb_defer_count++];
+    e->pa = pa;
+    e->wait_mask = fail->mask;
+    for (int c = 0; c < MAX_CPUS; c++) e->wait_gen[c] = fail->gen[c];
+    spin_unlock(&tlb_defer_lock);
+    irq_restore(irq);
+
+    if (tlb_defer_warned < 4) {
+        tlb_defer_warned++;
+        log_printf(LOG_LEVEL_WARN,
+                   "pagetable: TLB invalidation unconfirmed, deferring release "
+                   "of page %p (mask=0x%x)\n",
+                   (void *)(uintptr_t)pa, (unsigned)fail->mask);
+    }
+}
+
+/*
+ * FIXED (v4.12.0): §8 #16 — the deferred-release counters are now readable.
+ *
+ * The v4.11.0 repair ledger claimed "the deferred/leaked counters can be
+ * inspected in /proc", but both were file-static and nothing ever printed
+ * them: the deliberate-leak safety valve was unobservable, so an operator
+ * could not tell a healthy machine from one that had been leaking pages for
+ * hours.  These accessors are consumed by /proc/tlb.
+ */
+void pagetable_tlb_defer_stats(uint64_t *leaked, uint64_t *released,
+                               int *pending, int *capacity) {
+    uint64_t irq = irq_save();
+    spin_lock(&tlb_defer_lock);
+    if (leaked)   *leaked   = tlb_defer_leaked;
+    if (released) *released = tlb_defer_released;
+    if (pending)  *pending  = tlb_defer_count;
+    if (capacity) *capacity = TLB_DEFER_MAX;
+    spin_unlock(&tlb_defer_lock);
+    irq_restore(irq);
+}
+
+/* Release every queued page whose required full flushes have been proved. */
+void pagetable_tlb_deferred_drain(void) {    /* Same lock discipline as the enqueue path: wait with interrupts on. */
+    spin_lock(&tlb_defer_lock);
+    uint64_t irq = irq_save();
+    int keep = 0;
+    for (int i = 0; i < tlb_defer_count; i++) {
+        struct tlb_defer_entry *e = &tlb_defer_q[i];
+        int ready = 1;
+        for (int c = 0; c < MAX_CPUS; c++) {
+            if (!(e->wait_mask & (1u << c))) continue;
+            if (smp_tlb_fullflush_gen(c) < e->wait_gen[c]) {
+                ready = 0;
+                break;
+            }
+        }
+        if (!ready) {
+            if (keep != i) tlb_defer_q[keep] = *e;
+            keep++;
+            continue;
+        }
+        uint64_t pa = e->pa;
+        tlb_defer_released++;
+        /* One mapping reference.  page_ref_dec() frees the page (at its
+         * recorded order) when this was the last reference. */
+        (void)page_ref_dec(pa);
+    }
+    tlb_defer_count = keep;
+    spin_unlock(&tlb_defer_lock);
+    irq_restore(irq);
+}
+
+/* Release @pa immediately when the invalidation was confirmed, otherwise
+ * hand it to the deferred queue.  This is the single decision point used by
+ * every reference-dropping path in this file. */
+static void tlb_release_or_defer(uint64_t pa,
+                                 const struct tlb_flush_fail *fail) {
+    if (!pa) return;
+    if (!fail || fail->mask == 0) {
+        (void)page_ref_dec(pa);
+        return;
+    }
+    /*
+     * Do not defer a reference that does not exist.  A kernel identity
+     * mapping points at RAM without holding an allocation reference, so the
+     * matching drop is a no-op underflow guard; keeping it immediate (the
+     * pre-v4.11.0 behaviour) avoids the far worse case of queueing a dec
+     * that would later hit a page that the allocator has since handed out
+     * again.
+     */
+    if (page_ref_count(pa) == 0) {
+        (void)page_ref_dec(pa);
+        return;
+    }
+    tlb_defer_enqueue(pa, fail);
+}
+
+/*
+ * FIXED (v4.11.0): P1-4 — validate a physical address that is about to be
+ * installed as a USER-accessible mapping.
+ *
+ * The vaddr side has always been strict (no user mapping below 1 GiB, which
+ * would alias the kernel identity map), but the paddr side accepted any
+ * value: a caller that wires kernel memory into a PTE_USER|PTE_RW leaf
+ * creates a user-writable alias of kernel data that SMEP/SMAP cannot stop.
+ * All current in-tree callers pass freshly allocated buddy pages, so this is
+ * defense in depth, not a reachable bug today.
+ *
+ * Requirements: page-aligned, managed by the buddy allocator, belonging to a
+ * LIVE allocation (not reserved/free/merged), with a reference held by the
+ * allocator.
+ *
+ * FIXED (v4.11.0): P1-4 regression — a compound (order > 0) allocation tags
+ * only its HEAD descriptor: alloc_pages() resets every descriptor in the
+ * block and then sets order/ref_count on the head only, so an interior page
+ * is legitimately flags==0 / order==0 / ref_count==0.  The first version of
+ * this check required ref_count > 0 on the given page, which rejected the
+ * second and later pages of any >order-0 allocation and broke gui_map():
+ * the GUI client framebuffer is kmalloc(w*h*4) (drm.c), which uses
+ * alloc_pages(order) for >4 KiB sizes (e.g. 320x200x4 = 256000 B -> order 6),
+ * and sys_gui_map() installs one PTE_USER per 4 KiB page of it.  The check
+ * must therefore resolve an interior page to its allocation head.
+ *
+ * The head is found arithmetically: for each possible block order o, the
+ * only candidate head is paddr rounded down to 2^o pages, and it is accepted
+ * only when its descriptor is a live allocation head (order == o, no
+ * FREE/MERGED/RESERVED flag, ref_count > 0).  This cannot accept a freed or
+ * unmanaged page: every page of a free block carries FREE or MERGED (the
+ * buddy allocator only clears the flags for the block it hands out), and a
+ * page never covered by a live head has no candidate that satisfies the
+ * order test.
+ *
+ * NOTE: SLAB pages are accepted on purpose — kernel heap pages are
+ * legitimately user-mapped today (the GUI client framebuffer is kmalloc'd);
+ * flagging them here would break that path.  They are order-0 allocation
+ * heads with a live reference, which the fast path already covers.
+ */
+static int user_phys_is_valid(uint64_t paddr) {
+    if (paddr & (PAGE_SIZE - 1)) return 0;
+    struct page *pg = page_of_phys(paddr);
+    if (!pg) return 0;
+
+    /* Fast path: the given page is the allocation head itself (order 0 or a
+     * compound block head, including slab pages). */
+    if (!(pg->flags & (PAGE_FLAG_RESERVED | PAGE_FLAG_FREE | PAGE_FLAG_MERGED)) &&
+        page_ref_count(paddr) > 0) {
+        return 1;
+    }
+
+    /* Interior page of a compound allocation: resolve it to the block head.
+     * MAX_ORDER is 10 (4 MiB), so at most 10 candidate alignments.
+     *
+     * FIXED (v4.11.0): P1-4 follow-up — the head is resolved in PFN space via
+     * buddy_block_head_phys().  phys_mem_base is 1 MiB, so an order-9 block
+     * starts at 1 MiB + k*2 MiB, which is NOT 2 MiB aligned as a physical
+     * address; the old physical mask here resolved the wrong descriptor and
+     * rejected the interior pages of every >1 MiB kmalloc buffer — exactly the
+     * GUI_MAP framebuffer path (drm window buffers are kmalloc'd and larger
+     * than one page), i.e. a regression of the P1-4 hardening.
+     */
+    for (uint32_t o = 1; o <= MAX_ORDER; o++) {
+        uint64_t head = buddy_block_head_phys(paddr, o);
+        if (head == 0 || head == paddr) continue;   /* unmapped / not interior */
+        struct page *hp = page_of_phys(head);
+        if (!hp) continue;
+        if (hp->flags & (PAGE_FLAG_RESERVED | PAGE_FLAG_FREE | PAGE_FLAG_MERGED))
+            continue;
+        if (hp->order != o) continue;
+        if (page_ref_count(head) == 0) continue;
+        return 1;
+    }
+    return 0;
+}
+
+
 /*
  * split_huge_page: Split a 2MB huge page PD entry into a PT with 512 × 4KB entries.
  * @pd:       pointer to the page directory
@@ -513,6 +790,19 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
     }
 
     /*
+     * FIXED (v4.11.0): P1-4 — a user-accessible leaf must point at a page
+     * the buddy allocator actually manages and currently owns.  Anything
+     * else would create a user alias of kernel/MMIO/reserved memory.
+     */
+    if ((flags & PTE_USER) && !user_phys_is_valid(paddr)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: map_page: refusing user mapping of unmanaged/reserved "
+                   "physical address %p (va=%p)\n",
+                   (void *)(uintptr_t)paddr, (void *)(uintptr_t)vaddr);
+        return -1;
+    }
+
+    /*
      * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
      *
      * Every task-context page-table operation used to do irq_save() first,
@@ -611,17 +901,33 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
      * point at a page that was already released.  The broadcast flush
      * happens between the two (see RPT-§5.2).
      */
-    pt[pt_idx] = new_page | (flags & 0xFFFULL) | PTE_PRESENT;
+    /*
+     * FIXED (v4.11.0): P3 — pass only the real 4KB leaf permission bits
+     * through.  `flags & 0xFFF` used to forward bit 7 (PTE_PS) as well, but
+     * in a 4KB PTE that bit is PAT: an accidental PTE_PS in @flags silently
+     * changed the cache attribute of the page.  PTE_PS is meaningful only on
+     * PDE/PDPTE entries (map_huge_page_2mb() sets it itself).
+     */
+    pt[pt_idx] = new_page | (flags & (0xFFFULL & ~PTE_PS)) | PTE_PRESENT;
     if (flags & PTE_NX) pt[pt_idx] |= PTE_NX;
 
     if (old_pte & PTE_PRESENT) {
         invlpg(vaddr);
-        smp_tlb_shootdown(vaddr);
+        /*
+         * FIXED (v4.11.0): P0-5 — only release the old page when every CPU
+         * confirmed that it dropped the stale translation.  When a target
+         * missed the ACK (or its mailbox was busy) the page is handed to the
+         * bounded delayed-release queue instead of the buddy allocator; a
+         * remote CPU must never be able to touch a page that is already
+         * recyclable (cross-process UAF).
+         */
+        struct tlb_flush_fail flush_fail;
+        (void)smp_tlb_shootdown_ex(0, vaddr, &flush_fail);
         uint64_t old_page = old_pte & PTE_ADDR_MASK;
         if (old_page && old_page != new_page) {
             /* One mapping fewer for the old page; frees it when this was
              * the last mapping (or hands the 2MB block back for huge). */
-            (void)page_ref_dec(old_page);
+            tlb_release_or_defer(old_page, &flush_fail);
         }
     } else {
         invlpg(vaddr);
@@ -687,6 +993,15 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
         log_printf(LOG_LEVEL_ERR,
                    "pagetable: map_huge_page_2mb: refusing user huge page at %p inside the 0-1GiB kernel identity region\n",
                    (void *)(uintptr_t)vaddr);
+        return -1;
+    }
+    /* FIXED (v4.11.0): P1-4 — a 2MB USER mapping must reference a managed,
+     * live buddy block; see user_phys_is_valid(). */
+    if ((flags & PTE_USER) && !user_phys_is_valid(paddr)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "pagetable: map_huge_page_2mb: refusing user huge page backed by "
+                   "unmanaged/reserved physical address %p (va=%p)\n",
+                   (void *)(uintptr_t)paddr, (void *)(uintptr_t)vaddr);
         return -1;
     }
 
@@ -767,13 +1082,18 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
      * loop was the anti-pattern v4.7.5 removed from split_huge_page() and
      * unmap_page() (each iteration waited for an ACK from every CPU, so an
      * ELF load of a >=2 MB segment held pt_lock shut for milliseconds and
-     * concurrent requests timed out).  smp_tlb_shootdown_all() flushes this
-     * CPU as well (see tlb_shootdown_common), so no separate invlpg is
-     * needed. */
-    smp_tlb_shootdown_all();
+     * concurrent requests timed out).
+     *
+     * FIXED (v4.11.0): P0-5 — the flush status decides whether the old
+     * block/PT/leaves may be released now; an unconfirmed target defers
+     * them (a stale 2MB translation must not outlive the pages it maps).
+     * smp_tlb_shootdown_ex() flushes this CPU as well, so no separate
+     * invlpg is needed. */
+    struct tlb_flush_fail flush_fail;
+    (void)smp_tlb_shootdown_ex(1, 0, &flush_fail);
 
     if (old_huge && old_huge != (paddr & PTE_ADDR_MASK)) {
-        (void)page_ref_dec(old_huge);            /* release the block mapping */
+        tlb_release_or_defer(old_huge, &flush_fail);  /* release the block mapping */
     }
 
     if (old_pt) {
@@ -781,10 +1101,10 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
         for (int i = 0; i < 512; i++) {
             uint64_t pte = old_pt_v[i];
             if ((pte & PTE_PRESENT) && !(pte & PTE_PS)) {
-                (void)page_ref_dec(pte & PTE_ADDR_MASK);
+                tlb_release_or_defer(pte & PTE_ADDR_MASK, &flush_fail);
             }
         }
-        release_table_page(old_pt);
+        tlb_release_or_defer(old_pt, &flush_fail);
     }
 
     irq_restore(irq_flags);
@@ -846,6 +1166,13 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
     spin_lock(&pt_lock);
     uint64_t irq_flags = irq_save();
 
+    /* FIXED (v4.11.0): P0-5 — status of the invalidation performed by this
+     * call.  Page-table pages are only released immediately when it was
+     * confirmed on every CPU; otherwise they are deferred, because a remote
+     * CPU's paging-structure cache could still walk the freed table. */
+    struct tlb_flush_fail unmap_flush;
+    unmap_flush.mask = 0;   /* "nothing flushed yet" */
+
     uint64_t pml4_idx = (vaddr >> 39) & 0x1FF;
     uint64_t pdpt_idx = (vaddr >> 30) & 0x1FF;
     uint64_t pd_idx   = (vaddr >> 21) & 0x1FF;
@@ -896,7 +1223,7 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
             uint64_t *kpt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
             kpt[pt_idx] = 0;              /* unmap this 4KB page only */
             invlpg(vaddr);
-            smp_tlb_shootdown(vaddr);
+            (void)smp_tlb_shootdown(vaddr);
 
             /* Runtime self-check: the rest of the 2MB block must still be
              * identity-mapped.  An all-zero PT here means the direct map was
@@ -921,8 +1248,10 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
         invlpg(vaddr);
         /* FIXED (v4.7.5): one full-flush broadcast instead of 512 per-page
          * shootdowns under pt_lock (same ACK-timeout reason as
-         * split_huge_page above). */
-        smp_tlb_shootdown_all();
+         * split_huge_page above).
+         * FIXED (v4.11.0): P0-5 — the confirmed/unconfirmed status gates the
+         * upper-level table release below. */
+        (void)smp_tlb_shootdown_ex(1, 0, &unmap_flush);
         /* Fall through to empty-table cleanup of the upper levels (there is
          * no PT level for this entry). */
         goto cleanup_pd;
@@ -936,10 +1265,12 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
      * FIXED (v4.1.3): Replaced local invlpg() with smp_tlb_shootdown()
      * to ensure all CPUs invalidate the stale TLB entry.  Previously,
      * other CPUs could continue using the old mapping after unmap,
-     * leading to use-after-free or access to freed physical pages. */
+     * leading to use-after-free or access to freed physical pages.
+     * FIXED (v4.11.0): P0-5 — remember whether the invalidation was
+     * confirmed; only then may the now-empty page-table pages be released. */
     pt[pt_idx] = 0;
     invlpg(vaddr);
-    smp_tlb_shootdown(vaddr);
+    (void)smp_tlb_shootdown_ex(0, vaddr, &unmap_flush);
 
     /*
      * FIXED (v4.6.0): RPT-§5.2 follow-up — addresses below 1GiB use the shared
@@ -958,7 +1289,7 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
         }
         if (!empty) goto out;
 
-        release_table_page(pd[pd_idx] & PTE_ADDR_MASK);
+        tlb_release_or_defer(pd[pd_idx] & PTE_ADDR_MASK, &unmap_flush);
         pd[pd_idx] = 0;
     }
 
@@ -970,7 +1301,7 @@ cleanup_pd:
         }
         if (!empty) goto out;
 
-        release_table_page(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+        tlb_release_or_defer(pdpt[pdpt_idx] & PTE_ADDR_MASK, &unmap_flush);
         pdpt[pdpt_idx] = 0;
 
         empty = 1;
@@ -982,7 +1313,7 @@ cleanup_pd:
         /* pml4[pml4_idx] is the process-private PML4 entry; the kernel
          * identity subtree lives one level below (PDPT[0]) and is never
          * released here, only the PDPT page itself. */
-        release_table_page(pml4[pml4_idx] & PTE_ADDR_MASK);
+        tlb_release_or_defer(pml4[pml4_idx] & PTE_ADDR_MASK, &unmap_flush);
         pml4[pml4_idx] = 0;
     }
 
@@ -1128,29 +1459,55 @@ int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
     uint64_t irq_flags = irq_save();
 
     uint64_t *pml4 = phys_to_virt(pml4_phys);
-    for (; va < stop; va += PAGE_SIZE) {
+    /*
+     * FIXED (v4.11.0): P2-3 — hot-path optimisation.  The walk used to test
+     * all four levels for every 4KB page even when an upper table was
+     * absent: a 64MB mprotect meant 16K four-level walks with pt_lock held
+     * and interrupts off.  When a level's entry is missing (or is a huge
+     * page, which this function deliberately skips) the entire covered
+     * range contains no 4KB leaf, so jump straight to its end.
+     */
+    while (va < stop) {
         uint64_t e = pml4[(va >> 39) & 0x1FF];
-        if (!(e & PTE_PRESENT)) continue;
+        if (!(e & PTE_PRESENT)) {
+            uint64_t next = (va & ~((1ULL << 39) - 1ULL)) + (1ULL << 39);
+            if (next <= va) break;             /* overflow: done */
+            va = next;
+            continue;
+        }
         uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
         e = pdpt[(va >> 30) & 0x1FF];
-        if (!(e & PTE_PRESENT) || (e & PTE_PS)) continue;
+        if (!(e & PTE_PRESENT) || (e & PTE_PS)) {
+            uint64_t next = (va & ~((1ULL << 30) - 1ULL)) + (1ULL << 30);
+            if (next <= va) break;
+            va = next;
+            continue;
+        }
         uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
         e = pd[(va >> 21) & 0x1FF];
-        if (!(e & PTE_PRESENT) || (e & PTE_PS)) continue;
+        if (!(e & PTE_PRESENT) || (e & PTE_PS)) {
+            uint64_t next = (va & ~((1ULL << 21) - 1ULL)) + (1ULL << 21);
+            if (next <= va) break;
+            va = next;
+            continue;
+        }
         uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
         uint64_t *slot = &pt[(va >> 12) & 0x1FF];
         uint64_t old = *slot;
-        if (!(old & PTE_PRESENT)) continue;
-
-        /* Keep the frame plus the soft/hardware status bits (A/D), swap in
-         * the caller's protection.  PWT/PCD belong to the old mapping's
-         * cache policy, so they are dropped for a normal user page. */
-        uint64_t nv = (old & (PTE_ADDR_MASK | PTE_ACCESSED | PTE_DIRTY)) |
-                      new_flags;
-        if (nv != old) {
-            *slot = nv;
-            changed++;
+        if (old & PTE_PRESENT) {
+            /* Keep the frame plus the soft/hardware status bits (A/D), swap
+             * in the caller's protection.  PWT/PCD belong to the old
+             * mapping's cache policy, so they are dropped for a normal user
+             * page. */
+            uint64_t nv = (old & (PTE_ADDR_MASK | PTE_ACCESSED | PTE_DIRTY)) |
+                          new_flags;
+            if (nv != old) {
+                *slot = nv;
+                changed++;
+            }
         }
+        if (va > UINT64_MAX - PAGE_SIZE) break;  /* overflow: done */
+        va += PAGE_SIZE;
     }
 
     irq_restore(irq_flags);
@@ -1362,8 +1719,9 @@ static int clone_pde_2mb_cow(uint64_t src_pde, uint64_t *dst_pd_slot) {
 
 uint64_t clone_current_pml4(void) {
     int dbg_walked = 0, dbg_allocs = 0;
-    /* FIXED (v4.9.3): B-COW-TLB — number of parent leaf PTEs that lost write
-     * access during the walk; flushed on every CPU once at the end. */
+    /* FIXED (v4.9.3): B-COW-TLB — number of parent leaf PTEs / 2MB PDEs that
+     * lost write access during the walk; flushed on every CPU once at the
+     * end (FIXED (v4.11.0): P1-2 — 2MB entries join the same batch). */
     int parent_ro = 0;
     /*
      * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
@@ -1532,10 +1890,14 @@ uint64_t clone_current_pml4(void) {
                         /* Shared read-only: the parent must lose write
                          * access as well, or its stores would leak into the
                          * child.  The VMA still allows writes, so this only
-                         * costs one fault on the next store. */
+                         * costs one fault on the next store.
+                         * FIXED (v4.11.0): P1-2 — count it and let the single
+                         * batched full flush at the end of the clone publish
+                         * it, instead of waiting for an ACK round per 2MB
+                         * entry while pt_lock is held (that per-page
+                         * broadcast was another P0-5 timeout feeder). */
                         src_pd[k] = src_pde & ~(uint64_t)PTE_RW;
-                        smp_tlb_shootdown(((uint64_t)j << 30) |
-                                          ((uint64_t)k << 21));
+                        parent_ro++;
                     }
                 }
                 continue;
@@ -1643,10 +2005,10 @@ uint64_t clone_current_pml4(void) {
                     int crc = clone_pde_2mb_cow(src_pde, &dst_pd[k]);
                     if (crc < 0) goto fail;
                     if (crc == 1) {
+                        /* FIXED (v4.11.0): P1-2 — batched flush (see the
+                         * PML4[0] branch above). */
                         src_pd[k] = src_pde & ~(uint64_t)PTE_RW;
-                        smp_tlb_shootdown(((uint64_t)i << 39) |
-                                          ((uint64_t)j << 30) |
-                                          ((uint64_t)k << 21));
+                        parent_ro++;
                     }
                     continue;
                 }
@@ -1675,8 +2037,11 @@ uint64_t clone_current_pml4(void) {
      * parent PTE that lost write access.  The per-page invlpg inside
      * clone_leaf_cow() only fixes this CPU; a CLONE_VM sibling running
      * elsewhere could still hold a writable translation and write through
-     * the COW isolation. */
-    if (parent_ro > 0) smp_tlb_shootdown_all();
+     * the COW isolation.
+     * FIXED (v4.11.0): P1-2 — parent 2MB PDEs that were shared read-only are
+     * counted in the same batch (they used to issue a synchronous
+     * shootdown+ACK per entry while pt_lock was held). */
+    if (parent_ro > 0) (void)smp_tlb_shootdown_all();
 
     log_printf(LOG_LEVEL_DEBUG, "pagetable: COW-cloned pml4 %p -> %p\n",
                (void *)(uintptr_t)current_cr3, (void *)(uintptr_t)new_cr3);
@@ -1691,6 +2056,18 @@ fail:
      * the caller from using the kernel page table as the child's
      * address space, which would cause the child to share the
      * parent's address space.  (BUG-MEM-H4 / Top 10 #6) */
+    /*
+     * FIXED (v4.11.0): P1-2 — the reference counts taken by clone_leaf_cow()
+     * and clone_pde_2mb_cow() ARE rolled back here: free_pagetable() walks
+     * the partially-built child tree and calls page_ref_dec() for every leaf
+     * and every shared 2MB block it contains, which cancels the increments
+     * exactly.  (The parent's PTE_RW bits are left cleared; that is
+     * self-healing — the page is no longer shared, so the next store takes a
+     * COW fault whose ref_count <= 1 fast path restores write access — and
+     * it is deliberately not reverted blindly: a scan cannot distinguish our
+     * temporary COW marker from an mprotect(PROT_READ) the caller asked for.)
+     * A failure can therefore not pin a page at ref >= 2.
+     */
     log_printf(LOG_LEVEL_ERR,
                "pagetable: clone_current_pml4: allocation failed "
                "(walked PDPTE=%d, table allocs=%d)\n", dbg_walked, dbg_allocs);
@@ -2356,9 +2733,15 @@ static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
     spin_unlock(&pt_lock);
 
     /* Drop this mapping's reference to the shared page.  If another process
-     * still maps it, the page survives there. */
-    (void)page_ref_dec(phys_page);
-    smp_tlb_shootdown(vaddr);
+     * still maps it, the page survives there.
+     * FIXED (v4.11.0): P0-5/P2-1 — flush FIRST and release the reference
+     * only once the invalidation is confirmed.  The old order (dec, then
+     * shootdown) could free the page while a remote CPU still used its stale
+     * read-only translation; if the flush cannot be confirmed the reference
+     * goes to the deferred-free queue. */
+    struct tlb_flush_fail cow_fail;
+    (void)smp_tlb_shootdown_ex(0, vaddr, &cow_fail);
+    tlb_release_or_defer(phys_page, &cow_fail);
     return 1;
 }
 
@@ -2367,9 +2750,29 @@ static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
  * the 4KB variant, but a shared page is COW'd by giving this address space a
  * private 2MB copy (splitting a shared block is unsound with the block-level
  * reference accounting; see split_huge_page()).
- * Return values: 0 retry, 1 resolved, 2 needs a 2MB copy.
+ *
+ * FIXED (v4.11.0): P2-1 — the 2 MiB copy is NOT performed under pt_lock
+ * anymore: a 2 MiB memcpy takes milliseconds under TCG, and the pt_lock +
+ * IF=0 window is exactly what starves the TLB-shootdown protocol (P0-5).
+ * Phase 1 (new_block == NULL) only checks for sharing and, when a copy is
+ * needed, PINS the shared block with one extra reference so the caller can
+ * allocate and copy outside the lock without risking that a concurrent
+ * munmap/exit frees the source.  Phase 2 (new_block != NULL) copies outside
+ * the lock, then revalidates the PDE and commits; the pin is released with
+ * the mapping reference, or handed to the deferred-free queue when the
+ * final full flush is unconfirmed.
+ *
+ * @pin_base (in/out): phase 1 stores the pinned block here; the caller must
+ * pass it back in phase 2, or release it with page_ref_dec(*pin_base) if it
+ * aborts before phase 2.  Always set to 0 on return.
+ *
+ * Return values: 0 retry, 1 resolved, 2 needs a 2MB copy (block pinned).
  */
-static int cow_try_resolve_2mb(uint64_t cr3, uint64_t vaddr, void *new_block) {
+static int cow_try_resolve_2mb(uint64_t cr3, uint64_t vaddr, void *new_block,
+                               uint64_t *pin_base) {
+    uint64_t pinned = pin_base ? *pin_base : 0;
+    if (pin_base) *pin_base = 0;
+
     /*
      * FIXED (v4.7.5): acquire pt_lock BEFORE masking interrupts.
      *
@@ -2398,34 +2801,119 @@ static int cow_try_resolve_2mb(uint64_t cr3, uint64_t vaddr, void *new_block) {
     }
 
     uint64_t huge_base = pde & PTE_ADDR_MASK;
-    if (page_ref_count(huge_base) <= 1) {
+    /* When the caller holds the phase-1 pin, the reference count includes
+     * it: "one mapping left" means count <= 2. */
+    uint32_t refs = page_ref_count(huge_base);
+    uint32_t mapped_refs = (pinned && refs > 0) ? refs - 1 : refs;
+    if (mapped_refs <= 1) {
         pd[(vaddr >> 21) & 0x1FF] = pde | PTE_RW;
         irq_restore(irq_flags);
         spin_unlock(&pt_lock);
+        if (pinned) (void)page_ref_dec(pinned);
         /* FIXED (v4.7.5): one full-flush broadcast (superset of the 2MB
          * range) instead of 512 IPI/ACK rounds. */
-        smp_tlb_shootdown_all();
+        (void)smp_tlb_shootdown_all();
         return 1;
     }
 
-    if (!new_block) { spin_unlock(&pt_lock); irq_restore(irq_flags); return 2; }
+    if (!new_block) {
+        /* Phase 1: pin the shared block for the out-of-lock copy. */
+        if (pinned) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 2; }
+        if (page_ref_inc(huge_base) < 0) {
+            irq_restore(irq_flags);
+            spin_unlock(&pt_lock);
+            return 0;
+        }
+        if (pin_base) *pin_base = huge_base;
+        irq_restore(irq_flags);
+        spin_unlock(&pt_lock);
+        return 2;
+    }
+
+    if (!pinned) {
+        /* Defensive fallback for a one-phase caller: copy under the lock.
+         * (The page-fault path always uses the two-phase form.) */
+        stac();
+        memcpy(new_block, (void *)(uintptr_t)huge_base, 0x200000);
+        clac();
+        uint64_t flags0 = pde & ~PTE_ADDR_MASK;
+        uint64_t new_pde0 = ((uint64_t)(uintptr_t)new_block & PTE_ADDR_MASK) |
+                            (flags0 & 0xFFFULL) | PTE_PRESENT | PTE_PS | PTE_RW;
+        if (flags0 & PTE_NX) new_pde0 |= PTE_NX;
+        pd[(vaddr >> 21) & 0x1FF] = new_pde0;
+        irq_restore(irq_flags);
+        spin_unlock(&pt_lock);
+        struct tlb_flush_fail ff0;
+        (void)smp_tlb_shootdown_ex(1, 0, &ff0);
+        tlb_release_or_defer(huge_base, &ff0);
+        return 1;
+    }
+
+    /* A pin is held for a different block (should not happen): drop it. */
+    if (pinned != huge_base) {
+        irq_restore(irq_flags);
+        spin_unlock(&pt_lock);
+        (void)page_ref_dec(pinned);
+        return 0;
+    }
+
+    /* Phase 2: copy OUTSIDE the lock; the pin keeps huge_base alive even if
+     * this address space is torn down concurrently.  The source is in the
+     * kernel identity map (< 1 GiB), so the copy is not subject to SMAP. */
+    irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
 
     stac();
     memcpy(new_block, (void *)(uintptr_t)huge_base, 0x200000);
     clac();
 
-    uint64_t flags = pde & ~PTE_ADDR_MASK;
-    uint64_t new_pde = ((uint64_t)(uintptr_t)new_block & PTE_ADDR_MASK) |
-                       (flags & 0xFFFULL) | PTE_PRESENT | PTE_PS;
-    if (flags & PTE_NX) new_pde |= PTE_NX;
-    pd[(vaddr >> 21) & 0x1FF] = new_pde;
+    /* Revalidate and commit under the lock: the PDE must still map exactly
+     * the pinned block.  (Another CPU — e.g. a CLONE_VM sibling — may have
+     * resolved the same fault or unmapped the range in the meantime.) */
+    spin_lock(&pt_lock);
+    irq_flags = irq_save();
+    pml4 = phys_to_virt(cr3);
+    e = pml4[(vaddr >> 39) & 0x1FF];
+    if (!(e & PTE_PRESENT)) goto commit_abort;
+    pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+    e = pdpt[(vaddr >> 30) & 0x1FF];
+    if (!(e & PTE_PRESENT) || (e & PTE_PS)) goto commit_abort;
+    pd = phys_to_virt(e & PTE_ADDR_MASK);
+    pde = pd[(vaddr >> 21) & 0x1FF];
+    if (!(pde & PTE_PRESENT) || !(pde & PTE_PS) ||
+        (pde & PTE_ADDR_MASK) != huge_base) {
+        goto commit_abort;
+    }
+    {
+        uint64_t flags = pde & ~PTE_ADDR_MASK;
+        uint64_t new_pde = ((uint64_t)(uintptr_t)new_block & PTE_ADDR_MASK) |
+                           (flags & 0xFFFULL) | PTE_PRESENT | PTE_PS | PTE_RW;
+        if (flags & PTE_NX) new_pde |= PTE_NX;
+        pd[(vaddr >> 21) & 0x1FF] = new_pde;
+    }
     irq_restore(irq_flags);
     spin_unlock(&pt_lock);
 
-    (void)page_ref_dec(huge_base);
-    /* FIXED (v4.7.5): one full-flush broadcast instead of 512 shootdowns. */
-    smp_tlb_shootdown_all();
+    /*
+     * FIXED (v4.11.0): P0-5 — flush before dropping either reference (the
+     * mapping's or the pin's): the old block must not be recyclable while a
+     * remote CPU can still translate it through its stale read-only entry.
+     */
+    {
+        struct tlb_flush_fail cow_fail;
+        (void)smp_tlb_shootdown_ex(1, 0, &cow_fail);
+        tlb_release_or_defer(huge_base, &cow_fail);  /* mapping reference */
+        tlb_release_or_defer(pinned, &cow_fail);     /* phase-1 pin */
+    }
     return 1;
+
+commit_abort:
+    irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
+    /* The fault was already resolved (or the mapping is gone): release the
+     * pin, the caller frees the unused private copy. */
+    (void)page_ref_dec(pinned);
+    return 0;
 }
 
 /* Is @va mapped in the current kernel page table?  Used only to decide
@@ -2803,24 +3291,28 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
         }
 
         /* Not a 4KB leaf: the fault may be on a 2MB huge page. */
-        int rc2 = cow_try_resolve_2mb(cr3, cr2, NULL);
+        uint64_t cow_pin = 0;
+        int rc2 = cow_try_resolve_2mb(cr3, cr2, NULL, &cow_pin);
         if (rc2 == 1) {
             perf_inc(PERF_COW_COUNT);
             return;
         }
         if (rc2 == 0) return;
         {
+            /* rc2 == 2: the shared block is pinned for the out-of-lock copy
+             * (FIXED (v4.11.0): P2-1). */
             void *new_block = alloc_pages(FORK_HUGE_PAGE_ORDER);
             if (!new_block) {
                 /* FIXED (v4.7.0): OOM must terminate, not raise a catchable
                  * SIGSEGV that leaves the instruction retrying. */
+                if (cow_pin) (void)page_ref_dec(cow_pin);  /* P2-1: drop pin */
                 log_printf(LOG_LEVEL_ERR,
                            "COW: out of memory for 2MB page at %p, killing task\n",
                            (void *)cr2);
                 do_sys_kill(current->pid, SIGKILL);
                 return;
             }
-            if (cow_try_resolve_2mb(cr3, cr2, new_block) == 1) {
+            if (cow_try_resolve_2mb(cr3, cr2, new_block, &cow_pin) == 1) {
                 /* FIXED (v4.7.2): same race as the 4 KiB path — release the
                  * unused 2 MiB block if it was not installed. */
                 uint64_t installed2 = pagetable_get_pte(cr3, cr2) & PTE_ADDR_MASK;

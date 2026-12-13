@@ -17,6 +17,7 @@ void gui_input_push(struct drm_window *win, const struct drm_input_event *ev);
 #include "include/log.h"
 #include "include/errno.h"
 #include "console.h"
+#include "mcs_lock.h"   /* FIXED (v4.11.0): P0-8 — compositor lock */
 #include <string.h>
 
 /* ================================================================
@@ -334,7 +335,19 @@ void drm_init_gop(const struct fb_format *fmt_desc) {
  * ================================================================ */
 int drm_fb_create(uint32_t width, uint32_t height, uint32_t bpp) {
     if (!drm_initialized) return -ENODEV;
-    if (drm_dev.num_fbs >= DRM_MAX_FBS) return -ENOSPC;
+    if (drm_dev.num_fbs >= DRM_MAX_FBS) {
+        /*
+         * FIXED (v4.11.0): P2-49 — a destroyed framebuffer now releases its
+         * slot (fb_id = 0), so a full table is not necessarily a failure:
+         * look for a recycled hole before reporting ENOSPC.  num_fbs stays
+         * the high-water mark so drm_get_fb()/mode-set keeps its bound.
+         */
+        int hole = -1;
+        for (int i = 0; i < drm_dev.num_fbs; i++) {
+            if (drm_dev.framebuffers[i].fb_id == 0) { hole = i; break; }
+        }
+        if (hole < 0) return -ENOSPC;
+    }
     if (width == 0 || height == 0) return -EINVAL;
     /* FIXED (v4.6.0): RPT-§12.2 — only the pixel formats the drawing code
      * actually supports, and no 32-bit size/pitch overflow. */
@@ -350,7 +363,17 @@ int drm_fb_create(uint32_t width, uint32_t height, uint32_t bpp) {
     if (!buf) return -ENOMEM;
     memset(buf, 0, size);
 
-    int idx = drm_dev.num_fbs;
+    /*
+     * FIXED (v4.11.0): P2-49 — reuse the first empty slot (fb_id == 0)
+     * instead of always appending at num_fbs.  The old code only cleared
+     * fields in drm_fb_destroy(), so num_fbs kept growing and the 9th
+     * create/destroy cycle returned -ENOSPC forever.
+     */
+    int idx = -1;
+    for (int i = 0; i < drm_dev.num_fbs; i++) {
+        if (drm_dev.framebuffers[i].fb_id == 0) { idx = i; break; }
+    }
+    if (idx < 0) idx = drm_dev.num_fbs++;
     struct drm_framebuffer *fb = &drm_dev.framebuffers[idx];
     fb->fb_id = (uint32_t)(idx + 1);
     fb->width = width;
@@ -360,7 +383,6 @@ int drm_fb_create(uint32_t width, uint32_t height, uint32_t bpp) {
     fb->buffer = buf;
     fb->size = size;
     fb->refcount = 1;
-    drm_dev.num_fbs++;
 
     log_printf(LOG_LEVEL_INFO, "drm: fb%d created (%ux%u %ubpp)\n",
                fb->fb_id, width, height, bpp);
@@ -374,6 +396,7 @@ int drm_fb_create(uint32_t width, uint32_t height, uint32_t bpp) {
 int drm_fb_destroy(int fb_id) {
     struct drm_framebuffer *fb = drm_get_fb(fb_id);
     if (!fb) return -EINVAL;
+    int destroyed_id = (int)fb->fb_id;
 
     /*
      * FIXED (v4.6.0): RPT-§12.2 — first detach the framebuffer from every
@@ -389,25 +412,26 @@ int drm_fb_destroy(int fb_id) {
     }
 
     /* Don't free the GOP framebuffer */
-    if (fb->buffer == drm_dev.gop_fb) {
-        fb->buffer = NULL;
-        fb->refcount = 0;
-        fb->fb_id = 0;
-        return 0;
-    }
-
-    if (fb->buffer) {
+    if (fb->buffer != drm_dev.gop_fb && fb->buffer) {
         kfree(fb->buffer);
-        fb->buffer = NULL;
     }
+    /*
+     * FIXED (v4.11.0): P2-49 — clear the slot completely, including fb_id.
+     * fb_id == 0 is the "free slot" marker drm_fb_create()/drm_get_fb() key
+     * on, so the slot is genuinely recycled instead of the table only ever
+     * growing towards DRM_MAX_FBS.
+     */
+    fb->buffer = NULL;
     fb->refcount = 0;
     fb->fb_id = 0;
     fb->width = 0;
     fb->height = 0;
     fb->pitch = 0;
+    fb->bpp = 0;
     fb->size = 0;
 
-    log_printf(LOG_LEVEL_INFO, "drm: fb%d destroyed\n", fb_id);
+    log_printf(LOG_LEVEL_INFO, "drm: fb%d destroyed (slot recycled)\n",
+               destroyed_id);
     return 0;
 }
 
@@ -662,6 +686,112 @@ static int g_input_initialized = 0;
 static struct fb_format g_compositor_fmt;
 
 /* ================================================================
+ * FIXED (v4.11.0): P0-8 — single compositor lock
+ *
+ * The window list, active_window, cursor, z-order counter and the window
+ * records were touched without any synchronization by task context
+ * (gui_create/gui_destroy/gui_present, the idle-loop input poll) and by two
+ * hardware interrupt handlers (IRQ1 keyboard, IRQ12 mouse).  A GUI process
+ * exiting while the user moved the mouse therefore freed a window under an
+ * IRQ that was walking the list: a straightforward UAF.
+ *
+ * One MCS spinlock now protects all compositor and window state.  It is
+ * exported (non-static) because gui_syscall.c's client-slot table and the
+ * per-window input queues are part of the same object graph: they must be
+ * protected by the same lock or the two sides can disagree about a window's
+ * lifetime (P1-29).  Always take it with interrupts disabled
+ * (spin_lock_irqsave_ex): IRQ1/IRQ12 take it too, and a task-context holder
+ * that left IRQs enabled could be interrupted by a handler that spins on a
+ * lock the interrupted frame only releases after the handler returns.
+ *
+ * Rendering is the one expensive operation that must not run with the lock
+ * held (a full-screen paint is milliseconds).  drm_compositor_render()
+ * therefore snapshots the visible window records under the lock, paints from
+ * that snapshot, and only re-takes the lock to update bookkeeping.  Window
+ * records and framebuffers that are destroyed/resized while a render is in
+ * flight are retired and freed by the last render that finishes, so the
+ * unlocked paint never dereferences freed memory (two-phase destroy).
+ * ================================================================ */
+spinlock_t g_gui_lock = {0};
+
+static inline uint64_t gui_lock(void) {
+    return spin_lock_irqsave_ex(&g_gui_lock);
+}
+static inline void gui_unlock(uint64_t flags) {
+    spin_unlock_irqrestore_ex(&g_gui_lock, flags);
+}
+
+/* Maximum number of windows in a compositor.  The render snapshot is a
+ * fixed-size array, so the create path enforces this bound (GUI clients are
+ * already limited to GUI_MAX_WINDOWS = 16; kernel demo/test windows share
+ * the same budget). */
+#define DRM_MAX_WINDOWS 32
+
+struct gui_render_snap {
+    struct drm_window win;   /* shallow copy of the window record */
+    int active;              /* was focused when the snapshot was taken */
+};
+
+/* Per-CPU snapshot storage: two CPUs may render concurrently and must not
+ * clobber each other's snapshot.  Rendering itself is not re-entrant on one
+ * CPU (no call path from render back into render), so one slot per CPU is
+ * enough. */
+static struct gui_render_snap g_render_snap[MAX_CPUS][DRM_MAX_WINDOWS];
+static int g_render_busy;    /* in-flight renders, protected by g_gui_lock */
+
+/* Windows unlinked while a render was in flight.  Their record and
+ * framebuffer may still be referenced by that render's snapshot, so they are
+ * freed only when the last in-flight render completes. */
+static struct drm_window *g_zombie_windows;
+
+/* Framebuffers replaced by drm_window_resize() while a render was in flight
+ * (the old pixels may still be blitted by that render). */
+#define GUI_MAX_RETIRED_BUFS 8
+static void *g_retired_bufs[GUI_MAX_RETIRED_BUFS];
+static int g_retired_count;
+
+/* Bounding box painted by the previous render: the next render only has to
+ * clear that area instead of the whole screen (P3 dirty-region fix). */
+static int g_last_drawn_valid;
+static int g_last_drawn_x, g_last_drawn_y, g_last_drawn_w, g_last_drawn_h;
+
+/* Free everything retired while renders were in flight.  Caller holds the
+ * lock and g_render_busy has just dropped to zero, so no render can still be
+ * looking at these objects. */
+static void gui_reap_dead_locked(void) {
+    struct drm_window *w = g_zombie_windows;
+    g_zombie_windows = NULL;
+    while (w) {
+        struct drm_window *next = w->next;
+        if (w->framebuffer) kfree(w->framebuffer);
+        kfree(w);
+        w = next;
+    }
+    for (int i = 0; i < g_retired_count; i++) {
+        if (g_retired_bufs[i]) kfree(g_retired_bufs[i]);
+        g_retired_bufs[i] = NULL;
+    }
+    g_retired_count = 0;
+}
+
+/* Hand a framebuffer to the deferred-free list.  Returns 0 on success; -1
+ * when the (small, resize-only) list is full. */
+static int gui_retire_buffer_locked(void *buf) {
+    if (!buf) return 0;
+    if (g_retired_count >= GUI_MAX_RETIRED_BUFS) return -1;
+    g_retired_bufs[g_retired_count++] = buf;
+    return 0;
+}
+
+/* Is @win still linked into the compositor?  Caller holds the lock. */
+static int gui_window_is_linked_locked(const struct drm_window *win) {
+    for (const struct drm_window *w = g_compositor.windows; w; w = w->next) {
+        if (w == win) return 1;
+    }
+    return 0;
+}
+
+/* ================================================================
  * GUI (v4.2.6) — Internal helpers
  * ================================================================ */
 
@@ -812,7 +942,8 @@ static void gui_draw_char(void *fb, int pitch, int surface_w, int surface_h,
     }
 }
 
-/* Remove a window from the compositor's linked list */
+/* Remove a window from the compositor's linked list.
+ * FIXED (v4.11.0): P0-8 — callers must hold g_gui_lock. */
 static void compositor_remove_window(struct drm_compositor *comp, struct drm_window *w) {
     if (!comp->windows) return;
     if (comp->windows == w) {
@@ -828,7 +959,8 @@ static void compositor_remove_window(struct drm_compositor *comp, struct drm_win
     }
 }
 
-/* Insert a window into the compositor list sorted by z_order ascending */
+/* Insert a window into the compositor list sorted by z_order ascending.
+ * FIXED (v4.11.0): P0-8 — callers must hold g_gui_lock. */
 static void compositor_insert_sorted(struct drm_compositor *comp, struct drm_window *w) {
     w->next = NULL;
     if (!comp->windows || comp->windows->z_order > w->z_order) {
@@ -885,6 +1017,176 @@ static void gui_fill_rect(void *fb, int pitch, int surface_w, int surface_h,
 }
 
 /* ================================================================
+ * FIXED (v4.11.0): P0-8 — compositor internals that require g_gui_lock
+ *
+ * The functions below all assume the caller holds g_gui_lock.  They are the
+ * only places that walk or mutate the window list outside the public API, so
+ * the locking rule stays in one place.
+ * ================================================================ */
+
+/* Union a clipped rectangle into a bounding box (64-bit: window coordinates
+ * are user-controlled ints and x + width can overflow 32 bits). */
+static void gui_bbox_union(int64_t *x0, int64_t *y0, int64_t *x1, int64_t *y1,
+                           int64_t x, int64_t y, int64_t w, int64_t h,
+                           int screen_w, int screen_h) {
+    if (w <= 0 || h <= 0) return;
+    int64_t ex = x + w, ey = y + h;
+    if (ex <= 0 || ey <= 0 || x >= screen_w || y >= screen_h) return;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (ex > screen_w) ex = screen_w;
+    if (ey > screen_h) ey = screen_h;
+    if (x < *x0) *x0 = x;
+    if (y < *y0) *y0 = y;
+    if (ex > *x1) *x1 = ex;
+    if (ey > *y1) *y1 = ey;
+}
+
+/*
+ * Draw one window's chrome (border, title bar, title) plus its client
+ * framebuffer onto the scanout.  @w may be a snapshot copy; it must not be
+ * the live list node.  Caller holds g_gui_lock, but the function only touches
+ * the immutable screen geometry and the passed record, so it is also safe to
+ * call from the unlocked paint phase of drm_compositor_render().
+ */
+static void gui_render_window(struct drm_window *w, int is_active) {
+    if (!w || !g_compositor.initialized || !g_compositor.screen_fb) return;
+    if (!w->visible) return;
+
+    uint32_t title_color = is_active ? GUI_COLOR_TITLE_ACTIVE
+                                     : GUI_COLOR_TITLE_INACTIVE;
+    uint32_t text_color  = is_active ? GUI_COLOR_TEXT_ACTIVE
+                                     : GUI_COLOR_TEXT_INACTIVE;
+    uint32_t border_color = GUI_COLOR_BORDER;
+
+    int sw = g_compositor.screen_width;
+    int sh = g_compositor.screen_height;
+    int pitch = g_compositor.screen_pitch;
+    void *fb = g_compositor.screen_fb;
+
+    int total_w = win_total_width(w);
+    int total_h = win_total_height(w);
+
+    /*
+     * FIXED (v4.6.0): RPT-§12.2 — all three fills and the title text are
+     * clipped to the real surface; a window dragged to any edge or fully
+     * off-screen can no longer write outside screen_fb.
+     */
+    gui_fill_rect(fb, pitch, sw, sh,
+                  w->x, w->y, total_w, total_h, border_color,
+                  &g_compositor_fmt);
+
+    gui_fill_rect(fb, pitch, sw, sh,
+                  w->x + DRM_WIN_BORDER,
+                  w->y + DRM_WIN_BORDER,
+                  total_w - 2 * DRM_WIN_BORDER,
+                  DRM_WIN_TITLE_HEIGHT - DRM_WIN_BORDER,
+                  title_color, &g_compositor_fmt);
+
+    gui_fill_rect(fb, pitch, sw, sh,
+                  w->x + DRM_WIN_BORDER,
+                  w->y + DRM_WIN_TITLE_HEIGHT,
+                  total_w - 2 * DRM_WIN_BORDER,
+                  total_h - DRM_WIN_TITLE_HEIGHT - DRM_WIN_BORDER,
+                  GUI_COLOR_BG, &g_compositor_fmt);
+
+    /* Client framebuffer (32bpp BGRX) converted to the scanout layout. */
+    gui_blit_fb(w, fb, sw, sh, pitch, &g_compositor_fmt);
+
+    /* Title text, centred vertically in the title bar. */
+    int title_y = w->y + (DRM_WIN_TITLE_HEIGHT - DRM_FONT_HEIGHT) / 2;
+    int title_x = w->x + DRM_WIN_BORDER + 8;
+    for (const char *p = w->title; *p; p++) {
+        gui_draw_char(fb, pitch, sw, sh, title_x, title_y, *p, text_color,
+                      &g_compositor_fmt);
+        title_x += DRM_FONT_WIDTH;
+    }
+}
+
+/* Draw the mouse cursor (12x19 arrow with a 1px outline) at an absolute
+ * screen position.  Clipped by gui_set_pixel. */
+static void gui_draw_cursor(void *fb, int sw, int sh, int pitch,
+                            int cx, int cy) {
+    for (int row = 0; row < 19; row++) {
+        for (int col = 0; col < 12; col++) {
+            int byte_idx = col / 8;
+            int bit_idx = 7 - (col % 8);
+            if (!(cursor_bitmap[row][byte_idx] & (1 << bit_idx))) continue;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (dx == 0 && dy == 0) continue;
+                    gui_set_pixel(fb, pitch, sw, sh,
+                                  cx + col + dx, cy + row + dy,
+                                  GUI_COLOR_CURSOR_OUTLINE,
+                                  &g_compositor_fmt);
+                }
+            }
+            gui_set_pixel(fb, pitch, sw, sh, cx + col, cy + row,
+                          GUI_COLOR_CURSOR, &g_compositor_fmt);
+        }
+    }
+}
+
+/* Topmost window containing (x,y); caller holds g_gui_lock. */
+static struct drm_window *gui_find_window_at_locked(int x, int y) {
+    struct drm_window *found = NULL;
+    for (struct drm_window *w = g_compositor.windows; w; w = w->next) {
+        if (w->visible && win_contains_point(w, x, y)) {
+            found = w;  /* keep going: the last match is the topmost */
+        }
+    }
+    return found;
+}
+
+/* Raise to the top of the z-order; caller holds g_gui_lock. */
+static void gui_raise_window_locked(struct drm_window *w) {
+    if (!w) return;
+    compositor_remove_window(&g_compositor, w);
+    w->z_order = g_compositor.next_z_order++;
+    compositor_insert_sorted(&g_compositor, w);
+    w->dirty = 1;
+}
+
+/* Focus @w; caller holds g_gui_lock.  Copies the new title into @title_out
+ * (so the caller can log after dropping the lock). */
+static int gui_focus_window_locked(struct drm_window *w, char *title_out,
+                                   size_t title_size) {
+    if (!w || g_compositor.active_window == w) return 0;
+    struct drm_window *old = g_compositor.active_window;
+    g_compositor.active_window = w;
+    if (old) old->dirty = 1;
+    w->dirty = 1;
+    if (title_out && title_size) {
+        size_t i;
+        for (i = 0; i + 1 < title_size && w->title[i]; i++)
+            title_out[i] = w->title[i];
+        title_out[i] = '\0';
+    }
+    return 1;
+}
+
+/* Deliver a mouse event to the window under the cursor; caller holds
+ * g_gui_lock.  Coordinates are window-relative (client area), matching the
+ * gui_event contract. */
+static void gui_emit_mouse_locked(int type, int button) {
+    struct drm_window *w = gui_find_window_at_locked(g_compositor.cursor_x,
+                                                    g_compositor.cursor_y);
+    if (!w) return;
+
+    struct drm_input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    ev.mouse_x = g_compositor.cursor_x - (w->x + DRM_WIN_BORDER);
+    ev.mouse_y = g_compositor.cursor_y - (w->y + DRM_WIN_TITLE_HEIGHT);
+    if (ev.mouse_x < 0) ev.mouse_x = 0;
+    if (ev.mouse_y < 0) ev.mouse_y = 0;
+    if (ev.mouse_x >= w->width)  ev.mouse_x = w->width - 1;
+    if (ev.mouse_y >= w->height) ev.mouse_y = w->height - 1;
+    ev.mouse_button = button;
+    gui_input_push(w, &ev);
+}
+
+/* ================================================================
  * FIXED (v4.5.1): P1-GUI — the compositor is a real window manager:
  * drm_compositor_init() below creates the back buffer, the window
  * tree API (create/destroy/move/resize/raise) is implemented, and
@@ -910,6 +1212,20 @@ void drm_compositor_init(void) {
                    "drm: compositor disabled: unsupported GOP pixel format\n");
         return;
     }
+    void *scanout = (void *)(uintptr_t)dev->gop_fmt.addr;
+    if (!scanout) {
+        log_printf(LOG_LEVEL_WARN, "drm: compositor disabled: no scanout mapping\n");
+        return;
+    }
+
+    /* FIXED (v4.11.0): P0-8 — publish the initialized state under the lock so
+     * a racing render/input path never observes a half-initialized
+     * compositor. */
+    uint64_t flags = gui_lock();
+    if (g_compositor_initialized) {
+        gui_unlock(flags);
+        return;
+    }
 
     memset(&g_compositor, 0, sizeof(g_compositor));
     g_compositor.screen_width = (int)dev->gop_width;
@@ -929,11 +1245,7 @@ void drm_compositor_init(void) {
      * correct from both kernel and user-task context, costs no memory and
      * needs no present copy.
      */
-    g_compositor.screen_fb = (void *)(uintptr_t)dev->gop_fmt.addr;
-    if (!g_compositor.screen_fb) {
-        log_printf(LOG_LEVEL_WARN, "drm: compositor disabled: no scanout mapping\n");
-        return;
-    }
+    g_compositor.screen_fb = scanout;
 
     /* The drawing surface is the scanout itself: same layout, same pitch. */
     g_compositor_fmt = dev->gop_fmt;
@@ -944,6 +1256,7 @@ void drm_compositor_init(void) {
     g_compositor.next_z_order = 1;
     g_compositor.initialized = 1;
     g_compositor_initialized = 1;
+    gui_unlock(flags);
 
     log_printf(LOG_LEVEL_INFO, "drm: compositor initialized (%dx%d, %ubpp GOP layout, direct scanout)\n",
                g_compositor.screen_width, g_compositor.screen_height,
@@ -953,52 +1266,95 @@ void drm_compositor_init(void) {
 void drm_compositor_render(void) {
     if (!g_compositor.initialized || !g_compositor.screen_fb) return;
 
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    struct gui_render_snap *snap = g_render_snap[cpu];
+
+    /*
+     * Phase 1 (locked, short): copy the visible window records and the few
+     * compositor fields the paint needs.  No pixel is written here.
+     */
+    uint64_t flags = gui_lock();
+    if (!g_compositor.initialized || !g_compositor.screen_fb) {
+        gui_unlock(flags);
+        return;
+    }
     int sw = g_compositor.screen_width;
     int sh = g_compositor.screen_height;
+    int pitch = g_compositor.screen_pitch;
+    void *screen = g_compositor.screen_fb;
+    int cursor_visible = g_compositor.cursor_visible;
+    int cursor_x = g_compositor.cursor_x;
+    int cursor_y = g_compositor.cursor_y;
 
-    /* Clear screen to background color */
-    gui_fill_rect(g_compositor.screen_fb, g_compositor.screen_pitch,
-                  sw, sh, 0, 0, sw, sh, GUI_COLOR_BG, &g_compositor_fmt);
-
-    /* Render each window from bottom to top */
-    struct drm_window *w = g_compositor.windows;
-    while (w) {
-        if (w->visible) {
-            drm_draw_window_frame(w);
-            gui_blit_fb(w, g_compositor.screen_fb, sw, sh,
-                        g_compositor.screen_pitch, &g_compositor_fmt);
-        }
-        w = w->next;
+    int count = 0;
+    for (struct drm_window *w = g_compositor.windows; w; w = w->next) {
+        if (!w->visible) continue;
+        if (count >= DRM_MAX_WINDOWS) break;   /* cannot happen (create cap) */
+        snap[count].win = *w;
+        snap[count].win.next = NULL;
+        snap[count].active = (w == g_compositor.active_window);
+        /*
+         * FIXED (v4.12.0): §8 #15 — the comment here claimed the damage was
+         * "consumed by this frame", which was not true: `dirty` is never read
+         * anywhere (`dirty_region_*` were write-only fields and are gone), and
+         * this compositor has no per-window backing store — the frame is
+         * rebuilt from the window list every time, so every visible window
+         * must be drawn whether or not it changed.  Clearing the flag here is
+         * only hygiene (the writer also sets it); it does not select work.
+         * Registered in LIMITATIONS.md as "full-frame repaint, dirty unused".
+         */
+        w->dirty = 0;                          /* hygiene only: see note above */
+        count++;
     }
 
-    /* Draw cursor on top */
-    if (g_compositor.cursor_visible) {
-        int cx = g_compositor.cursor_x;
-        int cy = g_compositor.cursor_y;
-        for (int row = 0; row < 19; row++) {
-            for (int col = 0; col < 12; col++) {
-                int byte_idx = col / 8;
-                int bit_idx = 7 - (col % 8);
-                if (cursor_bitmap[row][byte_idx] & (1 << bit_idx)) {
-                    /* Draw outline first */
-                    for (int dy = -1; dy <= 1; dy++) {
-                        for (int dx = -1; dx <= 1; dx++) {
-                            if (dx == 0 && dy == 0) continue;
-                            gui_set_pixel(g_compositor.screen_fb,
-                                          g_compositor.screen_pitch, sw, sh,
-                                          cx + col + dx, cy + row + dy,
-                                          GUI_COLOR_CURSOR_OUTLINE,
-                                          &g_compositor_fmt);
-                        }
-                    }
-                    /* Draw cursor pixel */
-                    gui_set_pixel(g_compositor.screen_fb, g_compositor.screen_pitch,
-                                  sw, sh, cx + col, cy + row, GUI_COLOR_CURSOR,
-                                  &g_compositor_fmt);
-                }
-            }
-        }
+    /* Previous frame's painted area: only that has to be cleared. */
+    int clear_x = 0, clear_y = 0, clear_w = sw, clear_h = sh;
+    if (g_last_drawn_valid) {
+        clear_x = g_last_drawn_x;
+        clear_y = g_last_drawn_y;
+        clear_w = g_last_drawn_w;
+        clear_h = g_last_drawn_h;
     }
+    g_render_busy++;
+    gui_unlock(flags);
+
+    /*
+     * Phase 2 (unlocked): paint.  Window records and their framebuffers stay
+     * valid because drm_window_destroy()/drm_window_resize() retire them while
+     * g_render_busy != 0 instead of freeing them (see gui_reap_dead_locked).
+     */
+    gui_fill_rect(screen, pitch, sw, sh, clear_x, clear_y, clear_w, clear_h,
+                  GUI_COLOR_BG, &g_compositor_fmt);
+
+    int64_t nx0 = sw, ny0 = sh, nx1 = 0, ny1 = 0;
+    for (int i = 0; i < count; i++) {
+        gui_render_window(&snap[i].win, snap[i].active);
+        gui_bbox_union(&nx0, &ny0, &nx1, &ny1,
+                       snap[i].win.x, snap[i].win.y,
+                       win_total_width(&snap[i].win),
+                       win_total_height(&snap[i].win), sw, sh);
+    }
+    if (cursor_visible) {
+        gui_bbox_union(&nx0, &ny0, &nx1, &ny1,
+                       cursor_x - 1, cursor_y - 1, 14, 21, sw, sh);
+        gui_draw_cursor(screen, sw, sh, pitch, cursor_x, cursor_y);
+    }
+
+    /* Phase 3 (locked, short): end the render and reap anything retired. */
+    flags = gui_lock();
+    g_render_busy--;
+    if (nx1 > nx0 && ny1 > ny0) {
+        g_last_drawn_valid = 1;
+        g_last_drawn_x = (int)nx0;
+        g_last_drawn_y = (int)ny0;
+        g_last_drawn_w = (int)(nx1 - nx0);
+        g_last_drawn_h = (int)(ny1 - ny0);
+    } else {
+        g_last_drawn_valid = 0;
+    }
+    if (g_render_busy == 0) gui_reap_dead_locked();
+    gui_unlock(flags);
 }
 
 void drm_compositor_swap(void) {
@@ -1021,11 +1377,23 @@ void drm_compositor_swap(void) {
 
 /* ================================================================
  * GUI (v4.2.6) — Window Management
+ *
+ * FIXED (v4.11.0): P0-8 — every entry point below takes g_gui_lock around
+ * its list/field mutation, and destroy is two-phase: the record is unlinked
+ * (and the focus updated) under the lock, but the memory is only freed
+ * immediately when no render is in flight; otherwise it is retired and freed
+ * by the last render to finish (gui_reap_dead_locked).
  * ================================================================ */
 
 struct drm_window *drm_window_create(int x, int y, int w, int h, const char *title) {
     if (!g_compositor.initialized) return NULL;
     if (w <= 0 || h <= 0) return NULL;
+    /* FIXED (v4.6.0): RPT-§12.2 — reject sizes whose byte count would
+     * overflow the 32-bit size math. */
+    if (w > 16384 || h > 16384) return NULL;
+
+    size_t fb_size = (size_t)w * (size_t)h * 4;
+    if (fb_size / (size_t)4 / (size_t)w != (size_t)h) return NULL;
 
     struct drm_window *win = (struct drm_window *)kmalloc(sizeof(struct drm_window));
     if (!win) return NULL;
@@ -1045,30 +1413,41 @@ struct drm_window *drm_window_create(int x, int y, int w, int h, const char *tit
         win->title[i] = '\0';
     }
 
-    /* Allocate client framebuffer (32bpp).  FIXED (v4.6.0): RPT-§12.2 —
-     * reject sizes whose byte count would overflow the 32-bit size math. */
-    if (w > 16384 || h > 16384) { kfree(win); return NULL; }
-    size_t fb_size = (size_t)w * (size_t)h * 4;
-    if (fb_size / (size_t)4 / (size_t)w != (size_t)h) { kfree(win); return NULL; }
+    /* Allocate client framebuffer (32bpp) and paint its background before
+     * publishing the window: both are long operations and must not run with
+     * the compositor lock held. */
     win->framebuffer = kmalloc(fb_size);
     if (!win->framebuffer) {
         kfree(win);
         return NULL;
     }
     memset(win->framebuffer, 0, fb_size);
-
-    /* Fill with default background (client buffer: kernel-internal 32bpp BGRX) */
     gui_fill_rect(win->framebuffer, w * 4, w, h, 0, 0, w, h,
                   GUI_COLOR_SURFACE, NULL);
 
-    /* Assign z_order and insert into compositor list */
+    uint64_t flags = gui_lock();
+    if (!g_compositor.initialized) {
+        gui_unlock(flags);
+        kfree(win->framebuffer);
+        kfree(win);
+        return NULL;
+    }
+    /* FIXED (v4.11.0): P0-8 — the render snapshot is a fixed-size array, so
+     * the window count is bounded here instead of silently truncating a
+     * frame later. */
+    int count = 0;
+    for (struct drm_window *it = g_compositor.windows; it; it = it->next) count++;
+    if (count >= DRM_MAX_WINDOWS) {
+        gui_unlock(flags);
+        kfree(win->framebuffer);
+        kfree(win);
+        return NULL;
+    }
+
     win->z_order = g_compositor.next_z_order++;
     compositor_insert_sorted(&g_compositor, win);
-
-    /* If this is the first window, focus it */
-    if (!g_compositor.active_window) {
-        g_compositor.active_window = win;
-    }
+    if (!g_compositor.active_window) g_compositor.active_window = win;
+    gui_unlock(flags);
 
     log_printf(LOG_LEVEL_INFO, "drm: window \"%s\" created (%dx%d) at (%d,%d)\n",
                win->title, w, h, x, y);
@@ -1078,29 +1457,58 @@ struct drm_window *drm_window_create(int x, int y, int w, int h, const char *tit
 void drm_window_destroy(struct drm_window *window) {
     if (!window) return;
 
-    /* Remove from compositor list */
-    compositor_remove_window(&g_compositor, window);
+    char title[64];
+    title[0] = '\0';
+    void *fb = NULL;
+    int defer;
 
-    /* Update active window if needed */
-    if (g_compositor.active_window == window) {
-        g_compositor.active_window = g_compositor.windows;
+    uint64_t flags = gui_lock();
+    /* A stale/double destroy must not corrupt the list or double-free. */
+    if (!gui_window_is_linked_locked(window)) {
+        gui_unlock(flags);
+        return;
     }
+    {
+        int i;
+        for (i = 0; i + 1 < (int)sizeof(title) && window->title[i]; i++)
+            title[i] = window->title[i];
+        title[i] = '\0';
+    }
+    compositor_remove_window(&g_compositor, window);
+    if (g_compositor.active_window == window)
+        g_compositor.active_window = g_compositor.windows;
+    window->visible = 0;
+    window->dirty = 0;
 
-    /* Free framebuffer */
-    if (window->framebuffer) {
-        kfree(window->framebuffer);
+    defer = (g_render_busy > 0);
+    if (defer) {
+        /* A render may still be blitting this window's framebuffer from its
+         * snapshot.  Keep the record (with its buffer) on the zombie list;
+         * the last render to finish frees it. */
+        window->next = g_zombie_windows;
+        g_zombie_windows = window;
+    } else {
+        fb = window->framebuffer;
         window->framebuffer = NULL;
     }
+    gui_unlock(flags);
 
-    log_printf(LOG_LEVEL_INFO, "drm: window \"%s\" destroyed\n", window->title);
-    kfree(window);
+    if (!defer) {
+        if (fb) kfree(fb);
+        kfree(window);
+    }
+    log_printf(LOG_LEVEL_INFO, "drm: window \"%s\" destroyed\n", title);
 }
 
 void drm_window_move(struct drm_window *window, int x, int y) {
     if (!window) return;
-    window->x = x;
-    window->y = y;
-    window->dirty = 1;
+    uint64_t flags = gui_lock();
+    if (gui_window_is_linked_locked(window)) {
+        window->x = x;
+        window->y = y;
+        window->dirty = 1;
+    }
+    gui_unlock(flags);
 }
 
 void drm_window_resize(struct drm_window *window, int w, int h) {
@@ -1115,7 +1523,18 @@ void drm_window_resize(struct drm_window *window, int w, int h) {
     if (!new_fb) return;
     memset(new_fb, 0, new_size);
 
-    /* Copy old content (clamped) */
+    void *old_fb = NULL;
+    int retire_failed = 0;
+    uint64_t flags = gui_lock();
+    if (!gui_window_is_linked_locked(window) || !window->framebuffer) {
+        gui_unlock(flags);
+        kfree(new_fb);
+        return;
+    }
+
+    /* Copy old content (clamped).  NOTE: a GUI client that mapped the old
+     * buffer through GUI_MAP keeps that mapping; the syscall ABI has no
+     * resize, so there is no supported caller that could observe this. */
     int copy_w = (w < window->width) ? w : window->width;
     int copy_h = (h < window->height) ? h : window->height;
     int old_pitch = window->width * 4;
@@ -1138,43 +1557,67 @@ void drm_window_resize(struct drm_window *window, int w, int h) {
                       w, h - window->height, GUI_COLOR_SURFACE, NULL);
     }
 
-    kfree(window->framebuffer);
+    old_fb = window->framebuffer;
     window->framebuffer = new_fb;
     window->width = w;
     window->height = h;
     window->dirty = 1;
+    if (g_render_busy > 0) {
+        /* A render may still be reading the old pixels: defer the free. */
+        if (gui_retire_buffer_locked(old_fb) == 0) old_fb = NULL;
+        else retire_failed = 1;
+    }
+    gui_unlock(flags);
 
+    if (old_fb) kfree(old_fb);
+    if (retire_failed) {
+        log_printf(LOG_LEVEL_WARN,
+                   "drm: resize retired-buffer table full; old framebuffer leaked\n");
+    }
     log_printf(LOG_LEVEL_INFO, "drm: window \"%s\" resized to %dx%d\n", window->title, w, h);
 }
 
 void drm_window_raise(struct drm_window *window) {
     if (!window) return;
-
-    /* Remove from current position and reinsert at top */
-    compositor_remove_window(&g_compositor, window);
-    window->z_order = g_compositor.next_z_order++;
-    compositor_insert_sorted(&g_compositor, window);
-    window->dirty = 1;
+    uint64_t flags = gui_lock();
+    if (gui_window_is_linked_locked(window)) gui_raise_window_locked(window);
+    gui_unlock(flags);
 }
 
 void drm_window_set_title(struct drm_window *window, const char *title) {
     if (!window || !title) return;
-    int i;
-    for (i = 0; i < 63 && title[i]; i++) window->title[i] = title[i];
-    window->title[i] = '\0';
-    window->dirty = 1;
+    uint64_t flags = gui_lock();
+    if (gui_window_is_linked_locked(window)) {
+        int i;
+        for (i = 0; i < 63 && title[i]; i++) window->title[i] = title[i];
+        window->title[i] = '\0';
+        window->dirty = 1;
+    }
+    gui_unlock(flags);
 }
 
 void *drm_window_get_fb(struct drm_window *window) {
-    return window ? window->framebuffer : NULL;
+    if (!window) return NULL;
+    uint64_t flags = gui_lock();
+    void *fb = window->framebuffer;
+    gui_unlock(flags);
+    return fb;
 }
 
 void drm_window_mark_dirty(struct drm_window *window) {
-    if (window) window->dirty = 1;
+    if (!window) return;
+    uint64_t flags = gui_lock();
+    if (gui_window_is_linked_locked(window)) window->dirty = 1;
+    gui_unlock(flags);
 }
 
 /* ================================================================
  * GUI (v4.2.6) — Input Event System
+ *
+ * FIXED (v4.11.0): P0-8 — the input entry points are the bridge between IRQ
+ * context and the compositor.  They take g_gui_lock around every access to
+ * the window tree/cursor and never do long work under it (no rendering, no
+ * logging beyond a level-filtered debug line).
  * ================================================================ */
 
 void drm_input_init(void) {
@@ -1207,26 +1650,12 @@ void drm_input_handle_key(int key_code, int pressed) {
  * documented contract; a position on the frame/title bar is clamped into the
  * client area so an application never sees a negative offset.
  */
-static void drm_input_emit_mouse(int type, int button) {
-    struct drm_window *w =
-        drm_find_window_at(g_compositor.cursor_x, g_compositor.cursor_y);
-    if (!w) return;
-
-    struct drm_input_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = type;
-    ev.mouse_x = g_compositor.cursor_x - (w->x + DRM_WIN_BORDER);
-    ev.mouse_y = g_compositor.cursor_y - (w->y + DRM_WIN_TITLE_HEIGHT);
-    if (ev.mouse_x < 0) ev.mouse_x = 0;
-    if (ev.mouse_y < 0) ev.mouse_y = 0;
-    if (ev.mouse_x >= w->width)  ev.mouse_x = w->width - 1;
-    if (ev.mouse_y >= w->height) ev.mouse_y = w->height - 1;
-    ev.mouse_button = button;
-    gui_input_push(w, &ev);
-}
-
 void drm_input_handle_mouse_move(int dx, int dy) {
-    if (!g_compositor.initialized) return;
+    uint64_t flags = gui_lock();
+    if (!g_compositor.initialized) {
+        gui_unlock(flags);
+        return;
+    }
     g_compositor.cursor_x += dx;
     g_compositor.cursor_y += dy;
     if (g_compositor.cursor_x < 0) g_compositor.cursor_x = 0;
@@ -1239,104 +1668,173 @@ void drm_input_handle_mouse_move(int dx, int dy) {
     /* FIXED (1.0): GUI-MOUSE-APP — the window under the cursor learns about
      * the move.  Only motion counts; the event carries the absolute position
      * in window coordinates, so a client does not have to integrate deltas. */
-    if (dx != 0 || dy != 0) drm_input_emit_mouse(DRM_EV_MOUSE_MOVE, 0);
+    if (dx != 0 || dy != 0) gui_emit_mouse_locked(DRM_EV_MOUSE_MOVE, 0);
+    gui_unlock(flags);
 }
 
 void drm_input_handle_mouse_button(int button, int pressed) {
-    if (!g_compositor.initialized) return;
+    char title[64];
+    int focused = 0;
+    title[0] = '\0';
+
+    uint64_t flags = gui_lock();
+    if (!g_compositor.initialized) {
+        gui_unlock(flags);
+        return;
+    }
 
     /* FIXED (1.0): GUI-MOUSE-APP — deliver the button (press and release,
      * with 1=left/2=middle/3=right as the compositor numbers them) to the
      * window under the cursor BEFORE the focus change, so the click reaches
      * the window the user actually pressed on. */
-    if (button) drm_input_emit_mouse(DRM_EV_MOUSE_BUTTON, button);
+    if (button) gui_emit_mouse_locked(DRM_EV_MOUSE_BUTTON, button);
 
-    if (!pressed) return;
+    if (pressed) {
+        struct drm_window *w = gui_find_window_at_locked(g_compositor.cursor_x,
+                                                        g_compositor.cursor_y);
+        if (w) {
+            gui_raise_window_locked(w);
+            focused = gui_focus_window_locked(w, title, sizeof(title));
+        }
+    }
+    gui_unlock(flags);
 
-    struct drm_window *w = drm_find_window_at(g_compositor.cursor_x, g_compositor.cursor_y);
-    if (w) {
-        drm_window_raise(w);
-        drm_input_focus_window(w);
+    if (focused) {
+        log_printf(LOG_LEVEL_INFO, "drm: focus changed to \"%s\"\n", title);
     }
 }
 
 struct drm_window *drm_find_window_at(int x, int y) {
-    if (!g_compositor.initialized) return NULL;
-
-    /* Search from top to bottom (highest z_order first) */
-    struct drm_window *w = g_compositor.windows;
+    uint64_t flags = gui_lock();
     struct drm_window *found = NULL;
-    while (w) {
-        if (w->visible && win_contains_point(w, x, y)) {
-            found = w;  /* Keep going — last match is topmost */
-        }
-        w = w->next;
-    }
+    if (g_compositor.initialized) found = gui_find_window_at_locked(x, y);
+    gui_unlock(flags);
     return found;
 }
 
 void drm_input_focus_window(struct drm_window *window) {
-    if (!g_compositor.initialized) return;
-    if (g_compositor.active_window == window) return;
+    char title[64];
+    int focused = 0;
+    title[0] = '\0';
 
-    struct drm_window *old = g_compositor.active_window;
-    g_compositor.active_window = window;
+    uint64_t flags = gui_lock();
+    if (g_compositor.initialized && gui_window_is_linked_locked(window)) {
+        focused = gui_focus_window_locked(window, title, sizeof(title));
+    }
+    gui_unlock(flags);
 
-    if (old) old->dirty = 1;
-    if (window) window->dirty = 1;
-
-    log_printf(LOG_LEVEL_INFO, "drm: focus changed to \"%s\"\n",
-               window ? window->title : "(none)");
+    if (focused) {
+        log_printf(LOG_LEVEL_INFO, "drm: focus changed to \"%s\"\n", title);
+    }
 }
 
 void drm_input_dispatch_event(struct drm_input_event *event) {
-    if (!event || !g_compositor.initialized) return;
+    if (!event) return;
 
-    struct drm_window *target = g_compositor.active_window;
-    if (!target) return;
+    char title[64];
+    title[0] = '\0';
+    int delivered = 0;
 
-    /* L3: deliver to the client that owns the focused window.  Windows
-     * created by the kernel (demo/shell) have no client slot and are simply
-     * ignored by the queue. */
-    gui_input_push(target, event);
+    uint64_t flags = gui_lock();
+    if (g_compositor.initialized && g_compositor.active_window) {
+        struct drm_window *target = g_compositor.active_window;
+        /* L3: deliver to the client that owns the focused window.  Windows
+         * created by the kernel (demo/shell) have no client slot and are
+         * simply ignored by the queue. */
+        gui_input_push(target, event);
+        {
+            int i;
+            for (i = 0; i + 1 < (int)sizeof(title) && target->title[i]; i++)
+                title[i] = target->title[i];
+            title[i] = '\0';
+        }
+        delivered = 1;
+    }
+    gui_unlock(flags);
 
-    /* For now, just log the event */
-    switch (event->type) {
-        case DRM_EV_KEY:
-            log_printf(LOG_LEVEL_DEBUG, "drm: key event code=%d mod=%d -> \"%s\"\n",
-                       event->key_code, event->key_modifiers, target->title);
-            break;
-        case DRM_EV_MOUSE_MOVE:
-            break;
-        case DRM_EV_MOUSE_BUTTON:
-            break;
-        case DRM_EV_MOUSE_SCROLL:
-            break;
+    /* Level-filtered debug trace; the title was snapshotted under the lock so
+     * no window field is dereferenced after it could be destroyed. */
+    if (delivered && event->type == DRM_EV_KEY) {
+        log_printf(LOG_LEVEL_DEBUG, "drm: key event code=%d mod=%d -> \"%s\"\n",
+                   event->key_code, event->key_modifiers, title);
     }
 }
 
-/* Cycle focus to the next visible window (for Alt+Tab) */
-void drm_input_cycle_focus(void) {
-    if (!g_compositor.initialized || !g_compositor.windows) return;
+/*
+ * FIXED (v4.11.0): P2-43 — keyboard input from IRQ1.
+ *
+ * keyboard.c used to read the compositor (focus check) and then separately
+ * dispatch the event, so a window destroyed in between could be dereferenced.
+ * This entry point performs both steps in one critical section and only tells
+ * the caller whether the GUI consumed the key; the console path stays
+ * outside the compositor lock.  IRQ-safe: taken with IRQs disabled.
+ */
+int drm_input_queue_key(int key_code, int key_modifiers) {
+    int consumed = 0;
 
-    struct drm_window *cur = g_compositor.active_window;
-    struct drm_window *next = NULL;
-
-    if (cur && cur->next) {
-        next = cur->next;
-    } else {
-        /* Wrap around to the first window */
-        next = g_compositor.windows;
+    uint64_t flags = gui_lock();
+    if (g_compositor.initialized && g_compositor.active_window) {
+        struct drm_window *target = g_compositor.active_window;
+        extern int gui_window_has_client(struct drm_window *win);
+        if (gui_window_has_client(target)) {
+            struct drm_input_event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = DRM_EV_KEY;
+            ev.key_code = key_code;
+            ev.key_modifiers = key_modifiers;
+            gui_input_push(target, &ev);
+            consumed = 1;
+        }
     }
+    gui_unlock(flags);
+    return consumed;
+}
 
-    if (next && next != cur) {
-        drm_window_raise(next);
-        drm_input_focus_window(next);
+/* Cycle focus to the next visible window (for Alt+Tab).
+ * FIXED (v4.11.0): P0-8 — the render is issued after the lock is dropped;
+ * P2-43 defers the whole call out of IRQ1 (keyboard.c) into task context. */
+void drm_input_cycle_focus(void) {
+    char title[64];
+    int changed = 0;
+    title[0] = '\0';
+
+    uint64_t flags = gui_lock();
+    if (g_compositor.initialized && g_compositor.windows) {
+        struct drm_window *cur = g_compositor.active_window;
+        struct drm_window *next = (cur && cur->next) ? cur->next
+                                                      : g_compositor.windows;
+        if (next && next != cur) {
+            gui_raise_window_locked(next);
+            changed = gui_focus_window_locked(next, title, sizeof(title));
+        }
+    }
+    gui_unlock(flags);
+
+    if (changed) {
+        log_printf(LOG_LEVEL_INFO, "drm: focus changed to \"%s\"\n", title);
         /* Render and present immediately so the change is visible */
         drm_compositor_render();
         drm_compositor_swap();
     }
 }
+
+/* FIXED (v4.11.0): P0-8 — consistent, locked snapshot of the compositor
+ * state for the task-context input poll (gui_input.c) to compare against its
+ * last rendered state.  The returned struct is a plain copy; its `windows`
+ * pointer must only be compared, never dereferenced without the lock. */
+int drm_compositor_snapshot(struct drm_compositor *out) {
+    if (!out) return 0;
+    uint64_t flags = gui_lock();
+    if (!g_compositor.initialized) {
+        memset(out, 0, sizeof(*out));
+        gui_unlock(flags);
+        return 0;
+    }
+    *out = g_compositor;
+    gui_unlock(flags);
+    return 1;
+}
+
 
 /* ================================================================
  * GUI (v4.2.6) — Drawing Primitives
@@ -1402,48 +1900,16 @@ void drm_draw_text(int x, int y, const char *text, uint32_t color) {
 }
 
 void drm_draw_window_frame(struct drm_window *window) {
-    if (!window || !g_compositor.initialized || !g_compositor.screen_fb) return;
-
-    int is_active = (window == g_compositor.active_window);
-    uint32_t title_color = is_active ? GUI_COLOR_TITLE_ACTIVE : GUI_COLOR_TITLE_INACTIVE;
-    uint32_t text_color = is_active ? GUI_COLOR_TEXT_ACTIVE : GUI_COLOR_TEXT_INACTIVE;
-    uint32_t border_color = GUI_COLOR_BORDER;
-
-    int sw = g_compositor.screen_width;
-    int sh = g_compositor.screen_height;
-    int pitch = g_compositor.screen_pitch;
-    void *fb = g_compositor.screen_fb;
-
-    int total_w = win_total_width(window);
-    int total_h = win_total_height(window);
-
-    /*
-     * FIXED (v4.6.0): RPT-§12.2 — all three fills and the title text are
-     * clipped to the real surface; a window dragged to any edge or fully
-     * off-screen can no longer write outside screen_fb.
-     */
-    gui_fill_rect(fb, pitch, sw, sh,
-                  window->x, window->y, total_w, total_h, border_color,
-                  &g_compositor_fmt);
-
-    gui_fill_rect(fb, pitch, sw, sh,
-                  window->x + DRM_WIN_BORDER,
-                  window->y + DRM_WIN_BORDER,
-                  total_w - 2 * DRM_WIN_BORDER,
-                  DRM_WIN_TITLE_HEIGHT - DRM_WIN_BORDER,
-                  title_color, &g_compositor_fmt);
-
-    gui_fill_rect(fb, pitch, sw, sh,
-                  window->x + DRM_WIN_BORDER,
-                  window->y + DRM_WIN_TITLE_HEIGHT,
-                  total_w - 2 * DRM_WIN_BORDER,
-                  total_h - DRM_WIN_TITLE_HEIGHT - DRM_WIN_BORDER,
-                  GUI_COLOR_BG, &g_compositor_fmt);
-
-    /* Draw title text (centered vertically in title bar) */
-    int title_y = window->y + (DRM_WIN_TITLE_HEIGHT - DRM_FONT_HEIGHT) / 2;
-    int title_x = window->x + DRM_WIN_BORDER + 8;
-    drm_draw_text(title_x, title_y, window->title, text_color);
+    if (!window) return;
+    /* FIXED (v4.11.0): P0-8 — locked wrapper around gui_render_window(); the
+     * compositor's own render path uses snapshot copies and calls the internal
+     * helper directly, without the lock. */
+    uint64_t flags = gui_lock();
+    if (g_compositor.initialized && g_compositor.screen_fb &&
+        gui_window_is_linked_locked(window)) {
+        gui_render_window(window, window == g_compositor.active_window);
+    }
+    gui_unlock(flags);
 }
 
 /* ================================================================
@@ -1501,9 +1967,15 @@ int g_compositor_ready(void) {
 
 /* L3: does the focused window have a user-space client attached?  The
  * keyboard driver asks this to decide between "typing goes to the app" and
- * "typing goes to the kernel shell". */
+ * "typing goes to the kernel shell".
+ * FIXED (v4.11.0): P0-8 — evaluated under g_gui_lock (IRQ1 may call it). */
 int drm_keyboard_focus_owned(void) {
     extern int gui_window_has_client(struct drm_window *win);
-    if (!g_compositor.initialized || !g_compositor.active_window) return 0;
-    return gui_window_has_client(g_compositor.active_window);
+    int owned = 0;
+    uint64_t flags = gui_lock();
+    if (g_compositor.initialized && g_compositor.active_window) {
+        owned = gui_window_has_client(g_compositor.active_window);
+    }
+    gui_unlock(flags);
+    return owned;
 }

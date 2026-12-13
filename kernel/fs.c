@@ -45,6 +45,7 @@
 #include "tz.h"            /* S7: install /etc/localtime on the mounted root */
 #include "cmdline.h"
 #include "include/selftest.h"
+#include "mem.h"             /* FIXED (v4.11.0): P1-16 — kmalloc for the sb read */
 #include <string.h>
 
 /* ================================================================
@@ -213,6 +214,38 @@ static const char *fs_fat32_root_request(void) {
 }
 
 /* ================================================================
+ * Read the 1024-byte ext2 superblock (byte offset 1024) through the block
+ * layer for any device logical sector size.
+ *
+ * FIXED (v4.11.0): P1-16 — the journal initialization below used to read the
+ * superblock with a hardcoded "sector 2, 2 sectors, 1024 bytes" request (only
+ * valid on a 512-byte-sector device) and then assume a 1 KiB ext2 block size.
+ * A real 2K/4K-block volume then received a journal laid out in 1 KiB units:
+ * the journal area started *inside* the filesystem, and every later
+ * journal_check_bdev(bdev, sbi->block_size) returned "not initialized", so
+ * the WAL silently did nothing while the log still claimed it was clean.
+ * ================================================================ */
+static int fs_read_ext2_sb(struct block_device *bdev, struct ext2_superblock *out) {
+    if (!bdev || !out || bdev->block_size == 0) return -1;
+    uint8_t raw[1024];
+    if (bdev->block_size <= 1024) {
+        if ((1024u % bdev->block_size) != 0) return -1;
+        uint64_t sector = 1024u / bdev->block_size;
+        int count = (int)(1024u / bdev->block_size);
+        if (block_dev_read(bdev, raw, sector, count, sizeof(raw)) < 0) return -1;
+    } else {
+        uint8_t *tmp = (uint8_t *)kmalloc(bdev->block_size);
+        if (!tmp) return -1;
+        int rc = block_dev_read(bdev, tmp, 0, 1, bdev->block_size);
+        if (rc == 0) memcpy(raw, tmp + 1024, sizeof(raw));
+        kfree(tmp);
+        if (rc < 0) return -1;
+    }
+    memcpy(out, raw, sizeof(*out));
+    return 0;
+}
+
+/* ================================================================
  * fs_init — Initialize VFS, RamFS, embedded files, and launch init
  * ================================================================ */
 void fs_init(void) {
@@ -305,23 +338,38 @@ void fs_init(void) {
                  * total_device_blocks = total_sectors / sectors_per_ext2_block
                  * journal_start = ext2_s_blocks_count
                  * journal_size = remaining blocks (or JOURNAL_BLOCKS, whichever is smaller)
+                 *
+                 * FIXED (v4.11.0): P1-16 — the filesystem block size is taken
+                 * from the *mounted* volume's superblock instead of being
+                 * hardcoded to 1024.  journal_init() places/addresses every
+                 * journal block in filesystem-block units, so a wrong value
+                 * both corrupts the placement (journal inside the fs) and
+                 * makes journal_check_bdev() fail for every 2K/4K-block
+                 * volume, silently disabling the WAL.
                  */
-                uint32_t block_size = 1024; /* default ext2 block size */
-                uint32_t spb = block_size / ramdisk->block_size;
-                uint64_t total_device_blocks = ramdisk->total_sectors / spb;
-
-                /* Read s_blocks_count from the superblock.
-                 * FIXED (v4.6.0): RPT-§10.4/block_dev API — block_dev_read()
-                 * now takes a byte-count argument and validates it against
-                 * the device block size.  The superblock sits at byte offset
-                 * 1024 (2 x 512-byte blocks) and is 1024 bytes long. */
-                uint8_t raw_sb[1024];
+                struct ext2_superblock ext2_sb_hdr;
+                uint32_t block_size = 1024;   /* ext2 minimum block size */
                 uint64_t ext2_blocks = 0;
-                if (block_dev_read(ramdisk, raw_sb, 2, 2, sizeof(raw_sb)) == 0) {
-                    struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
-                    if (sb->s_magic == EXT2_SUPER_MAGIC) {
-                        ext2_blocks = sb->s_blocks_count;
-                    }
+                int have_ext2_sb = (fs_read_ext2_sb(ramdisk, &ext2_sb_hdr) == 0 &&
+                                    ext2_sb_hdr.s_magic == EXT2_SUPER_MAGIC);
+                if (have_ext2_sb) {
+                    ext2_blocks = ext2_sb_hdr.s_blocks_count;
+                    if (ext2_sb_hdr.s_log_block_size <= 2)
+                        block_size = 1024u << ext2_sb_hdr.s_log_block_size;
+                }
+
+                uint64_t total_device_blocks = 0;
+                if (ramdisk->block_size != 0 &&
+                    block_size >= ramdisk->block_size &&
+                    (block_size % ramdisk->block_size) == 0) {
+                    uint32_t spb = block_size / ramdisk->block_size;
+                    total_device_blocks = ramdisk->total_sectors / spb;
+                } else {
+                    log_printf(LOG_LEVEL_WARN,
+                               "fs: ext2 block size %u incompatible with device "
+                               "sector %u, journal disabled\n",
+                               block_size, ramdisk->block_size);
+                    ext2_blocks = 0;
                 }
 
                 if (ext2_blocks > 0 && total_device_blocks > ext2_blocks + 8) {

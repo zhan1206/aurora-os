@@ -13,12 +13,170 @@
 #include "include/errno.h"
 #include "mem.h"
 #include "smp.h"
+#include "pagetable.h"   /* FIXED (v4.11.0): P2-44 — KERNEL_PHYS_MAX */
 #include <stdint.h>
+
+/* Forward declarations for the wall-clock helpers used by the command gate
+ * below; they are defined further down with the rest of the timeout code. */
+static inline uint64_t nvme_rdtsc(void);
+static uint32_t nvme_timeout_ms(struct nvme_controller *ctrl);
+static int nvme_deadline_expired(uint64_t start_tsc, uint32_t timeout_ms);
 
 /* ================================================================
  * NVMe Device List
  * ================================================================ */
 static struct nvme_controller *nvme_ctrl_list = NULL;
+
+/* ================================================================
+ * Command serialization gate
+ *
+ * FIXED (v4.11.0): P1-26 — the admin and I/O paths used to hold cmd_lock
+ * with interrupts disabled across the whole submit/poll/free sequence, so a
+ * slow or wedged controller blocked that CPU for up to 30 s with IF=0 (no
+ * timer ticks, no keyboard) and made every other CPU spin on cmd_lock with
+ * its own interrupts disabled.
+ *
+ * The queue pair still needs a single owner: the SQ tail/head bookkeeping
+ * and the CID-matched completion reaping are not multi-consumer safe (two
+ * waiters would consume and discard each other's completion entries).  That
+ * ownership now lives in this small per-controller gate: cmd_lock protects
+ * only the "busy" flag for a few instructions, and the submit/wait runs with
+ * interrupts in their normal state, so the waiting caller is preemptible and
+ * a timer tick can always run.  The failed-device discipline is unchanged:
+ * on a command timeout the controller is marked dead and the DMA buffers are
+ * leaked instead of freed.
+ *
+ * The table lives here (rather than as a struct nvme_controller field)
+ * because nvme.h is frozen for this repair round; controllers are static
+ * after probe, so a pointer-keyed slot is stable.
+ * ================================================================ */
+#define NVME_MAX_CONTROLLERS 8
+
+struct nvme_cmd_gate {
+    struct nvme_controller *ctrl;    /* NULL = free slot */
+    spinlock_t              lock;    /* protects busy/owner (held briefly) */
+    volatile int            busy;    /* 1 = a caller owns the command pair */
+    void                   *owner;   /* execution context that owns it */
+};
+
+static struct nvme_cmd_gate nvme_cmd_gates[NVME_MAX_CONTROLLERS];
+static spinlock_t nvme_cmd_gates_lock = {0};
+
+static int nvme_cmd_gate_register(struct nvme_controller *ctrl) {
+    uint64_t flags = spin_lock_irqsave_ex(&nvme_cmd_gates_lock);
+    for (int i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+        if (!nvme_cmd_gates[i].ctrl) {
+            spin_init(&nvme_cmd_gates[i].lock);
+            nvme_cmd_gates[i].busy  = 0;
+            nvme_cmd_gates[i].owner = NULL;
+            nvme_cmd_gates[i].ctrl  = ctrl;
+            spin_unlock_irqrestore_ex(&nvme_cmd_gates_lock, flags);
+            return 0;
+        }
+    }
+    spin_unlock_irqrestore_ex(&nvme_cmd_gates_lock, flags);
+    return -ENOMEM;
+}
+
+static void nvme_cmd_gate_unregister(struct nvme_controller *ctrl) {
+    if (!ctrl) return;
+    uint64_t flags = spin_lock_irqsave_ex(&nvme_cmd_gates_lock);
+    for (int i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+        if (nvme_cmd_gates[i].ctrl == ctrl) {
+            nvme_cmd_gates[i].ctrl  = NULL;
+            nvme_cmd_gates[i].busy  = 0;
+            nvme_cmd_gates[i].owner = NULL;
+            break;
+        }
+    }
+    spin_unlock_irqrestore_ex(&nvme_cmd_gates_lock, flags);
+}
+
+static struct nvme_cmd_gate *nvme_cmd_gate_find(struct nvme_controller *ctrl) {
+    for (int i = 0; i < NVME_MAX_CONTROLLERS; i++) {
+        if (nvme_cmd_gates[i].ctrl == ctrl) return &nvme_cmd_gates[i];
+    }
+    return NULL;
+}
+
+/* Wait for exclusive ownership of the queue pair.  Unlike the old
+ * cmd_lock hold, the wait has interrupts in their normal state, so a
+ * preempted owner is guaranteed to run again.  The budget is twice the
+ * controller's own command timeout, after which the caller fails instead
+ * of wedging (the gate itself never marks the controller dead). */
+static int nvme_cmd_gate_acquire(struct nvme_controller *ctrl,
+                                 struct nvme_cmd_gate **gate_out) {
+    struct nvme_cmd_gate *g = nvme_cmd_gate_find(ctrl);
+    if (!g) return -EIO;
+    if (gate_out) *gate_out = NULL;
+
+    void *me = mcs_current_owner(mcs_lock_cpu_id());
+    uint64_t start = nvme_rdtsc();
+    uint32_t budget = nvme_timeout_ms(ctrl);
+    budget = (budget > 0x7FFFFFFFU) ? 0xFFFFFFFFU : budget * 2U;
+
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave_ex(&g->lock);
+        if (!g->busy) {
+            if (ctrl->dead) {
+                spin_unlock_irqrestore_ex(&g->lock, flags);
+                return -EIO;
+            }
+            g->busy  = 1;
+            g->owner = me;
+            spin_unlock_irqrestore_ex(&g->lock, flags);
+            if (gate_out) *gate_out = g;
+            return 0;
+        }
+        int reentrant = (me != NULL && g->owner == me);
+        int dead = ctrl->dead;
+        spin_unlock_irqrestore_ex(&g->lock, flags);
+
+        if (reentrant) {
+            /* The same context re-entered the driver while it owns the pair:
+             * waiting here would self-deadlock with interrupts disabled in an
+             * IRQ frame, so refuse instead. */
+            log_printf(LOG_LEVEL_ERR,
+                       "nvme: recursive command submission refused\n");
+            return -EBUSY;
+        }
+        if (dead) return -EIO;
+        if (nvme_deadline_expired(start, budget)) {
+            log_printf(LOG_LEVEL_WARN,
+                       "nvme: command gate wait timed out (owner is still waiting)\n");
+            return -ETIMEDOUT;
+        }
+        asm volatile ("pause" ::: "memory");
+    }
+}
+
+static void nvme_cmd_gate_release(struct nvme_cmd_gate *g) {
+    if (!g) return;
+    uint64_t flags = spin_lock_irqsave_ex(&g->lock);
+    g->busy  = 0;
+    g->owner = NULL;
+    spin_unlock_irqrestore_ex(&g->lock, flags);
+}
+
+/*
+ * FIXED (v4.11.0): P2-44 — DMA address discipline.
+ *
+ * This kernel's allocators only hand out memory from the 1 GiB identity
+ * mapped window (alloc_pages() refuses anything at/above KERNEL_PHYS_MAX and
+ * the slab heap is built from those pages), so a kernel virtual address
+ * below KERNEL_PHYS_MAX is also its physical DMA address.  The drivers used
+ * to cast pointers to DMA addresses unconditionally: a future high-half
+ * mapping (vmap, slab growth beyond 1 GiB) would silently program the device
+ * with a bogus physical address.  Validate the invariant at every
+ * submission entry point and fail closed.
+ * Returns 0 and sets *pa_out, or -EINVAL.
+ */
+static int nvme_dma_phys(const void *va, uint64_t *pa_out) {
+    uintptr_t p = (uintptr_t)va;
+    if (p >= KERNEL_PHYS_MAX) return -EINVAL;
+    if (pa_out) *pa_out = (uint64_t)p;
+    return 0;
+}
 
 /*
  * FIXED (v4.5.2): R-02 — real init outcome for the boot log.
@@ -37,6 +195,9 @@ static struct nvme_controller *nvme_ctrl_list = NULL;
 static int g_nvme_status = NVME_DRV_ABSENT;
 
 int nvme_get_status(void) { return g_nvme_status; }
+
+/* FIXED (v4.11.0): P2-53 — index for unique "nvme%d" block device names. */
+static int nvme_next_bdev_index = 0;
 
 /* ================================================================
  * MMIO Access Helpers
@@ -446,12 +607,46 @@ static int nvme_admin_cmd(struct nvme_controller *ctrl,
     if (!ctrl || !cmd) return -EINVAL;
     if (ctrl->dead) return -EIO;
 
+    /*
+     * FIXED (v4.11.0): P2-44 — every admin command that moves data carries
+     * its PRP entries in the SQ entry (the identify path does not go through
+     * nvme_io_submit), so the identity-mapped DMA invariant is validated
+     * here as well before anything is handed to the controller.
+     */
+    if (cmd->prp1 != 0) {
+        uint64_t pa;
+        if (nvme_dma_phys((const void *)(uintptr_t)cmd->prp1, &pa) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "nvme: admin PRP1 0x%llx outside identity map\n",
+                       (unsigned long long)cmd->prp1);
+            return -EIO;
+        }
+    }
+    if (cmd->prp2 != 0) {
+        uint64_t pa;
+        if (nvme_dma_phys((const void *)(uintptr_t)cmd->prp2, &pa) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "nvme: admin PRP2 0x%llx outside identity map\n",
+                       (unsigned long long)cmd->prp2);
+            return -EIO;
+        }
+    }
+
     cmd->cid = nvme_alloc_cid();
     uint16_t cid = cmd->cid;
 
-    uint64_t flags = spin_lock_irqsave_ex(&ctrl->cmd_lock);
-    int ret;
-    if (ctrl->dead) {           /* re-check under the lock */
+    /*
+     * FIXED (v4.11.0): P1-26 — take exclusive ownership of the queue pair,
+     * submit, then wait with interrupts in their normal state.  The old code
+     * held cmd_lock with IF=0 across the whole sequence, so a slow controller
+     * froze this CPU for up to 30 s and every other CPU on the box spun on
+     * the same lock with its own interrupts disabled.
+     */
+    struct nvme_cmd_gate *gate = NULL;
+    int ret = nvme_cmd_gate_acquire(ctrl, &gate);
+    if (ret < 0) return ret;
+
+    if (ctrl->dead) {           /* re-check under ownership */
         ret = -EIO;
         goto out;
     }
@@ -471,7 +666,7 @@ out:
         log_printf(LOG_LEVEL_ERR,
                    "nvme: admin command timed out, controller marked dead\n");
     }
-    spin_unlock_irqrestore_ex(&ctrl->cmd_lock, flags);
+    nvme_cmd_gate_release(gate);
     return ret;
 }
 
@@ -914,9 +1109,22 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
     uint64_t total_bytes = (uint64_t)num_blocks * (uint64_t)block_size;
     if (total_bytes == 0) return -EINVAL;
 
-    /* MDTS: the controller accepts at most 2^MDTS * MPSMIN bytes per IO. */
+    /*
+     * MDTS: the controller accepts at most 2^MDTS * MPSMIN bytes per IO.
+     *
+     * FIXED (v4.11.0): P3 — MDTS is an exponent; "12 + mdts" is only a
+     * defined shift while it stays below the 64-bit width.  A malicious or
+     * broken identify payload reporting mdts=255 made the old
+     * `1ULL << (12 + mdts)` undefined behaviour.  Treat any absurd exponent
+     * as "no practical limit" and never shift out of range.
+     */
     if (ctrl->mdts != 0) {
-        uint64_t max_xfer = 1ULL << (12U + (uint32_t)ctrl->mdts);
+        uint64_t max_xfer;
+        if ((uint32_t)ctrl->mdts > 51U) {
+            max_xfer = UINT64_MAX;
+        } else {
+            max_xfer = 1ULL << (12U + (uint32_t)ctrl->mdts);
+        }
         if (total_bytes > max_xfer) {
             log_printf(LOG_LEVEL_ERR,
                        "nvme: transfer of %llu bytes exceeds MDTS limit %llu\n",
@@ -926,7 +1134,20 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
         }
     }
 
-    uint64_t buf_phys = (uint64_t)(uintptr_t)buf;
+    /*
+     * FIXED (v4.11.0): P2-44 — the data buffer reaches this driver as a
+     * kernel virtual address and is programmed into PRP entries directly.
+     * That is only valid because every allocator hands out memory from the
+     * 1 GiB identity window; validate the invariant and fail closed rather
+     * than DMA to a bogus address if a high-half buffer ever arrives.
+     */
+    uint64_t buf_phys = 0;
+    if (nvme_dma_phys(buf, &buf_phys) != 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "nvme: I/O buffer %p outside the identity-mapped DMA window\n",
+                   buf);
+        return -EIO;
+    }
 
     /*
      * FIXED (v4.1.8): Validate PRP1 alignment. NVMe spec requires PRP
@@ -958,8 +1179,14 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
      * sequence against other CPUs.  Without this two CPUs could take the
      * same SQ slot, interleave doorbell writes, and reap each other's
      * completions.
+     *
+     * FIXED (v4.11.0): P1-26 — that serialization is now the command gate
+     * (ownership without holding a spinlock across the device wait), so the
+     * wait below runs with interrupts in their normal state.
      */
-    uint64_t flags = spin_lock_irqsave_ex(&ctrl->cmd_lock);
+    struct nvme_cmd_gate *gate = NULL;
+    ret = nvme_cmd_gate_acquire(ctrl, &gate);
+    if (ret < 0) return ret;
 
     struct nvme_prp_chain prp;
     memset(&prp, 0, sizeof(prp));
@@ -1041,7 +1268,7 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
         log_printf(LOG_LEVEL_ERR,
                    "nvme: I/O timeout opcode=%u; PRP chain leaked, controller dead\n",
                    (unsigned)opcode);
-        spin_unlock_irqrestore_ex(&ctrl->cmd_lock, flags);
+        nvme_cmd_gate_release(gate);   /* keep the leak + dead discipline */
         return -ETIMEDOUT;
     }
     if (ret < 0) goto done;
@@ -1056,7 +1283,7 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
 
 done:
     nvme_prp_chain_free(&prp);
-    spin_unlock_irqrestore_ex(&ctrl->cmd_lock, flags);
+    nvme_cmd_gate_release(gate);
     return ret;
 }
 
@@ -1119,6 +1346,10 @@ static void nvme_release_controller(struct nvme_controller *ctrl) {
 
 static void nvme_discard_controller(struct nvme_controller *ctrl) {
     if (!ctrl) return;
+    /* FIXED (v4.11.0): P1-26 — drop the command-gate slot before the
+     * controller memory can be freed; a dead controller keeps its slot
+     * until then so that in-flight gate waiters observe ctrl->dead. */
+    nvme_cmd_gate_unregister(ctrl);
     nvme_release_controller(ctrl);
     if (!ctrl->dead) kfree(ctrl);
 }
@@ -1183,6 +1414,17 @@ static int nvme_probe_device(struct pci_device *pci) {
         log_printf(LOG_LEVEL_INFO, "nvme: MSI-X capability found\n");
     }
 
+    /*
+     * FIXED (v4.11.0): P1-26 — enroll the controller in the command-gate
+     * table before the first admin command, so every submit/wait path uses
+     * the gate from the very first identify.
+     */
+    if (nvme_cmd_gate_register(ctrl) != 0) {
+        log_printf(LOG_LEVEL_ERR, "nvme: too many controllers for the command gate\n");
+        kfree(ctrl);
+        return -1;
+    }
+
     /* Initialize controller */
     if (nvme_controller_init(ctrl) != 0) {
         log_printf(LOG_LEVEL_WARN, "nvme: controller init failed\n");
@@ -1209,12 +1451,33 @@ static int nvme_probe_device(struct pci_device *pci) {
         struct nvme_namespace *ns = ctrl->namespaces;
 
         memset(&ctrl->bdev, 0, sizeof(ctrl->bdev));
+        /*
+         * FIXED (v4.11.0): P2-53 — unique names.  Every controller used to
+         * be called "nvme0"; block_dev_register() rejects the duplicate, but
+         * the return value was ignored and the controller was linked into
+         * the driver list anyway, leaving a namespace that no /dev name
+         * pointed at.  Use nvme%d, check the registration result and tear
+         * the controller down on failure.
+         */
         {
-            const char *name = "nvme0";
-            size_t len = strlen(name);
-            if (len < sizeof(ctrl->bdev.name) - 1) {
-                memcpy(ctrl->bdev.name, name, len + 1);
+            int idx = nvme_next_bdev_index;
+            char digits[12];
+            int dn = 0;
+            if (idx == 0) digits[dn++] = '0';
+            while (idx > 0 && dn < (int)sizeof(digits)) {
+                digits[dn++] = (char)('0' + (idx % 10));
+                idx /= 10;
             }
+            size_t pos = 0;
+            const char *prefix = "nvme";
+            while (prefix[pos] && pos + 1 < sizeof(ctrl->bdev.name)) {
+                ctrl->bdev.name[pos] = prefix[pos];
+                pos++;
+            }
+            for (int i = dn - 1; i >= 0 && pos + 1 < sizeof(ctrl->bdev.name); i--) {
+                ctrl->bdev.name[pos++] = digits[i];
+            }
+            ctrl->bdev.name[pos] = '\0';
         }
         ctrl->bdev.block_size = ns->block_size;
         ctrl->bdev.total_sectors = ns->block_count;
@@ -1223,7 +1486,15 @@ static int nvme_probe_device(struct pci_device *pci) {
         ctrl->bdev.ioctl = NULL;
         ctrl->bdev.priv = (void *)ctrl;  /* FIXED (v4.4.4): P2-12 — driver uses bdev->priv */
 
-        block_dev_register(&ctrl->bdev);
+        int reg_ret = block_dev_register(&ctrl->bdev);
+        if (reg_ret != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "nvme: block device '%s' registration rejected (%d)\n",
+                       ctrl->bdev.name, reg_ret);
+            nvme_discard_controller(ctrl);
+            return -1;
+        }
+        nvme_next_bdev_index++;
 
         log_printf(LOG_LEVEL_INFO, "nvme: block device '%s' registered\n",
                    ctrl->bdev.name);

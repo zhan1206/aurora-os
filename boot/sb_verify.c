@@ -47,7 +47,14 @@ int sb_parse_signature(const void *buf, uint64_t len,
     if (p == 0 || out == 0) {
         return -1;
     }
-    if (len < (uint64_t)SB_SIGNATURE_FILE_SIZE) {
+    /*
+     * FIXED (v4.11.0): AUDIT-6D-SIGTRAIL — the on-disk format is a fixed
+     * 312-byte record.  A shorter buffer was already rejected, but a longer
+     * one used to be accepted once the 312-byte prefix matched, so data
+     * appended to the ".sig" file was silently ignored.  Require the exact
+     * length: every byte in the file is part of the authenticated record.
+     */
+    if (len != (uint64_t)SB_SIGNATURE_FILE_SIZE) {
         return -1;
     }
     for (i = 0; i < SB_SIG_MAGIC_BYTES; i++) {

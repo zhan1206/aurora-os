@@ -37,6 +37,11 @@
 static uint8_t   *swap_base = NULL;   /* SWAP_SLOTS pages of backing store */
 static uint64_t   swap_bitmap = 0;    /* 1 bit per slot; 1 = in use */
 static spinlock_t swap_lock = {0};    /* MCS lock; 0 == unlocked */
+/* FIXED (v4.11.0): P0-5 closure — pages whose mapping reference could not be
+ * dropped because the TLB invalidation was not confirmed; leaked on purpose
+ * (rate-limited WARN).  Counted, not a queue: the data is already in the swap
+ * slot, so only the allocation reference is lost. */
+static uint64_t   swap_tlb_leaked;
 
 static inline uint64_t swap_lock_irqsave(void) {
     uint64_t flags = mcs_irq_save();
@@ -153,6 +158,50 @@ static int swap_try_pte(uint64_t vaddr) {
     if (!pagetable_replace_pte(current->cr3, vaddr, pte, swap_pte)) {
         swap_slot_free(slot);
         return 0;
+    }
+
+    /*
+     * FIXED (v4.11.0): P0-5 (a6 cross-scope closure) — confirm the TLB
+     * invalidation BEFORE dropping the mapping reference.
+     *
+     * pagetable_replace_pte() performs a single-page shootdown but only
+     * returns "PTE replaced" — the confirmed/unconfirmed status of that
+     * shootdown is discarded, and the old code then page_ref_dec()d
+     * unconditionally.  On the two give-up paths (TLB mailbox busy, ACK
+     * timeout) a remote CPU may still translate @vaddr to @pa; handing @pa
+     * back to the buddy allocator while that stale translation is live is a
+     * cross-process UAF (exactly the P0-5 failure mode).
+     *
+     * Ask the SMP layer for a confirmed invalidation.  The single-page retry
+     * is cheap (this path already copied a whole page) and normally
+     * succeeds; a full flush is tried as the fallback because it is a
+     * superset of the page invalidation, and it also retires other deferred
+     * releases.  If even that cannot be confirmed, the page is deliberately
+     * LEAKED: it is already replaced by a swap PTE (unreachable from this
+     * address space), so leaking one allocation is always preferable to a
+     * possible use-after-free.
+     */
+    {
+        struct tlb_flush_fail flush_fail;
+        memset(&flush_fail, 0, sizeof(flush_fail));
+        int confirmed = (smp_tlb_shootdown_ex(0, vaddr, &flush_fail) == 0);
+        if (!confirmed) {
+            memset(&flush_fail, 0, sizeof(flush_fail));
+            confirmed = (smp_tlb_shootdown_ex(1, 0, &flush_fail) == 0);
+        }
+        if (!confirmed) {
+            swap_tlb_leaked++;
+            if (swap_tlb_leaked <= 4 || (swap_tlb_leaked & 0x3F) == 0) {
+                log_printf(LOG_LEVEL_WARN,
+                           "swap: TLB invalidation unconfirmed (mask=0x%x) at %p; "
+                           "leaking page %p instead of freeing it below a live "
+                           "remote translation (total leaked=%llu)\n",
+                           (unsigned)flush_fail.mask, (void *)(uintptr_t)vaddr,
+                           (void *)(uintptr_t)pa,
+                           (unsigned long long)swap_tlb_leaked);
+            }
+            return 1;   /* data is safely in the swap slot; only pa leaks */
+        }
     }
 
     /* Drop this mapping's reference; the page returns to the buddy allocator

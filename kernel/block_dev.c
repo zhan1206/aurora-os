@@ -2,7 +2,9 @@
  * block_dev.c - Block device abstraction layer implementation
  */
 #include "block_dev.h"
-#include "mcs_lock.h"      /* spinlock_t / spin_lock for the I/O serialization */
+#include "mcs_lock.h"      /* spinlock_t primitives */
+#include "sleep_mutex.h"     /* FIXED (v4.12.0): P1-20 / §8 #11 — blocking I/O slot */
+#include "sched.h"         /* FIXED (v4.11.0): P1-20 — task_block_current */
 #include "include/log.h"
 #include "include/string.h"
 #include "mem.h"
@@ -22,8 +24,51 @@ static struct block_device *block_dev_list = NULL;
  * device transaction atomic for every driver that does not implement its own
  * locking; the cost is one outstanding request per device, which this kernel
  * never exceeds anyway (single-request polled transports).
+ *
+ * FIXED (v4.11.0): P1-20 — that serialization was a SPINLOCK held across the
+ * whole driver request/complete cycle.  The transport busy-polls (milliseconds
+ * on a slow device, seconds in the driver timeout paths), so every other CPU
+ * that needed block I/O burned its time spinning with the device transaction
+ * outstanding.  It is now a BLOCKING mutex: a second I/O task parks in a wait
+ * list, blocks in the scheduler (task_block_current/task_wakeup, the pipe.c
+ * protocol) and is woken when the transaction completes.  This is the last
+ * spinlock-over-I/O in the filesystem write path, so ext2's blocking
+ * filesystem lock now really does keep the I/O off spinlocks.
+ *
+ * Callers must be in task context (they are: boot-time mount with no
+ * contention, or syscall/kernel-task I/O); no caller holds a spinlock with
+ * interrupts disabled across these wrappers.
+ * ================================================================ */
+/*
+ * FIXED (v4.12.0): §8 #11 / P1-20 — the private blocking-mutex implementation
+ * is gone; the device transaction slot is now a shared sleep_mutex_t
+ * (kernel/sleep_mutex.h).  Two defects disappear with the copy:
+ *
+ *  1. FIFO starvation.  The old list was built by head insertion
+ *     (w.next = block_dev_mutex_waiters) while its comment promised "wake the
+ *     oldest waiter": a steady stream of arrivals pushed the veteran towards
+ *     the tail of the chain, so under load a waiter could be overtaken
+ *     indefinitely.  sleep_mutex_t enqueues at the tail and grants from the
+ *     head.
+ *  2. Spurious-wake accounting.  The old path re-queued a signalled waiter at
+ *     the *head* on retry and could not distinguish "granted" from "already
+ *     unlinked"; the shared implementation unlinks defensively and re-links
+ *     in arrival order.
+ *
+ * The protocol itself (park in the list with task_block_current() while the
+ * list lock is held, get ownership transferred by the unlocker through
+ * task_wakeup()) is preserved exactly — it is what makes the wakeup
+ * impossible to lose.
  */
-static spinlock_t block_dev_io_lock = {0};
+static sleep_mutex_t block_dev_io_mutex = SLEEP_MUTEX_INIT("block_dev_io");
+
+static inline void block_dev_io_lock(void) {
+    sleep_mutex_lock(&block_dev_io_mutex);
+}
+
+static inline void block_dev_io_unlock(void) {
+    sleep_mutex_unlock(&block_dev_io_mutex);
+}
 
 /*
  * FIXED (v4.6.0): RPT-§10.7 — validate the geometry a driver reports before
@@ -114,10 +159,11 @@ int block_dev_read(struct block_device *bdev, void *buf, uint64_t sector,
     if (bdev_check_request(bdev, buf, bdev && bdev->read != NULL,
                            sector, count, len) < 0) return -1;
     /* FIXED (v4.4.4): P2-12 — pass bdev to driver callback */
-    /* FIXED (v4.6.0): RPT-§10.7 — serialize the request/complete sequence. */
-    spin_lock(&block_dev_io_lock);
+    /* FIXED (v4.11.0): P1-20 — blocking mutex instead of a spinlock across
+     * the polled device transaction (see the comment at the top). */
+    block_dev_io_lock();
     int rc = bdev->read(bdev, buf, sector, count);
-    spin_unlock(&block_dev_io_lock);
+    block_dev_io_unlock();
     return rc;
 }
 
@@ -126,9 +172,9 @@ int block_dev_write(struct block_device *bdev, const void *buf,
     if (bdev_check_request(bdev, buf, bdev && bdev->write != NULL,
                            sector, count, len) < 0) return -1;
     /* FIXED (v4.4.4): P2-12 — pass bdev to driver callback */
-    /* FIXED (v4.6.0): RPT-§10.7 — serialize the request/complete sequence. */
-    spin_lock(&block_dev_io_lock);
+    /* FIXED (v4.11.0): P1-20 — see block_dev_read(). */
+    block_dev_io_lock();
     int rc = bdev->write(bdev, buf, sector, count);
-    spin_unlock(&block_dev_io_lock);
+    block_dev_io_unlock();
     return rc;
 }

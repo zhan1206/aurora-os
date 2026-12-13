@@ -38,6 +38,35 @@ static struct unix_sock *unix_bound_list = NULL;
 static spinlock_t unix_global_lock;
 
 /* ================================================================
+ * FIXED (v4.11.0): P2-63 — reverse registry of blocked-task nodes.
+ *
+ * unix_task_exit() used to walk the BOUND-SOCKET registry only, which
+ * covers listeners but not an unbound or connected socket (socketpair ends,
+ * accepted connections): a node parked on such a socket's blocked_readers/
+ * blocked_writers list survived the task and a later unix_wake_all() called
+ * task_wakeup() on an already released task_struct.  Every queued node now
+ * registers itself here (node, owning task, owning list + its lock), so the
+ * task-exit hook can unlink and free everything that task owns regardless
+ * of which socket it is waiting on.
+ *
+ * Lock order: the owner socket's lock is always taken BEFORE
+ * unix_block_refs_lock (see unix_block_sleep()/unix_block_done()).
+ * unix_task_exit() therefore never holds unix_block_refs_lock while taking
+ * an owner lock — it snapshots one entry, releases the global lock, then
+ * does the per-socket work.
+ * ================================================================ */
+struct unix_block_ref {
+    struct unix_block_ref    *next;
+    struct unix_blocked_node *node;
+    struct task_struct       *task;
+    struct unix_blocked_node **list;       /* owner's head-of-list pointer */
+    spinlock_t               *owner_lock;  /* lock protecting that list */
+};
+
+static struct unix_block_ref *unix_block_refs = NULL;
+static spinlock_t unix_block_refs_lock;
+
+/* ================================================================
  * Helpers
  * ================================================================ */
 
@@ -108,12 +137,54 @@ static struct unix_blocked_node *unix_block_alloc(void) {
     return n;
 }
 
+/* Register a queued node in the per-task reverse registry (P2-63).
+ * Called with the owner's `lock` held (after the node was linked), so the
+ * waiter cannot have resumed yet.  Allocation failure only degrades to the
+ * old bounded-leak behaviour, never to a correctness failure. */
+static void unix_block_ref_add(struct unix_blocked_node *n,
+                               struct unix_blocked_node **list,
+                               spinlock_t *owner_lock) {
+    if (!n) return;
+    struct unix_block_ref *r =
+        (struct unix_block_ref *)kmalloc(sizeof(*r));
+    if (!r) return;
+    r->node = n;
+    r->task = n->task;
+    r->list = list;
+    r->owner_lock = owner_lock;
+    spin_lock(&unix_block_refs_lock);
+    r->next = unix_block_refs;
+    unix_block_refs = r;
+    spin_unlock(&unix_block_refs_lock);
+}
+
+/* Drop a node's reverse-registry entry (P2-63).  Called with the owner's
+ * `lock` held, before the node is freed. */
+static void unix_block_ref_del(struct unix_blocked_node *n) {
+    spin_lock(&unix_block_refs_lock);
+    struct unix_block_ref **pp = &unix_block_refs;
+    while (*pp) {
+        if ((*pp)->node == n) {
+            struct unix_block_ref *victim = *pp;
+            *pp = victim->next;
+            spin_unlock(&unix_block_refs_lock);
+            kfree(victim);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+    spin_unlock(&unix_block_refs_lock);
+}
+
 /* Publish the node on `*list`, block the current task and sleep.
  * Called with the owner's `lock` held; returns with the lock RELEASED. */
 static void unix_block_sleep(struct unix_blocked_node **list,
                              struct unix_blocked_node *n, spinlock_t *lock) {
     n->next = *list;
     *list = n;
+    /* FIXED (v4.11.0): P2-63 — make the node findable by task, whichever
+     * socket owns the list. */
+    unix_block_ref_add(n, list, lock);
     /* FIXED (v4.6.0): RPT-§11.6 — use the scheduler's atomic block/wakeup
      * protocol instead of writing task->state directly (a wakeup racing
      * with the state store could otherwise be lost). */
@@ -135,6 +206,7 @@ static int unix_block_done(struct unix_blocked_node **list,
         *pp = n->next;
         woken = 1;
     }
+    unix_block_ref_del(n);   /* FIXED (v4.11.0): P2-63 */
     spin_unlock(lock);
     kfree(n);
     return woken;
@@ -205,6 +277,8 @@ static int unix_socket_close(int fd) {
 void unix_init(void) {
     spin_init(&unix_global_lock);
     unix_bound_list = NULL;
+    spin_init(&unix_block_refs_lock);   /* FIXED (v4.11.0): P2-63 */
+    unix_block_refs = NULL;
     log_printf(LOG_LEVEL_INFO, "unix: AF_UNIX domain socket subsystem initialised\n");
 }
 
@@ -1066,38 +1140,47 @@ void unix_close(struct unix_sock *sk) {
  * The scheduler calls this from its task-exit path (see unix.h) so the
  * nodes are unlinked and freed before the task_struct is released.
  *
- * Limitation (also listed in LIMITATIONS.md under the AF_UNIX section): this
- * walks the bound-socket registry only, so a task blocked on an unbound
- * connected socket is not covered — such sockets are reachable only from
- * fd tables, which the net stack cannot walk from here.
+ * FIXED (v4.11.0): P2-63 — the old version walked the bound-socket
+ * registry only, so a node on an unbound or connected socket (socketpair,
+ * accepted connection) was never reclaimed and a later unix_wake_all()
+ * dereferenced the freed task_struct.  Every blocked node now sits in the
+ * per-task reverse registry (unix_block_refs), independent of which socket
+ * owns the list, so cleanup is complete.  Lock discipline: one registry
+ * entry is detached under the global lock, then the owner's socket lock is
+ * taken on its own (never nested) — the same owner→refs order the block
+ * path uses in the other direction.
  * ================================================================ */
 void unix_task_exit(struct task_struct *t) {
     if (!t) return;
 
-    spin_lock(&unix_global_lock);
-    struct unix_sock *sk = unix_bound_list;
-    while (sk) {
-        struct unix_sock *next = sk->next;
-        spin_lock(&sk->lock);
-        struct unix_blocked_node **lists[2] = {
-            &sk->blocked_readers, &sk->blocked_writers
-        };
-        for (int li = 0; li < 2; li++) {
-            struct unix_blocked_node **pp = lists[li];
-            while (*pp) {
-                struct unix_blocked_node *n = *pp;
-                if (n->task == t) {
-                    *pp = n->next;
-                    kfree(n);
-                } else {
-                    pp = &n->next;
-                }
+    for (;;) {
+        struct unix_block_ref *victim = NULL;
+
+        /* 1. Detach one registry entry belonging to this task. */
+        spin_lock(&unix_block_refs_lock);
+        struct unix_block_ref **pp = &unix_block_refs;
+        while (*pp) {
+            if ((*pp)->task == t) {
+                victim = *pp;
+                *pp = victim->next;
+                break;
             }
+            pp = &(*pp)->next;
         }
-        spin_unlock(&sk->lock);
-        sk = next;
+        spin_unlock(&unix_block_refs_lock);
+        if (!victim) break;
+
+        /* 2. Unlink the node from its owner's list (if still queued). */
+        spin_lock(victim->owner_lock);
+        struct unix_blocked_node **lp = victim->list;
+        while (*lp && *lp != victim->node) lp = &(*lp)->next;
+        if (*lp) *lp = victim->node->next;
+        spin_unlock(victim->owner_lock);
+
+        /* 3. The waiter is gone for good; nobody else owns the node now. */
+        kfree(victim->node);
+        kfree(victim);
     }
-    spin_unlock(&unix_global_lock);
 }
 
 /* ================================================================

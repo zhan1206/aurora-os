@@ -389,6 +389,12 @@ def main(argv=None):
         KEY_DIR.mkdir(parents=True, exist_ok=True)
         for path, text in outputs:
             path.write_text(text, encoding="utf-8", newline="\n")
+            # FIXED (v4.11.0): AUDIT-P0-12 — the generated private key is a
+            # committed TEST key, but a freshly generated file should still not
+            # be world-readable.  secboot.py's _write_key() applies 0600 when
+            # one is produced; keep the two generators consistent.
+            if path == KEY_JSON and os.name != "nt":
+                os.chmod(path, 0o600)
             print("[gen_sb_keys] wrote %s" % path.relative_to(ROOT))
 
     print("[gen_sb_keys] %d-bit RSA TEST key, key_id=%d, e=%d" % (args.bits, key_id, e))

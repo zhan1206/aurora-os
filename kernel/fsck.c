@@ -1,17 +1,24 @@
 /*
  * fsck.c - Filesystem Consistency Checker implementation
  *
- * Performs comprehensive ext2 filesystem validation and repair.
+ * Performs ext2 filesystem validation and repair.
  * Designed to be called both at mount time (automatic) and
  * manually via shell commands.
  *
- * Check sequence:
- *   1. Superblock validation (magic, geometry, backup if needed)
+ * Check sequence (FIXED (v4.11.0): P3 §6.B — this listing describes what the
+ * code actually does; the old header claimed a "comprehensive" check plus
+ * inode-integrity and orphan detection that were never implemented):
+ *   1. Superblock validation (magic, geometry, backup restore in FIX mode)
  *   2. Block group descriptor validation
- *   3. Block bitmap cross-reference
- *   4. Inode integrity check
- *   5. Directory structure validation
- *   6. Orphan inode detection
+ *   3. Block/inode bitmap cross-reference against the group counters
+ *   4. Directory structure: every directory reachable from the root is
+ *      validated (direct blocks and the single-indirect block; entries whose
+ *      directories live in double/triple indirect blocks are not reached)
+ *   5. Directory entries: inode range, rec_len/name_len bounds, FIX repairs
+ *
+ * Deliberately NOT implemented (and no longer claimed): a full sweep of every
+ * allocated inode (mode/block-pointer validation), double/triple indirect
+ * directory blocks, and orphan-inode detection.
  */
 #include "fsck.h"
 #include "ext2.h"
@@ -504,11 +511,47 @@ static int check_bitmaps(struct block_device *bdev,
 
 /* ================================================================
  * Directory structure validation
+ *
+ * FIXED (v4.11.0): P3 (§6.B) — the checker used to validate ONLY the root
+ * inode and only its 12 direct blocks, while the file header claimed a
+ * "comprehensive" filesystem validation.  It now walks the whole directory
+ * tree from the root (guarding against loops/cross-links with an inode
+ * visited bitmap) and follows the single-indirect block as well.  Double and
+ * triple indirect directory blocks remain out of scope and are documented as
+ * such in the file header instead of being silently implied as checked.
  * ================================================================ */
+struct fsck_dir_walk {
+    uint32_t *queue;         /* directories still to check (inode numbers) */
+    uint32_t  top;
+    uint32_t  cap;
+    uint8_t  *visited;       /* one bit per inode number: loop/cross-link guard */
+    uint32_t  visited_bytes;
+    int       overflow;      /* queue full: some subdirectories were not queued */
+};
+
+/* Queue @inum for checking unless it was already visited/unreachable. */
+static int fsck_push_dir(struct fsck_dir_walk *w, uint32_t inum,
+                         uint32_t inodes_count) {
+    if (!w || !w->queue) return -1;
+    if (inum < 2 || inum > inodes_count) return -1;
+    if (w->visited && (uint64_t)(inum >> 3) < w->visited_bytes) {
+        uint8_t mask = (uint8_t)(1u << (inum & 7));
+        if (w->visited[inum >> 3] & mask) return 0;   /* already queued/checked */
+        w->visited[inum >> 3] |= mask;
+    }
+    if (w->top >= w->cap) {
+        w->overflow = 1;
+        return -1;
+    }
+    w->queue[w->top++] = inum;
+    return 0;
+}
+
 static int check_directory(struct block_device *bdev,
                            const struct ext2_superblock *sb,
                            uint32_t block_size, uint32_t inum,
-                           uint32_t flags, struct fsck_stats *stats) {
+                           uint32_t flags, struct fsck_stats *stats,
+                           struct fsck_dir_walk *walk) {
     int fix = (flags & FSCK_FLAG_FIX) != 0;
     if (!bdev || !sb || inum == 0 || inum > sb->s_inodes_count) return -1;
     if (block_size < bdev->block_size ||
@@ -589,24 +632,60 @@ static int check_directory(struct block_device *bdev,
         return 0;
     }
 
-    /* Iterate directory entries */
+    /* Iterate directory entries.
+     *
+     * FIXED (v4.11.0): P3 — direct blocks AND the single-indirect block are
+     * followed; a directory larger than the 12 direct blocks used to have its
+     * rest silently skipped.  Every subdirectory found is queued for its own
+     * check (the caller drives the tree walk). */
     uint8_t *dir_buf = (uint8_t *)kmalloc(block_size);
     if (!dir_buf) { kfree(inode_buf); kfree(gd_buf); return -1; }
 
+    uint32_t ptrs_per_block = block_size / (uint32_t)sizeof(uint32_t);
+    uint8_t *ind_buf = NULL;
+    int ind_loaded = 0;
+    uint64_t max_logical = EXT2_NDIR_BLOCKS;
+    if (inode->i_block[EXT2_IND_BLOCK] != 0)
+        max_logical += ptrs_per_block;
+
     uint32_t dir_size = inode->i_size;
-    for (uint64_t off = 0; off < dir_size && off < (uint64_t)block_size * EXT2_NDIR_BLOCKS; ) {
+    for (uint64_t off = 0;
+         off < dir_size && off < (uint64_t)block_size * max_logical; ) {
         uint32_t logical_block = (uint32_t)(off / block_size);
         uint32_t block_off = (uint32_t)(off % block_size);
+        uint32_t phys_block;
 
-        if (logical_block >= EXT2_NDIR_BLOCKS) break;
-        if (inode->i_block[logical_block] < sb->s_first_data_block ||
-            inode->i_block[logical_block] >= sb->s_blocks_count) {
+        if (logical_block < EXT2_NDIR_BLOCKS) {
+            phys_block = inode->i_block[logical_block];
+        } else {
+            uint32_t idx = logical_block - EXT2_NDIR_BLOCKS;
+            if (idx >= ptrs_per_block) break;
+            if (!ind_buf) {
+                ind_buf = (uint8_t *)kmalloc(block_size);
+                if (!ind_buf) { if (stats) stats->dirs_errors++; break; }
+            }
+            if (!ind_loaded) {
+                uint32_t ind = inode->i_block[EXT2_IND_BLOCK];
+                if (ind < sb->s_first_data_block || ind >= sb->s_blocks_count) {
+                    if (stats) stats->dirs_errors++;
+                    break;
+                }
+                if (read_fs_block(bdev, block_size, ind, ind_buf) < 0) {
+                    if (stats) stats->dirs_errors++;
+                    break;
+                }
+                ind_loaded = 1;
+            }
+            phys_block = ((uint32_t *)ind_buf)[idx];
+        }
+
+        if (phys_block < sb->s_first_data_block ||
+            phys_block >= sb->s_blocks_count) {
             if (stats) stats->dirs_errors++;
             break;
         }
 
-        if (read_fs_block(bdev, block_size, inode->i_block[logical_block],
-                          dir_buf) < 0) {
+        if (read_fs_block(bdev, block_size, phys_block, dir_buf) < 0) {
             if (stats) stats->dirs_errors++;
             break;
         }
@@ -631,8 +710,7 @@ static int check_directory(struct block_device *bdev,
                     /* Clamp the last entry to the block tail to make the
                      * directory traversable again. */
                     de->rec_len = (uint16_t)(block_size - block_off);
-                    if (write_fs_block(bdev, block_size,
-                                       inode->i_block[logical_block],
+                    if (write_fs_block(bdev, block_size, phys_block,
                                        dir_buf) == 0) {
                         if (stats) stats->dirs_fixed++;
                     }
@@ -653,11 +731,23 @@ static int check_directory(struct block_device *bdev,
                 }
             }
 
+            /* Queue subdirectories for the tree walk ("." and ".." lead back
+             * to inodes already queued/visited and are skipped). */
+            if (walk && de->inode >= 2 &&
+                de->inode <= sb->s_inodes_count &&
+                !(de->name_len == 1 && de->name[0] == '.') &&
+                !(de->name_len == 2 && de->name[0] == '.' &&
+                  de->name[1] == '.')) {
+                if (de->file_type == EXT2_FT_DIR)
+                    fsck_push_dir(walk, de->inode, sb->s_inodes_count);
+            }
+
             block_off += de->rec_len;
             off += de->rec_len;
         }
     }
 
+    if (ind_buf) kfree(ind_buf);
     kfree(dir_buf);
     kfree(inode_buf);
     kfree(gd_buf);
@@ -695,8 +785,65 @@ int fsck_run(struct block_device *bdev, uint32_t flags,
     /* Phase 3: Bitmap cross-reference */
     check_bitmaps(bdev, &sb, block_size, flags, stats);
 
-    /* Phase 4: Directory structure (check root inode = 2) */
-    check_directory(bdev, &sb, block_size, 2, flags, stats);
+    /*
+     * Phase 4: Directory structure — walk the WHOLE directory tree from the
+     * root inode (2).
+     *
+     * FIXED (v4.11.0): P3 (§6.B) — the checker used to validate only the root
+     * inode, so a corrupt subdirectory anywhere in the tree was reported as a
+     * clean filesystem.  The walk is iterative (no recursion on a corrupt or
+     * cyclic tree), uses an inode visited bitmap to stop loops/cross-links,
+     * and honestly degrades to the old root-only check when the bookkeeping
+     * memory cannot be allocated (rather than claiming a full check).
+     */
+    {
+        struct fsck_dir_walk walk;
+        memset(&walk, 0, sizeof(walk));
+
+        /* Inode numbers are 1-based and s_inodes_count is itself used as an
+         * index here, so the bitmap needs count+1 bits. */
+        uint64_t map_bytes64 = ((uint64_t)sb.s_inodes_count + 8) / 8;
+        /* A forged superblock must not make fsck allocate gigabytes: 4 MiB of
+         * visited map covers 32M inodes. */
+        if (map_bytes64 > 0 && map_bytes64 <= (4u << 20)) {
+            walk.visited = (uint8_t *)kmalloc((size_t)map_bytes64);
+            if (walk.visited) {
+                memset(walk.visited, 0, (size_t)map_bytes64);
+                walk.visited_bytes = (uint32_t)map_bytes64;
+            }
+        }
+        uint64_t qcap64 = sb.s_inodes_count;
+        if (qcap64 > 65536) qcap64 = 65536;
+        if (qcap64 > 0)
+            walk.queue = (uint32_t *)kmalloc((size_t)qcap64 * sizeof(uint32_t));
+
+        if (walk.visited && walk.queue) {
+            walk.cap = (uint32_t)qcap64;
+            (void)fsck_push_dir(&walk, 2, sb.s_inodes_count);
+            while (walk.top > 0) {
+                uint32_t dir_ino = walk.queue[--walk.top];
+                check_directory(bdev, &sb, block_size, dir_ino, flags, stats,
+                                &walk);
+            }
+            if (walk.overflow) {
+                log_printf(LOG_LEVEL_WARN,
+                           "fsck: directory queue full (%u entries) — some "
+                           "subdirectories were not checked\n", walk.cap);
+            }
+            if (verbose) {
+                log_printf(LOG_LEVEL_INFO,
+                           "fsck: directory tree walked (queue capacity %u)\n",
+                           walk.cap);
+            }
+        } else {
+            log_printf(LOG_LEVEL_INFO,
+                       "fsck: not enough memory for the directory tree walk — "
+                       "checking the root directory only\n");
+            check_directory(bdev, &sb, block_size, 2, flags, stats, NULL);
+        }
+        if (walk.queue) kfree(walk.queue);
+        if (walk.visited) kfree(walk.visited);
+    }
 
     /* Determine result */
     uint32_t total_errors = stats->superblock_errors + stats->groups_errors +

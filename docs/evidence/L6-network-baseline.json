@@ -11,33 +11,33 @@
     "tcp_concurrency": {
       "connections": 4,
       "roundtrips": 240,
-      "rtt_per_s": 29.41,
-      "seconds": 8.16,
-      "wall_s": 8.16
+      "rtt_per_s": 14.06,
+      "seconds": 17.064,
+      "wall_s": 18.07
     },
     "tcp_latency": {
-      "max_ms": 212.72,
-      "mean_ms": 34.59,
-      "p50_ms": 0.24,
-      "p95_ms": 170.73,
-      "p99_ms": 172.7,
+      "max_ms": 2869.65,
+      "mean_ms": 24.78,
+      "p50_ms": 0.16,
+      "p95_ms": 0.96,
+      "p99_ms": 55.45,
       "rounds": 120,
-      "wall_s": 4.15
+      "wall_s": 2.97
     },
     "tcp_throughput": {
       "bytes": 4194304,
       "chunk": 32768,
-      "mib_per_s": 0.17,
-      "seconds": 23.581,
-      "wall_s": 23.58
+      "mib_per_s": 1.277,
+      "seconds": 3.133,
+      "wall_s": 3.14
     },
     "udp_loss": {
       "delivered": 400,
       "loss_pct": 0.0,
-      "p50_ms": 18.99,
-      "p95_ms": 191.36,
+      "p50_ms": 17.11,
+      "p95_ms": 189.18,
       "sent": 400,
-      "wall_s": 36.3
+      "wall_s": 20.2
     }
   }
 }

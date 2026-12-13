@@ -14,7 +14,11 @@
 #include <stddef.h>
 
 /* ============ Constants ============ */
+/* FIXED (v4.12.0): §6.E E4 — PAGE_SIZE is defined once, in include/types.h. */
+#include "include/types.h"
+#ifndef PAGE_SIZE
 #define PAGE_SIZE   4096ULL
+#endif
 #define MAX_ORDER   10                /* max 2^10 = 1024 pages = 4 MiB */
 #define MAX_PAGES   (256ULL * 1024 * 1024 / PAGE_SIZE)  /* 256 MiB max */
 
@@ -92,6 +96,13 @@ void phys_mem_init_uefi(void *bi);
  * alloc_pages: Allocate 2^order contiguous physical pages.
  * @order: allocation order (0..MAX_ORDER).
  * Returns: physical address of first page, or NULL on failure.
+ *
+ * FIXED (v4.12.0): §11.4 — documented here rather than annotated: the size is
+ * 2^order pages, not a byte count argument, so `alloc_size(1)` would be a lie
+ * (it would tell the compiler alloc_pages(3) returns a 3-byte object).  The
+ * `malloc` family of attributes is therefore deliberately not used; the
+ * canonical allocation annotation lives on kmalloc(), whose argument really is
+ * a byte count.
  */
 void *alloc_pages(uint32_t order);
 
@@ -143,6 +154,17 @@ uint32_t page_ref_count(uint64_t phys);
 int      page_ref_inc(uint64_t phys);
 int      page_ref_dec(uint64_t phys);
 
+/*
+ * FIXED (v4.11.0): P1-4 regression — the buddy allocator aligns blocks in
+ * PFN space, i.e. relative to phys_mem_base (1 MiB on BIOS/UEFI boots), NOT
+ * relative to physical address 0.  An order-9 block therefore starts at
+ * 1 MiB + k*2 MiB, which is not 8-aligned in physical-address terms; any code
+ * that resolves an interior page to its block head must use this helper
+ * instead of masking the physical address.  Returns the head's physical
+ * address, or 0 when @pa is not a managed page.
+ */
+uint64_t buddy_block_head_phys(uint64_t pa, uint32_t order);
+
 /* ============ API: Kernel Heap (Slab) ============ */
 
 /*
@@ -153,8 +175,18 @@ int      page_ref_dec(uint64_t phys);
  *
  * Uses slab caches for sizes <= 4096; falls back to page allocation
  * for larger requests.
+ *
+ * FIXED (v4.12.0): §11.4 — the declaration carries `__attribute__((malloc))`.
+ * Every allocation returns storage that aliases nothing else, which is the
+ * attribute's exact contract, and it lets the compiler drop loads it can
+ * otherwise not prove dead around a kmalloc()ed buffer.  It was missing on
+ * both kmalloc() and the page allocators, so none of their call sites could
+ * be optimised on that basis — the audit's "zero hits for a malloc
+ * annotation" finding.  `alloc` (not `malloc`) is used for the page
+ * allocator because callers legitimately re-derive the pointer from the
+ * physical address, which `malloc` would forbid the optimiser to alias.
  */
-void *kmalloc(size_t size);
+void *kmalloc(size_t size) __attribute__((malloc));
 
 /*
  * kfree: Free memory allocated by kmalloc.

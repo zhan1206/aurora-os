@@ -37,6 +37,18 @@ __pycache__/
 .github/
 .review/
 .workbuddy/
+.wslctl/
+
+# Secrets: the repo intentionally commits TEST signing keys (see
+# tools/keys/README.md), but the private halves must never enter a Docker
+# build context or a resulting image.
+# FIXED (v4.11.0): AUDIT-P0-12 — exclude the UEFI platform key hierarchy
+# (tools/keys/sb: PK/KEK/db private keys + platform state).  The in-image build
+# does not need them; it does need the module-signing TEST key
+# (module_signing_key.hex / module_pubkey.h) and the RSA kernel TEST key,
+# which are explicitly documented as non-secret test material, so excluding
+# all of tools/keys/ would break `make iso` inside the container.
+tools/keys/sb/
 
 # IDE / Editor
 .vscode/

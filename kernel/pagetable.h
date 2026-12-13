@@ -54,7 +54,9 @@ static inline void clac(void) {
     }
 }
 
-/* Page size (may already be defined in mem.h) */
+/* FIXED (v4.12.0): §6.E E4 — page size comes from include/types.h (as does
+ * mem.h's alias); this header only names the shift that goes with it. */
+#include "include/types.h"
 #ifndef PAGE_SIZE
 #define PAGE_SIZE      4096ULL
 #endif
@@ -195,6 +197,25 @@ int pagetable_next_user_page(uint64_t start_va, uint64_t *out_va);
 int map_range(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t size, uint64_t flags);
 
 /*
+ * FIXED (v4.11.0): P0-5 — deferred physical-page release.
+ *
+ * A page-table mutation that replaces or removes a mapping may only release
+ * the old physical page once every online CPU has confirmed the TLB
+ * invalidation (a stale remote translation would otherwise let another task
+ * touch a page already returned to the buddy allocator: cross-process UAF).
+ * smp_tlb_shootdown_ex() reports exactly which CPUs could not be confirmed;
+ * pagetable.c internally queues such pages in a bounded delayed-release
+ * queue and retires them when a later FULL TLB flush advances those CPUs'
+ * confirmed-flush generation past the recorded requirement.
+ *
+ * pagetable_tlb_deferred_drain() is called by the SMP layer after a
+ * confirmed full flush; it may also be called by any component that wants
+ * to retry the release (entries whose requirement is still unmet simply
+ * stay queued).
+ */
+void pagetable_tlb_deferred_drain(void);
+
+/*
  * free_pagetable: COW-aware recursive free.
  * Decrements ref_count for each leaf page; frees physical pages
  * only when ref_count reaches 0.
@@ -259,6 +280,10 @@ void guard_page_unmap(void);
  * exec() semantics (replaces current process in-place).
  */
 int exec_elf(const char *path);
+/* FIXED (v4.12.0): §6.D D14 — the argv/envp-carrying form used by
+ * the kernel shell so `exec prog a b` really passes a and b. */
+int exec_elf_argv(const char *path, char *const argv[],
+                  char *const envp[]);
 
 /*
  * FIXED (v4.2.0): exec_elf_replace - Replace current process with

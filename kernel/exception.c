@@ -22,10 +22,12 @@
 #include "include/assert.h"
 #include "include/panic.h"
 #include "include/trapframe.h"
+#include "include/selftest.h"
 #include "sched.h"
 #include "signal.h"
 #include "pagetable.h"
 #include <stdint.h>
+#include <string.h>
 
 /* Exception names for logging — all 32 entries explicitly initialized */
 static const char * const exception_names[32] = {
@@ -64,31 +66,176 @@ static const char * const exception_names[32] = {
 };
 
 /* ================================================================
- * V-07: frozen exception-frame layout
+ * V-07: frozen exception-frame layout (panic path)
  *
- * arch/x86_64/exception_handlers.S exc_common pushes, from high to low
- * address: r15 r14 r13 r12 r11 r10 r9 r8 rdi rsi rdx rcx rax, then the
- * vector, the error code and finally the CPU frame (RIP/CS/RFLAGS and,
- * only for a privilege change, RSP/SS).  It never spills RBX or RBP.
+ * arch/x86_64/exception_handlers.S exc_common pushes 15 GPRs, from high
+ * to low address: rbp rbx r15 r14 r13 r12 r11 r10 r9 r8 rdi rsi rdx rcx
+ * rax (from RSP upwards: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, r12,
+ * r13, r14, r15, rbx, rbp), then the vector, the error code and finally
+ * the CPU frame (RIP/CS/RFLAGS and, only for a privilege change, RSP/SS).
  *
- * The naked trampoline below runs before any compiler prologue and saves
- * the complete callee-saved set (RBX/RBP — the two exc_common misses —
- * plus R12-R15 again, which costs two instructions and keeps the frozen
- * frame layout self-describing); the C half then reads the whole frame by
- * offset.
+ * The kernel-mode panic path then `call`s the naked trampoline below,
+ * which pushes the callee-saved set (rbx, rbp, r12, r13, r14, r15 — in
+ * that push order) on top of the exc_common frame and passes the
+ * resulting RSP in RDI.  RDI therefore points at:
+ *   [0..5]  trampoline-pushed r15, r14, r13, r12, rbp, rbx
+ *   [6]     return address into exc_common_kernel
+ *   [7..19] exc_common GPR block: rax, rcx, rdx, rsi, rdi, r8, r9, r10,
+ *           r11, r12, r13, r14, r15
+ *   [20]    rbx (exc_common's copy; the trampoline slots are duplicates)
+ *   [21]    rbp (exc_common's copy)
+ *   [22]    vector
+ *   [23]    error code
+ *   [24]    RIP
+ *   [25]    CS
+ *   [26]    RFLAGS
+ *   [27]    RSP (user-mode faults only)
+ *   [28]    SS  (user-mode faults only)
+ *
+ * FIXED (v4.11.0): AUDIT-P0-6 — v4.9.3 added the RBX/RBP saves to
+ * exc_common (see the UEXC_RAW_* block below) but did not add the two
+ * slots to this enum, so every field from VECTOR onwards was read two
+ * 8-byte slots early: f.vector read RBX, f.error_code read RBP, f.rip read
+ * the vector number and f.cs read the error code, so `(f.cs & 3) == 3`
+ * was decided by an error-code bit.  Every kernel panic report printed
+ * garbage.  The enum above is now the complete layout and
+ * exc_frame_selftest() (called from kernel_selftest) decodes a synthetic
+ * frame at boot so the hand-written descriptions cannot drift unnoticed.
  * ================================================================ */
 enum {
     EXC_RAW_TS_R15 = 0, EXC_RAW_TS_R14, EXC_RAW_TS_R13, EXC_RAW_TS_R12,
     EXC_RAW_TS_RBP, EXC_RAW_TS_RBX,     /* trampoline-pushed callee-saved */
-    EXC_RAW_CALLER_RET,          /* return address into exc_common */
+    EXC_RAW_CALLER_RET,          /* return address into exc_common_kernel */
     EXC_RAW_RAX, EXC_RAW_RCX, EXC_RAW_RDX, EXC_RAW_RSI, EXC_RAW_RDI,
     EXC_RAW_R8, EXC_RAW_R9, EXC_RAW_R10, EXC_RAW_R11,
     EXC_RAW_R12, EXC_RAW_R13, EXC_RAW_R14, EXC_RAW_R15,
+    EXC_RAW_RBX, EXC_RAW_RBP,    /* exc_common's own rbx/rbp saves */
     EXC_RAW_VECTOR, EXC_RAW_ERROR, EXC_RAW_RIP, EXC_RAW_CS,
     EXC_RAW_RFLAGS,
     EXC_RAW_RSP,                 /* pushed only for a user-mode fault */
     EXC_RAW_SS,
 };
+
+/*
+ * Compile-time probes for the layout above.  They encode the promises the
+ * assembly makes (trampoline saves 6 registers, exc_common saves 15 GPRs in
+ * the documented order) so a change on either side fails the build instead
+ * of silently corrupting panic reports.
+ */
+_Static_assert(EXC_RAW_CALLER_RET == 6,
+               "panic trampoline must save 6 callee-saved registers");
+_Static_assert(EXC_RAW_RAX == EXC_RAW_CALLER_RET + 1,
+               "exc_common GPR block starts right after the return address");
+_Static_assert(EXC_RAW_R15 == EXC_RAW_RAX + 12,
+               "exc_common saves rax..r15 (13 slots) before rbx/rbp");
+_Static_assert(EXC_RAW_VECTOR == EXC_RAW_RBP + 1,
+               "vector follows the complete 15-GPR block");
+_Static_assert(EXC_RAW_RFLAGS == EXC_RAW_RIP + 2,
+               "CPU frame is vector/error then rip/cs/rflags");
+_Static_assert(EXC_RAW_RSP == EXC_RAW_RFLAGS + 1 &&
+               EXC_RAW_SS == EXC_RAW_RSP + 1,
+               "user-mode fault frame ends with rsp/ss");
+
+/*
+ * exc_frame_decode_raw: rebuild the fault-time context from the frozen raw
+ * frame.  Split out of the panic path so exc_frame_selftest() can exercise
+ * the exact mapping at boot (and fail loudly if the layout ever drifts).
+ */
+static void exc_frame_decode_raw(const uint64_t *raw, struct panic_frame *f) {
+    f->r15 = raw[EXC_RAW_TS_R15];
+    f->r14 = raw[EXC_RAW_TS_R14];
+    f->r13 = raw[EXC_RAW_TS_R13];
+    f->r12 = raw[EXC_RAW_TS_R12];
+    f->rbp = raw[EXC_RAW_TS_RBP];
+    f->rbx = raw[EXC_RAW_TS_RBX];
+    f->rax = raw[EXC_RAW_RAX];
+    f->rcx = raw[EXC_RAW_RCX];
+    f->rdx = raw[EXC_RAW_RDX];
+    f->rsi = raw[EXC_RAW_RSI];
+    f->rdi = raw[EXC_RAW_RDI];
+    f->r8  = raw[EXC_RAW_R8];
+    f->r9  = raw[EXC_RAW_R9];
+    f->r10 = raw[EXC_RAW_R10];
+    f->r11 = raw[EXC_RAW_R11];
+
+    f->vector     = raw[EXC_RAW_VECTOR];
+    f->error_code = raw[EXC_RAW_ERROR];
+    f->rip        = raw[EXC_RAW_RIP];
+    f->cs         = raw[EXC_RAW_CS];
+    f->rflags     = raw[EXC_RAW_RFLAGS];
+
+    if ((f->cs & 3) == 3) {
+        /* Privilege change: the CPU also pushed the faulting RSP and SS. */
+        f->rsp = raw[EXC_RAW_RSP];
+        f->ss  = raw[EXC_RAW_SS];
+    } else {
+        /* Same-privilege exception: no RSP/SS on the stack.  The
+         * fault-time RSP is the address just above the pushed RFLAGS. */
+        f->rsp = (uint64_t)(uintptr_t)&raw[EXC_RAW_RFLAGS + 1];
+        f->ss  = 0;
+    }
+}
+
+/* ================================================================
+ * exc_frame_selftest — verify the panic frame decoder against the layout
+ * the entry assembly builds.  Registered through kernel/selftest.c.
+ *
+ * Every slot of the synthetic frame holds a distinct value, so reading the
+ * wrong slot cannot accidentally compare equal.  The exercise is
+ * meaningful: with the v4.10.1 enum (missing RBX/RBP) the vector check
+ * below reads the synthetic RBX slot and fails.
+ * ================================================================ */
+int exc_frame_selftest(void) {
+    uint64_t raw[EXC_RAW_SS + 1];
+    for (unsigned i = 0; i < sizeof(raw) / sizeof(raw[0]); i++)
+        raw[i] = 0x8100u + i;
+
+    struct panic_frame f;
+    memset(&f, 0, sizeof(f));
+
+    /* User-mode #PF style frame (CS.RPL == 3, RSP/SS present). */
+    raw[EXC_RAW_VECTOR] = 14;
+    raw[EXC_RAW_ERROR]  = 0x11;
+    raw[EXC_RAW_RIP]    = 0xDEADBEEF;
+    raw[EXC_RAW_CS]     = 0x1B;
+    raw[EXC_RAW_RFLAGS] = 0x10246;
+    raw[EXC_RAW_RSP]    = 0x700000;
+    raw[EXC_RAW_SS]     = 0x23;
+    exc_frame_decode_raw(raw, &f);
+
+    int ok = 1;
+    ok = ok && f.vector == 14;
+    ok = ok && f.error_code == 0x11;
+    ok = ok && f.rip == 0xDEADBEEF;
+    ok = ok && f.cs == 0x1B;
+    ok = ok && f.rflags == 0x10246;
+    ok = ok && f.rsp == 0x700000;
+    ok = ok && f.ss == 0x23;
+    ok = ok && f.rax == raw[EXC_RAW_RAX];
+    ok = ok && f.rcx == raw[EXC_RAW_RCX];
+    ok = ok && f.rdx == raw[EXC_RAW_RDX];
+    ok = ok && f.rsi == raw[EXC_RAW_RSI];
+    ok = ok && f.rdi == raw[EXC_RAW_RDI];
+    ok = ok && f.r8  == raw[EXC_RAW_R8];
+    ok = ok && f.r9  == raw[EXC_RAW_R9];
+    ok = ok && f.r10 == raw[EXC_RAW_R10];
+    ok = ok && f.r11 == raw[EXC_RAW_R11];
+    ok = ok && f.r12 == raw[EXC_RAW_TS_R12];
+    ok = ok && f.r13 == raw[EXC_RAW_TS_R13];
+    ok = ok && f.r14 == raw[EXC_RAW_TS_R14];
+    ok = ok && f.r15 == raw[EXC_RAW_TS_R15];
+    ok = ok && f.rbx == raw[EXC_RAW_TS_RBX];
+    ok = ok && f.rbp == raw[EXC_RAW_TS_RBP];
+
+    /* Kernel-mode frame: no RSP/SS slots, RSP synthesised above RFLAGS. */
+    raw[EXC_RAW_CS] = 0x08;
+    exc_frame_decode_raw(raw, &f);
+    ok = ok && f.ss == 0;
+    ok = ok && f.rsp == (uint64_t)(uintptr_t)&raw[EXC_RAW_RFLAGS + 1];
+
+    selftest_check("P0-6: panic frame decode matches exception entry layout", ok);
+    return ok;
+}
 
 /*
  * generic_exception_handler_c: C half of the generic exception handler.
@@ -103,39 +250,7 @@ generic_exception_handler_c(uint64_t *raw) {
         panic("Unhandled CPU exception: entry frame unavailable\n");
     }
 
-    f.r15 = raw[EXC_RAW_TS_R15];
-    f.r14 = raw[EXC_RAW_TS_R14];
-    f.r13 = raw[EXC_RAW_TS_R13];
-    f.r12 = raw[EXC_RAW_TS_R12];
-    f.rbp = raw[EXC_RAW_TS_RBP];
-    f.rbx = raw[EXC_RAW_TS_RBX];
-    f.rax = raw[EXC_RAW_RAX];
-    f.rcx = raw[EXC_RAW_RCX];
-    f.rdx = raw[EXC_RAW_RDX];
-    f.rsi = raw[EXC_RAW_RSI];
-    f.rdi = raw[EXC_RAW_RDI];
-    f.r8  = raw[EXC_RAW_R8];
-    f.r9  = raw[EXC_RAW_R9];
-    f.r10 = raw[EXC_RAW_R10];
-    f.r11 = raw[EXC_RAW_R11];
-
-    f.vector     = raw[EXC_RAW_VECTOR];
-    f.error_code = raw[EXC_RAW_ERROR];
-    f.rip        = raw[EXC_RAW_RIP];
-    f.cs         = raw[EXC_RAW_CS];
-    f.rflags     = raw[EXC_RAW_RFLAGS];
-
-    if ((f.cs & 3) == 3) {
-        /* Privilege change: the CPU also pushed the faulting RSP and SS. */
-        f.rsp = raw[EXC_RAW_RSP];
-        f.ss  = raw[EXC_RAW_SS];
-    } else {
-        /* Same-privilege exception: no RSP/SS on the stack.  The
-         * fault-time RSP is the address just above the pushed RFLAGS. */
-        f.rsp = (uint64_t)(uintptr_t)&raw[EXC_RAW_RFLAGS + 1];
-        f.ss  = 0;
-    }
-
+    exc_frame_decode_raw(raw, &f);
     asm volatile ("mov %%cr2, %0" : "=r"(f.cr2));
     {
         /* Raw, lock-free banner: vector, error code, RIP and CR2 straight to

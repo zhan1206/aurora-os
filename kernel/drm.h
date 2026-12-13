@@ -258,10 +258,13 @@ struct drm_compositor {
     int screen_width;               /* screen width in pixels */
     int screen_height;              /* screen height in pixels */
     int screen_pitch;               /* screen pitch in bytes (GOP pitch) */
-    int dirty_region_x;             /* dirty rectangle x */
-    int dirty_region_y;             /* dirty rectangle y */
-    int dirty_region_w;             /* dirty rectangle width */
-    int dirty_region_h;             /* dirty rectangle height */
+    /*
+     * FIXED (v4.12.0): §8 #15 — four dirty-region fields used to sit here
+     * (x/y/w/h).  Nothing ever read them and nothing computed a region; they
+     * suggested a damage tracking mechanism that does not exist (the
+     * compositor repaints the union bounding box of the previous and current
+     * frames, see drm.c).  Removed rather than left as misleading state.
+     */
     int cursor_x;                   /* mouse cursor x position */
     int cursor_y;                   /* mouse cursor y position */
     int cursor_visible;             /* cursor visibility flag */

@@ -65,9 +65,15 @@ mb2_header_start:
     .long -(0xE85250D6 + 0 + (mb2_header_end - mb2_header_start))  # checksum
 
     # M8: framebuffer request tag (type 5 in the header).
+    # FIXED (v4.11.0): P3 — mark the request OPTIONAL (flags bit 0).  It used
+    # to be a required tag, so a Multiboot2 bootloader that cannot provide a
+    # linear framebuffer refused to load the kernel at all — contradicting
+    # the kernel's own "no framebuffer, fall back to the VGA text console"
+    # path (kernel/main.c have_fb == 0, console_init_fb()).  Optional means
+    # the bootloader simply omits the tag and the text console is used.
     .align 8
     .word 5                    # type: framebuffer request
-    .word 0                    # flags (0 = required)
+    .word 1                    # flags: bit0 = optional (was 0 = required)
     .long 20                   # size
     .long 0                    # preferred width  (0 = any)
     .long 0                    # preferred height (0 = any)
@@ -159,6 +165,25 @@ start:
     jne .Lkaslr_mb1
 
     /* ---- Multiboot2: walk the tag list (type 4 meminfo, type 3 module) */
+    /*
+     * FIXED (v4.11.0): P2-2 — the Multiboot2 information block is one
+     * contiguous bootloader allocation that contains the basic meminfo, the
+     * mmap entries and the module descriptors (and the command line).  Its
+     * whole extent must be part of the KASLR lower bound: the copy below
+     * runs before phys_mem_init() re-reads the block, so a relocation that
+     * lands on top of it would destroy the firmware memory map that the
+     * kernel's whole notion of RAM comes from.
+     */
+    mov (%edi), %ecx                  /* total_size (u32) */
+    cmp $8, %ecx
+    jb .Lmb2_no_extent                /* corrupt/unsupported: keep old walk */
+    cmp $0x100000, %ecx               /* sanity: 1 MiB */
+    ja .Lmb2_no_extent
+    lea (%edi,%ecx), %eax
+    cmp %eax, %esi
+    jae .Lmb2_no_extent
+    mov %eax, %esi
+.Lmb2_no_extent:
     lea 8(%edi), %edi
 .Lmb2_tag_loop:
     mov (%edi), %eax
@@ -186,19 +211,71 @@ start:
 
     /* ---- Multiboot1: flags at 0, mem_upper at 8, mods at 20/24 */
 .Lkaslr_mb1:
-    mov (%edi), %eax
-    mov %eax, %ecx
-    test $1, %eax
+    /*
+     * FIXED (v4.11.0): P2-2 — include every bootloader-owned buffer that the
+     * kernel parses AFTER the move, not just the module payloads:
+     *   - the Multiboot1 info structure itself (88 bytes by spec; 256 is a
+     *     conservative upper bound for GRUB's extended struct),
+     *   - the command line string (flags bit 2, pointer at offset 16),
+     *   - the E820/mmap buffer (flags bit 6, addr/length at offsets 48/44),
+     *   - the module descriptor array (flags bit 3, addr/count at 24/20).
+     * A relocation onto any of these silently corrupts the memory map or the
+     * module list that phys_mem_init() uses right afterwards.
+     */
+    lea 256(%edi), %eax
+    cmp %eax, %esi
+    jae .Lmb1_info_end
+    mov %eax, %esi
+.Lmb1_info_end:
+    testl $1, (%edi)
     jz .Lmb1_no_mem
     mov 8(%edi), %edx
     mov %edx, OFF_MEMKB(%ebx)
 .Lmb1_no_mem:
-    test $8, %ecx
+    testl $4, (%edi)                  /* command line string present? */
+    jz .Lmb1_no_cmd
+    mov 16(%edi), %eax
+    test %eax, %eax
+    jz .Lmb1_no_cmd
+    mov %eax, %edx                    /* scan for the NUL, bounded to 4 KiB */
+    mov $4096, %ecx
+.Lmb1_cmd_scan:
+    cmpb $0, (%edx)
+    je .Lmb1_cmd_end
+    inc %edx
+    loop .Lmb1_cmd_scan
+.Lmb1_cmd_end:
+    inc %edx
+    cmp %edx, %esi
+    jae .Lmb1_no_cmd
+    mov %edx, %esi
+.Lmb1_no_cmd:
+    testl $0x40, (%edi)               /* E820 memory-map buffer present? */
+    jz .Lmb1_no_mmap
+    mov 48(%edi), %eax                /* mmap_addr */
+    add 44(%edi), %eax                /* + mmap_length */
+    jc .Lmb1_no_mmap                  /* overflow: ignore, boot RAM < 4 GiB */
+    cmp %eax, %esi
+    jae .Lmb1_no_mmap
+    mov %eax, %esi
+.Lmb1_no_mmap:
+    testl $8, (%edi)
     jz .Lkaslr_no_info
     mov 20(%edi), %ecx                /* mods_count */
     test %ecx, %ecx
     jz .Lkaslr_no_info
     mov 24(%edi), %edi                /* mods_addr */
+    /* The descriptor array itself is bootloader memory too: 16 bytes/entry.
+     * A bogus mods_count simply skips the extent update; the module-end walk
+     * below still runs (never trade "covers modules" for a sanity failure). */
+    mov %ecx, %edx
+    shl $4, %edx
+    jc .Lmb1_mod_loop
+    add %edi, %edx
+    jc .Lmb1_mod_loop
+    cmp %edx, %esi
+    jae .Lmb1_mod_loop
+    mov %edx, %esi
 .Lmb1_mod_loop:
     mov 4(%edi), %edx                 /* mod_end */
     cmp %edx, %esi
@@ -255,13 +332,26 @@ start:
     dec %eax
     mov %eax, %ecx                    /* %ecx = index mask */
 
-    /* ---- entropy: TSC ^ PIT ^ mbi pointer (accumulated in %edx) */
+    /*
+     * ---- entropy: TSC ^ latched PIT counter ^ mbi pointer (%edx)
+     *
+     * FIXED (v4.11.0): P3 — latch PIT channel 0 before reading it.  Reading
+     * the counter directly returns an LSB/MSB pair sampled at two different
+     * instants, and the value can be torn by the timer's own reload; the
+     * latch command is the documented way to obtain one stable 16-bit
+     * sample, and it only snapshots the counter (it does not disturb the
+     * running timer mode).  Also mix in both bytes instead of shifting the
+     * LSB by 5.
+     */
     rdtsc
     xor %edx, %eax
-    mov %eax, %edx
-    inb $0x40, %al
+    mov %eax, %edx                    /* TSC entropy */
+    movb $0x00, %al                   /* channel 0 latch command */
+    outb %al, $0x43
+    inb $0x40, %al                    /* latched LSB */
     movzbl %al, %eax
-    shl $5, %eax
+    shl $8, %eax
+    inb $0x40, %al                    /* latched MSB */
     xor %eax, %edx
     xor OFF_MBI(%ebx), %edx
     and %ecx, %edx                    /* index = entropy & mask */

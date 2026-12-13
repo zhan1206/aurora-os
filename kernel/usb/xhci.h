@@ -466,7 +466,11 @@ static inline uint32_t xhci_doorbell_offset(uint32_t slot_id) {
 #define XHCI_CMD_RING_SIZE          256
 #define XHCI_MAX_SLOTS              64
 #define XHCI_MAX_PORTS              32
-#define XHCI_MAX_SCRATCHPAD_BUFFERS 32
+/* FIXED (v4.11.0): P2-46 — HCSPARAMS2 encodes the scratchpad buffer count in
+ * two 5-bit fields (bits 25:21 = [9:5], bits 31:27 = [4:0]), so a controller
+ * can request up to 1023 buffers.  The driver used to silently truncate the
+ * count at 32 while the controller still indexed the array it was given. */
+#define XHCI_MAX_SCRATCHPAD_BUFFERS 1023
 
 struct xhci_transfer_ring {
     struct xhci_trb *trbs;        /* Virtual address of TRB array */
@@ -478,6 +482,13 @@ struct xhci_transfer_ring {
     /* Interrupt IN: outstanding transfer bookkeeping (v4.6.0, RPT-§12.1) */
     uint8_t          pending;
     uint32_t         pending_len;
+    /*
+     * FIXED (v4.11.0): P1-31 — set when a transfer timed out (or completed
+     * with an error): the controller may still own the TRBs that were queued
+     * for it, so nothing more may be written to this ring.  The endpoint
+     * stays out of service until the slot is re-addressed/re-configured.
+     */
+    uint8_t          dead;
 };
 
 /* ================================================================
@@ -563,10 +574,34 @@ struct xhci_controller {
     spinlock_t               event_lock;
     spinlock_t               cmd_lock;
 
-    /* Scratchpad buffers */
+    /*
+     * FIXED (v4.11.0): P1-27 — number of command TRBs submitted to the
+     * controller whose completion event has not been reaped.  The command
+     * ring producer uses it to prove there is room before wrapping, now that
+     * the completion wait no longer runs under cmd_lock (it used to disable
+     * interrupts for up to 5 s and freeze every other CPU's command path).
+     */
+    uint32_t                 cmd_outstanding;
+
+    /*
+     * FIXED (v4.11.0): P0-9 — set when the controller's state can no longer
+     * be trusted (a command timed out, or Disable Slot did not complete).
+     * From then on no new command/transfer is submitted and DMA memory that
+     * the controller may still be reading/writing is intentionally leaked
+     * instead of being freed (nvme.c / virtio_blk.c discipline).
+     */
+    volatile int             dead;
+
+    /* Scratchpad buffers.
+     * FIXED (v4.11.0): P2-46 — the count is whatever the controller asked for
+     * (up to XHCI_MAX_SCRATCHPAD_BUFFERS), not a 32-entry clamp.  The buffer
+     * array itself must be physically contiguous because the controller
+     * walks it past the first 4 KiB page (512 entries); it is allocated with
+     * alloc_pages(order) and freed with the recorded order. */
     uint64_t                 *scratchpad_buf_array;
     uint64_t                 scratchpad_buf_array_phys;
-    void                     *scratchpad_bufs[XHCI_MAX_SCRATCHPAD_BUFFERS];
+    void                   **scratchpad_bufs;
+    uint32_t                 scratchpad_array_order;
     uint32_t                 num_scratchpads;
 
     /* Device slots */
@@ -602,7 +637,6 @@ int  xhci_get_descriptor(struct xhci_controller *hc, uint8_t slot_id,
                          uint8_t lang_id_hi, void *buf, uint16_t len);
 int  xhci_set_configuration(struct xhci_controller *hc, uint8_t slot_id,
                             uint8_t config_value);
-void xhci_interrupt_handler(void *stack);
 
 /*
  * Interrupt-IN transfer API used by the HID driver.

@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include "../smp.h"
+#include "../sleep_mutex.h"   /* FIXED (v4.12.0): P1-20 — blocking per-inode write lock */
 
 /* ================================================================
  * FAT32 file attribute constants
@@ -166,8 +167,14 @@ struct fat32_inode_info {
     uint32_t parent_cluster;       /* Cluster of parent directory containing this entry */
     uint32_t dir_entry_offset;     /* Byte offset within parent cluster of this entry */
     /* FIXED (v4.2.2): Per-file write lock to prevent concurrent writes
-     * from corrupting file data and cluster chains.  (BUG-FS-M4) */
-    spinlock_t write_lock;
+     * from corrupting file data and cluster chains.  (BUG-FS-M4)
+     * FIXED (v4.12.0): P1-20 — the whole transfer (cluster allocation, FAT
+     * RMW, cluster data I/O) runs under this lock, so it must be a blocking
+     * mutex: as a spinlock (v4.2.2) every other CPU burned its time on the
+     * lock word, and the v4.11.0 compromise (spin_trylock + yield loop)
+     * still turned contention into a busy spin.  sleep_mutex_t parks the
+     * writer in the scheduler instead. */
+    sleep_mutex_t write_lock;
 };
 
 /* ================================================================

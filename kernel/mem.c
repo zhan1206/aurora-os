@@ -119,23 +119,31 @@ struct mb2_mmap_entry {
 #include "mcs_lock.h"
 
 /*
- * spin_lock_irqsave: Save EFLAGS into *flags, disable interrupts,
- * then acquire lock.  The saved flags are stored in a caller-provided
- * local variable, avoiding the SMP race where multiple CPUs would
- * overwrite a shared saved_flags field in the spinlock_t struct.
+ * FIXED (v4.12.0): P1-1 (unification half) — the named sites and the generic
+ * primitive now use ONE ordering.
+ *
+ * v4.11.0 changed mem.c and console.c to "acquire the lock, then CLI" so that
+ * a CPU waiting on buddy_lock/slab_lock kept interrupts enabled and could
+ * still service a TLB-shootdown IPI.  That intent is right, but the ordering
+ * is not safe, and it left the tree with two contradictory conventions
+ * (mcs_lock.h's spin_lock_irqsave_ex is CLI-first).  The hazard in
+ * "lock then cli" is a same-CPU re-entry: MCS identifies the holder by the
+ * current *task*, and an interrupt does not change the task, so an IRQ that
+ * lands in the one-instruction window between spin_lock() and CLI is treated
+ * as a recursive acquisition and walks straight into the critical section
+ * (the exact mechanism signal.c documents for S-C3).  For buddy_lock the IRQ
+ * path really does allocate, so that window is a live memory-corruption bug,
+ * not a theoretical one.
+ *
+ * The ACK-latency concern that motivated the change is already handled
+ * elsewhere: since v4.11.0 a shootdown that cannot collect an ACK gives up
+ * and *defers* the page release (pagetable.c tlb_release_or_defer), so a
+ * CPU spinning with IF=0 costs one deferred flush, never a lost page and
+ * never a deadlock.  Correctness therefore wins: both orders are unified on
+ * the CLI-first semantics of spin_lock_irqsave_ex().
  */
 static inline void spin_lock_irqsave(spinlock_t *lock, uint64_t *flags) {
-    uint64_t f;
-    asm volatile (
-        "pushfq\n\t"
-        "popq %0\n\t"
-        "cli"
-        : "=r"(f)
-        :
-        : "memory"
-    );
-    *flags = f;
-    spin_lock(lock);
+    *flags = spin_lock_irqsave_ex(lock);
 }
 
 /*
@@ -144,14 +152,7 @@ static inline void spin_lock_irqsave(spinlock_t *lock, uint64_t *flags) {
  * where interrupts were already disabled before the lock was acquired.
  */
 static inline void spin_unlock_irqrestore(spinlock_t *lock, uint64_t flags) {
-    spin_unlock(lock);
-    asm volatile (
-        "pushq %0\n\t"
-        "popfq"
-        :
-        : "r"(flags)
-        : "memory"
-    );
+    spin_unlock_irqrestore_ex(lock, flags);
 }
 
 static spinlock_t buddy_lock_ = {0};
@@ -646,7 +647,7 @@ void phys_mem_init(void *mb_info) {
                (int)total_phys_pages,
                (int)(avail_sum / (1024*1024)));
 
-    /* Reserve kernel + heap regions BEFORE marking pages available.
+    /* Reserve the kernel image region BEFORE marking pages available.
      * FIXED (v4.5.0): P0-MEM-RESERVE — previously only 2MB was reserved,
      * but the kernel image (text+rodata+.data with the entry.S pml4/pdpt/
      * pd tables + .bss + the 4KB guard page + 64KB .stack) extends to
@@ -694,10 +695,16 @@ void phys_mem_init(void *mb_info) {
                             phys_to_pfn(rt_end) + 1);
     }
 
-    uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
-    uint64_t heap_end_pfn   = (32 * 1024 * 1024) / PAGE_SIZE;
-    if (heap_end_pfn > total_phys_pages) heap_end_pfn = total_phys_pages;
-    buddy_mark_reserved(heap_start_pfn, heap_end_pfn);
+    /*
+     * FIXED (v4.11.0): P3 — removed the legacy "kernel heap" reservation of
+     * (8 MiB, 32 MiB).  It dates from the fixed-address kernel heap of
+     * v2.x/v3.0; since the slab allocator was introduced every heap page
+     * comes from alloc_page(), so nothing consumes that range.  It also had
+     * an off-by-one-MiB bug: buddy_mark_reserved() takes PFNs relative to
+     * phys_mem_base (1 MiB), so the values reserved physical 9-33 MiB
+     * instead of 8-32 MiB.  On a 128 MiB guest that wasted ~19% of RAM for
+     * no benefit.
+     */
 
     /*
      * FIXED (v4.6.0): RPT-§5.1 — only pages inside a firmware-reported
@@ -708,7 +715,7 @@ void phys_mem_init(void *mb_info) {
      * legacy behaviour of using the whole [kernel_end, RAM ceiling) window.
      */
     for (uint64_t pfn = kernel_reserved_pages; pfn < total_phys_pages; ++pfn) {
-        if (page_array[pfn].flags & PAGE_FLAG_RESERVED) continue;  /* kernel/heap */
+        if (page_array[pfn].flags & PAGE_FLAG_RESERVED) continue;  /* kernel image */
 
         int available;
         if (mem_avail_range_count == 0) {
@@ -811,7 +818,7 @@ void phys_mem_init_uefi(void *bi_raw) {
 
         if (type == UEFI_MMAP_CONVENTIONAL) {
             /* Available memory: mark as free */
-            /* But reserve kernel and heap regions first */
+            /* But reserve the kernel image first */
             /* (We'll do that after the pass) */
         } else {
             /* Reserved, ACPI, MMIO, etc.: mark as reserved */
@@ -819,7 +826,7 @@ void phys_mem_init_uefi(void *bi_raw) {
         }
     }
 
-    /* Reserve kernel + heap regions BEFORE marking pages available.
+    /* Reserve the kernel image region BEFORE marking pages available.
      * FIXED (v4.5.0): P0-MEM-RESERVE — same full-footprint reservation as
      * the Multiboot path (see phys_mem_init); 2MB was far too small. */
     extern uint8_t __kernel_end[];
@@ -860,10 +867,9 @@ void phys_mem_init_uefi(void *bi_raw) {
                             phys_to_pfn(rt_end) + 1);
     }
 
-    uint64_t heap_start_pfn = (8 * 1024 * 1024) / PAGE_SIZE;
-    uint64_t heap_end_pfn   = (32 * 1024 * 1024) / PAGE_SIZE;
-    if (heap_end_pfn > total_phys_pages) heap_end_pfn = total_phys_pages;
-    buddy_mark_reserved(heap_start_pfn, heap_end_pfn);
+    /* FIXED (v4.11.0): P3 — the legacy (8 MiB, 32 MiB) "kernel heap"
+     * reservation was removed here as well (see phys_mem_init): nothing
+     * consumes that range and its PFN arithmetic was off by 1 MiB. */
 
     /*
      * Mark conventional memory regions as available based on the
@@ -1071,7 +1077,13 @@ void *alloc_pages_zero(uint32_t order) {
     return ptr;
 }
 
-void free_pages(void *ptr, uint32_t order) {
+/*
+ * FIXED (v4.11.0): P1-6 — free_pages_core() is the implementation shared by
+ * the public free_pages() (a caller releasing an allocation it still owns,
+ * so the page must carry its reference) and page_ref_dec() (which has just
+ * taken the count to zero).  Only the latter may pass ref_already_dropped=1.
+ */
+static void free_pages_core(void *ptr, uint32_t order, int ref_already_dropped) {
     if (!ptr) return;
     /* FIXED (v4.2.7): BUG-FREE-PAGES-ORDER — validate the order parameter
      * to prevent buddy system metadata corruption from invalid orders. */
@@ -1137,6 +1149,30 @@ void free_pages(void *ptr, uint32_t order) {
         return;
     }
 
+    /*
+     * FIXED (v4.11.0): P1-6 — refuse a page that carries no allocation
+     * reference.  The flags-based checks above only recognise a page the
+     * allocator itself has marked (FREE/MERGED/RESERVED); a page that was
+     * never handed out (or whose descriptor was never initialised, e.g. an
+     * address inside a truncated UEFI memory map) has flags == 0 and
+     * ref_count == 0, so the old code accepted it as an order-0 allocation
+     * and merged it into the free lists — handing kernel/firmware memory to
+     * the allocator.  Every legitimate direct free_pages()/free_page()
+     * caller owns the reference alloc_pages() installed (ref_count == 1, or
+     * > 1 for a shared page being explicitly unmapped); page_ref_dec()
+     * reaches zero first and uses the ref_already_dropped path.
+     */
+    if (!ref_already_dropped &&
+        __atomic_load_n(&p->ref_count, __ATOMIC_ACQUIRE) == 0) {
+        buddy_unlock();
+        log_printf(LOG_LEVEL_ERR,
+                   "free_pages: refusing to free page %p (order=%u, flags=0x%x): "
+                   "no allocation reference\n",
+                   (void *)(uintptr_t)pa, (unsigned int)order,
+                   (unsigned int)p->flags);
+        return;
+    }
+
     p->flags |= PAGE_FLAG_FREE;
     p->flags &= ~PAGE_FLAG_MERGED;
     p->order = order;
@@ -1155,6 +1191,11 @@ void free_pages(void *ptr, uint32_t order) {
     buddy_merge(p);
 
     buddy_unlock();
+}
+
+/* Public entry point: the caller still owns an allocation reference. */
+void free_pages(void *ptr, uint32_t order) {
+    free_pages_core(ptr, order, 0);
 }
 
 void *alloc_page(void) {
@@ -1184,6 +1225,24 @@ struct page *get_page_struct(uint64_t phys_addr) {
     uint64_t pfn = phys_to_pfn(phys_addr);
     if (pfn == (uint64_t)-1 || pfn >= total_phys_pages) return NULL;
     return &page_array[pfn];
+}
+
+/*
+ * FIXED (v4.11.0): P1-4 regression — return the block head of the order-@order
+ * buddy block that contains physical page @pa.
+ *
+ * The buddy allocator's alignment is defined on PFNs from phys_mem_base
+ * (1 MiB), so an order-9 block starts at phys_mem_base + k*2 MiB — which is
+ * NOT 2 MiB aligned as a physical address.  Callers that need to find the
+ * owning block (e.g. the PTE_USER sanity check in pagetable.c) must use the
+ * same PFN-space arithmetic as the allocator, never a physical mask.
+ */
+uint64_t buddy_block_head_phys(uint64_t pa, uint32_t order) {
+    if (order > MAX_ORDER) return 0;
+    uint64_t pfn = phys_to_pfn(pa);
+    if (pfn == (uint64_t)-1 || pfn >= total_phys_pages) return 0;
+    pfn &= ~((1ULL << order) - 1);
+    return pfn_to_phys(pfn);
 }
 
 /* ================================================================
@@ -1260,7 +1319,9 @@ int page_ref_dec(uint64_t phys) {
 
     uint32_t order = pg->order;
     if (order > MAX_ORDER) order = 0;
-    free_pages((void *)(uintptr_t)phys, order);
+    /* FIXED (v4.11.0): P1-6 — this path already dropped the last reference,
+     * so it must bypass free_pages()'s "page must be referenced" check. */
+    free_pages_core((void *)(uintptr_t)phys, order, 1);
     return 0;
 }
 
@@ -1269,6 +1330,20 @@ int page_ref_dec(uint64_t phys) {
  * ================================================================ */
 
 static struct slab_cache slab_caches[SLAB_NUM_CACHES];
+
+/*
+ * FIXED (v4.11.0): P2-8 — the slab path identifies an object's owning page
+ * (and therefore its PFN/bitmap) from the object pointer itself, i.e. it
+ * assumes "kernel virtual address == physical address" (identity map below
+ * KERNEL_PHYS_MAX).  alloc_pages() enforces that invariant today, but if it
+ * ever starts handing out pages outside the identity map, slab_obj_index()
+ * would silently fail and the double-free detector would stop working while
+ * kfree() kept accepting pointers.  Make the invariant an explicit,
+ * fail-loud check at the two places that rely on it (allocation and free).
+ */
+static inline int slab_identity_ok(uint64_t pa) {
+    return pa >= phys_mem_base && pa < KERNEL_PHYS_MAX;
+}
 
 /* Get slab cache index for a given size */
 static inline int slab_size_to_index(size_t size) {
@@ -1337,6 +1412,19 @@ static inline void slab_bit_clear(struct page *pg, int idx) {
 static int slab_grow(struct slab_cache *cache) {
     void *page = alloc_page();
     if (!page) return -1;
+
+    /* FIXED (v4.11.0): P2-8 — the slab bookkeeping below treats the object
+     * address as a physical address; a page outside the identity map would
+     * break it silently.  Refuse and release the page instead. */
+    if (!slab_identity_ok((uint64_t)(uintptr_t)page)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "slab: alloc_page returned %p outside the identity-mapped "
+                   "range (0x%llx..0x%llx) — page released, slab grow failed\n",
+                   page, (unsigned long long)phys_mem_base,
+                   (unsigned long long)KERNEL_PHYS_MAX);
+        free_page(page);
+        return -1;
+    }
 
     uint8_t *base = (uint8_t *)page;
     size_t obj_size = slab_object_size(cache);
@@ -1504,6 +1592,17 @@ void kfree(void *ptr) {
     perf_inc(PERF_FREE_COUNT);
 
     uint64_t pa = (uint64_t)(uintptr_t)ptr;
+    /* FIXED (v4.11.0): P2-8 — slab bookkeeping (and the PFN lookup) assumes
+     * an identity-mapped kernel pointer; fail loudly instead of silently
+     * mis-identifying the owning page. */
+    if (!slab_identity_ok(pa)) {
+        log_printf(LOG_LEVEL_ERR,
+                   "kfree: pointer %p is outside the identity-mapped kernel "
+                   "range (0x%llx..0x%llx) — refusing\n",
+                   ptr, (unsigned long long)phys_mem_base,
+                   (unsigned long long)KERNEL_PHYS_MAX);
+        return;
+    }
     struct page *pg = get_page_struct(pa);
 
     if (pg && (pg->flags & PAGE_FLAG_SLAB)) {

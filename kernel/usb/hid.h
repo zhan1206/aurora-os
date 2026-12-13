@@ -85,6 +85,14 @@ struct hid_device {
  * ================================================================ */
 void hid_init(void);
 void hid_probe(struct usb_device *dev);
+/*
+ * FIXED (v4.11.0): P0-10 — detach every HID entry that belongs to a USB
+ * device which is being removed (hot-unplug).  Must be called by the USB core
+ * before the struct usb_device is freed: hid_device_list otherwise keeps a
+ * dangling usb_dev pointer that hid_poll() dereferences (and the interrupt-IN
+ * transfer then runs on a released slot).
+ */
+void hid_device_remove(struct usb_device *dev);
 void hid_keyboard_report(struct hid_device *hid, const uint8_t *report,
                          int length);
 void hid_mouse_report(struct hid_device *hid, const uint8_t *report,

@@ -124,7 +124,13 @@ struct journal_handle {
     struct task_struct   *txn_owner;
     uint32_t              txn_blocks;      /* blocks in current transaction */
     uint32_t              txn_capacity;    /* max blocks in current transaction */
-    uint32_t             *txn_fs_blocks;   /* fs block numbers in current txn */
+    /* FIXED (v4.11.0): P2-34 — 64-bit target block numbers.  The old
+     * uint32_t array truncated journal_write()'s uint64_t fs_block argument,
+     * so a filesystem block number beyond 2^32 (a >16 TiB volume with 4K
+     * blocks) was journaled to a wrong location.  Replay already carries
+     * 64-bit block numbers (journal_data_block::jdb_fs_block); this makes the
+     * in-memory transaction match. */
+    uint64_t             *txn_fs_blocks;   /* fs block numbers in current txn */
     uint8_t            **txn_data;        /* data buffers for current txn */
     int                   dirty;           /* journal needs recovery */
     uint64_t              fs_total_blocks; /* filesystem total blocks (for replay validation) */

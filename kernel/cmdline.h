@@ -43,7 +43,11 @@ int cmdline_has_flag(const char *flag);
  * length checks, or compute the value length by scanning for ' ' or '\0'. */
 const char *cmdline_get_option(const char *key);
 
-/* Value of `key=` copied as a NUL-terminated word (see cmdline.c). */
-int cmdline_get_value(const char *key, char *out, unsigned long cap);
+/* Value of `key=` copied as a NUL-terminated word (see cmdline.c).
+ * FIXED (v4.11.0): P2-37 — the declaration said `unsigned long` while the
+ * definition in cmdline.c used `size_t`.  Both happen to be 64 bits on
+ * x86-64, so nothing broke yet, but the types are not compatible (a 32-bit
+ * or LLP64 target would silently truncate).  Use size_t in both places. */
+int cmdline_get_value(const char *key, char *out, size_t cap);
 
 #endif /* CMDLINE_H */

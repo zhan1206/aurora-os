@@ -23,6 +23,7 @@ long gui_syscall_dispatch(long num, uint64_t a1, uint64_t a2, uint64_t a3,
 #include "vfs.h"
 #include "fs.h"
 #include "pagetable.h"
+#include "smp.h"        /* FIXED (v4.11.0): P0-5 — smp_tlb_shootdown_ex */
 #include "mem.h"
 #include "capability.h"
 #include "perf.h"
@@ -104,6 +105,15 @@ static inline struct unix_sock *fd_to_unix_sock(int fd) {
  * unmapping instead of freeing pages unconditionally. */
 static uint64_t mmap_peek_pte(uint64_t cr3, uint64_t vaddr);
 
+/*
+ * FIXED (v4.11.0): P0-5 closure — confirmed-release batch for pages this
+ * file has just unmapped (definition further down, next to mmap_peek_pte).
+ * See the full rationale there.  Callers accumulate up to
+ * TLB_RELEASE_BATCH physical addresses and flush them once.
+ */
+#define TLB_RELEASE_BATCH 32
+static void tlb_confirm_and_release(uint64_t *pa, int *count);
+
 /* FIXED (v4.5.1): P0-AT — forward declaration (definition precedes the
  * *at family below; sys_chdir uses it earlier in the file). */
 static int path_normalize(const char *base, const char *rel,
@@ -120,6 +130,31 @@ static void set_lookup_errno(void) {
  * when a console line becomes ready. */
 static void console_wake_task(void *task) {
     task_wakeup((struct task_struct *)task);
+}
+
+/*
+ * FIXED (v4.11.0): P1-7/P1-8/P2-14 — deadline bookkeeping for the blocking
+ * syscalls that park on a relative "wake me in N ticks" timeout
+ * (nanosleep/poll/select/epoll_wait/futex WAIT with a deadline).
+ *
+ * sleepers_inc() must be paired with every sleep_until assignment: the tick
+ * scan that enforces those deadlines is gated on g_sleeping_tasks > 0, so
+ * without the increment a timed wait only expires while some OTHER task also
+ * happens to be sleeping (poll(..., timeout) parked forever, P1-7).
+ *
+ * When such a task is woken EARLY (console/socket readiness or a signal) the
+ * still-armed absolute deadline must be cancelled: otherwise it stays in the
+ * task struct and a later, unrelated block is woken spuriously by the tick
+ * scan, while the sleeping count drifts positive (P2-14).  The timer wake
+ * path itself stores 0 before re-queueing the task (pit_handler.c), so this
+ * only acts when the field is still non-zero; the remaining +1 races are
+ * benign by design (a positive count only makes the scan run).
+ */
+static void sleep_deadline_cancel(void) {
+    if (current && current->sleep_until != 0) {
+        current->sleep_until = 0;
+        sleepers_dec();
+    }
 }
 
 /*
@@ -247,7 +282,19 @@ long sys_read(int fd, void *buf, size_t count) {
         uint8_t src_ip[4] = {0};
         uint16_t src_port = 0;
         int ret = udp_recvfrom(port, kbuf, (int)count, src_ip, &src_port);
-        if (ret <= 0) { kfree(kbuf); return 0; }
+        if (ret < 0) {
+            /* FIXED (v4.11.0): P1-36 — "no datagram queued" is EAGAIN, NOT
+             * EOF.  read()==0 is reserved for an actual zero-length
+             * datagram, so a `while (read() > 0)` loop can no longer mistake
+             * an idle socket for a closed one. */
+            kfree(kbuf);
+            current->t_errno = EAGAIN;
+            return -1;
+        }
+        if (ret == 0) { /* genuine zero-length datagram */
+            kfree(kbuf);
+            return 0;
+        }
         if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
             kfree(kbuf); current->t_errno = EFAULT; return -1;
         }
@@ -265,7 +312,18 @@ long sys_read(int fd, void *buf, size_t count) {
         if (!kbuf) { current->t_errno = ENOMEM; return -1; }
         int ret = tcp_recv(id, kbuf, (int)count);
         if (ret < 0) { kfree(kbuf); current->t_errno = ECONNRESET; return -1; }
-        if (ret > 0 && safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
+        if (ret == 0) {
+            /* FIXED (v4.11.0): P1-36 — tcp_recv() returns 0 both for "no
+             * buffered data" and for a consumed FIN.  Only the FIN is a real
+             * EOF; an idle ESTABLISHED connection must report EAGAIN so the
+             * caller can distinguish "waiting for data" from "peer closed".
+             * tcp_peer_closed() is the stack's own FIN/lifecycle query. */
+            kfree(kbuf);
+            if (tcp_peer_closed(id)) return 0;
+            current->t_errno = EAGAIN;
+            return -1;
+        }
+        if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
             kfree(kbuf); current->t_errno = EFAULT; return -1;
         }
         kfree(kbuf);
@@ -681,6 +739,37 @@ long sys_fstat(int fd, struct kstat *statbuf) {
 }
 
 /* ================================================================
+ * FIXED (v4.11.0): P1-15 — RLIMIT_AS enforcement.
+ *
+ * setrlimit()/prlimit64() used to store the limits with no consumer at all,
+ * so RLIMIT_AS was a fake implementation: "ulimit -v 1024" then mmap()ing
+ * gigabytes still succeeded.  The VMA list is this kernel's address-space
+ * accounting (ELF segments, brk heap, mmap regions, stack and SysV shm
+ * attaches are all registered), so the sum of the VMA spans is the process's
+ * virtual size.  The helpers below must be called without holding vma_lock.
+ * ================================================================ */
+static uint64_t task_vm_bytes(struct task_struct *t) {
+    uint64_t total = 0;
+    if (!t) return 0;
+    spin_lock(&t->vma_lock);
+    for (struct vm_area *v = t->vm_areas; v; v = v->next) {
+        if (v->vm_end > v->vm_start) total += v->vm_end - v->vm_start;
+    }
+    spin_unlock(&t->vma_lock);
+    return total;
+}
+
+/* Returns 1 when @grow_bytes more address space still fits RLIMIT_AS. */
+static int rlimit_as_allows(struct task_struct *t, uint64_t grow_bytes) {
+    if (!t) return 1;
+    uint64_t limit = t->rlimit_cur[RLIMIT_AS];
+    if (limit == 0xFFFFFFFFFFFFFFFFULL) return 1;   /* unlimited */
+    uint64_t used = task_vm_bytes(t);
+    if (grow_bytes > 0xFFFFFFFFFFFFFFFFULL - used) return 0;  /* overflow */
+    return (used + grow_bytes) <= limit;
+}
+
+/* ================================================================
  * mmap — map memory region (basic anonymous mapping)
  *
  * Allocates physical pages and maps them into the process address space
@@ -751,13 +840,32 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     if (flags & MAP_HUGETLB) {
         uint64_t a = (uint64_t)(uintptr_t)addr;
         if (a > UINTPTR_MAX - HUGETLB_MASK) {
-            current->t_errno = EINVAL; return -1;
+            /* FIXED (v4.11.0): P2-16 — this early error path was the only
+             * one in sys_mmap() that forgot the backing-file reference taken
+             * by vfs_file_dup() above; every other error path closes it.
+             * Repeat the HUGETLB path leaks one file reference (and its
+             * inode) per call. */
+            if (backing) vfs_close(backing);
+            current->t_errno = EINVAL;
+            return -1;
         }
         addr = (void *)(uintptr_t)((a + HUGETLB_MASK) & ~HUGETLB_MASK);
     }
 
     /* Align length to page size */
     size_t num_pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    /* FIXED (v4.11.0): P1-15 — enforce RLIMIT_AS before any page table or
+     * VMA is touched, so a refused growth leaves the address space intact. */
+    if (num_pages > SIZE_MAX / PAGE_SIZE) {
+        if (backing) vfs_close(backing);
+        current->t_errno = ENOMEM; return -1;
+    }
+    if (!rlimit_as_allows(current, (uint64_t)num_pages * PAGE_SIZE)) {
+        if (backing) vfs_close(backing);
+        current->t_errno = ENOMEM;
+        return -1;
+    }
 
     /*
      * FIXED (v4.2.7): BUG-MAP-FIXED
@@ -817,12 +925,26 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
             return -1;
         }
 
-        for (size_t i = 0; i < num_pages; i++) {
-            uint64_t va = target_va + i * PAGE_SIZE;
-            uint64_t old = mmap_peek_pte(current->cr3, va);
-            if (!(old & PTE_PRESENT)) continue;
-            unmap_page(current->cr3, va);
-            if (old & PTE_ADDR_MASK) page_ref_dec(old & PTE_ADDR_MASK);
+        /* FIXED (v4.11.0): P0-5 closure — dropping the replaced mapping's
+         * reference is gated on a confirmed TLB invalidation (batched); the
+         * old unconditional page_ref_dec() could free a page a remote CPU
+         * still translated. */
+        {
+            uint64_t rel_pa[TLB_RELEASE_BATCH];
+            int rel_n = 0;
+            for (size_t i = 0; i < num_pages; i++) {
+                uint64_t va = target_va + i * PAGE_SIZE;
+                uint64_t old = mmap_peek_pte(current->cr3, va);
+                if (!(old & PTE_PRESENT)) continue;
+                unmap_page(current->cr3, va);
+                if (old & PTE_ADDR_MASK) {
+                    rel_pa[rel_n++] = old & PTE_ADDR_MASK;
+                    if (rel_n == TLB_RELEASE_BATCH) {
+                        tlb_confirm_and_release(rel_pa, &rel_n);
+                    }
+                }
+            }
+            tlb_confirm_and_release(rel_pa, &rel_n);
         }
     }
 
@@ -890,11 +1012,20 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
             /* Cleanup previously mapped pages on allocation failure.
              * FIXED (v4.6.0): RPT-§4.5 — drop the reference with
              * page_ref_dec() (alloc_page ref=1) instead of free_page(),
-             * so the shared-page accounting stays balanced. */
-            for (size_t j = 0; j < alloced_count; j++) {
-                uint64_t va = map_va + j * PAGE_SIZE;
-                unmap_page(current->cr3, va);
-                page_ref_dec((uint64_t)(uintptr_t)phys_pages[j]);
+             * so the shared-page accounting stays balanced.
+             * FIXED (v4.11.0): P0-5 closure — confirmed-release batch. */
+            {
+                uint64_t rel_pa[TLB_RELEASE_BATCH];
+                int rel_n = 0;
+                for (size_t j = 0; j < alloced_count; j++) {
+                    uint64_t va = map_va + j * PAGE_SIZE;
+                    unmap_page(current->cr3, va);
+                    rel_pa[rel_n++] = (uint64_t)(uintptr_t)phys_pages[j];
+                    if (rel_n == TLB_RELEASE_BATCH) {
+                        tlb_confirm_and_release(rel_pa, &rel_n);
+                    }
+                }
+                tlb_confirm_and_release(rel_pa, &rel_n);
             }
             kfree(phys_pages);
             if (backing) vfs_close(backing);
@@ -919,11 +1050,20 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
              * allocation reference is dropped with page_ref_dec(). */
             page_ref_dec((uint64_t)(uintptr_t)phys);
             alloced_count--;  /* this page wasn't successfully tracked */
-            /* Cleanup previously mapped pages on map failure */
-            for (size_t j = 0; j < alloced_count; j++) {
-                uint64_t va = map_va + j * PAGE_SIZE;
-                unmap_page(current->cr3, va);
-                page_ref_dec((uint64_t)(uintptr_t)phys_pages[j]);
+            /* Cleanup previously mapped pages on map failure
+             * FIXED (v4.11.0): P0-5 closure — confirmed-release batch. */
+            {
+                uint64_t rel_pa[TLB_RELEASE_BATCH];
+                int rel_n = 0;
+                for (size_t j = 0; j < alloced_count; j++) {
+                    uint64_t va = map_va + j * PAGE_SIZE;
+                    unmap_page(current->cr3, va);
+                    rel_pa[rel_n++] = (uint64_t)(uintptr_t)phys_pages[j];
+                    if (rel_n == TLB_RELEASE_BATCH) {
+                        tlb_confirm_and_release(rel_pa, &rel_n);
+                    }
+                }
+                tlb_confirm_and_release(rel_pa, &rel_n);
             }
             kfree(phys_pages);
             if (backing) vfs_close(backing);
@@ -947,12 +1087,23 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
             /* VMA registration failed: undo the mapping
              * FIXED (v4.6.0): RPT-§4.5 — also release the page
              * references (the old path unmapped the PTEs but leaked the
-             * physical pages). */
-            for (size_t j = 0; j < num_pages; j++) {
-                uint64_t va = map_va + j * PAGE_SIZE;
-                uint64_t pte = mmap_peek_pte(current->cr3, va);
-                unmap_page(current->cr3, va);
-                if (pte & PTE_PRESENT) page_ref_dec(pte & PTE_ADDR_MASK);
+             * physical pages).
+             * FIXED (v4.11.0): P0-5 closure — confirmed-release batch. */
+            {
+                uint64_t rel_pa[TLB_RELEASE_BATCH];
+                int rel_n = 0;
+                for (size_t j = 0; j < num_pages; j++) {
+                    uint64_t va = map_va + j * PAGE_SIZE;
+                    uint64_t pte = mmap_peek_pte(current->cr3, va);
+                    unmap_page(current->cr3, va);
+                    if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
+                        rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+                        if (rel_n == TLB_RELEASE_BATCH) {
+                            tlb_confirm_and_release(rel_pa, &rel_n);
+                        }
+                    }
+                }
+                tlb_confirm_and_release(rel_pa, &rel_n);
             }
             if (backing) vfs_close(backing);
             current->t_errno = ENOMEM;
@@ -993,6 +1144,62 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
  */
 static uint64_t mmap_peek_pte(uint64_t cr3, uint64_t vaddr) {
     return pagetable_get_pte(cr3, vaddr);
+}
+
+/*
+ * ================================================================
+ * FIXED (v4.11.0): P0-5 closure — only release a page after the TLB
+ * invalidation of its mapping was CONFIRMED on every online CPU.
+ *
+ * unmap_page() clears the PTE and issues a single-page shootdown, but its
+ * confirmed/unconfirmed status is internal to pagetable.c and the old code
+ * here dropped the mapping reference unconditionally right after.  On the
+ * two give-up paths (TLB mailbox busy / ACK timeout after the retry budget)
+ * a remote CPU may still translate the unmapped virtual address to the
+ * physical page; returning that page to the buddy allocator at that moment
+ * is the cross-process UAF P0-5 describes.
+ *
+ * The fix keeps the IPI cost bounded: the caller accumulates physical pages
+ * into a small stack batch and this helper issues ONE full-flush broadcast
+ * per batch (a full flush is a superset of every single-page invalidation in
+ * the batch) and releases the batch only when the SMP layer reports that
+ * every online CPU confirmed it.  A batch whose full flush cannot be
+ * confirmed is deliberately LEAKED (with a rate-limited WARN): leaking a
+ * page is always safe, handing it to the buddy allocator is not.  A single
+ * retry is made because the give-up paths are transient by nature.
+ *
+ * `*count` is reset to 0 in all cases; the caller's batch array can be
+ * reused immediately.
+ * ================================================================ */
+static uint64_t tlb_release_leaks;   /* total pages leaked so far (rate limit) */
+
+static void tlb_confirm_and_release(uint64_t *pa, int *count) {
+    int n = *count;
+    if (n <= 0) return;
+    *count = 0;
+
+    struct tlb_flush_fail fail;
+    memset(&fail, 0, sizeof(fail));
+    int confirmed = (smp_tlb_shootdown_ex(1, 0, &fail) == 0);
+    if (!confirmed) {
+        /* Transient failure (mailbox busy / ACK timeout): one more chance. */
+        memset(&fail, 0, sizeof(fail));
+        confirmed = (smp_tlb_shootdown_ex(1, 0, &fail) == 0);
+    }
+    if (confirmed) {
+        for (int i = 0; i < n; i++) (void)page_ref_dec(pa[i]);
+        return;
+    }
+
+    tlb_release_leaks += (uint64_t)n;
+    if (tlb_release_leaks <= 4 || (tlb_release_leaks & 0x3F) == 0) {
+        log_printf(LOG_LEVEL_WARN,
+                   "munmap: TLB full flush unconfirmed (mask=0x%x); leaking "
+                   "%d page(s) instead of freeing them below a live remote "
+                   "translation (total leaked=%llu)\n",
+                   (unsigned)fail.mask, n,
+                   (unsigned long long)tlb_release_leaks);
+    }
 }
 
 
@@ -1058,13 +1265,24 @@ static long sys_munmap(void *addr, size_t length) {
      * the page to the buddy allocator only when the last mapping is
      * gone.  A 2 MiB huge page is decremented once: unmap_page() clears
      * the PS PDE, and mem-core's dec releases the whole order-9 block, so
-     * no per-4K double release happens (mem-core protocol). */
-    for (uint64_t p = va; p < va_end; p += PAGE_SIZE) {
-        uint64_t pte = mmap_peek_pte(current->cr3, p);
-        unmap_page(current->cr3, p);
-        if (pte & PTE_PRESENT) {
-            page_ref_dec(pte & PTE_ADDR_MASK);
+     * no per-4K double release happens (mem-core protocol).
+     * FIXED (v4.11.0): P0-5 closure — the reference is dropped only after a
+     * CONFIRMED full TLB invalidation (tlb_confirm_and_release), batched 32
+     * pages per broadcast; an unconfirmed batch is leaked, never freed. */
+    {
+        uint64_t rel_pa[TLB_RELEASE_BATCH];
+        int rel_n = 0;
+        for (uint64_t p = va; p < va_end; p += PAGE_SIZE) {
+            uint64_t pte = mmap_peek_pte(current->cr3, p);
+            unmap_page(current->cr3, p);
+            if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
+                rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+                if (rel_n == TLB_RELEASE_BATCH) {
+                    tlb_confirm_and_release(rel_pa, &rel_n);
+                }
+            }
         }
+        tlb_confirm_and_release(rel_pa, &rel_n);
     }
 
     /* Unlink the VMA */
@@ -1257,6 +1475,21 @@ static char *exec_kstrdup_from_user(const char __user *us, int *err_out) {
     return kstr;
 }
 
+/*
+ * FIXED (v4.11.0): P2-21 — the argv/envp copy loops below stop after
+ * EXEC_MAX_ARGC entries.  If the vector is not NULL-terminated within that
+ * budget the copy silently truncated the argument list (POSIX requires
+ * E2BIG).  @vec is the ORIGINAL user vector and @count the number of entries
+ * the loop stored; when the budget was exhausted, inspect the next slot.
+ */
+static int exec_vector_too_long(char *const *vec, int count) {
+    if (!vec || count < EXEC_MAX_ARGC) return 0;   /* terminator was seen */
+    char *next = NULL;
+    if (!user_addr_range_ok(&vec[count], sizeof(char *))) return 1;
+    if (safe_copy_from_user(&next, &vec[count], sizeof(char *)) != 0) return 1;
+    return next != NULL;
+}
+
 static long sys_execve(const char *path, char *const argv[], char *const envp[]) {
     if (!current) return -1;              /* no task context: cannot exec */
     current->t_errno = EFAULT;
@@ -1299,10 +1532,11 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
             kargv_buf[i] = kstr;
             argc = i + 1;
         }
-        /* Use argv[0] for task name (kernel copy: no user access here) */
-        if (argc > 0 && kargv_buf[0]) {
-            strncpy(current->name, kargv_buf[0], sizeof(current->name) - 1);
-            current->name[sizeof(current->name) - 1] = '\0';
+        /* FIXED (v4.11.0): P2-21 — a vector longer than EXEC_MAX_ARGC is
+         * E2BIG, never a silent truncation. */
+        if (exec_vector_too_long(argv, argc)) {
+            err = E2BIG;
+            goto fail;
         }
     }
     /* FIXED (v4.2.8): BUG-EXECVE-ENVP — Process envp similarly to argv */
@@ -1323,6 +1557,10 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
             }
             kenvp_buf[i] = kstr;
             envc = i + 1;
+        }
+        if (exec_vector_too_long(envp, envc)) {
+            err = E2BIG;
+            goto fail;
         }
     }
 
@@ -1362,6 +1600,16 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
      * child already has cr3_owned == 1 (both clone their page tables), so
      * setting it again is a no-op there. */
     current->cr3_owned = 1;
+
+    /* FIXED (v4.11.0): §6.A — rename the process only now that the new image
+     * is actually loaded.  The old code set current->name from argv[0] before
+     * exec_elf_replace(), so a FAILED execve left the process showing the
+     * identity it never became (ps ran with the wrong command line).
+     * The argv strings are kernel copies and are still valid here. */
+    if (argc > 0 && kargv_buf[0]) {
+        strncpy(current->name, kargv_buf[0], sizeof(current->name) - 1);
+        current->name[sizeof(current->name) - 1] = '\0';
+    }
 
     /*
      * Redirect the syscall return to the new image.
@@ -1403,8 +1651,9 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
      * setting TASK_READY left it unqueueable (it would hang forever).
      */
     if (current->vfork_child && current->parent &&
-        current->parent->vfork_done == 0) {
-        current->parent->vfork_done = 1;
+        __atomic_load_n(&current->parent->vfork_done, __ATOMIC_ACQUIRE) == 0 &&
+        current->parent->vfork_wait_pid == current->pid) {
+        __atomic_store_n(&current->parent->vfork_done, 1, __ATOMIC_RELEASE);
         task_wakeup(current->parent);
     }
 
@@ -1433,7 +1682,7 @@ fail:
 }
 
 static long sys_getpid(void) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
     return current->pid;
 }
 
@@ -1445,7 +1694,15 @@ static long sys_exit(int code) {
 static long sys_waitpid(int pid, int *status, int options) {
     int kstatus = 0;
     int ret = waitpid(pid, &kstatus, options);
-    if (ret < 0) { current->t_errno = ECHILD; return -1; }
+    if (ret < 0) {
+        /* FIXED (v4.11.0): P1-11 — waitpid() reports EINTR (interrupted by a
+         * deliverable signal) as well as ECHILD.  The wrapper used to
+         * overwrite every failure with ECHILD, destroying the interruptible
+         * wait semantics (a Ctrl+C'd wait() looked like "no such child").
+         * Only fill in ECHILD when the callee left errno unset. */
+        if (current->t_errno == 0) current->t_errno = ECHILD;
+        return -1;
+    }
     if (status && safe_copy_to_user(status, &kstatus, sizeof(int)) != 0) {
         current->t_errno = EFAULT; return -1;
     }
@@ -1514,7 +1771,7 @@ long sys_fork(int flags, uint64_t new_stack) {
 
 static long sys_fork_ex(int flags, uint64_t new_stack,
                         void *child_ctid, void *child_tls) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
 
     /*
      * FIXED (v4.2.7): BUG-VFORK-CLONE
@@ -1537,6 +1794,23 @@ static long sys_fork_ex(int flags, uint64_t new_stack,
      * 退出时由 task_free 的 "只释放自有 CR3" 规则跳过释放）。
      */
     int share_vm = (flags & 0x00000100 /* CLONE_VM */) != 0;
+
+    /*
+     * FIXED (v4.12.0): §8 #8 — per-thread-group ceiling.
+     *
+     * The only admission control used to be create_task()'s global
+     * MAX_TASKS = 256, which every task shares with kernel threads.  One
+     * process that spawned threads in a loop therefore consumed the whole
+     * system budget and starved every other process (and the kernel's own
+     * worker threads) of task slots.  A thread-group cap keeps the aggregate
+     * limit meaningful: a single process may use at most a quarter of the
+     * table.  EAGAIN (not ENOMEM) is the POSIX answer for "try again later".
+     */
+    if (share_vm && sched_thread_count(current->tgid) >= MAX_THREADS_PER_GROUP) {
+        current->t_errno = EAGAIN;
+        return -1;
+    }
+
     uint64_t child_cr3;
     if (share_vm) {
         child_cr3 = current->cr3;
@@ -1563,16 +1837,46 @@ static long sys_fork_ex(int flags, uint64_t new_stack,
         }
     }
 
+    /*
+     * FIXED (v4.11.0): §6.A — a seccomp filter is per-task in Linux and must
+     * be inherited across fork/clone: a sandboxed process that could fork an
+     * unfiltered child would escape trivially.  Duplicate it up front (before
+     * the child exists) so an ENOMEM can be reported without unwinding a
+     * half-created task; ownership is transferred to the child below.
+     */
+    struct seccomp_filter *child_seccomp = NULL;
+    if (current->seccomp) {
+        child_seccomp = seccomp_dup(current->seccomp);
+        if (!child_seccomp) {
+            extern void free_pagetable(uint64_t pml4_phys);
+            if (fdsh) fd_table_abort_shared(fdsh);
+            if (!share_vm) free_pagetable(child_cr3);
+            current->t_errno = ENOMEM;
+            return -1;
+        }
+    }
+
     /* Create child task that starts from the fork return point */
     struct task_struct *child = create_task(NULL);
     if (!child) {
         extern void free_pagetable(uint64_t pml4_phys);
+        /* FIXED (v4.11.0): §6.A follow-up — a CLONE_VM thread borrows the
+         * caller's CR3, so freeing child_cr3 here would free the PARENT's
+         * address space.  Guard like the earlier failure paths above. */
+        if (child_seccomp) kfree(child_seccomp);
         if (fdsh) fd_table_abort_shared(fdsh);
-        free_pagetable(child_cr3);
-        current->t_errno = ENOMEM; return -1;
+        if (!share_vm) free_pagetable(child_cr3);
+        /* FIXED (v4.12.0): §8 #8 — distinguish "out of task slots" (EAGAIN,
+         * retryable) from "out of memory" (ENOMEM).  create_task() reports
+         * which one through sched_create_task_errno(). */
+        current->t_errno = sched_create_task_errno();
+        return -1;
     }
 
     child->cr3 = child_cr3;
+    /* FIXED (v4.11.0): §6.A — inherit the duplicated seccomp filter. */
+    child->seccomp = child_seccomp;
+    child_seccomp = NULL;
     if (share_vm) child->is_thread = 1;
 
     /*
@@ -1782,6 +2086,36 @@ static long sys_fork_ex(int flags, uint64_t new_stack,
     if (child_tls)  child->fs_base = (uint64_t)(uintptr_t)child_tls;
 
     /*
+     * FIXED (v4.11.0): P1-9 — clear the parent's vfork_done BEFORE the child
+     * is published.  The old order published the child (sched_start_task),
+     * then zeroed current->vfork_done, then blocked.  On SMP the child can
+     * exec/exit and set parent->vfork_done = 1 + task_wakeup(parent) in that
+     * window; the parent then overwrote the flag with 0 and blocked forever,
+     * losing the only wakeup it would ever get.  Clearing first is safe: the
+     * flag is a write-once handshake and the child cannot observe the parent
+     * as blocked any more (task_block_current() is atomic).
+     *
+     * FIXED (v4.12.0): P1-9 residual — clearing first was necessary but not
+     * sufficient.  The parent was still TASK_RUNNING between
+     * sched_start_task() and task_block_current(); a child that exec'd/exit'd
+     * in that window set the flag and called task_wakeup(), which is a
+     * documented no-op for a RUNNING task.  The parent then blocked and slept
+     * forever (worse than the pre-v4.11.0 "stalls until the child exits",
+     * because the compensating wakeup at child exit is gated on
+     * vfork_done == 0, which the parent had already cleared).
+     * task_block_current_unless() re-tests the flag inside the rq->lock
+     * critical section that publishes TASK_BLOCKED, so the two sides cannot
+     * miss each other.  The flag stays 0 while waiting and the child's
+     * exec/exit publishes 1; when we return we set it ourselves so the
+     * legacy "post-vfork" value is unchanged.
+     */
+    if (is_vfork) {
+        __atomic_store_n(&current->vfork_done, 0, __ATOMIC_RELEASE);
+        current->vfork_wait_pid = child->pid;   /* identity of the wakeup we accept */
+        child->vfork_done = 0;
+    }
+
+    /*
      * FIXED (1.0): FORK-FRAME-RACE — publish the child only now that its
      * kernel frame, fd table, signal state and identity are complete.  Until
      * this call the child is TASK_BLOCKED and absent from every run queue, so
@@ -1792,16 +2126,18 @@ static long sys_fork_ex(int flags, uint64_t new_stack,
     sched_start_task(child);
 
     if (is_vfork) {
-        current->vfork_done = 0;
-        child->vfork_done = 0;
         /* FIXED (v4.6.0): RPT-§6.1 — atomic block: queue removal and the
          * TASK_BLOCKED transition happen under rq->lock.  The child's
-         * exit/exec path wakes us with task_wakeup(). */
-        task_block_current();
-        schedule();
+         * exit/exec path wakes us with task_wakeup().
+         * FIXED (v4.12.0): P1-9 — condition-tested: if the child already
+         * finished, do not sleep at all. */
+        if (!task_block_current_unless(&current->vfork_done)) {
+            schedule();
+        }
         /* Parent resumes here after child has execve'd or exited.
          * The child's vfork_done has been set to 1 by execve/exit. */
-        current->vfork_done = 1;
+        current->vfork_wait_pid = 0;
+        __atomic_store_n(&current->vfork_done, 1, __ATOMIC_RELEASE);
     }
 
     return child->pid;  /* parent gets child PID */
@@ -2074,13 +2410,25 @@ long sys_bind(int sockfd, const void *addr, int addrlen) {
 
     /* UDP (FIXED v4.2.8): store the bound port in the descriptor payload
      * so recvfrom()/read() know which port to dequeue, and register it in
-     * the net-stack registry so packet delivery can match it. */
+     * the net-stack registry so packet delivery can match it.
+     * FIXED (v4.11.0): P2-59 (cross-scope with a8) — udp_socket_bind() now
+     * refuses a port that another live UDP socket already owns, so its return
+     * value must be checked BEFORE the descriptor payload is overwritten.
+     * The old order stored the port first and ignored the result: a second
+     * bind() to the same port reported success while the first socket had
+     * silently lost its port, and packets could be stolen across fds. */
     int slot = fd_udp_slot(current, sockfd);
     if (slot < 0) { current->t_errno = EBADF; return -1; }
-    if (fd_udp_set_port(current, sockfd, port) != 0) {
-        current->t_errno = EBADF; return -1;
+    if (udp_socket_bind(slot, port) != 0) {
+        current->t_errno = EADDRINUSE;
+        return -1;
     }
-    udp_socket_bind(slot, port);
+    if (fd_udp_set_port(current, sockfd, port) != 0) {
+        /* Unreachable after fd_udp_slot() verified the encoding; report
+         * EBADF rather than leaving the registry and the fd disagreeing. */
+        current->t_errno = EBADF;
+        return -1;
+    }
     return 0;
 }
 
@@ -2370,7 +2718,14 @@ static long sys_recv(int sockfd, void *buf, size_t len, int flags) {
         uint8_t src_ip[4] = {0};
         uint16_t src_port = 0;
         int ret = udp_recvfrom(port, kbuf, (int)len, src_ip, &src_port);
-        if (ret <= 0) { kfree(kbuf); return 0; }
+        /* FIXED (v4.12.0): P1-36 (recv half) — read() was fixed in v4.11.0
+         * but the recv() family still reported "no datagram queued" as 0,
+         * i.e. a false EOF: `while (recv() > 0)` loops terminated on an idle
+         * socket and callers could not tell "nothing yet" from "closed".
+         * Same policy as sys_read(): EAGAIN for empty, 0 only for a genuine
+         * zero-length datagram. */
+        if (ret < 0) { kfree(kbuf); current->t_errno = EAGAIN; return -1; }
+        if (ret == 0) { kfree(kbuf); return 0; }   /* real zero-length datagram */
         if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
             kfree(kbuf); current->t_errno = EFAULT; return -1;
         }
@@ -2386,6 +2741,15 @@ static long sys_recv(int sockfd, void *buf, size_t len, int flags) {
     if (id < 0) { kfree(kbuf); current->t_errno = EBADF; return -1; }
     int ret = tcp_recv(id, kbuf, (int)len);
     if (ret < 0) { kfree(kbuf); current->t_errno = ECONNRESET; return -1; }
+    if (ret == 0) {
+        /* FIXED (v4.12.0): P1-36 (recv half) — see sys_read(): tcp_recv()
+         * returns 0 for "no buffered data" as well as for a consumed FIN, so
+         * only tcp_peer_closed() is a real EOF; an idle connection is EAGAIN. */
+        kfree(kbuf);
+        if (tcp_peer_closed(id)) return 0;
+        current->t_errno = EAGAIN;
+        return -1;
+    }
     if (ret > 0 && safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
         kfree(kbuf); current->t_errno = EFAULT; return -1;
     }
@@ -2549,7 +2913,11 @@ static long sys_recvfrom(int sockfd, void *buf, size_t len, int flags,
     uint16_t src_port = 0;
 
     int ret = udp_recvfrom(udp_port, kbuf, (int)len, src_ip, &src_port);
-    if (ret < 0) { kfree(kbuf); return 0; }  /* no data, return 0 */
+    /* FIXED (v4.12.0): P1-36 (recvfrom half) — "no data" used to return 0,
+     * a false EOF for the whole recvfrom() family.  EAGAIN for empty, 0 only
+     * for a genuine zero-length datagram (same policy as sys_read). */
+    if (ret < 0) { kfree(kbuf); current->t_errno = EAGAIN; return -1; }
+    if (ret == 0) { kfree(kbuf); return 0; }
 
     if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
         kfree(kbuf);
@@ -2638,6 +3006,10 @@ static long sys_nanosleep(const struct timespec *req, struct timespec *rem) {
     sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
     task_block_current();
     schedule();
+    /* FIXED (v4.11.0): P2-14 — if the wake was NOT the timer (signal), the
+     * absolute deadline is still armed; cancel it so a later unrelated block
+     * is not woken early by the tick scan. */
+    sleep_deadline_cancel();
 
     /* Check if we were woken by a signal */
     int interrupted = 0;
@@ -3090,7 +3462,12 @@ static long sys_ioctl(int fd, int request, void *arg) {
             if (!arg || !user_addr_range_ok(arg, sizeof(int))) {
                 current->t_errno = EFAULT; return -1;
             }
-            int avail = console_has_input() ? 1 : 0;
+            /* FIXED (v4.12.0): §6.A A1 — report the real number of bytes the
+             * console can deliver (queued line lengths + the line under edit)
+             * instead of the old "any input -> 1" placeholder, which made
+             * every FIONREAD-driven buffer sizing wrong. */
+            extern int console_available_bytes(void);
+            int avail = console_available_bytes();
             if (safe_copy_to_user(arg, &avail, sizeof(int)) != 0) {
                 current->t_errno = EFAULT; return -1;
             }
@@ -3154,14 +3531,18 @@ static short fd_poll_probe(int fd, short events);
 static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
     if (!fds || nfds <= 0) { current->t_errno = EINVAL; return -1; }
 
-    /* Guard against overflow in multiplication */
-    if (nfds > 16) nfds = 16;
+    /* FIXED (v4.11.0): §6.A — a request for more descriptors than the kernel
+     * fd table can hold (MAX_FDS=16) used to be silently clamped to 16, so
+     * poll() reported readiness for a subset and the caller believed the
+     * descriptors beyond the clamp were valid-but-idle.  Reject the request
+     * with EINVAL instead of lying about it. */
+    if (nfds > MAX_FDS) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(fds, (size_t)nfds * sizeof(struct pollfd))) {
         current->t_errno = EFAULT; return -1;
     }
 
     /* Simple poll: check each fd for readability */
-    struct pollfd kfds[16];
+    struct pollfd kfds[MAX_FDS];
     if (safe_copy_from_user(kfds, fds, (size_t)nfds * sizeof(struct pollfd)) != 0) {
         current->t_errno = EFAULT; return -1;
     }
@@ -3203,10 +3584,22 @@ static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
             /* Yield and retry after a short delay
              * FIXED (v4.6.0): RPT-§6.1 — task_block_current() removes the
              * task from the run queue atomically with TASK_BLOCKED; the
-             * PIT deadline scanner wakes it through task_wakeup(). */
+             * PIT deadline scanner wakes it through task_wakeup().
+             * FIXED (v4.11.0): P1-7/P1-8/P2-14 — the deadline must be
+             * counted in g_sleeping_tasks (sleepers_inc) or the tick scan is
+             * skipped when nothing else sleeps; an early wake must cancel
+             * it (sleep_deadline_cancel), and a pending signal must turn the
+             * wake into EINTR.  Without the signal check poll(..., -1) was
+             * unkillable. */
             current->sleep_until = perf.uptime_ticks + 1; /* ~10ms */
+            sleepers_inc();
             task_block_current();
             schedule();
+            sleep_deadline_cancel();
+            if (current->sig && signal_would_deliver(current)) {
+                current->t_errno = EINTR;
+                return -1;
+            }
             waited += 10;
             if (!timeout_neg && waited >= timeout_ms) break;
         }
@@ -3327,7 +3720,15 @@ static struct eventpoll *epoll_from_fd(int epfd) {
 }
 
 static long sys_epoll_create1(int size, int flags) {
-    (void)size; (void)flags;
+    (void)size;
+    /*
+     * FIXED (v4.11.0): §6.A — epoll_create1(EPOLL_CLOEXEC) used to be
+     * ignored, so the descriptor leaked into an exec'd image (the kernel has a
+     * real FD_CLOEXEC mechanism: file.c's fd_close_exec()).  Unknown flags
+     * are EINVAL as on Linux.
+     */
+    #define EPOLL_CLOEXEC 0x80000
+    if (flags & ~EPOLL_CLOEXEC) { current->t_errno = EINVAL; return -1; }
     for (int i = 0; i < MAX_EPOLLS; i++) {
         if (!g_epolls[i].used) {
             memset(&g_epolls[i], 0, sizeof(g_epolls[i]));
@@ -3339,6 +3740,7 @@ static long sys_epoll_create1(int size, int flags) {
                 current->t_errno = EMFILE;
                 return -1;
             }
+            if (flags & EPOLL_CLOEXEC) fd_set_flags(current, fd, FD_CLOEXEC);
             return fd;
         }
     }
@@ -3460,12 +3862,21 @@ static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
         }
 
         uint64_t t0 = perf.uptime_ticks;
+        /*
+         * FIXED (v4.11.0): P1-7/P2-14 — exactly ONE deadline and ONE
+         * sleepers_inc() per blocking round.  The old code incremented the
+         * sleeping count in the timeout branch and again in the
+         * waiter-table-full branch (which overwrote the first deadline), so
+         * the count drifted and only one of the two paired decrements could
+         * ever happen.
+         */
+        int have_deadline = 0;
         if (!timeout_neg) {
             int remaining = timeout_ms - (int)elapsed_ms;
             uint64_t ticks = (uint64_t)((remaining + 9) / 10);
             if (ticks == 0) ticks = 1;
             current->sleep_until = t0 + ticks;
-            sleepers_inc();          /* PERF-SLEEP-GUARD */
+            have_deadline = 1;
         } else {
             current->sleep_until = 0;
         }
@@ -3473,13 +3884,17 @@ static long sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
             /* Waiter table full: degrade to a 10 ms timed re-scan rather
              * than sleeping where no wakeup can ever reach us. */
             current->sleep_until = t0 + 1;
-            sleepers_inc();
+            have_deadline = 1;
         }
+        if (have_deadline) sleepers_inc();   /* PERF-SLEEP-GUARD */
 
         /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
         task_block_current();
         schedule();
         if (registered) net_poll_waiter_remove(current);
+        /* FIXED (v4.11.0): P2-14 — cancel the deadline if the wake came from
+         * the network readiness queue (or a signal) rather than the timer. */
+        sleep_deadline_cancel();
 
         uint64_t delta = perf.uptime_ticks - t0;
         if (delta > 0) elapsed_ms += (int64_t)delta * 10;
@@ -3541,7 +3956,14 @@ static long sys_shutdown(int sockfd, int how) {
     int id = fd_tcp_id(current, sockfd);
     if (id < 0) { current->t_errno = EBADF; return -1; }
     int ret = tcp_shutdown(id, how);
-    if (ret < 0) { current->t_errno = ENOTCONN; return -1; }
+    if (ret < 0) {
+        /* FIXED (v4.11.0): §6.A — report the real failure instead of
+         * mapping every error to ENOTCONN.  tcp_shutdown() returns -EINVAL
+         * for a bad `how` and -ENOTCONN when the socket never connected;
+         * ENOTCONN also covers the "socket vanished" case. */
+        current->t_errno = (ret == -EINVAL) ? EINVAL : ENOTCONN;
+        return -1;
+    }
     return 0;
 }
 
@@ -3842,6 +4264,9 @@ static long k_readlink(const char *kpath, char *buf, size_t bufsize) {
 
 static long sys_readlink(const char *path, char *buf, size_t bufsize) {
     if (!path || !buf) { current->t_errno = EFAULT; return -1; }
+    /* FIXED (v4.11.0): P0-3 follow-up — POSIX/Linux reject a zero-length
+     * readlink buffer with EINVAL (see sys_readlinkat). */
+    if (bufsize == 0) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(buf, bufsize)) { current->t_errno = EFAULT; return -1; }
     char kpath[256];
     int len = strncpy_from_user(kpath, path, sizeof(kpath) - 1);
@@ -3854,22 +4279,14 @@ static long sys_readlink(const char *path, char *buf, size_t bufsize) {
  * SYS_SYMLINK — Create a symbolic link
  * ================================================================ */
 static long k_symlink(const char *ktarget, int tlen, const char *klink) {
-    /* FIXED (v4.2.9): BUG-SYMLINK — Create symlink inode with target stored */
-    /* Create the symlink file and store the target in the inode */
-    struct file *f = vfs_open(klink, O_CREAT | O_WRONLY);
-    if (!f) { current->t_errno = EACCES; return -1; }
-    /* Store the target path in the inode's symlink_target field */
-    if (f->inode) {
-        if (f->inode->symlink_target) {
-            kfree(f->inode->symlink_target);
-        }
-        f->inode->symlink_target = (char *)kmalloc((size_t)(tlen + 1));
-        if (f->inode->symlink_target) {
-            memcpy(f->inode->symlink_target, ktarget, (size_t)(tlen + 1));
-        }
-    }
-    vfs_close(f);
-    return 0;
+    /* FIXED (v4.2.9): BUG-SYMLINK — Create symlink inode with target stored.
+     * FIXED (v4.11.0): AUDIT-FOLLOWUP — creation is done by vfs_symlink().
+     * The old code called vfs_open(klink, O_CREAT|O_WRONLY), but vfs_open()
+     * has no O_CREAT branch, so creating a NEW link always returned NULL and
+     * both sys_symlink()/sys_symlinkat() reported EACCES.  vfs_symlink()
+     * creates the inode through the parent directory op and tags it with
+     * ->symlink_target, which is exactly what lookup/readlink consume. */
+    return (long)vfs_symlink(ktarget, tlen, klink);
 }
 
 static long sys_symlink(const char *target, const char *linkpath) {
@@ -3889,7 +4306,7 @@ static long sys_symlink(const char *target, const char *linkpath) {
  * SYS_GETPPID — Get parent process ID
  * ================================================================ */
 static long sys_getppid(void) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
     if (!current->parent) return 0;  /* init has no parent */
     return current->parent->pid;
 }
@@ -4045,7 +4462,7 @@ static long sys_setpgid(int pid, int pgid) {
  * (was "return pid").  POSIX: a process-group leader gets EPERM.
  * ================================================================ */
 static long sys_setsid(void) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
     if (current->pgid == current->pid) {
         /* Already a process-group leader — POSIX forbids setsid. */
         current->t_errno = EPERM;
@@ -4065,7 +4482,7 @@ static int  task_nice_of(struct task_struct *t);
 static void task_set_nice(struct task_struct *t, int nice);
 
 static long sys_nice(int inc) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
     int target = task_nice_of(current) + inc;
     if (target < -20) target = -20;
     if (target > 19) target = 19;
@@ -4080,7 +4497,7 @@ static long sys_nice(int inc) {
  * SYS_BRK — Change program break (data segment end)
  * ================================================================ */
 static long sys_brk(void *addr) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
     if (!addr) {
         /* Return current brk */
         return (long)current->brk;
@@ -4104,21 +4521,36 @@ static long sys_brk(void *addr) {
      * FIXED (v4.5.1): PERF-BRK — vma_register_brk() extends the heap
      * VMA in place instead of prepending a duplicate per brk() call. */
     if (new_brk > current->brk) {
+        /* FIXED (v4.11.0): P1-15 — honour RLIMIT_AS on heap growth. */
+        if (!rlimit_as_allows(current, new_brk - current->brk)) {
+            current->t_errno = ENOMEM;
+            return -1;
+        }
         vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
     /* FIXED (v4.2.8): BUG-BRK-UNMAP — Unmap pages when shrinking brk.
      * FIXED (v4.6.0): RPT-§4.5 — and drop each page reference through
      * page_ref_dec(); ignoring the count here leaked pages (or freed
-     * pages still mapped in a fork child). */
+     * pages still mapped in a fork child).
+     * FIXED (v4.11.0): P0-5 closure — confirmed-release batch (see
+     * tlb_confirm_and_release); an unconfirmed batch is leaked, not freed. */
     if (new_brk < current->brk) {
         uint64_t unmap_start = (new_brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
         uint64_t unmap_end = (current->brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        uint64_t rel_pa[TLB_RELEASE_BATCH];
+        int rel_n = 0;
         for (uint64_t va = unmap_start; va < unmap_end; va += PAGE_SIZE) {
             uint64_t pte = mmap_peek_pte(current->cr3, va);
             unmap_page(current->cr3, va);
-            if (pte & PTE_PRESENT) page_ref_dec(pte & PTE_ADDR_MASK);
+            if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
+                rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+                if (rel_n == TLB_RELEASE_BATCH) {
+                    tlb_confirm_and_release(rel_pa, &rel_n);
+                }
+            }
         }
+        tlb_confirm_and_release(rel_pa, &rel_n);
         vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
@@ -4131,7 +4563,7 @@ static long sys_brk(void *addr) {
  * often implemented in libc)
  * ================================================================ */
 static long sys_sbrk(intptr_t increment) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
 
     if (increment == 0) return (long)current->brk;
 
@@ -4157,6 +4589,11 @@ static long sys_sbrk(intptr_t increment) {
 
     /* Allocate pages for the heap expansion */
     if (increment > 0) {
+        /* FIXED (v4.11.0): P1-15 — honour RLIMIT_AS before allocating. */
+        if (!rlimit_as_allows(current, (uint64_t)increment)) {
+            current->t_errno = ENOMEM;
+            return -1;
+        }
         /*
          * FIXED (v4.7.2): only map the pages that are *entirely* above the
          * old break, and skip pages that are already mapped.
@@ -4188,11 +4625,18 @@ static long sys_sbrk(intptr_t increment) {
 
             void *phys = alloc_page();
             if (!phys) {
+                /* FIXED (v4.11.0): P0-5 closure — confirmed-release batch. */
+                uint64_t rel_pa[TLB_RELEASE_BATCH];
+                int rel_n = 0;
                 for (size_t j = 0; j < alloced_count; j++) {
                     uint64_t jva = first_va + j * PAGE_SIZE;
                     unmap_page(current->cr3, jva);
-                    page_ref_dec((uint64_t)(uintptr_t)alloced_pages[j]);
+                    rel_pa[rel_n++] = (uint64_t)(uintptr_t)alloced_pages[j];
+                    if (rel_n == TLB_RELEASE_BATCH) {
+                        tlb_confirm_and_release(rel_pa, &rel_n);
+                    }
                 }
+                tlb_confirm_and_release(rel_pa, &rel_n);
                 kfree(alloced_pages);
                 current->t_errno = ENOMEM; return -1;
             }
@@ -4200,11 +4644,18 @@ static long sys_sbrk(intptr_t increment) {
             if (map_page(current->cr3, va, (uint64_t)(uintptr_t)phys,
                          PTE_USER | PTE_RW) != 0) {
                 page_ref_dec((uint64_t)(uintptr_t)phys);
+                /* FIXED (v4.11.0): P0-5 closure — confirmed-release batch. */
+                uint64_t rel_pa[TLB_RELEASE_BATCH];
+                int rel_n = 0;
                 for (size_t j = 0; j < alloced_count; j++) {
                     uint64_t jva = first_va + j * PAGE_SIZE;
                     unmap_page(current->cr3, jva);
-                    page_ref_dec((uint64_t)(uintptr_t)alloced_pages[j]);
+                    rel_pa[rel_n++] = (uint64_t)(uintptr_t)alloced_pages[j];
+                    if (rel_n == TLB_RELEASE_BATCH) {
+                        tlb_confirm_and_release(rel_pa, &rel_n);
+                    }
                 }
+                tlb_confirm_and_release(rel_pa, &rel_n);
                 kfree(alloced_pages);
                 current->t_errno = ENOMEM; return -1;
             }
@@ -4226,11 +4677,20 @@ static long sys_sbrk(intptr_t increment) {
          * never unmaps the page that still contains live heap.
          */
         uint64_t page_end = (new_brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        /* FIXED (v4.11.0): P0-5 closure — confirmed-release batch. */
+        uint64_t rel_pa[TLB_RELEASE_BATCH];
+        int rel_n = 0;
         for (uint64_t va = page_end; va < old_brk; va += PAGE_SIZE) {
             uint64_t pte = pagetable_get_pte(current->cr3, va);
             unmap_page(current->cr3, va);
-            if (pte & PTE_PRESENT) page_ref_dec(pte & PTE_ADDR_MASK);
+            if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
+                rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+                if (rel_n == TLB_RELEASE_BATCH) {
+                    tlb_confirm_and_release(rel_pa, &rel_n);
+                }
+            }
         }
+        tlb_confirm_and_release(rel_pa, &rel_n);
         /* Keep the heap VMA in step with the new break. */
         vma_unmap_range(current, page_end, old_brk);
         vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
@@ -4244,7 +4704,7 @@ static long sys_sbrk(intptr_t increment) {
  * SYS_GETENV — Get environment variable value
  * ================================================================ */
 static long sys_getenv(const char *name, char *value, size_t size) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
     if (!name || !value || size == 0) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(name, 1) || !user_addr_range_ok(value, size)) {
         current->t_errno = EFAULT; return -1;
@@ -4290,7 +4750,7 @@ static long sys_getenv(const char *name, char *value, size_t size) {
  * SYS_SETENV — Set environment variable value
  * ================================================================ */
 static long sys_setenv(const char *name, const char *value) {
-    if (!current) { current->t_errno = ESRCH; return -1; }
+    if (!current) return -1;   /* FIXED (v4.12.0): §6.A A6 — the guard used to dereference the pointer it had just proved NULL */
     if (!name || !value) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(name, 1) || !user_addr_range_ok(value, 1)) {
         current->t_errno = EFAULT; return -1;
@@ -4355,6 +4815,10 @@ static long sys_madvise(void *addr, size_t length, int advice) {
         uint64_t end = ((uint64_t)addr + length + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
         spin_lock((spinlock_t *)&current->vma_lock);
+        /* FIXED (v4.11.0): P0-5 closure — release only after a confirmed
+         * TLB invalidation; unconfirmed batches are leaked, not freed. */
+        uint64_t rel_pa[TLB_RELEASE_BATCH];
+        int rel_n = 0;
         struct vm_area *vma = current->vm_areas;
         while (vma) {
             if (!vma->vm_file) {
@@ -4366,12 +4830,18 @@ static long sys_madvise(void *addr, size_t length, int advice) {
                         unmap_page(current->cr3, p);
                         /* FIXED (v4.6.0): RPT-§4.5 — drop the reference
                          * instead of freeing a possibly shared page. */
-                        page_ref_dec(pte & PTE_ADDR_MASK);
+                        if (pte & PTE_ADDR_MASK) {
+                            rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+                            if (rel_n == TLB_RELEASE_BATCH) {
+                                tlb_confirm_and_release(rel_pa, &rel_n);
+                            }
+                        }
                     }
                 }
             }
             vma = vma->next;
         }
+        tlb_confirm_and_release(rel_pa, &rel_n);
         spin_unlock((spinlock_t *)&current->vma_lock);
         return 0;
     }
@@ -4890,7 +5360,6 @@ long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
     FD_ZERO(&result_write);
     FD_ZERO(&result_except);
 
-    struct file *filp;
     int ready = 0;
 
     /* FIXED (v4.2.8): BUG-SELECT-TIMEOUT — Spin-wait with re-scan on timeout */
@@ -4914,57 +5383,48 @@ long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
         FD_ZERO(&result_except);
 
         for (int fd = 0; fd < nfds; fd++) {
-        if (pr && FD_ISSET(fd, pr)) {
-            /* AF_UNIX (v4.2.6): Check Unix domain socket */
-            struct unix_sock *usk = fd_to_unix_sock(fd);
-            if (usk) {
-                if (unix_poll(usk, POLLIN)) {
-                    FD_SET(fd, &result_read);
-                    ready++;
-                }
-            } else {
-                /* FIXED (v4.2.4): Use fd_get() instead of current->files[fd].
-                 * task_struct has fd_table, not files.  Using current->files
-                 * would cause a compilation error.  (BUG-SELECT-FILES) */
-                filp = (struct file *)fd_get(current, fd);
-                if (filp && filp->inode) {
-                    /* A file that exists is always "readable" in our simple model.
-                     * For sockets, check if there's pending data. */
+            /*
+             * FIXED (v4.11.0): §6.A — use the SAME readiness probe as
+             * poll()/epoll_wait().  The old code treated any existing
+             * inode as "readable" (ignoring offset vs size) and knew
+             * nothing about TCP/UDP descriptors, so select() and poll()
+             * disagreed about the same descriptor: a regular file at EOF
+             * was reported readable forever, and a socket with queued data
+             * was reported NOT readable by select().  A hangup/error is
+             * mapped to the read set, as POSIX requires.
+             */
+            if (pr && FD_ISSET(fd, pr)) {
+                short rev = fd_poll_probe(fd, POLLIN);
+                if (rev & (POLLIN | POLLHUP | POLLERR)) {
                     FD_SET(fd, &result_read);
                     ready++;
                 }
             }
-        }
-        if (pw && FD_ISSET(fd, pw)) {
-            /* AF_UNIX (v4.2.6): Check Unix domain socket */
-            struct unix_sock *usk = fd_to_unix_sock(fd);
-            if (usk) {
-                if (unix_poll(usk, POLLOUT)) {
-                    FD_SET(fd, &result_write);
-                    ready++;
-                }
-            } else {
-                filp = (struct file *)fd_get(current, fd);
-                if (filp && filp->inode) {
-                    /* A file that exists is always "writable" in our simple model */
+            if (pw && FD_ISSET(fd, pw)) {
+                short rev = fd_poll_probe(fd, POLLOUT);
+                if (rev & (POLLOUT | POLLHUP | POLLERR)) {
                     FD_SET(fd, &result_write);
                     ready++;
                 }
             }
+            if (pe && FD_ISSET(fd, pe)) {
+                /* Exceptfds: no exceptional conditions in our simple model */
+            }
         }
-        if (pe && FD_ISSET(fd, pe)) {
-            /* Exceptfds: no exceptional conditions in our simple model */
-        }
-    }
 
         if (ready > 0 || timeout_ms == 0) break;
 
         if (timeout_neg || waited < timeout_ms) {
             /* Yield and retry after a short delay
-             * FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
+             * FIXED (v4.6.0): RPT-§6.1 — atomic block protocol.
+             * FIXED (v4.11.0): P1-7/P2-14 — pair the deadline with
+             * sleepers_inc() (otherwise a select with no other sleeper never
+             * times out) and cancel it on an early wake. */
             current->sleep_until = perf.uptime_ticks + 1; /* ~10ms */
+            sleepers_inc();
             task_block_current();
             schedule();
+            sleep_deadline_cancel();
             /* Check for pending signals */
             if (current->sig && signal_would_deliver(current)) {
                 current->t_errno = EINTR; return -1;
@@ -5934,6 +6394,9 @@ static long sys_futex(int *uaddr, int futex_op, int val,
 
         /* FIXED (v4.6.0): RPT-§6.1 — atomic block protocol. */
         schedule();
+        /* FIXED (v4.11.0): P2-14 — a FUTEX_WAKE wake leaves the timeout
+         * deadline armed; cancel it (and keep the sleepers count paired). */
+        sleep_deadline_cancel();
         /* FUTEX-002: distinguish the wake reason before unlinking. */
         int woken_by_wake = (timeout != NULL) ? futex_was_woken(current) : 1;
         /* Remove from waiter list after waking */
@@ -6130,12 +6593,22 @@ static long sys_tgkill(int tgid, int tid, int sig) {
  * ================================================================ */
 static long sys_sched_setaffinity(int pid, unsigned int cpusetsize,
                                   const uint64_t *mask) {
-    (void)cpusetsize;
-    if (!mask || !user_addr_range_ok((void *)mask, sizeof(uint64_t))) {
+    if (!mask) { current->t_errno = EFAULT; return -1; }
+    /*
+     * FIXED (v4.11.0): §6.A — honour cpusetsize instead of always reading 8
+     * bytes.  Linux: the buffer may be smaller than the kernel mask (upper
+     * CPUs then default to zero) but not zero-sized; bits beyond the supplied
+     * buffer are never read.  This kernel has at most 64 CPU bits, so the
+     * copy is capped at 8 bytes.
+     */
+    if (cpusetsize == 0) { current->t_errno = EINVAL; return -1; }
+    size_t ksz = (cpusetsize > sizeof(uint64_t)) ? sizeof(uint64_t)
+                                                 : (size_t)cpusetsize;
+    if (!user_addr_range_ok((void *)mask, ksz)) {
         current->t_errno = EFAULT; return -1;
     }
-    uint64_t k_mask;
-    if (safe_copy_from_user(&k_mask, mask, sizeof(uint64_t)) != 0) {
+    uint64_t k_mask = 0;
+    if (safe_copy_from_user(&k_mask, mask, ksz) != 0) {
         current->t_errno = EFAULT; return -1;
     }
 
@@ -6203,8 +6676,14 @@ static long sys_sched_setaffinity(int pid, unsigned int cpusetsize,
  * ================================================================ */
 static long sys_sched_getaffinity(int pid, unsigned int cpusetsize,
                                   uint64_t *mask) {
-    (void)cpusetsize;
-    if (!mask || !user_addr_range_ok(mask, sizeof(uint64_t))) {
+    if (!mask) { current->t_errno = EFAULT; return -1; }
+    /* FIXED (v4.11.0): §6.A — honour cpusetsize (the caller's buffer size);
+     * Linux returns the mask truncated to that size and never writes past
+     * it. */
+    if (cpusetsize == 0) { current->t_errno = EINVAL; return -1; }
+    size_t ksz = (cpusetsize > sizeof(uint64_t)) ? sizeof(uint64_t)
+                                                 : (size_t)cpusetsize;
+    if (!user_addr_range_ok(mask, ksz)) {
         current->t_errno = EFAULT; return -1;
     }
 
@@ -6218,13 +6697,14 @@ static long sys_sched_getaffinity(int pid, unsigned int cpusetsize,
 
     /* FIXED (v4.3.8): SCHED-001 — Return cpu_affinity, defaulting to all CPUs */
     uint64_t k_mask = target->cpu_affinity ? target->cpu_affinity : ~0ULL;
-    if (safe_copy_to_user(mask, &k_mask, sizeof(uint64_t)) != 0) {
+    /* FIXED (v4.11.0): §6.A — write only the caller's requested size (ksz). */
+    if (safe_copy_to_user(mask, &k_mask, ksz) != 0) {
         if (target != current) task_put(target);
         current->t_errno = EFAULT; return -1;
     }
 
     if (target != current) task_put(target);
-    return sizeof(uint64_t);
+    return (long)ksz;
 }
 
 /* ================================================================
@@ -6347,10 +6827,29 @@ static long sys_linkat(int olddirfd, const char *oldpath,
  * ================================================================ */
 static long sys_symlinkat(const char *target, int newdirfd,
                           const char *linkpath) {
-    char klink[256];
+    /* FIXED (v4.11.0): P0-3 — `target` is a USER pointer: the old code fed it
+     * straight to strlen() and to k_symlink() (which memcpy()s from it), so a
+     * user pointer either tripped SMAP (valid pointer: process killed) or a
+     * kernel not-present #PF (bogus pointer: machine panic).  Copy it into a
+     * kernel buffer exactly like sys_symlink() does.  A 256-byte kernel path
+     * buffer is the same bound every other path syscall uses; a target that
+     * does not fit fails with ENAMETOOLONG (POSIX) instead of being silently
+     * truncated. */
+    char ktarget[256], klink[256];
+    if (!target) { current->t_errno = EFAULT; return -1; }
+    int tlen = strncpy_from_user(ktarget, target, sizeof(ktarget));
+    if (tlen < 0) { current->t_errno = EFAULT; return -1; }
+    if (tlen >= (int)sizeof(ktarget)) {
+        current->t_errno = ENAMETOOLONG;
+        return -1;
+    }
+    ktarget[tlen] = '\0';   /* strncpy_from_user() already NUL-terminates */
+
     if (sys_resolve_dirfd_path(newdirfd, linkpath, klink, sizeof(klink)) != 0)
         return -1;
-    return k_symlink(target, (int)strlen(target), klink);
+    /* k_symlink() stores tlen+1 bytes, matching sys_symlink()'s convention:
+     * tlen is the length INCLUDING the NUL that strncpy_from_user() reports. */
+    return k_symlink(ktarget, tlen, klink);
 }
 
 /* ================================================================
@@ -6358,6 +6857,16 @@ static long sys_symlinkat(const char *target, int newdirfd,
  * FIXED (v4.5.1): P0-AT — real dirfd resolution.
  * ================================================================ */
 static long sys_readlinkat(int dirfd, const char *path, char *buf, size_t bufsize) {
+    /* FIXED (v4.11.0): P0-3 follow-up — validate the destination up front.
+     * k_readlink() copies through safe_copy_to_user(), which re-validates the
+     * range, but a zero-sized buffer used to compute copy_len = bufsize - 1
+     * (SIZE_MAX) and always fail with EFAULT; POSIX (and Linux) reject a
+     * zero-length readlink buffer with EINVAL.  An unmapped/oversized buffer
+     * is reported as EFAULT before any lookup is attempted. */
+    if (!buf) { current->t_errno = EFAULT; return -1; }
+    if (bufsize == 0) { current->t_errno = EINVAL; return -1; }
+    /* Only the bytes actually copied are validated (k_readlink ->
+     * safe_copy_to_user), so a large bufsize with a valid buffer still works. */
     char kpath[256];
     if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
         return -1;
@@ -6546,12 +7055,29 @@ static long sys_name_to_handle_at(int dirfd, const char *path,
 #define PR_SET_NAME      15
 #define PR_GET_NAME      16
 
+/* Linux seccomp ABI: prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog). */
+#define SECCOMP_MODE_DISABLED 0
+#define SECCOMP_MODE_FILTER   2
+
 static long sys_prctl(int option, unsigned long arg2, unsigned long arg3,
                       unsigned long arg4, unsigned long arg5) {
-    (void)arg3; (void)arg4; (void)arg5;
+    (void)arg4; (void)arg5;
     switch (option) {
     case PR_SET_SECCOMP:
-        return seccomp_set_filter_prctl((struct sock_fprog *)arg2);
+        /*
+         * FIXED (v4.11.0): §6.A — match the Linux ABI.  The mode is arg2 and
+         * the struct sock_fprog pointer is arg3; the old code treated arg2 as
+         * the pointer, so a real seccomp(2)-style caller
+         * (arg2 == SECCOMP_MODE_FILTER == 2) was always rejected with EFAULT.
+         * Only FILTER mode is implemented; MODE_DISABLED/STRICT are refused
+         * with EINVAL (strict mode is not implemented — accepting it without
+         * arming a filter would be a fake sandbox).
+         */
+        if (arg2 == SECCOMP_MODE_FILTER) {
+            return seccomp_set_filter_prctl((struct sock_fprog *)arg3);
+        }
+        current->t_errno = EINVAL;
+        return -1;
 
     case PR_SET_NAME: {
         if (!arg2) { current->t_errno = EFAULT; return -1; }
@@ -6805,7 +7331,12 @@ static long sys_getsid(int pid) {
     if (pid == 0) return current->session_id;
     struct task_struct *t = task_get_by_pid(pid);
     if (!t) { current->t_errno = ESRCH; return -1; }
-    return t->session_id;
+    /* FIXED (v4.11.0): P1-12 — release the reference taken by
+     * task_get_by_pid(); without the put every getsid() on another task
+     * pinned it as a permanent zombie and leaked PID slots. */
+    long sid = t->session_id;
+    task_put(t);
+    return sid;
 }
 
 /* clock_getres -> 10 ms (100 Hz tick) */
@@ -6844,16 +7375,23 @@ static long sys_renameat(int olddirfd, const char *oldpath,
 #define AT_SYMLINK_NOFOLLOW 0x100
 static long sys_newfstatat(int dirfd, const char *path,
                            struct kstat_ext *buf, int flags) {
+    /* FIXED (v4.11.0): P0-4 — `path[0]` read user memory directly.  A valid
+     * but unmapped user pointer produced a kernel-mode not-present #PF
+     * (panic), and a valid mapped pointer produced an SMAP violation (process
+     * killed).  Copy the path into a kernel buffer first and classify the
+     * ABSOLUTE/relative case on the kernel copy. */
+    if (!path) { current->t_errno = EFAULT; return -1; }
     char kpath[256];
-    if (path && path[0] != '/') {
+    int len = strncpy_from_user(kpath, path, sizeof(kpath));
+    if (len < 0) { current->t_errno = EFAULT; return -1; }
+    if (len >= (int)sizeof(kpath)) { current->t_errno = ENAMETOOLONG; return -1; }
+    kpath[len] = '\0';   /* strncpy_from_user() already NUL-terminates */
+    if (kpath[0] != '/') {
+        /* Re-resolve through dirfd; the kernel copy above already proved the
+         * user pointer readable, and sys_resolve_dirfd_path() validates the
+         * (possibly changed) bytes again through strncpy_from_user(). */
         if (sys_resolve_dirfd_path(dirfd, path, kpath, sizeof(kpath)) != 0)
             return -1;
-    } else {
-        const char *src = path;
-        if (!src) { current->t_errno = EFAULT; return -1; }
-        int len = strncpy_from_user(kpath, src, sizeof(kpath) - 1);
-        if (len < 0) { current->t_errno = EFAULT; return -1; }
-        kpath[len] = '\0';
     }
     if (flags & AT_SYMLINK_NOFOLLOW) return k_stat(kpath, buf, 0);
     return k_stat(kpath, buf, 1);
@@ -6973,7 +7511,11 @@ static long sys_getpriority(int which, int who) {
     struct task_struct *t = nice_target(which, who);
     if (!t) { current->t_errno = ESRCH; return -1; }
     /* Linux returns 20 - nice so the value is always positive. */
-    return (long)(20 - task_nice_of(t));
+    long val = (long)(20 - task_nice_of(t));
+    /* FIXED (v4.11.0): P1-12 — nice_target(who != 0) returns a task with a
+     * reference (task_get_by_pid); release it or the target leaks its PID. */
+    if (who != 0) task_put(t);
+    return val;
 }
 
 static long sys_setpriority(int which, int who, int prio) {
@@ -6981,15 +7523,21 @@ static long sys_setpriority(int which, int who, int prio) {
     if (prio > 19) prio = 19;
     struct task_struct *t = nice_target(which, who);
     if (!t) { current->t_errno = ESRCH; return -1; }
+    long ret = 0;
     if (t != current && current->euid != 0) {
-        current->t_errno = EPERM; return -1;
+        current->t_errno = EPERM;
+        ret = -1;
+    } else if (prio < task_nice_of(t) && current->euid != 0) {
+        /* Raising your own priority (lower nice) also needs privilege. */
+        current->t_errno = EACCES;
+        ret = -1;
+    } else {
+        task_set_nice(t, prio);
     }
-    /* Raising your own priority (lower nice) also needs privilege. */
-    if (prio < task_nice_of(t) && current->euid != 0) {
-        current->t_errno = EACCES; return -1;
-    }
-    task_set_nice(t, prio);
-    return 0;
+    /* FIXED (v4.11.0): P1-12 — drop the nice_target() reference on every
+     * exit path (the old code leaked it on success and on both failures). */
+    if (who != 0) task_put(t);
+    return ret;
 }
 
 /* personality: track a single global persona */
@@ -7153,6 +7701,8 @@ static long sys_capget(void *hdr, void *data) {
     d.eff[1]  = (uint32_t)(t->cap_effective >> 32);
     d.perm[0] = (uint32_t)(t->cap_permitted & 0xFFFFFFFFu);
     d.perm[1] = (uint32_t)(t->cap_permitted >> 32);
+    /* FIXED (v4.11.0): P1-12 — release the cap_target() reference. */
+    if (h.pid != 0) task_put(t);
     if (safe_copy_to_user(data, &d, sizeof(d)) != 0) {
         current->t_errno = EFAULT; return -1;
     }
@@ -7179,20 +7729,28 @@ static long sys_capset(void *hdr, const void *data) {
     }
     struct task_struct *t = cap_target(h.pid);
     if (!t) { current->t_errno = ESRCH; return -1; }
+    long ret = 0;
     if (t != current && current->euid != 0) {
         /* Changing another process's capabilities needs privilege; this
          * kernel models that as euid 0 (see capability.c). */
-        current->t_errno = EPERM; return -1;
+        current->t_errno = EPERM;
+        ret = -1;
+        goto out;
     }
 
     uint64_t new_eff  = ((uint64_t)d.eff[1] << 32) | d.eff[0];
     uint64_t new_perm = ((uint64_t)d.perm[1] << 32) | d.perm[0];
     /* You may only narrow: every requested bit must already be permitted. */
-    if (new_eff & ~t->cap_permitted) { current->t_errno = EPERM; return -1; }
-    if (new_perm & ~t->cap_permitted) { current->t_errno = EPERM; return -1; }
+    if (new_eff & ~t->cap_permitted) { current->t_errno = EPERM; ret = -1; goto out; }
+    if (new_perm & ~t->cap_permitted) { current->t_errno = EPERM; ret = -1; goto out; }
     t->cap_effective = new_eff;
     t->cap_permitted = new_perm;
-    return 0;
+out:
+    /* FIXED (v4.11.0): P1-12 — release the cap_target() reference on every
+     * exit path (skip when the target was `current`, which carries no
+     * extra reference). */
+    if (h.pid != 0) task_put(t);
+    return ret;
 }
 
 /*
@@ -8005,8 +8563,13 @@ void syscall_trap(struct trapframe *tf) {
          * current->t_errno with NO path back to user space (audit finding:
          * userspace could never observe errno).  Convert the convention:
          * handlers return -1 + t_errno; user space now receives -errno,
-         * which libc.c exposes via errno. */
-        if (ret == -1 && current && current->t_errno != 0) {
+         * which libc.c exposes via errno.
+         * FIXED (v4.11.0): P1-14 — a handler that returns -1 without setting
+         * errno used to leak a bare -1 to user space (libc then read a stale
+         * errno).  Fill in a conservative EINVAL fallback so the -1/errno
+         * contract always holds. */
+        if (ret == -1 && current) {
+            if (current->t_errno == 0) current->t_errno = EINVAL;
             ret = -current->t_errno;
         }
         tf->rax = (uint64_t)ret;

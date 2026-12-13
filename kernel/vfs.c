@@ -983,6 +983,27 @@ struct inode *vfs_lookup_nofollow(const char *path) {
  * vfs_open / vfs_read / vfs_write / vfs_close
  * ================================================================ */
 
+/*
+ * vfs_access_bits — the permission class that applies to the caller.
+ *
+ * FIXED (v4.11.0): AUDIT-P2-25 — the old check tested "any of the 0444/0222
+ * bits", so a file created with mode 0700 was readable (and a 0444 file
+ * writable) by every user, and the per-inode uid/gid fields had no consumer
+ * at all.  POSIX semantics are now applied: root bypasses the permission
+ * bits, otherwise the owner/group/other class selected by the caller's
+ * effective ids is the only one that decides (no fallback from owner to
+ * group, as POSIX specifies).  A kernel-internal open (no current task, e.g.
+ * mount-time file creation) is allowed.
+ */
+static int vfs_access_bits(const struct inode *inode) {
+    struct task_struct *t = current;
+    if (!t) return 7;
+    if (t->euid == 0) return 7;             /* root: DAC bypass (POSIX) */
+    if ((int)t->euid == inode->uid) return (inode->mode >> 6) & 7;
+    if ((int)t->egid == inode->gid) return (inode->mode >> 3) & 7;
+    return inode->mode & 7;
+}
+
 struct file *vfs_open(const char *path, int flags) {
     /* FIXED (v4.6.0): RPT-§10.1 — resolve with a held inode reference.  The
      * old code did vfs_lookup() (borrowed) and only later touched
@@ -998,16 +1019,18 @@ struct file *vfs_open(const char *path, int flags) {
      * re-opening the file to everyone.  O_ACCMODE decoding was wrong for
      * O_RDWR (it tested the value as a bitmask and skipped the read bit). */
     {
+        /* FIXED (v4.11.0): AUDIT-P2-25 — owner/group/other class check
+         * instead of "any bit set".  See vfs_access_bits(). */
         int access_mode = flags & 3;   /* O_ACCMODE */
-        int mode = inode->mode;
+        int bits = vfs_access_bits(inode);
         if ((access_mode == O_RDONLY || access_mode == O_RDWR) &&
-            (mode & 0444) == 0) {
+            (bits & 4) == 0) {
             vfs_iput(inode);
             vfs_set_errno(EACCES);
             return NULL;
         }
         if ((access_mode == O_WRONLY || access_mode == O_RDWR) &&
-            (mode & 0222) == 0) {
+            (bits & 2) == 0) {
             vfs_iput(inode);
             vfs_set_errno(EACCES);
             return NULL;
@@ -1099,6 +1122,13 @@ ssize_t vfs_read(struct file *filp, void *buf, size_t count) {
                 vfs_iobuf_free(&iobuf);
                 break;
             }
+            /* FIXED (v4.11.0): AUDIT-P2-35 — a filesystem that reports more
+             * bytes than the chunk it was given would make `remaining`
+             * underflow and turn the loop into a huge-size request. */
+            if ((size_t)n > chunk) {
+                vfs_iobuf_free(&iobuf);
+                return (total > 0) ? total : -1;
+            }
 
             /* Copy from kernel buffer to user space with SMAP protection */
             if (vfs_copy_to_user_safe((char *)buf + total, &iobuf, (size_t)n) < 0) {
@@ -1155,6 +1185,11 @@ ssize_t vfs_write(struct file *filp, const void *buf, size_t count) {
                 vfs_iobuf_free(&iobuf);
                 break;
             }
+            /* FIXED (v4.11.0): AUDIT-P2-35 — see vfs_read(). */
+            if ((size_t)n > chunk) {
+                vfs_iobuf_free(&iobuf);
+                return (total > 0) ? total : -1;
+            }
 
             vfs_iobuf_free(&iobuf);
             total += n;
@@ -1177,11 +1212,24 @@ int vfs_close(struct file *filp) {
      * a plain --, while vfs_file_dup() incremented it atomically; two CPUs
      * closing shared fds could both see "last reference" and double-free.
      * Fetch-and-subtract makes the last-close determination atomic.
-     * old <= 1 means this call owns the last reference (old == 0 is a file
-     * created outside vfs_open by legacy callers such as pipe.c, which do
-     * not initialise the field). */
+     * old == 1 means this call owns the last reference.  Every creator now
+     * initialises refcount to 1, so old <= 0 can only mean a second close of
+     * an already-released file (handled below). */
     int old = __sync_fetch_and_sub(&filp->refcount, 1);
     if (old > 1) return 0;
+    if (old <= 0) {
+        /*
+         * FIXED (v4.11.0): AUDIT-P2-28 — the counter was already zero: some
+         * other close already released this struct file.  Proceeding would
+         * free the inode, the dentry pin and the struct file a second time.
+         * Fail closed instead; every creator now initialises refcount to 1
+         * (pipe_create_internal did not, which is what made this reachable).
+         */
+        log_printf(LOG_LEVEL_WARN,
+                   "vfs: double close of struct file %p (refcount underflow)\n",
+                   (void *)filp);
+        return -1;
+    }
 
     if (filp->inode && filp->inode->ops && filp->inode->ops->close)
         filp->inode->ops->close(filp->inode, filp);
@@ -1314,6 +1362,91 @@ int vfs_mkdir(const char *path) {
 
     vfs_iput(parent);
     return ret;
+}
+
+/* ================================================================
+ * vfs_symlink — create a symbolic link.
+ *
+ * FIXED (v4.11.0): AUDIT-FOLLOWUP — sys_symlink()/sys_symlinkat() used to
+ * create the link with `vfs_open(linkpath, O_CREAT|O_WRONLY)`, but
+ * vfs_open() has no O_CREAT branch (creation lives in sys_open and in
+ * vfs_mkdir/vfs_create), so opening a link path that did not exist always
+ * failed and both syscalls reported EACCES.  A symlink is represented in
+ * this VFS as a zero-length inode whose ->symlink_target carries the target
+ * string (the lookup/readlink paths already consume that field), so it is
+ * created through the parent directory's create op exactly like a regular
+ * file and then tagged.
+ *
+ * @target/@tlen: target path in KERNEL memory (callers copy from user
+ * space first); @tlen excludes the NUL.
+ * Returns 0 on success, -1 with errno set (EEXIST/ENOENT/ENOTDIR/EROFS/
+ * ENOSPC/ENAMETOOLONG).
+ * ================================================================ */
+int vfs_symlink(const char *target, int tlen, const char *linkpath) {
+    if (!target || tlen < 0 || !linkpath || linkpath[0] != '/') {
+        vfs_set_errno(EINVAL);
+        return -1;
+    }
+    if (tlen > 255) {
+        vfs_set_errno(ENAMETOOLONG);
+        return -1;
+    }
+
+    char parent_path[256];
+    const char *name = NULL;
+    if (vfs_split_path(linkpath, parent_path, sizeof(parent_path), &name) != 0) {
+        vfs_set_errno(ENAMETOOLONG);
+        return -1;
+    }
+
+    /* POSIX: never replace an existing object (a dangling link included, so
+     * use the no-follow lookup). */
+    if (vfs_lookup_nofollow(linkpath) != NULL) {
+        vfs_set_errno(EEXIST);
+        return -1;
+    }
+
+    struct inode *parent = vfs_lookup_ref(parent_path);
+    if (!parent) {
+        vfs_set_errno(ENOENT);
+        return -1;
+    }
+    if (!parent->is_dir) {
+        vfs_iput(parent);
+        vfs_set_errno(ENOTDIR);
+        return -1;
+    }
+    if (!parent->ops || !parent->ops->create) {
+        vfs_iput(parent);
+        vfs_set_errno(EROFS);
+        return -1;
+    }
+    int ret = parent->ops->create(parent, name, O_WRONLY | O_CREAT);
+    vfs_iput(parent);
+    if (ret < 0) {
+        vfs_set_errno(EEXIST);
+        return -1;
+    }
+
+    struct inode *inode = vfs_lookup_ref(linkpath);
+    if (!inode) {
+        vfs_set_errno(ENOENT);
+        return -1;
+    }
+    char *copy = (char *)kmalloc((size_t)tlen + 1);
+    if (!copy) {
+        vfs_iput(inode);
+        vfs_set_errno(ENOMEM);
+        return -1;
+    }
+    memcpy(copy, target, (size_t)tlen);
+    copy[tlen] = '\0';
+    if (inode->symlink_target) kfree(inode->symlink_target);
+    inode->symlink_target = copy;
+    inode->size = (size_t)tlen;
+    inode->mode = 0777;                 /* POSIX symlink permission bits */
+    vfs_iput(inode);
+    return 0;
 }
 
 /* ================================================================

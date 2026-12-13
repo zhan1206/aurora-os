@@ -278,6 +278,33 @@ int fstat(int fd, void *st) {
     return (int)sys_call(SYS_fstat, fd, (long)st, 0);
 }
 
+/* ================================================================
+ * FIXED (v4.11.0): AUDIT-P0-3/P0-4 — *at() family wrappers.
+ *
+ * The kernel dispatch has carried SYS_symlinkat/SYS_readlinkat/
+ * SYS_newfstatat for releases, but libc never wrapped them.  The audit
+ * found symlinkat reading the user target pointer in kernel mode (panic)
+ * and newfstatat dereferencing path[0] raw; syscall_test now drives both
+ * from ring 3 so the repair is covered permanently.
+ * ================================================================ */
+int symlinkat(const char *target, int dirfd, const char *linkpath) {
+    return (int)sys_call(SYS_symlinkat, (long)target, dirfd, (long)linkpath);
+}
+
+long readlinkat(int dirfd, const char *path, char *buf, unsigned long size) {
+    return sys_call6(SYS_readlinkat, dirfd, (long)path, (long)buf,
+                     (long)size, 0, 0);
+}
+
+long readlink(const char *path, char *buf, unsigned long size) {
+    return sys_call(SYS_readlink, (long)path, (long)buf, (long)size);
+}
+
+int fstatat(int dirfd, const char *path, void *st, int flags) {
+    return (int)sys_call6(SYS_newfstatat, dirfd, (long)path, (long)st,
+                          flags, 0, 0);
+}
+
 long times(void *tms) {
     return sys_call(SYS_times, (long)tms, 0, 0);
 }
@@ -1066,39 +1093,55 @@ int setenv(const char *name, const char *value, int overwrite) {
 }
 
 /* ================================================================
- * strtok: tokenize string by delimiters
+ * strtok / strtok_r: tokenize string by delimiters
+ *
+ * FIXED (v4.12.0): §6.A A9 — the tokenizer kept its cursor in a function
+ * static, so two threads (or two nested scans, e.g. a tokenizer used inside a
+ * loop that itself tokenizes) silently corrupted each other's position.  The
+ * reentrant form is now the real implementation and strtok() is the thin
+ * wrapper over process-global state it has always been; callers that may run
+ * concurrently or nested use strtok_r().  (The standard C library has the same
+ * shape, and POSIX mandates strtok_r for exactly this reason.)
  * ================================================================ */
-char *strtok(char *str, const char *delim) {
-    static char *saved = NULL;
-    if (str) saved = str;
-    if (!saved) return NULL;
+char *strtok_r(char *str, const char *delim, char **saveptr) {
+    if (!delim || !saveptr) return NULL;
+    if (str) *saveptr = str;
+    char *cur = *saveptr;
+    if (!cur) return NULL;
 
     /* Skip leading delimiters */
-    while (*saved) {
+    while (*cur) {
         int is_delim = 0;
         for (const char *d = delim; *d; d++) {
-            if (*saved == *d) { is_delim = 1; break; }
+            if (*cur == *d) { is_delim = 1; break; }
         }
         if (!is_delim) break;
-        saved++;
+        cur++;
     }
-    if (*saved == '\0') return NULL;
+    if (*cur == '\0') {
+        *saveptr = NULL;
+        return NULL;
+    }
 
-    char *token = saved;
-    /* Find end of token */
-    while (*saved) {
+    char *token = cur;
+    while (*cur) {
         int is_delim = 0;
         for (const char *d = delim; *d; d++) {
-            if (*saved == *d) { is_delim = 1; break; }
+            if (*cur == *d) { is_delim = 1; break; }
         }
         if (is_delim) {
-            *saved = '\0';
-            saved++;
+            *cur = '\0';
+            *saveptr = cur + 1;
             return token;
         }
-        saved++;
+        cur++;
     }
-    /* End of string: last token, no more calls */
-    saved = NULL;
+    /* End of string: last token, no further calls */
+    *saveptr = NULL;
     return token;
+}
+
+char *strtok(char *str, const char *delim) {
+    static char *saved = NULL;
+    return strtok_r(str, delim, &saved);
 }

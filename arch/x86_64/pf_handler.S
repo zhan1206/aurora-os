@@ -28,6 +28,7 @@
     .extern pf_handler_c
     .extern pf_handler_tail
     .extern pf_register_panic_frame
+    .extern user_copy_fault_fixup
 
 pf_handler:
     /*
@@ -52,6 +53,52 @@ pf_handler:
     push %r9
     push %r10
     push %r11
+
+    /*
+     * FIXED (v4.11.0): P2-15 — user-copy exception-table fixup.
+     *
+     * A kernel-mode NOT-PRESENT fault (error code bit 2 == 0, bit 0 == 0)
+     * whose RIP is one of the protected user-copy instructions is a user
+     * mapping that disappeared between userspace.h's validation and the
+     * copy; it is not a kernel bug.  Ask user_copy_fault_fixup() for the
+     * resume address BEFORE pf_handler_c() runs (pf_handler_c panics on
+     * kernel-mode not-present faults at CR2, and pf_handler_tail would kill
+     * the faulting task), rewrite the saved RIP to the fixup label, leave
+     * RAX = -1 and iretq straight to the common restore path, so the copy
+     * primitive returns -EFAULT instead of taking the machine down.
+     *
+     * Only the not-present kernel-mode class is intercepted:
+     *   - user-mode faults (bit 2 == 1) keep the original path;
+     *   - present-page faults (bit 0 == 1: COW, SMAP) keep the original
+     *     path, so COW resolution and SMAP enforcement are untouched;
+     *   - kernel not-present faults outside the table still panic exactly
+     *     as before.
+     *
+     * Frame offsets are the layout documented above the V-07 block:
+     * [64]=saved rax, [80]=error_code, [88]=saved RIP.  The 16-byte
+     * temporary keeps the stack 16-byte aligned at the call.
+     */
+    testb $4, 80(%rsp)          /* U/S: user-mode fault -> original path */
+    jnz .Lpf_normal
+    testb $1, 80(%rsp)          /* P: present (COW/SMAP) -> original path */
+    jnz .Lpf_normal
+
+    mov 88(%rsp), %rdi          /* faulting RIP */
+    sub $16, %rsp               /* [rsp+8] = fixup output, 16-byte aligned */
+    lea 8(%rsp), %rsi
+    call user_copy_fault_fixup
+    testl %eax, %eax
+    jz .Lpf_fixup_miss
+
+    mov 8(%rsp), %rax           /* fixup address from the exception table */
+    mov %rax, 104(%rsp)         /* saved RIP      = 88 + 16 */
+    movq $-1, 80(%rsp)          /* saved RAX      = 64 + 16 (EFAULT) */
+    add $16, %rsp
+    jmp .Lpf_fault_return       /* skip pf_handler_c and pf_handler_tail */
+
+.Lpf_fixup_miss:
+    add $16, %rsp
+.Lpf_normal:
 
     /*
      * V-07: publish the fault context for the panic dumper.
@@ -109,6 +156,7 @@ pf_handler:
     mov 80(%rsp), %rdi
     call pf_handler_tail
 
+.Lpf_fault_return:
     /* Restore registers */
     pop %r11
     pop %r10

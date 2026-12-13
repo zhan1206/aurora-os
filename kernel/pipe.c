@@ -28,6 +28,7 @@
 #include "include/user_access.h"
 #include "include/errno.h"
 #include "include/selftest.h"
+#include "mcs_lock.h"      /* FIXED (v4.12.0): P2-22 — spinlock_t */
 #include "mem.h"
 #include <string.h>
 #include <stdint.h>
@@ -38,24 +39,25 @@ static struct file_ops pipe_write_ops;
 
 #define PIPE_BUF_SIZE 4096
 
-/* Simple spinlock for pipe SMP safety */
-static inline void pipe_spin_lock(volatile uint32_t *lock) {
-    while (1) {
-        uint32_t old = 0;
-        uint32_t new = 1;
-        asm volatile (
-            "lock cmpxchgl %2, %1"
-            : "=a"(old), "+m"(*lock)
-            : "r"(new), "0"(old)
-            : "memory"
-        );
-        if (old == 0) break;
-        asm volatile ("pause" ::: "memory");
-    }
+/*
+ * FIXED (v4.12.0): P2-22 / P1-1 — the pipe ring used a hand-rolled cmpxchg
+ * test-and-set lock.  A TAS lock provides no fairness and no holder
+ * identity: every waiter hammers the same cache line, and — unlike the MCS
+ * lock used everywhere else — it cannot report its holder to the diagnostic
+ * paths (mcs_holders / the "held by this task" probe).  It was the last
+ * private lock implementation in the kernel.  The ring now uses spinlock_t
+ * like every other subsystem; the two helpers below are thin aliases so the
+ * ~40 existing call sites are unchanged.
+ *
+ * The ring is only touched from task context (pipe read/write/syscall paths),
+ * never from an IRQ handler, so the plain (non-irqsave) variants are correct.
+ */
+static inline void pipe_spin_lock(spinlock_t *lock) {
+    spin_lock(lock);
 }
 
-static inline void pipe_spin_unlock(volatile uint32_t *lock) {
-    asm volatile ("movl $0, %0" : "=m"(*lock) : : "memory");
+static inline void pipe_spin_unlock(spinlock_t *lock) {
+    spin_unlock(lock);
 }
 
 /*
@@ -85,7 +87,7 @@ struct pipe_ring {
      * end closed, which made read() return EPIPE instead of draining the
      * buffered data and returning EOF. */
     int      closed;
-    volatile uint32_t lock;  /* spinlock for SMP safety */
+    spinlock_t lock;         /* FIXED (v4.12.0): P2-22 — unified MCS lock */
     struct pipe_blocked_node *blocked_readers;  /* linked list of blocked readers */
     struct pipe_blocked_node *blocked_writers;  /* linked list of blocked writers */
     struct inode *read_inode;   /* FIXED (v4.2.0): back-pointer to read inode */
@@ -333,9 +335,17 @@ static ssize_t pipe_write_body(struct pipe_ring *ring, const void *buf,
             wnode.next = NULL;
             wnode.on_list = 0;
 
-            stac();
+            /*
+             * FIXED (v4.12.0): P2-15 (same class) — this was the last raw
+             * stac()/memcpy()/clac() user write outside the VFS staging
+             * layer.  pipe rings are only reachable through a struct file,
+             * so vfs_write() has already copied the user buffer into a
+             * kernel staging buffer (see the VFS contract note above): the
+             * copy below is kernel-to-kernel, and the SMAP bracket was both
+             * dead weight and a window that hid a real user write if one
+             * ever appeared here.
+             */
             memcpy(kbuf, buf, count);
-            clac();
             pipe_spin_lock(&ring->lock);
             while (ring->count + (uint32_t)count > PIPE_BUF_SIZE) {
                 if (!ring->read_open) {
@@ -630,29 +640,44 @@ int pipe_create_internal(int *kfds) {
     memset(wfilp, 0, sizeof(*wfilp));
     rfilp->inode = rinode;
     wfilp->inode = winode;
+    /*
+     * FIXED (v4.11.0): AUDIT-P2-28 — a struct file always starts life with
+     * exactly one reference (the descriptor this function is about to
+     * install).  These two filps used to be left at refcount 0 ("legacy"
+     * convention) which made every close of an un-duplicated pipe look like
+     * a last close and turned vfs_close() into a double-free amplifier.
+     */
+    rfilp->refcount = 1;
+    wfilp->refcount = 1;
 
     /* Allocate fds */
     int rfd = fd_alloc(current, rfilp);
     int wfd = fd_alloc(current, wfilp);
     if (rfd < 0 || wfd < 0) {
-        int closed = 0;
-        if (rfd >= 0) { fd_close(current, rfd); closed++; }
-        else if (rfilp) { kfree(rfilp); rfilp = NULL; }
-        if (wfd >= 0) { fd_close(current, wfd); closed++; }
-        else if (wfilp) { kfree(wfilp); wfilp = NULL; }
         /*
-         * At most one of the two descriptors can have been allocated here
-         * (rfd<0 or wfd<0), so at most one pipe_close() ran and dropped one
-         * of the two initial references: the ring is still alive and this
-         * function still owns it.  Detach the remaining end explicitly and
-         * free the ring once.
+         * FIXED (v4.11.0): AUDIT-P0-2 — a half-failed creation used to close
+         * the installed end (which frees its inode through
+         * vfs_iput()->pipe_inode_release()) and then write rinode->priv=NULL
+         * and kfree() *both* inodes: a use-after-free write plus a double
+         * free.  Only the descriptor that actually reached the table may be
+         * closed through the VFS; the other end was never published, so this
+         * function still owns its inode and filp and frees them directly.
+         * The ring itself is always owned here and is freed exactly once
+         * after both ends have been disposed of.
          */
-        if (closed) {
-            rinode->priv = NULL;
-            winode->priv = NULL;
+        if (rfd >= 0) {
+            fd_close(current, rfd);   /* frees rfilp + rinode, drops 1 ring ref */
+        } else {
+            kfree(rfilp);
+            kfree(rinode);
+        }
+        if (wfd >= 0) {
+            fd_close(current, wfd);   /* frees wfilp + winode, drops 1 ring ref */
+        } else {
+            kfree(wfilp);
+            kfree(winode);
         }
         kfree(ring);
-        kfree(rinode); kfree(winode);
         return -1;
     }
 
@@ -676,27 +701,29 @@ int sys_pipe(int *fds) {
     }
 
     int kfds[2] = { -1, -1 };
-    if (pipe_create_internal(kfds) != 0) return -1;
-
-    struct file *rf = (struct file *)fd_get(current, kfds[0]);
-    struct file *wf = (struct file *)fd_get(current, kfds[1]);
-    struct inode *ri = rf ? rf->inode : NULL;
-    struct inode *wi = wf ? wf->inode : NULL;
+    if (pipe_create_internal(kfds) != 0) {
+        /* FIXED (v4.11.0): AUDIT-P0-2-FOLLOWUP — fd exhaustion (and the other
+         * internal allocation failures) returned -1 without ever setting an
+         * errno, so user space got a bare -1 with errno==0 instead of the
+         * POSIX EMFILE.  The in-kernel entry deliberately has no errno side
+         * effects, so the syscall wrapper sets the fallback here. */
+        if (current && current->t_errno == 0) current->t_errno = EMFILE;
+        return -1;
+    }
 
     if (copy_to_user(fds, kfds, sizeof(kfds)) != 0) {
         /*
-         * FIXED (v4.2.0): fd_close may free the ring buffer via
-         * pipe_close when both ends are closed.  After fd_close,
-         * the ring, rinode, and winode are still allocated but
-         * ring may be freed.  We must free the remaining inodes
-         * to prevent memory leaks.  (BUG-FS-H1 / Top 10 #5)
+         * FIXED (v4.11.0): AUDIT-P0-1 — this rollback is *exactly* the two
+         * fd_close() calls.  Each one releases its descriptor, its
+         * pipe_close() drops one of the two ring references and detaches the
+         * inode, and vfs_iput() destroys the inode through its
+         * release_inode hook.  The old code then read ri->priv and kfree()d
+         * ri and wi on top of that: a use-after-free read followed by a
+         * double free of both pipe inodes, reachable from user mode with a
+         * single pipe() call on an unmapped address.
          */
         fd_close(current, kfds[0]);
         fd_close(current, kfds[1]);
-        /* ring may have been freed by pipe_close; check before freeing */
-        if (ri && ri->priv) kfree(ri->priv);
-        if (ri) kfree(ri);
-        if (wi) kfree(wi);
         current->t_errno = EFAULT;
         return -1;
     }

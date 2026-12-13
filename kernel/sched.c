@@ -26,6 +26,38 @@
 extern int num_cpus;
 
 /* ================================================================
+ * FIXED (v4.11.0): P2-18 — global task-count ceiling.
+ *
+ * There was no limit on the number of live tasks: a fork bomb could create
+ * tasks until the PID bitmap (8192 entries) or — long before that — the
+ * kernel heap ran out (each task pins a 32 KiB kernel stack, a task_struct,
+ * a signal state, ...; 8192 x ~40 KiB would need ~320 MiB of kernel memory
+ * that does not exist on the supported configurations).  The exhaustion
+ * happened inside the allocator and surfaced as unrelated kernel panics
+ * instead of a clean fork() failure.  Refuse new tasks above MAX_TASKS so
+ * the caller gets ENOMEM (and the system stays usable); create_task() and
+ * task_free() keep the counter balanced.
+ * ================================================================ */
+#define MAX_TASKS 256
+static volatile int g_task_count = 0;
+
+/*
+ * FIXED (v4.12.0): §8 #8 — failure reason for the last create_task().
+ *
+ * The global ceiling is shared by kernel worker threads and user processes,
+ * so "the table is full" is a transient admission-control decision, not
+ * memory exhaustion.  Reporting ENOMEM for it (the pre-v4.12.0 behaviour)
+ * told callers to expect a permanent failure and made heavy-but-legitimate
+ * thread loads look like an OOM.  EAGAIN is the retryable answer.
+ */
+static volatile int g_create_task_errno = ENOMEM;
+
+int sched_create_task_errno(void) {
+    return g_create_task_errno;
+}
+
+
+/* ================================================================
  * Task kernel-stack guard page (audit finding V-01)
  *
  * Each task's kernel stack is KERNEL_STACK_SIZE bytes (order 3).  The
@@ -330,6 +362,25 @@ static inline void pid_lock_rel(void) {
 /* PID → task_struct lookup table (O(1) instead of O(n) scan) */
 static struct task_struct *pid_table[MAX_PID];
 
+/*
+ * FIXED (v4.12.0): §8 #8 — threads currently alive in a thread group.
+ *
+ * Zombies are counted: an unreaped thread still occupies a task slot, so
+ * excluding it would let `while (clone(), don't reap)` bypass the ceiling.
+ * Linear in MAX_PID under pid_lock; clone() calls it once per thread, which
+ * is negligible next to the page-table/frame setup it guards.
+ */
+int sched_thread_count(int tgid) {
+    int n = 0;
+    pid_lock_acq();
+    for (int pid = 0; pid < MAX_PID; pid++) {
+        struct task_struct *t = pid_table[pid];
+        if (t && t->tgid == tgid) n++;
+    }
+    pid_lock_rel();
+    return n;
+}
+
 static inline void pid_set_bit(int pid) {
     pid_bitmap[pid / 64] |= (1ULL << (pid % 64));
 }
@@ -439,6 +490,45 @@ int sched_collect_thread_group(int tgid, int *out, int max) {
 }
 
 /*
+ * FIXED (v4.12.0): §6.A A3 — process-group selection for kill().
+ *
+ * Returns the pid of the leader (pid == tgid) of every thread group whose
+ * pgid matches, one entry per group.  The signal is then delivered through
+ * do_sys_kill(leader) which fans the post out to that group's threads, so a
+ * group kill delivers exactly one signal per *process*, as POSIX requires
+ * (iterating raw tasks would deliver it once per thread of any group).
+ *
+ * Dead/zombie entries are skipped; a group whose leader is gone but whose
+ * members remain is reported through its lowest-pid member.
+ */
+int sched_collect_pgid_groups(int pgid, int *out, int max) {
+    if (!out || max <= 0) return 0;
+    int n = 0;
+    pid_lock_acq();
+    for (int pid = 0; pid < MAX_PID && n < max; pid++) {
+        struct task_struct *t = pid_table[pid];
+        if (!t || t->state == TASK_DEAD || t->pgid != pgid) continue;
+        /* Already represented by an earlier member of the same group? */
+        int seen = 0;
+        for (int i = 0; i < n; i++) {
+            struct task_struct *rep = pid_table[out[i]];
+            if (rep && rep->tgid == t->tgid) { seen = 1; break; }
+        }
+        if (seen) continue;
+        /* Prefer the leader when it is still alive. */
+        struct task_struct *rep = (t->tgid == t->pid) ? t : NULL;
+        if (!rep) {
+            struct task_struct *lead = (t->tgid >= 0 && t->tgid < MAX_PID)
+                                       ? pid_table[t->tgid] : NULL;
+            if (lead && lead->state != TASK_DEAD && lead->pgid == pgid) rep = lead;
+        }
+        out[n++] = rep ? rep->pid : t->pid;
+    }
+    pid_lock_rel();
+    return n;
+}
+
+/*
  * FIXED (v4.9.3): B-EXEC-THREADS — count the tasks that still reference an
  * address space (@cr3), excluding @exclude_pid.  exec() must not free the
  * page table of the image it is replacing while a CLONE_VM sibling thread is
@@ -490,6 +580,13 @@ void task_free(struct task_struct *t) {
         return;
     }
 
+    /* FIXED (v4.11.0): P2-18 — release the create_task() slot (balanced with
+     * the gate at the top of create_task). */
+    if (__sync_sub_and_fetch(&g_task_count, 1) < 0) {
+        log_printf(LOG_LEVEL_ERR, "task_free: task count underflow (pid=%d)\n", t->pid);
+        g_task_count = 0;
+    }
+
     /* FIXED (v4.6.0): RPT-§11.6 — let the net stack unlink/free any blocked
      * AF_UNIX queue nodes owned by this task before its task_struct (and
      * the task pointer they hold) is released.  Declared locally to keep
@@ -517,6 +614,18 @@ void task_free(struct task_struct *t) {
     if (t->sig) {
         kfree(t->sig);
         t->sig = NULL;
+    }
+
+    /* 3b. Free the seccomp filter.
+     * FIXED (v4.11.0): P1-13 — task_free() never released t->seccomp, so
+     * every task that installed a BPF filter leaked its whole program
+     * (up to SECCOMP_MAX_BPF_LEN * sizeof(struct sock_filter) bytes) and a
+     * filter-inheriting fork leaked a copy per child.  Since v4.11.0 a
+     * filter is one exact-size allocation owned by the task (see seccomp.h),
+     * so this single kfree() releases it. */
+    if (t->seccomp) {
+        kfree(t->seccomp);
+        t->seccomp = NULL;
     }
 
     /* 4. Free kernel stack
@@ -814,9 +923,25 @@ void scheduler_init(void) {
 extern void syscall_return_point(void);
 
 struct task_struct *create_task(void (*fn)(void)) {
+    /* FIXED (v4.11.0): P2-18 — fail closed once the task ceiling is reached
+     * instead of letting the heap/PID space run out in the middle of a task
+     * creation.  Balanced in task_free(). */
+    if (__sync_fetch_and_add(&g_task_count, 1) >= MAX_TASKS) {
+        __sync_fetch_and_sub(&g_task_count, 1);
+        g_create_task_errno = EAGAIN;   /* FIXED (v4.12.0): §8 #8 — retryable */
+        log_printf(LOG_LEVEL_WARN,
+                   "create_task: task limit %d reached, refusing new task\n",
+                   MAX_TASKS);
+        return NULL;
+    }
+
     /* Allow fn==NULL for fork children */
     struct task_struct *t = (struct task_struct *)kmalloc(sizeof(*t));
-    if (!t) return NULL;
+    if (!t) {
+        __sync_fetch_and_sub(&g_task_count, 1);
+        g_create_task_errno = ENOMEM;
+        return NULL;
+    }
     memset(t, 0, sizeof(*t));
 
     /* Initialize default resource limits */
@@ -846,6 +971,7 @@ struct task_struct *create_task(void (*fn)(void)) {
     void *stack_page = alloc_pages(KERNEL_STACK_ORDER);
     if (!stack_page) {
         kfree(t);
+        __sync_fetch_and_sub(&g_task_count, 1);
         return NULL;
     }
 
@@ -982,6 +1108,7 @@ struct task_struct *create_task(void (*fn)(void)) {
         kernel_stack_guard(stack_page, 0);
         free_pages(stack_page, KERNEL_STACK_ORDER);
         kfree(t);
+        __sync_fetch_and_sub(&g_task_count, 1);
         return NULL;
     }
 
@@ -1749,13 +1876,6 @@ switch_to_next:
      * the new task won't know to release it, causing a deadlock.
      */
     spin_unlock(&rq->lock);
-    /* FIXED (v4.7.4): per-CPU publish (also updates boot_current for the
-     * pre-GS window).  cpu_data[cpu_id].current_task IS `current` now. */
-    sched_set_current(next);
-    if (cpu_id >= 0 && cpu_id < MAX_CPUS) {
-        cpu_data[cpu_id].current_task = next;
-    }
-    irq_restore(irq_flags);
 
     /*
      * FIXED (v4.3.2): BSS-001 — Stack canary check before context switch.
@@ -1773,30 +1893,41 @@ switch_to_next:
         }
     }
 
-    uint64_t new_cr3 = current->cr3;
+    /* Save the outgoing task's FPU state while it is still `current` on this
+     * CPU (this used to run after interrupts were re-enabled). */
+    fpu_save(prev);
+
+    /* Load the incoming task's address space while interrupts are still
+     * disabled, so no interrupt can observe `current`/CR3 disagreeing. */
+    uint64_t new_cr3 = next->cr3;
     asm volatile ("mov %0, %%cr3" :: "r"(new_cr3) : "memory");
 
     /* Performance counter: context switch */
     perf_inc(PERF_CTX_SWITCHES);
-    /* Per-process perf counters */
-    current->cpu_ticks++;
-    current->cswitch_count++;
+    /* Per-process perf counters.
+     * FIXED (v4.11.0): P1-15 — cpu_ticks is now advanced per timer tick in
+     * schedule_tick() (real CPU time); counting context switches here made
+     * getrusage()/times()/RLIMIT_CPU measure syscall/blocking frequency
+     * instead of consumed CPU.  cswitch_count remains the switch counter. */
+    next->cswitch_count++;
 
     /*
-     * FIXED (v4.1.4): Save/restore FPU/SSE state across context switch.
-     *
-     * FIXED (v4.6.0): RPT-§6.1 — save/restore UNCONDITIONALLY.  The
-     * v4.1.9 lazy scheme ("save only if fpu_used") cleared fpu_used after
-     * the first save and had no #NM path to set it again, so after a
-     * task's second context switch its FPU state was neither saved nor
-     * restored: every later switch silently ran on whatever registers
-     * the previous task left behind.  fpu_state_init() gives every task
-     * a valid initial image, so an unconditional fxrstor64 is safe even
-     * for a task that has never used FPU/SSE.
+     * FIXED (v4.11.0): P2-11 — publish the incoming task as LATE as possible
+     * and keep interrupts disabled across the CR3 reload / counter / FPU
+     * update above.  The old order re-enabled interrupts first, so a timer
+     * tick landing in that window ran with current == next while the CPU was
+     * still executing the outgoing task: schedule_tick() charged next for
+     * ticks it had not run and could set its need_resched, producing a
+     * spurious extra switch on resumption.  Only the context_switch call
+     * itself remains between irq_restore and the actual stack switch.
      */
+    sched_set_current(next);
+    if (cpu_id >= 0 && cpu_id < MAX_CPUS) {
+        cpu_data[cpu_id].current_task = next;
+    }
+    irq_restore(irq_flags);
 
-    fpu_save(prev);
-    context_switch(&prev->rsp, current->rsp);
+    context_switch(&prev->rsp, next->rsp);
     fpu_restore(current);
 
     /* FIXED (v4.7.5): the outgoing task's context is now fully saved on its
@@ -1805,7 +1936,7 @@ switch_to_next:
      * clear is safe here and not before the switch. */
     prev->on_cpu = 0;
     /* REFCOUNT (v4.2.6): release reference to the task we switched away from.
-     * This runs on the NEW task's stack, so it's safe even if task_put
+     * This runs on the NEW task's stack, so it's safe even if task_put(prev)
      * frees prev (the old task). */
     task_put(prev);
 }
@@ -1813,47 +1944,28 @@ switch_to_next:
 void yield(void) {
     if (current) {
         /*
-         * Update vruntime for actual consumed ticks before yielding.
+         * FIXED (v4.11.0): P2-12 — do NOT mark the task TASK_READY here.
          *
-         * FIXED (v4.1.2): yield() no longer adds full_slice when the task
-         * hasn't consumed any ticks.  Previously, a task that yielded
-         * immediately after being scheduled would get charged the full
-         * time slice, causing unfair starvation (NM4).
+         * This used to update vruntime and write current->state = TASK_READY
+         * outside rq->lock and then call schedule().  On SMP a work stealer on
+         * another CPU could see a READY task with on_cpu == 0 and in the ready
+         * tree in that window and migrate it while its kernel stack was still
+         * executing here — exactly the cross-CPU resume this scheduler's
+         * on_cpu protocol exists to prevent.  schedule() now performs the
+         * RUNNING->READY transition and the vruntime charge inside its
+         * rq->lock critical section (the RUNNING branch, which also re-keys
+         * the tree), so yield() only has to record "this is voluntary".
          *
-         * Now we add only the actual consumed ticks, weight-normalized
-         * the same way as schedule().
-         */
-        uint64_t full_slice = (uint64_t)(BASE_SLICE * (256 - current->priority) / 256);
-        if (full_slice < 1) full_slice = 1;
-        int64_t consumed = (int64_t)full_slice - (int64_t)current->time_slice;
-        if (consumed <= 0) consumed = 1;  /* minimum 1 tick penalty */
-        uint64_t weight = (uint64_t)(current->priority + 1);
-        uint64_t nice0_weight = 128;
-        /* FIXED (v4.5.0): P0-VRUNTIME-ZERO — the old formula
-         * `consumed*128/weight` is 0 for default-priority tasks
-         * (1*128/129 == 0), so vruntime never advanced and a yielding
-         * task permanently tied with newly created tasks — the RB tree
-         * always picked the leftmost (oldest) and starved the new task
-         * (selftest's waitpid spin never saw its child run; observed in
-         * QEMU).  Round up so every yield costs at least 1 vruntime. */
-        uint64_t inc = ((uint64_t)consumed * nice0_weight + weight - 1) / weight;
-        if (inc == 0) inc = 1;
-        current->vruntime += inc;
-        current->state = TASK_READY;
-
-        /*
          * FIXED (v4.9.0): tell schedule() that this is a voluntary yield,
-         * so the single-core "keep current running" optimisation does not
-         * apply.  Without it yield() could not reach the idle task, and
-         * everything the idle loop services (serial input, net_poll, USB
-         * HID, compositor) stopped as soon as a kernel task yielded in a
-         * loop -- the login prompt accepted no keystrokes at all.
+         * so the "keep current running" optimisation does not apply.
+         * Without it yield() could not reach the idle task, and everything
+         * the idle loop services (serial input, net_poll, USB HID,
+         * compositor) stopped as soon as a kernel task yielded in a loop --
+         * the login prompt accepted no keystrokes at all.
          */
-        {
-            int cpu = current_cpu_id();
-            if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
-            sched_yield_pending[cpu] = 1;
-        }
+        int cpu = current_cpu_id();
+        if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+        sched_yield_pending[cpu] = 1;
     }
     schedule();
 }
@@ -1866,12 +1978,15 @@ void check_resched(void) {
     if (!pending && !per_task) return;
 
     current->need_resched = 0;
-    /* FIXED (v4.6.0): RPT-§6.1 — only a task that is actually RUNNING may
-     * be turned READY here.  The old code wrote TASK_READY unconditionally,
-     * which could resurrect a task that had already blocked (or was in
-     * the middle of exiting) and re-link it into the ready tree. */
+    /*
+     * FIXED (v4.6.0): RPT-§6.1 — only a task that is actually RUNNING may be
+     * preempted here.
+     * FIXED (v4.11.0): P2-12 — leave the state as TASK_RUNNING and let
+     * schedule() perform the RUNNING->READY transition (and the vruntime
+     * charge + re-key) under rq->lock.  Writing TASK_READY out here made the
+     * task stealable by another CPU before it had actually left this one.
+     */
     if (current->state == TASK_RUNNING) {
-        current->state = TASK_READY;
         schedule();
     }
 }
@@ -1887,6 +2002,70 @@ void check_resched(void) {
  * preemption via need_resched. The actual context switch happens at the
  * next safe point (iretq return or syscall return).
  */
+/*
+ * FIXED (v4.11.0): P1-15 — RLIMIT_CPU enforcement.
+ *
+ * setrlimit()/prlimit64() used to store the limits and nothing ever
+ * consumed them, so RLIMIT_CPU was a fake implementation.  The timer tick is
+ * the natural place to charge CPU time: it runs once per task per tick, and
+ * the soft limit raises SIGXCPU while the hard limit raises the uncatchable
+ * SIGKILL (POSIX semantics; the process may catch SIGXCPU and continue until
+ * the hard limit).  cpu_ticks is now advanced per tick instead of per
+ * context switch (see schedule()/schedule_tick()), so "CPU seconds" really
+ * means consumed ticks / 100.
+ */
+#define SCHED_TICKS_PER_SEC 100u
+
+/* signal.h does not enumerate SIGXCPU; POSIX value 24 (x86/asm-generic). */
+#ifndef SIGXCPU
+#define SIGXCPU 24
+#endif
+
+static void sched_check_cpu_limit(void) {
+    if (!current) return;
+    /*
+     * FIXED (v4.11.0): boot-regression fix — the idle/boot task (pid 0) uses a
+     * statically allocated struct task_struct that never goes through
+     * create_task(), so its rlimit_*[] fields are 0 rather than RLIM_INFINITY.
+     * Interpreting that as a hard RLIMIT_CPU of 0 seconds made every timer tick
+     * "kill" pid 0 (which cannot die), spamming the console and wedging the
+     * boot before the self-tests.  Kernel tasks have no user rlimits to
+     * enforce at all; only user-visible tasks (pid != 0) are checked.
+     */
+    if (current->pid == 0) return;
+    uint64_t cur = current->rlimit_cur[RLIMIT_CPU];
+    uint64_t max = current->rlimit_max[RLIMIT_CPU];
+    if (cur == 0xFFFFFFFFFFFFFFFFULL && max == 0xFFFFFFFFFFFFFFFFULL) return;
+    /* Defensive: an uninitialised limit (0 from a zeroed task struct) is
+     * "unlimited", not "zero seconds" — create_task() always sets the real
+     * value, so this only catches a task that bypassed it. */
+    if (cur == 0 && max == 0) return;
+
+    uint64_t secs = current->cpu_ticks / SCHED_TICKS_PER_SEC;
+    /*
+     * FIXED (v4.11.0): AUDIT-P1-15-FU — the comparison used to be true on all
+     * 100 ticks of the second in which the limit was reached, so a limited
+     * process got up to 100 SIGXCPU (and 100 WARN lines) per second.  Fire
+     * only on the tick that opens the second: exactly one delivery per limit
+     * crossing, while a still-alive task is still re-killed once per second.
+     */
+    int second_boundary = (current->cpu_ticks % SCHED_TICKS_PER_SEC) == 0;
+    if (cur != 0xFFFFFFFFFFFFFFFFULL && secs == cur && second_boundary) {
+        extern int do_sys_kill(int pid, int sig);
+        log_printf(LOG_LEVEL_WARN,
+                   "rlimit: pid=%d CPU soft limit %llu s reached, sending SIGXCPU\n",
+                   current->pid, (unsigned long long)cur);
+        (void)do_sys_kill(current->pid, SIGXCPU);
+    }
+    if (max != 0xFFFFFFFFFFFFFFFFULL && secs >= max && second_boundary) {
+        extern int do_sys_kill(int pid, int sig);
+        log_printf(LOG_LEVEL_WARN,
+                   "rlimit: pid=%d CPU hard limit %llu s reached, sending SIGKILL\n",
+                   current->pid, (unsigned long long)max);
+        (void)do_sys_kill(current->pid, SIGKILL);
+    }
+}
+
 void schedule_tick(void) {
     if (!current) return;
 
@@ -1907,6 +2086,12 @@ void schedule_tick(void) {
     if (current->preempt_count > 0) return;
 
     if (current->state == TASK_RUNNING) {
+        /* FIXED (v4.11.0): P1-15 — charge one real run tick (the old code
+         * only counted context switches in schedule(), which made CPU time
+         * meaningless and left RLIMIT_CPU unenforceable), then apply the
+         * CPU-time resource limits. */
+        current->cpu_ticks++;
+        sched_check_cpu_limit();
         if (current->time_slice > 0) {
             current->time_slice--;
         }
@@ -2044,6 +2229,63 @@ void task_block_current(void) {
 }
 
 /*
+ * FIXED (v4.12.0): P1-9 — condition-tested block (closes the lost wakeup).
+ *
+ * Same protocol as task_block_current(), with the caller's wakeup condition
+ * re-tested inside the rq->lock critical section.  See sched.h for why this
+ * is race-free: the producer's task_wakeup() takes rq->lock too, so either
+ * the producer's flag store happens-before our test, or our TASK_BLOCKED
+ * store happens-before the producer's state probe.
+ */
+int task_block_current_unless(int *flag) {
+    struct task_struct *t = current;
+    if (!t || !flag) return 1;
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    struct run_queue *rq = &per_cpu_rq[cpu];
+
+    uint64_t flags = irq_save();
+    spin_lock(&rq->lock);
+    int already = __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
+    if (!already && (t->state == TASK_RUNNING || t->state == TASK_READY)) {
+        rq_tree_erase(rq, t);
+        t->state = TASK_BLOCKED;
+    }
+    spin_unlock(&rq->lock);
+    irq_restore(flags);
+    return already;
+}
+
+/*
+ * FIXED (v4.12.0): §6.B B7 — a bounded kernel-context sleep.
+ *
+ * The only timed wait in the tree was open-coded inside nanosleep()/poll()
+ * (sleep_until + sleepers_inc + task_block_current + schedule + deadline
+ * cancel).  Non-syscall callers that need to wait a tick or two — the
+ * blocking-entropy path of /dev/random is the first — had no primitive at
+ * all and would have had to busy-spin in kernel mode, which is exactly the
+ * defect v4.6.0 removed from that device.  This is the same sequence, in one
+ * place, with the pairing rules the deadline bookkeeping requires.
+ */
+void sched_sleep_ticks(uint64_t ticks) {
+    if (!current || current->pid == 0) return;      /* idle/boot: nothing to wait for */
+    if (ticks == 0) ticks = 1;
+    if (!smp_sched_ready) return;                   /* pre-scheduler: cannot block */
+
+    current->sleep_until = perf.uptime_ticks + ticks;
+    sleepers_inc();
+    task_block_current();
+    schedule();
+    /* The wake may have been a signal rather than the timer; cancel the
+     * still-armed absolute deadline so a later unrelated block is not woken
+     * early by the tick scan (same rule as syscall.c's sleep_deadline_cancel). */
+    if (current->sleep_until != 0) {
+        current->sleep_until = 0;
+        sleepers_dec();
+    }
+}
+
+/*
  * preempt_enable: Decrement the preemption counter.
  * If preempt_count reaches 0 and need_resched is set, trigger a
  * reschedule immediately by calling schedule().
@@ -2053,9 +2295,11 @@ void preempt_enable(void) {
     if (current->preempt_count > 0) current->preempt_count--;
     if (current->preempt_count == 0 && current->need_resched) {
         current->need_resched = 0;
-        /* FIXED (v4.6.0): RPT-§6.1 — only a running task may be re-READY'd. */
+        /* FIXED (v4.6.0): RPT-§6.1 — only a running task may be preempted.
+         * FIXED (v4.11.0): P2-12 — schedule() owns the RUNNING->READY
+         * transition (under rq->lock) and the vruntime charge; writing
+         * TASK_READY here made the task stealable before the switch. */
         if (current->state == TASK_RUNNING) {
-            current->state = TASK_READY;
             schedule();
         }
     }
@@ -2179,14 +2423,19 @@ void do_exit_current(int code) {
      * removed from the ready tree by task_block_current(); setting the flag
      * alone left it unqueueable.  Wake it through task_wakeup(). */
     if (current->vfork_child && current->parent) {
+        struct task_struct *vp = current->parent;
         int need_wake = 0;
-        spin_lock((spinlock_t*)&current->parent->state_lock);
-        if (current->parent->vfork_done == 0) {
-            current->parent->vfork_done = 1;
+        spin_lock((spinlock_t*)&vp->state_lock);
+        /* FIXED (v4.12.0): P1-9 — identity, not just value.  See sched.h's
+         * vfork_wait_pid comment: a stale child from an earlier vfork must
+         * not satisfy the gate of the vfork the parent is waiting on now. */
+        if (__atomic_load_n(&vp->vfork_done, __ATOMIC_ACQUIRE) == 0 &&
+            vp->vfork_wait_pid == current->pid) {
+            __atomic_store_n(&vp->vfork_done, 1, __ATOMIC_RELEASE);
             need_wake = 1;
         }
-        spin_unlock((spinlock_t*)&current->parent->state_lock);
-        if (need_wake) task_wakeup(current->parent);
+        spin_unlock((spinlock_t*)&vp->state_lock);
+        if (need_wake) task_wakeup(vp);
     }
 
     /* Remove from run queue (SMP-safe: acquire run queue lock to prevent

@@ -34,6 +34,7 @@ the DER codec).
 """
 
 import argparse
+import base64
 import datetime
 import hashlib
 import json
@@ -509,6 +510,96 @@ def _read_cert(path):
         return x509.load_pem_x509_certificate(f.read())
 
 
+# ===========================================================================
+# Revocation-list bookkeeping
+#
+# FIXED (v4.11.0): AUDIT-P1-40 / AUDIT-P0-12 — the tracked platform.json had
+# been left in a self-destructing state: six identical copies of the *current*
+# db certificate sat in "revoked", so a subsequent `enroll` would emit both a
+# db.auth enrolling that certificate and a dbx.auth revoking it.  cmd_revoke
+# deduplicated its entries (v4.9.1) but cmd_rotate did not, and nothing
+# refused to enrol a self-revoked platform.
+# ===========================================================================
+def _cert_entry(cert):
+    """Platform.json revocation record for *cert*.
+
+    FIXED (v4.12.0): \u00a78 #4 \u2014 the record now carries the DER payload itself
+    (base64) instead of only identifying the certificate by serial + SHA-256.
+    `enroll` used to rebuild dbx from side files named dbx-<serial>.der, but
+    only `revoke` ever wrote one: a fresh `gen-platform` directory followed by
+    `rotate` recorded a revocation entry with no payload, so `enroll` produced
+    no dbx.auth at all (the tracked repository masked this with dbx-*.der files
+    left over from earlier runs).  Embedding the certificate makes the
+    revocation state self-contained and idempotent; the side file is still
+    written for the acceptance scripts and is preferred when it exists.
+    """
+    der = cert.public_bytes(serialization.Encoding.DER)
+    return {"serial": "%x" % cert.serial_number,
+            "sha256": hashlib.sha256(der).hexdigest(),
+            "der_b64": base64.b64encode(der).decode("ascii")}
+
+
+def _revocation_add(info, entry):
+    """Record *entry* in info["revoked"] exactly once (idempotent).
+
+    Existing identical copies are folded away too, not just skipped: the
+    tracked platform.json of v4.10.1 carried six copies of the same
+    certificate, and "do not add a seventh" would have preserved the mess.
+
+    FIXED (v4.12.0): \u00a78 #4 \u2014 an entry recorded before v4.12.0 has no der_b64,
+    and a plain `!=` comparison would keep BOTH the old payload-less record and
+    the new one for the same certificate (they differ by the new key), which is
+    the very duplication this helper exists to prevent.  Entries are therefore
+    keyed by (serial, sha256), and a match refreshes the record in place so the
+    revocation list converges on the payload-bearing form.
+    """
+    key = (entry.get("serial"), entry.get("sha256"))
+    revoked = [e for e in info.get("revoked", [])
+               if (e.get("serial"), e.get("sha256")) != key]
+    revoked.append(entry)
+    info["revoked"] = revoked
+
+
+def _revocation_payload(d, entry):
+    """Return the DER bytes a revocation entry stands for, or None.
+
+    Order of preference: the dbx-<serial>.der side file (what the acceptance
+    scripts inspect), then the der_b64 field embedded in platform.json.  A
+    certificate whose DER matches the recorded SHA-256 is required \u2014 a
+    mismatch means the two sources disagree and we must not guess.
+    """
+    want = entry.get("sha256")
+    cands = []
+    side = os.path.join(d, "dbx-%s.der" % entry.get("serial", "?"))
+    if os.path.isfile(side):
+        with open(side, "rb") as f:
+            cands.append(("dbx-%s.der" % entry.get("serial"), f.read()))
+    if entry.get("der_b64"):
+        try:
+            cands.append(("platform.json:der_b64",
+                          base64.b64decode(entry["der_b64"], validate=True)))
+        except Exception:
+            print("enroll: WARNING - unreadable der_b64 for serial %s"
+                  % entry.get("serial"), file=sys.stderr)
+    for source, der in cands:
+        if not want or hashlib.sha256(der).hexdigest() == want:
+            return der
+        print("enroll: WARNING - %s does not match the recorded SHA-256 for "
+              "serial %s (ignored)" % (source, entry.get("serial")),
+              file=sys.stderr)
+    return None
+
+
+def _platform_self_revoked(info):
+    """True when platform.json revokes the db certificate it also enrols."""
+    db = info.get("db") or {}
+    if not db:
+        return False
+    return any(entry.get("serial") == db.get("serial") and
+               entry.get("sha256") == db.get("sha256")
+               for entry in info.get("revoked", []))
+
+
 def cmd_gen_platform(args):
     d = args.dir
     os.makedirs(d, exist_ok=True)
@@ -788,14 +879,12 @@ def cmd_revoke(args):
     with open(os.path.join(d, "platform.json"), encoding="utf-8") as f:
         info = json.load(f)
     cert = _read_cert(args.cert)
-    entry = {"serial": "%x" % cert.serial_number,
-             "sha256": hashlib.sha256(cert.public_bytes(
-                 serialization.Encoding.DER)).hexdigest()}
+    entry = _cert_entry(cert)
     # FIXED (v4.9.1): keep the revocation list idempotent.  Every run of
     # verify_l5_secureboot.sh used to append another copy of the same entry to
     # this tracked file, so the repo grew a duplicate dbx record per test run.
-    if entry not in info.setdefault("revoked", []):
-        info["revoked"].append(entry)
+    # FIXED (v4.11.0): AUDIT-P1-40 — the helper is shared with cmd_rotate.
+    _revocation_add(info, entry)
     with open(os.path.join(d, "platform.json"), "w", encoding="utf-8") as f:
         json.dump(info, f, indent=2, sort_keys=True)
         f.write("\n")
@@ -812,10 +901,17 @@ def cmd_rotate(args):
     with open(os.path.join(d, "platform.json"), encoding="utf-8") as f:
         info = json.load(f)
     old_cert = _read_cert(os.path.join(d, "db.crt"))
-    info.setdefault("revoked", []).append({
-        "serial": "%x" % old_cert.serial_number,
-        "sha256": hashlib.sha256(old_cert.public_bytes(
-            serialization.Encoding.DER)).hexdigest()})
+    # FIXED (v4.11.0): AUDIT-P1-40 — reuse the idempotent helper; the raw
+    # append here was how the tracked platform.json accumulated six identical
+    # dbx records of the then-current db certificate.
+    old_entry = _cert_entry(old_cert)
+    _revocation_add(info, old_entry)
+    # FIXED (v4.12.0): \u00a78 #4 — rotate must publish the dbx *payload*, not only
+    # the bookkeeping record.  Without this, a fresh gen-platform + rotate +
+    # enroll produced no dbx.auth (see _cert_entry).
+    der_path = os.path.join(d, "dbx-%s.der" % old_entry["serial"])
+    with open(der_path, "wb") as f:
+        f.write(old_cert.public_bytes(serialization.Encoding.DER))
 
     kek_key = _read_key(os.path.join(d, "KEK.key"))
     new_key = rsa.generate_private_key(public_exponent=65537, key_size=args.bits)
@@ -834,7 +930,8 @@ def cmd_rotate(args):
     print("rotate: db certificate replaced")
     print("  old serial %x -> new serial %x" % (old_cert.serial_number,
                                                 new_cert.serial_number))
-    print("  old certificate recorded for dbx")
+    print("  old certificate recorded for dbx; revocation payload: %s"
+          % der_path)
     return 0
 
 
@@ -853,64 +950,101 @@ def cmd_enroll(args):
     d = args.dir
     outdir = args.out
     os.makedirs(outdir, exist_ok=True)
+    dbx_only = bool(getattr(args, "dbx_only", False))
 
-    pk_cert = _read_cert(os.path.join(d, "PK.crt"))
-    kek_cert = _read_cert(os.path.join(d, "KEK.crt"))
-    db_cert = _read_cert(os.path.join(d, "db.crt"))
+    # FIXED (v4.11.0): AUDIT-P1-40 — refuse to build an enrolment set from a
+    # platform state whose db certificate is also on its own revocation list:
+    # the resulting db.auth + dbx.auth pair would install and revoke the same
+    # certificate in one firmware update (trust chain self-destructs).
+    # An explicit `--dbx-only` run is exempt: it only refreshes the revocation
+    # payload (used by the L5 acceptance boot E to test dbx enforcement).
+    info_path = os.path.join(d, "platform.json")
+    if not dbx_only and os.path.isfile(info_path):
+        with open(info_path, encoding="utf-8") as f:
+            info_check = json.load(f)
+        if _platform_self_revoked(info_check):
+            print("enroll: REFUSED - platform.json both enrols and revokes the "
+                  "current db certificate (serial %s)."
+                  % (info_check.get("db") or {}).get("serial", "?"),
+                  file=sys.stderr)
+            print("enroll: run `tools/secboot.py rotate` or clean the `revoked` "
+                  "list first; enrolling now would self-destruct the trust chain "
+                  "(use --dbx-only to refresh just the revocation payload).",
+                  file=sys.stderr)
+            return 1
 
-    # PK is self-signed by the PK key, KEK is signed by PK, db by KEK — the
-    # UEFI rule: a variable update is authorised by the *current* PK (or, for
-    # the PK itself, by the new PK).
-    plan = [
-        ("PK", pk_cert, "PK", [pk_cert]),
-        ("KEK", kek_cert, "PK", [kek_cert]),
-        ("db", db_cert, "KEK", [db_cert]),
-    ]
-    for name, cert, signer, certs in plan:
-        guid = variable_guid_for(name)
-        payload = esl_from_certs(certs)
-        if name == "db" and getattr(args, "trust_hash", ""):
-            import hashlib
-            digest = hashlib.sha256(open(args.trust_hash, "rb").read()).digest()
-            payload += esl_from_sha256([digest])
-            print("enroll: db also authorises %s by SHA-256 %s"
-                  % (args.trust_hash, digest.hex()[:16]))
-        if signer == "PK":
-            key = _read_key(os.path.join(d, "PK.key"))
-            signer_cert = pk_cert
-            # One certificate only: the firmware builds the trust chain from
-            # the PK/KEK variables it already has, and an over-sized blob is
-            # rejected (EFI_INVALID_PARAMETER) rather than ignored.
-            chain = [signer_cert]
-        else:
-            key = _read_key(os.path.join(d, "KEK.key"))
-            signer_cert = kek_cert
-            chain = [signer_cert]     # see above: one cert, firmware builds the chain
-        attrs = (EFI_VAR_NON_VOLATILE | EFI_VAR_BOOTSERVICE_ACCESS |
-                 EFI_VAR_RUNTIME_ACCESS | EFI_VAR_TIME_BASED_AUTHENTICATED_WRITE)
-        blob, ts = build_auth_var(name, guid, payload, attrs, key, signer_cert,
-                                  chain=chain)
-        path = os.path.join(outdir, "%s.auth" % name)
-        with open(path, "wb") as f:
-            f.write(blob)
-        print("enroll: %s (%d bytes, signed by %s, %s)" % (path, len(blob),
-                                                           signer, ts))
+    if not dbx_only:
+        pk_cert = _read_cert(os.path.join(d, "PK.crt"))
+        kek_cert = _read_cert(os.path.join(d, "KEK.crt"))
+        db_cert = _read_cert(os.path.join(d, "db.crt"))
+
+        # PK is self-signed by the PK key, KEK is signed by PK, db by KEK — the
+        # UEFI rule: a variable update is authorised by the *current* PK (or, for
+        # the PK itself, by the new PK).
+        plan = [
+            ("PK", pk_cert, "PK", [pk_cert]),
+            ("KEK", kek_cert, "PK", [kek_cert]),
+            ("db", db_cert, "KEK", [db_cert]),
+        ]
+        for name, cert, signer, certs in plan:
+            guid = variable_guid_for(name)
+            payload = esl_from_certs(certs)
+            if name == "db" and getattr(args, "trust_hash", ""):
+                import hashlib
+                digest = hashlib.sha256(open(args.trust_hash, "rb").read()).digest()
+                payload += esl_from_sha256([digest])
+                print("enroll: db also authorises %s by SHA-256 %s"
+                      % (args.trust_hash, digest.hex()[:16]))
+            if signer == "PK":
+                key = _read_key(os.path.join(d, "PK.key"))
+                signer_cert = pk_cert
+                # One certificate only: the firmware builds the trust chain from
+                # the PK/KEK variables it already has, and an over-sized blob is
+                # rejected (EFI_INVALID_PARAMETER) rather than ignored.
+                chain = [signer_cert]
+            else:
+                key = _read_key(os.path.join(d, "KEK.key"))
+                signer_cert = kek_cert
+                chain = [signer_cert]     # see above: one cert, firmware builds the chain
+            attrs = (EFI_VAR_NON_VOLATILE | EFI_VAR_BOOTSERVICE_ACCESS |
+                     EFI_VAR_RUNTIME_ACCESS | EFI_VAR_TIME_BASED_AUTHENTICATED_WRITE)
+            blob, ts = build_auth_var(name, guid, payload, attrs, key, signer_cert,
+                                      chain=chain)
+            path = os.path.join(outdir, "%s.auth" % name)
+            with open(path, "wb") as f:
+                f.write(blob)
+            print("enroll: %s (%d bytes, signed by %s, %s)" % (path, len(blob),
+                                                               signer, ts))
 
     # dbx: revoke every certificate recorded by `revoke`/`rotate`
-    info_path = os.path.join(d, "platform.json")
     if os.path.isfile(info_path):
         with open(info_path, encoding="utf-8") as f:
             info = json.load(f)
         revoked = info.get("revoked", [])
         if revoked:
             certs = []
+            missing = []
             for entry in revoked:
-                for cand in (os.path.join(d, "dbx-%s.der" % entry["serial"]),):
-                    if os.path.isfile(cand):
-                        certs.append(x509.load_der_x509_certificate(open(cand, "rb").read()))
+                der = _revocation_payload(d, entry)
+                if der is None:
+                    missing.append(entry.get("serial", "?"))
+                    continue
+                certs.append(x509.load_der_x509_certificate(der))
+            if missing:
+                # FIXED (v4.12.0): \u00a78 #4 — this used to be a silent skip: a
+                # revocation entry with no payload produced an *incomplete*
+                # dbx.auth, i.e. firmware that still trusts a certificate this
+                # platform believes it revoked.  Fail closed instead.
+                print("enroll: FAILED - %d revocation record(s) have no usable "
+                      "payload: serial %s.  Re-run `revoke --cert ...` for them "
+                      "or delete the stale entries; refusing to emit a dbx.auth "
+                      "that silently omits a revocation."
+                      % (len(missing), ", ".join(missing)), file=sys.stderr)
+                return 1
             if certs:
                 payload = esl_from_certs(certs)
                 kek_key = _read_key(os.path.join(d, "KEK.key"))
+                kek_cert = _read_cert(os.path.join(d, "KEK.crt"))
                 attrs = (EFI_VAR_NON_VOLATILE | EFI_VAR_BOOTSERVICE_ACCESS |
                          EFI_VAR_RUNTIME_ACCESS | EFI_VAR_TIME_BASED_AUTHENTICATED_WRITE |
                          EFI_VAR_APPEND_WRITE)
@@ -998,6 +1132,9 @@ def main(argv=None):
 
     p = sub.add_parser("enroll")
     p.add_argument("--out", required=True, help="directory for PK/KEK/db.auth")
+    p.add_argument("--dbx-only", action="store_true",
+                   help="only rebuild dbx.auth from the recorded revocation list "
+                        "(no PK/KEK/db blob, no self-revocation guard)")
     p.add_argument("--trust-hash", default="",
                    help="also authorise this PE file by its SHA-256 digest "
                         "(adds a hash entry to db)")

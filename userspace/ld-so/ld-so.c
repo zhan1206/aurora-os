@@ -27,8 +27,20 @@
 #define LD_HEAP_MIN        0x70000000ULL  /* kernel brk floor (sys_brk) */
 #define LD_HEAP_MAX_SIZE   (4UL * 1024 * 1024)  /* 4 MB safety cap */
 #define LD_LIB_BASE        0x7F100000ULL  /* where to start mapping libs */
-#define LD_LIB_STRIDE      0x00200000ULL  /* 2 MB per library slot */
+#define LD_LIB_STRIDE      0x00200000ULL  /* 2 MB slot granularity */
+/* FIXED (v4.11.0): P1-41 — the reserved library window is LD_MAX_LIBS slots of
+ * LD_LIB_STRIDE each.  It has to be named so the allocator can reject an image
+ * that would run past the end of the reserved range instead of mapping over
+ * whatever lives after it. */
+#define LD_LIB_WINDOW_SIZE ((uint64_t)LD_MAX_LIBS * LD_LIB_STRIDE)
 #define LD_MAP_MAX_SIZE    (64UL * 1024 * 1024)  /* sanity cap per image */
+
+/* FIXED (v4.11.0): P1-41 — bound the walks over the kernel-provided initial
+ * stack.  argc/envc are attacker-influenced only through execve() argument
+ * limits, but a malformed stack must never make ld.so scan unbounded memory
+ * (ld_parse_auxv() already caps auxv at 64 entries the same way). */
+#define LD_STACK_MAX_ARGS  4096
+#define LD_STACK_MAX_ENVS  4096
 
 /* ================================================================
  * Syscall numbers (matching kernel/syscall.h)
@@ -311,6 +323,51 @@ int ld_resolve_path(const char *name, char *out, int outsz) {
  * mapping a library, and ld_lib_contains is defined further down. */
 static int ld_lib_contains(struct ld_library *lib, uint64_t addr, uint64_t len);
 
+/* ================================================================
+ * Library slot allocation.
+ *
+ * FIXED (v4.11.0): P1-41 — libraries are mapped into the reserved window
+ * [LD_LIB_BASE, LD_LIB_BASE + LD_LIB_WINDOW_SIZE).  v4.6.0 advanced exactly
+ * one slot per library no matter how large the image was, so any library
+ * whose mapping exceeded LD_LIB_STRIDE used MAP_FIXED to write straight over
+ * the pages of the previous library (silent corruption, random SIGSEGV), and
+ * the tail of the last slot could run past the reserved window.  An image now
+ * consumes ceil(map_size / LD_LIB_STRIDE) slots and the cursor advances only
+ * after the image has been mapped AND validated, so the error paths no longer
+ * leak library slots either (P3: dynamic-table validation failures used to
+ * abandon a fully mapped image without unmapping it or releasing its slot).
+ * ================================================================ */
+static uint64_t ld_lib_cursor = 0;   /* next free byte in the window; 0=unset */
+
+/* Round a mapping size up to the slot granularity.  Returns 0 for a size the
+ * linker refuses outright (empty or above the per-image sanity cap). */
+static uint64_t ld_slot_span(uint64_t map_size) {
+    if (map_size == 0 || map_size > LD_MAP_MAX_SIZE) return 0;
+    return (map_size + LD_LIB_STRIDE - 1) & ~(LD_LIB_STRIDE - 1);
+}
+
+/* Reserve a slot range for @map_size bytes.  On success stores the slot base
+ * in @base_out; the caller commits it with ld_slot_commit() only after the
+ * image is fully loaded.  Returns 0 on success, -1 when the image is too large
+ * or the window is exhausted (the ld.so equivalent of ENOMEM / ELIBBAD). */
+static int ld_slot_reserve(uint64_t map_size, uint64_t *base_out) {
+    uint64_t span = ld_slot_span(map_size);
+    uint64_t window_end = LD_LIB_BASE + LD_LIB_WINDOW_SIZE;
+    if (span == 0 || !base_out) return -1;
+    if (ld_lib_cursor == 0) ld_lib_cursor = LD_LIB_BASE;
+    if (ld_lib_cursor > window_end || span > window_end - ld_lib_cursor)
+        return -1;
+    *base_out = ld_lib_cursor;
+    return 0;
+}
+
+static void ld_slot_commit(uint64_t slot_base, uint64_t map_size) {
+    uint64_t span = ld_slot_span(map_size);
+    if (span == 0) return;
+    if (ld_lib_cursor == 0) ld_lib_cursor = LD_LIB_BASE;
+    ld_lib_cursor = slot_base + span;
+}
+
 struct ld_library *ld_map_library(const char *path) {
     int fd = ld_open(path);
     if (fd < 0) return NULL;
@@ -399,22 +456,11 @@ struct ld_library *ld_map_library(const char *path) {
     min_vaddr &= ~(uint64_t)(PAGE_SIZE - 1);
     max_vaddr = (max_vaddr + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
-    /* Allocate a slot for this library.
-     * FIXED (v4.6.0): RPT-S14.2 - the slot counter was unbounded; a chain of
-     * DT_NEEDED entries could map libraries past the reserved window.  Fail
-     * loudly instead of overlapping the next slot. */
-    static int ld_lib_slot = 0;
-    if (ld_lib_slot >= LD_MAX_LIBS) {
-        ld_error("too many shared libraries (LD_MAX_LIBS=");
-        ld_puthex((uint64_t)LD_MAX_LIBS);
-        ld_error(")\n");
-        ld_close(fd);
-        return NULL;
-    }
-    uint64_t map_base = LD_LIB_BASE + (uint64_t)ld_lib_slot * LD_LIB_STRIDE;
-    ++ld_lib_slot;
-
-    /* Map the full range */
+    /* Reserve an address range for this library.
+     * FIXED (v4.11.0): P1-41 — see ld_slot_span()/ld_slot_reserve() above.
+     * The reservation is only committed once the image is fully mapped and
+     * validated, and it covers the real mapping size instead of a fixed
+     * 2 MiB slot. */
     uint64_t map_size = max_vaddr - min_vaddr;
     if (map_size == 0 || map_size > LD_MAP_MAX_SIZE) {
         ld_error("library mapping too large: ");
@@ -422,11 +468,29 @@ struct ld_library *ld_map_library(const char *path) {
         ld_close(fd);
         return NULL;
     }
-    void *base = ld_mmap((void *)(map_base + min_vaddr), (unsigned long)map_size,
-                          PROT_READ | PROT_WRITE | PROT_EXEC,
-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    uint64_t slot_base = 0;
+    if (ld_slot_reserve(map_size, &slot_base) != 0) {
+        ld_error("out of shared-library address space (window=");
+        ld_puthex((uint64_t)LD_LIB_WINDOW_SIZE);
+        ld_error(") for ");
+        ld_error(path);
+        ld_close(fd);
+        return NULL;
+    }
+
+    /* Map the full range. */
+    uint64_t map_base = slot_base;
+    int slot_used = 0;   /* the reserved slot really backs this mapping */
+    void *base = ld_mmap((void *)(uintptr_t)(map_base + min_vaddr),
+                         (unsigned long)map_size,
+                         PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (!base || base == (void *)-1) {
-        /* Try without MAP_FIXED */
+        /* The fixed slot was refused (e.g. it collided with a pre-existing
+         * mapping).  Fall back to an address chosen by the kernel, but ONLY
+         * if the result cannot land inside the reserved library window: a
+         * later library maps there with MAP_FIXED and would silently
+         * overwrite this image (the other half of P1-41). */
         base = ld_mmap(NULL, (unsigned long)map_size,
                         PROT_READ | PROT_WRITE | PROT_EXEC,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -436,7 +500,26 @@ struct ld_library *ld_map_library(const char *path) {
             ld_close(fd);
             return NULL;
         }
-        map_base = (uint64_t)(uintptr_t)base - min_vaddr;
+        uint64_t fb = (uint64_t)(uintptr_t)base;
+        uint64_t window_end = LD_LIB_BASE + LD_LIB_WINDOW_SIZE;
+        if (fb < min_vaddr || fb + map_size > fb /* overflow */ ||
+            (fb < window_end && fb + map_size > LD_LIB_BASE)) {
+            ld_error("fallback mapping for ");
+            ld_error(path);
+            ld_error(" overlaps the library window\n");
+            ld_munmap(base, (unsigned long)map_size);
+            ld_close(fd);
+            return NULL;
+        }
+        map_base = fb - min_vaddr;
+    } else {
+        /* The MAP_FIXED mapping landed at the reserved slot.  The cursor is
+         * committed only after every validation below has passed: a failure
+         * unwinds the mapping through fail_unmap, and a slot committed for an
+         * image that was then rejected would leak address-window space (the
+         * v4.11.0 P1-41 repair exists precisely to stop that leak class).
+         * The fallback branch maps outside the window, so it uses no slot. */
+        slot_used = 1;
     }
 
     uint64_t actual_base = map_base;
@@ -485,7 +568,7 @@ struct ld_library *ld_map_library(const char *path) {
 
     /* Allocate and populate ld_library struct */
     struct ld_library *lib = (struct ld_library *)ld_alloc(sizeof(struct ld_library));
-    if (!lib) return NULL;
+    if (!lib) goto fail_unmap;
     ld_memset(lib, 0, sizeof(*lib));
 
     /* Extract the base name */
@@ -522,8 +605,7 @@ struct ld_library *ld_map_library(const char *path) {
         if (phdr_va == 0) {
             ld_error("program headers not backed by a PT_LOAD in ");
             ld_error(path);
-            ld_munmap(map_user, (unsigned long)map_size);
-            return NULL;
+            goto fail_unmap;
         }
         lib->phdr = (Elf64_Phdr *)(uintptr_t)phdr_va;
     }
@@ -592,47 +674,50 @@ struct ld_library *ld_map_library(const char *path) {
          * must fit there too.  Previously they were trusted blindly: a
          * corrupt DT_SYMTAB/DT_RELA could make the linker read (and, for
          * COPY, write) arbitrary user memory (audit S-D12).
+         *
+         * FIXED (v4.11.0): P3 — these six validation failures used to return
+         * NULL directly, leaking the whole mapping and its slot.  They all
+         * share the fail_unmap unwind now.
          */
         if (lib->symtab && !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->symtab,
                                             sizeof(Elf64_Sym))) {
             ld_error("DT_SYMTAB outside image in ");
             ld_error(lib->name);
-            return (struct ld_library *)0;
+            goto fail_unmap;
         }
         if (lib->strtab && !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->strtab, 1)) {
             ld_error("DT_STRTAB outside image in ");
             ld_error(lib->name);
-            return (struct ld_library *)0;
+            goto fail_unmap;
         }
         if (lib->strtab && lib->strsz > 0 &&
             !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->strtab, lib->strsz)) {
             ld_error("DT_STRTAB/DT_STRSZ outside image in ");
             ld_error(lib->name);
-            return (struct ld_library *)0;
+            goto fail_unmap;
         }
         if (lib->rela && lib->relasz > 0 &&
             !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->rela, lib->relasz)) {
             ld_error("DT_RELA outside image in ");
             ld_error(lib->name);
-            return (struct ld_library *)0;
+            goto fail_unmap;
         }
         if (lib->jmprel && lib->pltrelsz > 0 &&
             !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->jmprel, lib->pltrelsz)) {
             ld_error("DT_JMPREL outside image in ");
             ld_error(lib->name);
-            return (struct ld_library *)0;
+            goto fail_unmap;
         }
         if (lib->got && !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->got, 8)) {
             ld_error("DT_PLTGOT outside image in ");
             ld_error(lib->name);
-            return (struct ld_library *)0;
+            goto fail_unmap;
         }
 
         if (lib->strsz > LD_STRSZ_MAX) {
             ld_error("string table too large in ");
             ld_error(path);
-            ld_munmap(map_user, (unsigned long)map_size);
-            return NULL;
+            goto fail_unmap;
         }
 
         if (hash_nchain != 0) {
@@ -648,18 +733,26 @@ struct ld_library *ld_map_library(const char *path) {
             lib->sym_count > LD_SYMTAB_MAX) {
             ld_error("symbol table too large in ");
             ld_error(path);
-            ld_munmap(map_user, (unsigned long)map_size);
-            return NULL;
+            goto fail_unmap;
         }
         if (lib->symtab && lib->strtab && lib->sym_count == 0) {
             ld_error("empty dynamic symbol table in ");
             ld_error(path);
-            ld_munmap(map_user, (unsigned long)map_size);
-            return NULL;
+            goto fail_unmap;
         }
     }
 
+    /* The image is fully mapped and validated: consume its reserved slot now. */
+    if (slot_used) ld_slot_commit(slot_base, map_size);
     return lib;
+
+fail_unmap:
+    /* Single unwind for every failure after the image was mapped: the mapping
+     * must not leak.  The reserved slot was never committed (slot_used is
+     * applied only on the success path above), so the address window is not
+     * consumed by a rejected image either. */
+    ld_munmap(map_user, (unsigned long)map_size);
+    return NULL;
 }
 
 /* ================================================================
@@ -1060,6 +1153,25 @@ __attribute__((naked, used)) static void ld_resolve_plt(void) {
 }
 
 /* ================================================================
+ * ld_needed_name_ok: validate a DT_NEEDED string.
+ *
+ * FIXED (v4.11.0): P3 — the search-path join accepts a relative name and
+ * tries "/<name>" as its flat-ramfs fallback, so a malformed .so that put
+ * "../../etc/passwd" (or any path with a slash) into DT_NEEDED could steer
+ * the loader at an arbitrary file: the "/" fallback was equivalent to
+ * allowing an arbitrary path.  A DT_NEEDED entry must be a plain library file
+ * name: non-empty, no '/', not "." or "..".
+ * ================================================================ */
+static int ld_needed_name_ok(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (ld_strlen(name) >= LD_MAX_PATH) return 0;
+    if (ld_strcmp(name, ".") == 0 || ld_strcmp(name, "..") == 0) return 0;
+    for (const char *p = name; *p; ++p)
+        if (*p == '/') return 0;
+    return 1;
+}
+
+/* ================================================================
  * ld_load_dependencies: Load all DT_NEEDED shared libraries for a lib.
  *
  * Walks the .dynamic section, finds DT_NEEDED entries, resolves
@@ -1091,6 +1203,11 @@ int ld_load_dependencies(struct ld_library *lib, struct ld_library **head) {
             ld_fatal("");
         }
         const char *needed = lib->strtab + name_off;
+        if (!ld_needed_name_ok(needed)) {
+            ld_error("DT_NEEDED is not a plain library name in ");
+            ld_error(lib->name);
+            ld_fatal("");
+        }
         char path[LD_MAX_PATH];
 
         if (ld_resolve_path(needed, path, sizeof(path)) != 0) {
@@ -1179,12 +1296,25 @@ static void (*main_entry)(void) = NULL;
 __attribute__((used)) static void ld_start(uint64_t *sp) {
     /* Step 1: Parse argc */
     int argc = (int)*sp;
+    /* FIXED (v4.11.0): P3 — the walks below trusted the kernel-provided stack
+     * word.  A malformed/truncated initial stack made ld.so scan unbounded
+     * user memory (and compute auxv past the mapped pages).  argc/envc are
+     * attacker-influenced only through execve() limits today, but the loader
+     * must fail closed rather than trust them. */
+    if (argc < 0 || argc > LD_STACK_MAX_ARGS) {
+        ld_debug("ld.so: argc out of range\n");
+        ld_exit(1);
+    }
     char **argv = (char **)(sp + 1);
     char **envp = argv + argc + 1;
 
-    /* Find envp terminator */
+    /* Find envp terminator (bounded) */
     int envc = 0;
-    while (envp[envc]) ++envc;
+    while (envc < LD_STACK_MAX_ENVS && envp[envc]) ++envc;
+    if (envc >= LD_STACK_MAX_ENVS) {
+        ld_debug("ld.so: envp not terminated within limit\n");
+        ld_exit(1);
+    }
 
     /* Auxv starts after the envp NULL terminator */
     Elf64_auxv_t *auxv = (Elf64_auxv_t *)(envp + envc + 1);

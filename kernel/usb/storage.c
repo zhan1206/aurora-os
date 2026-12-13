@@ -285,10 +285,32 @@ static int scsi_write10(struct usb_storage *st, uint64_t lba, uint32_t count,
  * Block device front-end
  * ================================================================ */
 
+/*
+ * FIXED (v4.11.0): P2-48 — fail-closed callbacks used after a hot-unplug.
+ * block_dev_register() has no unregister counterpart and the VFS has no
+ * unmount API, so the struct block_device (embedded in usb_storage) has to
+ * stay alive in the block layer's list.  Swapping the callbacks makes every
+ * later access through /dev/sdN or the FAT32 mount return an I/O error
+ * instead of issuing BOT traffic on a slot that has been released (and may
+ * already belong to a different device).
+ */
+static int usb_storage_bdev_dead(struct block_device *bdev, void *buf,
+                                 uint64_t sector, int count) {
+    (void)bdev; (void)buf; (void)sector; (void)count;
+    return -1;
+}
+
+static int usb_storage_bdev_dead_write(struct block_device *bdev,
+                                       const void *buf, uint64_t sector,
+                                       int count) {
+    (void)bdev; (void)buf; (void)sector; (void)count;
+    return -1;
+}
+
 static int usb_storage_bdev_read(struct block_device *bdev, void *buf,
                                  uint64_t sector, int count) {
     struct usb_storage *st = (struct usb_storage *)bdev->priv;
-    if (!st || count <= 0) return -1;
+    if (!st || !st->dma || count <= 0) return -1;
 
     uint8_t *out = (uint8_t *)buf;
     while (count > 0) {
@@ -306,7 +328,7 @@ static int usb_storage_bdev_read(struct block_device *bdev, void *buf,
 static int usb_storage_bdev_write(struct block_device *bdev, const void *buf,
                                   uint64_t sector, int count) {
     struct usb_storage *st = (struct usb_storage *)bdev->priv;
-    if (!st || count <= 0) return -1;
+    if (!st || !st->dma || count <= 0) return -1;
 
     const uint8_t *in = (const uint8_t *)buf;
     while (count > 0) {
@@ -325,6 +347,22 @@ static int usb_storage_bdev_write(struct block_device *bdev, const void *buf,
  * Probe / attach
  * ================================================================ */
 
+/*
+ * FIXED (v4.11.0): P2-47 — one teardown for the probe failure paths.  The
+ * old code kfree()d the usb_storage and leaked the page-backed BOT bounce
+ * area (st->dma) on four different early-exit paths (no bulk pair, endpoint
+ * configuration failure, READ CAPACITY failure, block registration failure);
+ * one failed probe of a flaky stick permanently lost a page.
+ */
+static void usb_storage_release(struct usb_storage *st) {
+    if (!st) return;
+    if (st->dma) {
+        free_page(st->dma);
+        st->dma = NULL;
+    }
+    kfree(st);
+}
+
 static struct usb_interface *find_storage_interface(struct usb_device *udev) {
     for (int i = 0; i < udev->num_interfaces; i++) {
         struct usb_interface *iface = &udev->interfaces[i];
@@ -338,7 +376,7 @@ static struct usb_interface *find_storage_interface(struct usb_device *udev) {
 }
 
 int usb_storage_probe(struct usb_device *udev) {
-    if (!udev || !udev->hc) return -1;
+    if (!udev || !udev->hc || udev->hc->dead) return -1;
     if (udev->dev_desc.bDeviceClass == 8) {
         /* Device-class mass storage: the interface descriptors usually still
          * describe class 8/6/0x50, so the normal search below applies. */
@@ -356,7 +394,7 @@ int usb_storage_probe(struct usb_device *udev) {
     memset(st, 0, sizeof(*st));
     st->udev = udev;
     st->dma = (uint8_t *)alloc_page();
-    if (!st->dma) { kfree(st); return -1; }
+    if (!st->dma) { usb_storage_release(st); return -1; }
     st->hc = udev->hc;
     st->slot_id = udev->slot_id;
     st->lun = 0;
@@ -376,7 +414,7 @@ int usb_storage_probe(struct usb_device *udev) {
         log_printf(LOG_LEVEL_WARN,
                    "usb-storage: interface has no bulk IN/OUT pair (in=%u out=%u)\n",
                    st->ep_in, st->ep_out);
-        kfree(st);
+        usb_storage_release(st);           /* FIXED (v4.11.0): P2-47 */
         return -1;
     }
 
@@ -394,7 +432,7 @@ int usb_storage_probe(struct usb_device *udev) {
         xhci_configure_endpoint(udev->hc, udev->slot_id, st->ep_out,
                                 XHCI_EP_TYPE_BULK_OUT, st->max_packet_out, 0) != 0) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: cannot configure bulk endpoints\n");
-        kfree(st);
+        usb_storage_release(st);           /* FIXED (v4.11.0): P2-47 */
         return -1;
     }
 
@@ -415,7 +453,7 @@ int usb_storage_probe(struct usb_device *udev) {
 
     if (scsi_read_capacity(st) != 0) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: READ CAPACITY failed\n");
-        kfree(st);
+        usb_storage_release(st);           /* FIXED (v4.11.0): P2-47 */
         return -1;
     }
 
@@ -429,7 +467,7 @@ int usb_storage_probe(struct usb_device *udev) {
     if (block_dev_register(&st->bdev) != 0) {
         log_printf(LOG_LEVEL_WARN, "usb-storage: block device %s registration failed\n",
                    st->bdev.name);
-        kfree(st);
+        usb_storage_release(st);           /* FIXED (v4.11.0): P2-47 */
         return -1;
     }
 
@@ -486,6 +524,50 @@ void usb_storage_probe_all(void) {
     while (dev) {
         (void)usb_storage_probe(dev);
         dev = dev->next;
+    }
+}
+
+/*
+ * FIXED (v4.11.0): P2-48 — USB hot-unplug used to leave the g_storage_list
+ * entry, the block device and the FAT32 mount at /mnt/usb pointing at an
+ * xHCI slot that the core was about to release (and later reuse for a
+ * different device).  The medium is now taken out of service:
+ *   - unlinked from g_storage_list, so no probe/selftest sees it any more;
+ *   - its block callbacks become fail-closed stubs, so later I/O through
+ *     /dev/sdN or through /mnt/usb returns -1 instead of issuing BOT traffic
+ *     on the released slot;
+ *   - the usb_storage object, its page-backed BOT area and the struct
+ *     block_device are intentionally leaked.  block_dev_register() has no
+ *     unregister counterpart and the VFS has no unmount API, so freeing them
+ *     would leave the block layer and the mount record with dangling
+ *     pointers; a small leak is the safe half of this trade until those APIs
+ *     exist (out of scope for the USB driver).  The FAT32 superblock stays
+ *     reachable but every operation on it now fails with an I/O error.
+ */
+void usb_storage_detach(struct usb_device *udev) {
+    if (!udev) return;
+    struct usb_storage **link = &g_storage_list;
+    while (*link) {
+        struct usb_storage *st = *link;
+        if (st->udev != udev) {
+            link = &st->next;
+            continue;
+        }
+        *link = st->next;
+        st->next = NULL;
+        st->udev = NULL;
+        st->bdev.read  = usb_storage_bdev_dead;
+        st->bdev.write = usb_storage_bdev_dead_write;
+        st->bdev.priv  = NULL;
+        if (st->mounted) {
+            st->mounted = 0;
+            log_printf(LOG_LEVEL_WARN,
+                       "usb-storage: FAT32 mount at /mnt/usb lost its device;"
+                       " accesses will fail until re-plugged\n");
+        }
+        log_printf(LOG_LEVEL_INFO, "usb-storage: %s detached (hot-unplug)\n",
+                   st->bdev.name);
+        return;   /* one medium per usb_device */
     }
 }
 

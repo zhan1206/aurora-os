@@ -1030,18 +1030,46 @@ static void kgdb_rsp_read_regs(char *out, int out_sz) {
 static int kgdb_rsp_write_regs(const char *hex) {
     if (!g_active_frame || !hex) return -1;
 
+    /*
+     * FIXED (v4.11.0): AUDIT-§6.B — a 'G' body is the fixed-size legacy
+     * amd64 register file (24 registers / 164 bytes / 328 hex digits).  The
+     * old loop decoded the 24 registers without ever looking at the packet
+     * length: on a short packet it read `hex[1]` past the NUL terminator
+     * (picking up whatever the previous, longer packet had left in the
+     * static receive buffer) and — worse — it wrote every register it had
+     * already decoded into the stopped frame before returning E16, so the
+     * reply said "invalid" while the frame had been partially overwritten.
+     *
+     * The whole wire length is now validated first; only then are the values
+     * decoded into a local array and applied, so a short/malformed packet is
+     * rejected atomically (the stopped frame is untouched) and no byte past
+     * the terminator is ever interpreted.  Extra trailing body bytes are
+     * ignored exactly as before, which keeps a peer that sends a longer
+     * register file working (its extra registers are simply not modelled).
+     */
+    int total_bytes = 0;
+    for (int i = 0; i < KGDB_RSP_NREGS; i++)
+        total_bytes += kgdb_rsp_reg_bytes(i);
+
+    for (int n = 0; n < total_bytes * 2; n++) {
+        if (kgdb_rsp_hex_to_nib(hex[n]) < 0) return -1;   /* short/invalid */
+    }
+
+    uint64_t vals[KGDB_RSP_NREGS];
+    const char *p = hex;
     for (int i = 0; i < KGDB_RSP_NREGS; i++) {
         int nb = kgdb_rsp_reg_bytes(i);
         uint64_t val = 0;
         for (int b = 0; b < nb; b++) {
-            int hi = kgdb_rsp_hex_to_nib(hex[0]);
-            int lo = kgdb_rsp_hex_to_nib(hex[1]);
-            if (hi < 0 || lo < 0) return -1;
+            int hi = kgdb_rsp_hex_to_nib(p[0]);
+            int lo = kgdb_rsp_hex_to_nib(p[1]);
             val |= (uint64_t)((hi << 4) | lo) << (8 * b);
-            hex += 2;
+            p += 2;
         }
-        kgdb_rsp_set_reg_value(i, val);
+        vals[i] = val;
     }
+    for (int i = 0; i < KGDB_RSP_NREGS; i++)
+        kgdb_rsp_set_reg_value(i, vals[i]);
     return 0;
 }
 
@@ -1163,14 +1191,21 @@ static int kgdb_rsp_process_command(const char *cmd) {
         }
         if (*p == '=') p++;
         int nb = kgdb_rsp_reg_bytes((int)regno);
+        /* FIXED (v4.11.0): AUDIT-§6.B — same short-body class as 'G':
+         * validate the whole value width before decoding it, so a truncated
+         * 'P' body is rejected without reading past the packet terminator.
+         * (The value was already applied atomically, so no partial register
+         * write was possible here — only the out-of-string read.) */
+        for (int b = 0; b < nb * 2; b++) {
+            if (kgdb_rsp_hex_to_nib(p[b]) < 0) {
+                kgdb_rsp_send_error(0x16);
+                return 0;
+            }
+        }
         uint64_t val = 0;
         for (int b = 0; b < nb; b++) {
             int hi = kgdb_rsp_hex_to_nib(p[0]);
             int lo = kgdb_rsp_hex_to_nib(p[1]);
-            if (hi < 0 || lo < 0) {
-                kgdb_rsp_send_error(0x16);
-                return 0;
-            }
             val |= (uint64_t)((hi << 4) | lo) << (8 * b);
             p += 2;
         }
@@ -1943,6 +1978,30 @@ int kgdb_selftest(void) {
                  f2.rflags == f1.rflags &&
                  f2.cs == 0x08 && f2.ss == 0x10;
         selftest_check("kgdb: RSP 'G' round-trips the register file", ok);
+    }
+
+    /* ---- 6b. short 'G' packet: rejected atomically, frame untouched ----
+     * FIXED (v4.11.0): AUDIT-§6.B — the decoder used to read the fixed
+     * 328-character body without a length check: a short packet was decoded
+     * past its NUL terminator and every register already decoded was written
+     * into the stopped frame before E16 was returned.  The reply must be
+     * E16 and the frame must be byte-for-byte unchanged. */
+    {
+        struct kgdb_exc_frame before_short, after_short;
+
+        memset(&f2, 0, sizeof(f2));
+        f2.rax = 0x0102030405060708ULL;
+        f2.rbx = 0x1112131415161718ULL;
+        f2.rip = 0x0000000000401234ULL;
+        before_short = f2;
+        g_active_frame = &f2;
+        kgdb_test_capture_begin();
+        kgdb_test_feed_packet("G00");     /* one decoded byte, then the end */
+        cap = kgdb_test_capture_end();
+        after_short = f2;
+        selftest_check("kgdb: RSP short 'G' packet rejected without writes",
+                       strcmp(cap, "+$E16#ac") == 0 &&
+                       memcmp(&before_short, &after_short, sizeof(f2)) == 0);
     }
 
     /* ---- 7. 'p' single-register read ---- */

@@ -316,7 +316,9 @@ static inline void *mcs_current_owner(int cpu) {
 /* FIXED (v4.7.0): allocate ANY free holder slot instead of slot #depth.
  * The bitmap CAS keeps two contexts (nested IRQ) from claiming the same
  * slot; mcs_depth is now only a diagnostic count of held slots. */
-static inline uint32_t mcs_slot_alloc(int cpu) {
+static inline uint32_t mcs_slot_alloc(int cpu, spinlock_t *lock,
+                                       void *caller) {
+    void *owner = mcs_current_owner(cpu);
     for (;;) {
         uint32_t used = __atomic_load_n(&mcs_slot_used[cpu], __ATOMIC_ACQUIRE);
         int idx = -1;
@@ -334,6 +336,28 @@ static inline uint32_t mcs_slot_alloc(int cpu) {
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             (void)__atomic_add_fetch(&cpu_data[cpu].mcs_depth, 1,
                                      __ATOMIC_RELAXED);
+            /* FIXED (v4.12.0): §11.2 — stamp the identifying fields the
+             * instant this slot is ours, not later in mcs_holder_push().
+             *
+             * The used bitmap is what the lock-stall diagnostics (smp.c's TLB
+             * give-up path) iterate; the frame used to stay all-zero until
+             * the acquisition finished, so a reader arriving in between
+             * printed "target CPU 3 holds lock 0x0 (caller 0x0, enqueued=0)",
+             * which identifies nothing.  The stamp must happen AFTER the CAS:
+             * writing it before would let an IRQ that claimed the slot in
+             * between (the allocator runs with interrupts enabled, so this is
+             * reachable) have its already-published frame overwritten by our
+             * losing candidate — exactly the corruption that made
+             * spin_unlock() see a node==0 frame and panic (stage 8).  node and
+             * enqueued are filled by mcs_holder_push() below.
+             */
+            mcs_holder_t *h = &mcs_holders[cpu][idx];
+            h->lock     = lock;
+            h->node     = 0;
+            h->enqueued = 0;
+            h->closed   = 0;
+            h->owner    = owner;
+            h->caller   = caller;
             return ((uint32_t)cpu << MCS_DEPTH_BITS) | (uint32_t)idx;
         }
     }
@@ -443,13 +467,13 @@ static inline void spin_lock(spinlock_t *lock) {
 
     if (mcs_held_by_this_context(cpu, lock)) {
         /* Recursion: one bookkeeping frame, no chain node. */
-        uint32_t my = mcs_slot_alloc(cpu);
+        uint32_t my = mcs_slot_alloc(cpu, lock, caller);
         mcs_holder_push(cpu, lock, my + 1, 0, owner,
                         my & (MCS_SLOTS_PER_CPU - 1), caller);
         return;
     }
 
-    uint32_t my = mcs_slot_alloc(cpu);
+    uint32_t my = mcs_slot_alloc(cpu, lock, caller);
     uint32_t depth_idx = my & (MCS_SLOTS_PER_CPU - 1);
     mcs_slot_t *n = mcs_node_of(my);
     __atomic_store_n(&n->next, 0, __ATOMIC_RELAXED);
@@ -508,6 +532,13 @@ static inline void spin_unlock(spinlock_t *lock) {
         if (!(used & (1u << i))) continue;
         mcs_holder_t *h = &mcs_holders[cpu][i];
         if (h->lock != lock || h->owner != owner) continue;
+        /* FIXED (v4.12.0): §11.2 — a frame whose node is not yet published
+         * belongs to an acquisition still in flight (mcs_slot_alloc() stamps
+         * lock/owner before mcs_holder_push() assigns the node).  Treating it
+         * as this task's frame made unlock read node==0 and panic (stage 8).
+         * It cannot be ours: we must already have completed the acquisition
+         * to be releasing it. */
+        if (h->node == 0) continue;
         if (!h->enqueued) { rec_idx = i; break; }
         if (idx < 0) idx = i;
     }
@@ -577,7 +608,8 @@ static inline int spin_trylock(spinlock_t *lock) {
     int cpu = mcs_lock_cpu_id();
     if (mcs_held_by_this_context(cpu, lock)) return 0;
 
-    uint32_t my = mcs_slot_alloc(cpu);
+    void *caller = __builtin_return_address(0);
+    uint32_t my = mcs_slot_alloc(cpu, lock, caller);
     uint32_t depth_idx = my & (MCS_SLOTS_PER_CPU - 1);
     mcs_slot_t *n = mcs_node_of(my);
     __atomic_store_n(&n->next, 0, __ATOMIC_RELAXED);
@@ -587,7 +619,7 @@ static inline int spin_trylock(spinlock_t *lock) {
         return 0;
     }
     mcs_holder_push(cpu, lock, my + 1, 1, mcs_current_owner(cpu), depth_idx,
-                    __builtin_return_address(0));
+                    caller);
     return 1;
 }
 

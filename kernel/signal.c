@@ -11,6 +11,8 @@
 #include "include/user_access.h"
 #include "include/errno.h"    /* FIXED (v4.6.0): RPT-§4.17 — signal_raise_current() error codes */
 #include "include/trapframe.h"
+#include "user_copy.h"       /* FIXED (v4.12.0): P2-15 — protected sigframe copy */
+#include "capability.h"      /* FIXED (v4.12.0): §6.A A3 — per-target kill authority */
 #include "smp.h"
 #include "mem.h"
 #include <string.h>
@@ -55,6 +57,107 @@ struct signal_state *signal_alloc(void) {
     if (!s) return NULL;
     memset(s, 0, sizeof(*s));
     return s;
+}
+
+/* ================================================================
+ * FIXED (v4.11.0): P2-17 — read-only/executable signal trampoline page.
+ *
+ * A user signal handler returns by `ret`-ing to a tiny trampoline that
+ * executes `mov eax, SYS_SIGRETURN; syscall`.  That trampoline used to be
+ * COPIED ONTO THE USER STACK and executed from there, so every signal
+ * required an executable stack:
+ *   - it is a W^X violation (the stack is user-writable and executable at
+ *     the same time), and
+ *   - it broke as soon as the stack really carries NX: the ELF loader maps
+ *     the user stack PTE_NX (elfloader.c), so returning from a handler in an
+ *     exec'd program would #PF on the trampoline.  Only the two-page
+ *     fallback stack (mapped without NX) kept this working, which is why the
+ *     in-kernel signal self-tests passed.
+ *
+ * The trampoline now lives in a dedicated, lazily-mapped page: read-only +
+ * executable, no VMA (so munmap/mprotect cannot touch it, and it is not
+ * inherited as data).  The stack only receives the sigframe (data) and the
+ * handler return address, so a NX stack is fine.  The first signal delivery
+ * in an address space maps it; fork inherits the read-only COW mapping and
+ * exec builds a fresh address space, so it is mapped again on demand.
+ *
+ * SIG_TRAMP_VA is the last page of the canonical user range: above the
+ * stack ASLR region (ASLR_STACK_BASE..+1GiB) and above ASLR_MMAP_LIMIT, so
+ * no in-tree allocator can ever place a mapping there.
+ * ================================================================ */
+#define SIG_TRAMP_VA   0x00007FFFFFFFF000ULL
+static spinlock_t sig_tramp_lock = {0};
+
+/* Fill one page with: mov eax, SYS_SIGRETURN ; syscall ; rest zeros. */
+static void sig_tramp_fill(uint8_t *p) {
+    memset(p, 0, PAGE_SIZE);
+    uint32_t nr = (uint32_t)SYS_SIGRETURN;
+    p[0] = 0xB8;                       /* mov eax, imm32 */
+    p[1] = (uint8_t)(nr);
+    p[2] = (uint8_t)(nr >> 8);
+    p[3] = (uint8_t)(nr >> 16);
+    p[4] = (uint8_t)(nr >> 24);
+    p[5] = 0x0F;                       /* syscall */
+    p[6] = 0x05;
+}
+
+/*
+ * sig_trampoline_addr: return the user VA of the trampoline page, mapping it
+ * on first use.  Returns 0 when no user address space is active (the
+ * bootstrap/kernel context used by the in-kernel self-tests) or when the page
+ * cannot be allocated; the caller then falls back to the historical
+ * stack-resident trampoline, which is correct for the kernel-CR3 case (those
+ * pages are mapped without NX) and at worst reproduces the old W^X weakness
+ * on OOM.
+ */
+static uint64_t sig_trampoline_addr(void) {
+    if (!current || !current->cr3) return 0;
+    if (current->cr3 == get_kernel_cr3()) return 0;
+
+    spin_lock(&sig_tramp_lock);
+    uint64_t pte = pagetable_get_pte(current->cr3, SIG_TRAMP_VA);
+    if (pte & PTE_PRESENT) {
+        spin_unlock(&sig_tramp_lock);
+        return SIG_TRAMP_VA;
+    }
+
+    void *phys = alloc_page();
+    if (!phys) {
+        spin_unlock(&sig_tramp_lock);
+        log_printf(LOG_LEVEL_WARN,
+                   "signal: no page for RO trampoline, using the stack copy\n");
+        return 0;
+    }
+
+    /* alloc_page() returns an identity-mapped address on this kernel, but
+     * large-memory machines can hand out pages above the 1 GiB identity map;
+     * reach those through the kernel window instead. */
+    uint64_t pa = (uint64_t)(uintptr_t)phys;
+    uint8_t *kva;
+    if (pa < KERNEL_PHYS_MAX) {
+        kva = (uint8_t *)(uintptr_t)pa;
+    } else {
+        kva = (uint8_t *)kernel_window_ptr(pa);
+    }
+    if (!kva) {
+        free_page(phys);
+        spin_unlock(&sig_tramp_lock);
+        log_printf(LOG_LEVEL_WARN,
+                   "signal: trampoline page not reachable, using the stack copy\n");
+        return 0;
+    }
+    sig_tramp_fill(kva);
+
+    /* PTE_USER + PRESENT, no PTE_RW and no PTE_NX: read-only executable. */
+    if (map_user_page(current->cr3, SIG_TRAMP_VA, pa, PTE_PRESENT) != 0) {
+        free_page(phys);
+        spin_unlock(&sig_tramp_lock);
+        log_printf(LOG_LEVEL_WARN,
+                   "signal: cannot map RO trampoline, using the stack copy\n");
+        return 0;
+    }
+    spin_unlock(&sig_tramp_lock);
+    return SIG_TRAMP_VA;
 }
 
 /* ================================================================
@@ -149,20 +252,89 @@ int do_sys_kill(int pid, int sig) {
     /* FIXED (v4.6.0): RPT-§7.3 — the internal helper used to return -1
      * without setting the caller's errno, so POSIX callers (and the stricter
      * selftests) could not distinguish ESRCH from EINVAL.  Set the standard
-     * errors on every rejection path. */
-    if (sig < 1 || sig >= NSIG) {
+     * errors on every rejection path.
+     * FIXED (v4.12.0): §6.A A3 — sig == 0 is not "invalid", it is the POSIX
+     * existence/permission probe: kill(pid, 0) delivers nothing and reports
+     * whether the target exists and may be signalled.  Rejecting it (the old
+     * behaviour) broke every shell and library that asks "is this process
+     * still alive?" that way. */
+    if (sig < 0 || sig >= NSIG) {
         if (current) current->t_errno = EINVAL;
         return -1;
     }
-    if (pid < 0) {
-        if (current) current->t_errno = EINVAL;
-        return -1;
+    /*
+     * FIXED (v4.12.0): §6.A A3 — process-group signalling.
+     *
+     * kill(-pgid) and kill(0) used to be rejected with EINVAL, so POSIX job
+     * control could not work at all: the shell's ^C could only reach the
+     * foreground process itself, never the pipeline it started, and there was
+     * no way to terminate a group.  Negative pids are now resolved as process
+     * groups, and pid == -1 is the POSIX "every process I may signal" case
+     * (init stays protected by the check below).
+     *
+     * Delivery goes through do_sys_kill() on each group leader so the
+     * per-thread fan-out and the init/capability rules are unchanged.  An
+     * empty group set is ESRCH, also per POSIX.
+     */
+    if (pid <= 0) {
+        int pgid = (pid == 0) ? (current ? current->pgid : 1) : -pid;
+
+        if (pid == -1) {
+            /* Broadcast: every live process except init (protected below).
+             * Only group LEADERS (pid == tgid) are targeted so the per-thread
+             * fan-out inside do_sys_kill() does not post the same signal once
+             * per thread of a group. */
+            int found = 0, delivered = 0;
+            for (int p = 2; p < 8192; p++) {
+                struct task_struct *t = task_get_by_pid(p);
+                if (!t) continue;
+                int is_leader = (t->pid == t->tgid);
+                task_put(t);
+                if (!is_leader) continue;
+                found++;
+                if (sig == 0) continue;      /* liveness probe: no delivery */
+                if (!cap_can_kill(current, p)) continue;
+                if (do_sys_kill(p, sig) == 0) delivered++;
+            }
+            if (found == 0 || (sig != 0 && delivered == 0)) {
+                if (current) current->t_errno = ESRCH;
+                return -1;
+            }
+            return 0;
+        }
+
+        int groups[64];
+        int n = sched_collect_pgid_groups(pgid, groups, 64);
+        if (n == 0) {
+            if (current) current->t_errno = ESRCH;
+            return -1;
+        }
+        if (sig == 0) return 0;              /* liveness probe: the group exists */
+        int delivered = 0;
+        for (int i = 0; i < n; i++) {
+            /* Same per-target authority check the single-pid path gets from
+             * wrap_sys_kill(); without it a group kill would bypass euid. */
+            if (!cap_can_kill(current, groups[i])) continue;
+            if (do_sys_kill(groups[i], sig) == 0) delivered++;
+        }
+        if (delivered == 0) {
+            if (current) current->t_errno = ESRCH;
+            return -1;
+        }
+        return 0;
     }
 
     struct task_struct *target = task_get_by_pid(pid);
     if (!target) {
         if (current) current->t_errno = ESRCH;
         return -1;
+    }
+
+    /* FIXED (v4.12.0): §6.A A3 — the probe returns here, before the init
+     * protection and the delivery path: existence is all sig==0 asks about. */
+    if (sig == 0) {
+        task_put(target);
+        return 0;
     }
 
     /* Permission checks:
@@ -232,9 +404,19 @@ int do_sys_kill(int pid, int sig) {
  * ================================================================ */
 int do_sys_sigaction(int signo, const struct sigaction *act,
                       struct sigaction *oldact) {
-    if (signo < 1 || signo >= NSIG) return -1;
+    /* FIXED (v4.11.0): P1-14 — every failure path now sets the caller's
+     * errno.  The old code returned -1 without touching t_errno, so
+     * syscall_trap() (which only converts a non-zero errno) handed user
+     * space a bare -1 and libc reported a stale errno value. */
+    if (signo < 1 || signo >= NSIG) {
+        if (current) current->t_errno = EINVAL;
+        return -1;
+    }
     /* FIXED (v4.6.0): RPT-§7.3 — SIGSTOP cannot be caught or ignored. */
-    if (signo == SIGKILL || signo == SIGSTOP) return -1;
+    if (signo == SIGKILL || signo == SIGSTOP) {
+        if (current) current->t_errno = EINVAL;
+        return -1;
+    }
 
     /* FIXED (v4.6.0): RPT-§7.3 — copy the new action into a kernel-local
      * first.  The old code copied the old action out to user memory before
@@ -244,13 +426,19 @@ int do_sys_sigaction(int signo, const struct sigaction *act,
     struct sigaction newact;
     int have_new = 0;
     if (act) {
-        if (copy_from_user(&newact, act, sizeof(newact)) != 0) return -1;
+        if (copy_from_user(&newact, act, sizeof(newact)) != 0) {
+            if (current) current->t_errno = EFAULT;
+            return -1;
+        }
         have_new = 1;
     }
 
     if (!current->sig) {
         current->sig = signal_alloc();
-        if (!current->sig) return -1;
+        if (!current->sig) {
+            current->t_errno = ENOMEM;
+            return -1;
+        }
     }
 
     sig_lock();
@@ -260,7 +448,10 @@ int do_sys_sigaction(int signo, const struct sigaction *act,
 
     if (oldact) {
         /* FIXED (v4.6.0): RPT-§7.3 — oldact write is lock-free (local copy). */
-        if (copy_to_user(oldact, &old, sizeof(old)) != 0) return -1;
+        if (copy_to_user(oldact, &old, sizeof(old)) != 0) {
+            current->t_errno = EFAULT;
+            return -1;
+        }
     }
 
     return 0;
@@ -538,6 +729,16 @@ void check_signals(void) {
          * overwritten, which would permanently lose the return context for
          * the first signal handler.  (BUG 4.9)
          */
+        /*
+         * NOTE (a6 audit): the report's P1-10 ("SIGKILL deferred while a user
+         * handler runs") does NOT reproduce: SIGKILL can never acquire a user
+         * handler (do_sys_sigaction rejects it with EINVAL, the action table
+         * therefore always holds SIG_DFL for it) and sigprocmask strips
+         * SIGKILL/SIGSTOP from the blocked mask, so the SIG_DFL branch above
+         * always terminates the process immediately — even when saved_rip is
+         * non-zero.  The re-queue branch below is only reachable for
+         * catchable signals.  No code change is needed here.
+         */
         if (sig->saved_rip != 0) {
             /* Signal already being handled — defer this signal */
             /* FIXED (v4.4.4): P1-10 — hold signal_lock for re-queue */
@@ -613,19 +814,13 @@ void check_signals(void) {
          * frame/trampoline setup.  This minimizes the SMAP-disabled
          * window and prevents accidental kernel writes to user memory. */
 
-        /* Build trampoline code in a kernel buffer */
-        uint8_t tramp_buf[SIG_TRAMPOLINE_SIZE];
-        memset(tramp_buf, 0, sizeof(tramp_buf));
-        tramp_buf[0] = 0xB8;                        /* mov eax, imm32 */
-        {
-            uint32_t sigret = (uint32_t)SYS_SIGRETURN;
-            tramp_buf[1] = (uint8_t)(sigret);
-            tramp_buf[2] = (uint8_t)(sigret >> 8);
-            tramp_buf[3] = (uint8_t)(sigret >> 16);
-            tramp_buf[4] = (uint8_t)(sigret >> 24);
-        }
-        tramp_buf[5] = 0x0F;                        /* syscall */
-        tramp_buf[6] = 0x05;
+        /* FIXED (v4.11.0): P2-17 — resolve (and lazily map) the read-only
+         * executable trampoline page.  Non-zero: the handler's return address
+         * points into that page and NOTHING executable is written to the user
+         * stack, which keeps working on the NX user stacks the ELF loader
+         * maps.  Zero: no user address space / OOM -> fall back to the
+         * historical stack-resident copy below. */
+        uint64_t tramp_va = sig_trampoline_addr();
 
         /* Build sigframe on kernel stack */
         struct sigframe frame;
@@ -663,12 +858,29 @@ void check_signals(void) {
         /* Copy sigframe to user stack with SMAP temporarily disabled.
          * FIXED (v4.6.0): the raw `stac`/`clac` instructions are #UD on CPUs
          * without SMAP; use the pagetable.h helpers, which CPUID-check first
-         * and are no-ops when SMAP is unavailable. */
+         * and are no-ops when SMAP is unavailable.
+         *
+         * FIXED (v4.12.0): P2-15 (residual half) — this was the last raw
+         * `stac(); memcpy(); clac();` user write in the tree.  The region was
+         * validated with user_pages_mapped() above, but a CLONE_VM sibling
+         * thread can munmap()/mremap() the stack between that validation and
+         * this memcpy — and between the validation and here there is even a
+         * trampoline-page allocation.  The resulting KERNEL-mode not-present
+         * #PF is not in the user-copy exception table, so pf_handler_c()
+         * treated it as a kernel bug and panicked.  Routing the write through
+         * ucopy_to_user() puts it behind __ex_table: a vanished mapping now
+         * returns -EFAULT and we fail closed through the same path as the
+         * other "stack unusable" branches above. */
         {
             uint64_t frame_addr = new_rsp + 8 + SIG_TRAMPOLINE_SIZE;
-            stac();
-            memcpy((void *)(uintptr_t)frame_addr, &frame, sizeof(frame));
-            clac();
+            if (ucopy_to_user((void *)(uintptr_t)frame_addr, &frame,
+                              sizeof(frame)) != 0) {
+                log_printf(LOG_LEVEL_ERR,
+                           "signal: sigframe write faulted at %p (signal %d)\n",
+                           (void *)(uintptr_t)frame_addr, (int)s);
+                do_signal_default(s);
+                return;
+            }
         }
 
         /*
@@ -692,15 +904,53 @@ void check_signals(void) {
         current->current_tf->rdi = (uint64_t)s;  /* arg0 = signo */
         asm volatile ("mov %0, %%gs:208" :: "r"(new_rsp) : "memory");
 
-        /* Write return address and trampoline to user stack with SMAP temporarily disabled.
+        /*
+         * Write the handler return address (and, on the fallback path, the
+         * trampoline bytes) to the user stack with SMAP temporarily disabled.
          * FIXED (v4.6.0): checked stac()/clac() (SMAP-less CPUs are #UD on
-         * the raw instructions). */
+         * the raw instructions).
+         * FIXED (v4.11.0): P2-17 — with a mapped RO trampoline page the
+         * stack slot at new_rsp+8 stays unused padding: the page layout is
+         * kept (8 + SIG_TRAMPOLINE_SIZE reserved) so do_sys_sigreturn()'s
+         * frame-address arithmetic is unchanged.
+         * FIXED (v4.12.0): P2-15 — the raw stac/memcpy/clac writes are gone;
+         * every user write here goes through the exception-table primitive,
+         * so a stack mapping that disappears under us is an -EFAULT and not a
+         * kernel #PF panic.  A failed return-address write also unwinds the
+         * sigframe we already published (best effort: the process is being
+         * killed through do_signal_default(s) anyway, but a stale frame must
+         * not make a later sigreturn resume the wrong context).
+         */
         {
-            uint64_t ret_addr = new_rsp + 8;
-            stac();
-            memcpy((void *)(uintptr_t)new_rsp, &ret_addr, sizeof(ret_addr));
-            memcpy((void *)(uintptr_t)(new_rsp + 8), tramp_buf, SIG_TRAMPOLINE_SIZE);
-            clac();
+            uint64_t ret_addr = (tramp_va != 0) ? tramp_va : (new_rsp + 8);
+            int wr_ok = (ucopy_to_user((void *)(uintptr_t)new_rsp, &ret_addr,
+                                       sizeof(ret_addr)) == 0);
+            if (wr_ok && tramp_va == 0) {
+                uint8_t tramp_buf[SIG_TRAMPOLINE_SIZE];
+                memset(tramp_buf, 0, sizeof(tramp_buf));
+                uint32_t sigret = (uint32_t)SYS_SIGRETURN;
+                tramp_buf[0] = 0xB8;            /* mov eax, imm32 */
+                tramp_buf[1] = (uint8_t)(sigret);
+                tramp_buf[2] = (uint8_t)(sigret >> 8);
+                tramp_buf[3] = (uint8_t)(sigret >> 16);
+                tramp_buf[4] = (uint8_t)(sigret >> 24);
+                tramp_buf[5] = 0x0F;            /* syscall */
+                tramp_buf[6] = 0x05;
+                wr_ok = (ucopy_to_user((void *)(uintptr_t)(new_rsp + 8),
+                                       tramp_buf, SIG_TRAMPOLINE_SIZE) == 0);
+            }
+            if (!wr_ok) {
+                log_printf(LOG_LEVEL_ERR,
+                           "signal: handler return slot unwritable at %p (signal %d)\n",
+                           (void *)(uintptr_t)new_rsp, (int)s);
+                /* Forget the half-built frame so sigreturn cannot resume it. */
+                sig_lock();
+                sig->saved_rip = 0;
+                sig->saved_rsp = 0;
+                sig_unlock();
+                do_signal_default(s);
+                return;
+            }
         }
 
         /*
@@ -715,9 +965,16 @@ void check_signals(void) {
          * handler whose sa_mask named them made the process immune to
          * SIGKILL for the duration of the handler (audit S-A8); sigreturn
          * already strips them, so the two paths disagreed.
+         * FIXED (v4.11.0): P2-19 — the update runs under signal_lock: the old
+         * code wrote sig->blocked outside the critical section while
+         * signal_post()/signal_would_deliver() read it under the lock on
+         * other CPUs, so a concurrently delivered signal could be missed (or
+         * a wakeup decision made on a torn mask).
          */
+        sig_lock();
         sig->blocked |= (1ULL << s) |
                         (sa_mask & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP)));
+        sig_unlock();
 
         log_printf(LOG_LEVEL_DEBUG, "signal: delivering sig=%d handler=%p\n",
                    s, (void *)handler);

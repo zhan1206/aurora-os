@@ -9,6 +9,7 @@
 #include "include/types.h"
 #include "mem.h"
 #include "mcs_lock.h"
+#include "perf.h"      /* FIXED (v4.11.0): P3 — event timestamps */
 #include "include/log.h"
 #include "include/hid_event.h"
 #include <string.h>  /* FIXED (v4.4.2): BUILD-05 — for memcpy */
@@ -30,14 +31,43 @@ static int g_event_count = 0;
  */
 static spinlock_t g_event_lock;
 
+/*
+ * FIXED (v4.11.0): P2-57 — a full queue silently discarded events: the
+ * cursor stuttered/keys vanished with no trace anywhere.  Count drops and log
+ * the first one plus a cumulative line every 1000 drops (rate-limited so a
+ * stuck consumer cannot turn the log itself into a problem).  Guarded by
+ * g_event_lock; the log call is made after the lock is dropped.
+ */
+static uint64_t g_event_dropped;
+static uint64_t g_event_drop_logged;
+
 int hid_event_push(struct hid_event *ev) {
     if (!ev) return -1;
+
+    /*
+     * FIXED (v4.11.0): P3 — every producer left timestamp at 0, so consumers
+     * could not order events or measure input latency at all.  Stamp at
+     * enqueue time (kernel uptime ticks) unless the producer supplied one.
+     */
+    struct hid_event copy = *ev;
+    if (copy.timestamp == 0) copy.timestamp = perf_get_ticks();
+
     uint64_t flags = spin_lock_irqsave_ex(&g_event_lock);
     if (g_event_count >= HID_EVENT_QUEUE_SIZE) {
+        g_event_dropped++;
+        uint64_t total = g_event_dropped;
+        int log_now = (g_event_drop_logged == 0) ||
+                      (total - g_event_drop_logged >= 1000);
+        if (log_now) g_event_drop_logged = total;
         spin_unlock_irqrestore_ex(&g_event_lock, flags);
+        if (log_now) {
+            log_printf(LOG_LEVEL_WARN,
+                       "hid: event queue full; %llu event(s) dropped so far\n",
+                       (unsigned long long)total);
+        }
         return -1;
     }
-    memcpy(&g_event_queue[g_event_tail], ev, sizeof(*ev));
+    memcpy(&g_event_queue[g_event_tail], &copy, sizeof(copy));
     g_event_tail = (g_event_tail + 1) % HID_EVENT_QUEUE_SIZE;
     g_event_count++;
     spin_unlock_irqrestore_ex(&g_event_lock, flags);

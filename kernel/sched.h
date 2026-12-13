@@ -215,6 +215,17 @@ struct task_struct {
     int       is_fork_child;   /* 1 if this task is a fresh fork child (returns 0) */
     /* FIXED (v4.2.7): BUG-VFORK-CLONE — vfork blocks parent until child execve/exit */
     int       vfork_done;      /* set to 1 when vfork child has execve'd or exited */
+    /* FIXED (v4.12.0): P1-9 — identity of the child this task is waiting on.
+     *
+     * vfork_done alone is a value gate: "0 means nobody has signalled yet".
+     * A vfork child that execs (wake #1) and later exits would, after the
+     * parent has started a *second* vfork (flag cleared back to 0), be able
+     * to satisfy that gate and spuriously wake the parent while the second
+     * child is still running in the shared address space — exactly the
+     * invariant vfork exists to uphold.  The wakeup is therefore gated on
+     * (vfork_wait_pid == child->pid), and the field is cleared to 0 the
+     * moment the parent resumes. */
+    int       vfork_wait_pid;  /* pid of the vfork child we block on, 0 = none */
     /* FIXED (v4.2.8): BUG-VFORK-WAKE — only vfork children should wake the parent */
     int       vfork_child;     /* 1 if this task was created via vfork (CLONE_VFORK) */
 
@@ -378,6 +389,25 @@ struct run_queue {
 
 void scheduler_init(void);
 struct task_struct *create_task(void (*fn)(void));
+/* FIXED (v4.12.0): §8 #8 — why the last create_task() returned NULL: EAGAIN
+ * when the task table is full (retryable), ENOMEM when the allocation itself
+ * failed.  Callers that surface the failure to user space (fork/clone) must
+ * report the two differently; a blanket ENOMEM made a temporary thread ceiling
+ * look like permanent memory exhaustion. */
+int sched_create_task_errno(void);
+/* FIXED (v4.12.0): §8 #8 — threads currently alive in a thread group.  Used by
+ * clone() to enforce MAX_THREADS_PER_GROUP so one process cannot monopolise
+ * the global task table (which it shares with kernel threads). */
+int sched_thread_count(int tgid);
+/* FIXED (v4.12.0): §8 #8 — per-thread-group ceiling.  The global task table
+ * (256 slots) is shared by kernel worker threads and user processes, so a
+ * single pthread-happy process could consume it entirely.  A quarter of it is
+ * a generous per-process budget and leaves the rest for everyone else. */
+#define MAX_THREADS_PER_GROUP 64
+/* FIXED (v4.12.0): §6.A A3 — one leader pid per thread group whose pgid
+ * matches; the caller then delivers through do_sys_kill() so each process is
+ * signalled exactly once (per-thread fan-out happens there). */
+int sched_collect_pgid_groups(int pgid, int *out, int max);
 /* FIXED (1.0): FORK-FRAME-RACE — a create_task(NULL) child is created
  * TASK_BLOCKED and off every queue; sys_fork() publishes it here once its
  * trapframe has been filled from the parent. */
@@ -402,6 +432,28 @@ void task_wakeup(struct task_struct *t);  /* FIXED (v4.5.1): P1-CONSOLE-WAKE */
  * blocked task, inserts exactly once and bumps the rq count.
  */
 void task_block_current(void);
+
+/*
+ * FIXED (v4.12.0): P1-9 — "block unless the condition already fired".
+ *
+ * A blocking site whose wakeup condition is a plain flag written by another
+ * CPU has an unavoidable lost-wakeup window: the flag is set, task_wakeup()
+ * runs, sees TASK_RUNNING and is a documented no-op, and only then does the
+ * waiter reach task_block_current().  The waiter then sleeps forever.
+ *
+ * task_block_current_unless() closes the window without changing the block
+ * protocol: the flag test and the BLOCKED transition happen in the *same*
+ * rq->lock critical section.  Either the producer's write is visible to that
+ * test (return 1, the caller must NOT sleep), or the caller wins the lock
+ * first, publishes TASK_BLOCKED, and the producer — whose task_wakeup() takes
+ * the same rq->lock afterwards — is guaranteed to observe BLOCKED and re-READY
+ * the task.  There is no interleaving in which both parties miss each other.
+ *
+ * Returns 1 if *flag was already non-zero (the task stayed RUNNING and must
+ * continue), 0 if the task was blocked (the caller must call schedule()).
+ * The flag must be an int/volatile-int word owned by the waiter.
+ */
+int task_block_current_unless(int *flag);
 
 /*
  * schedule_tick: Called from the timer interrupt (PIT/APIC) on each tick.
@@ -435,6 +487,8 @@ void smp_schedule(int my_cpu_id);
  * only skips the scan when nothing is sleeping anywhere. */
 void sleepers_inc(void);
 void sleepers_dec(void);
+/* FIXED (v4.12.0): §6.B B7 — bounded kernel-context sleep (see sched.c). */
+void sched_sleep_ticks(uint64_t ticks);
 
 /* ============ Process lifecycle ============ */
 

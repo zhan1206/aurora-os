@@ -4,6 +4,7 @@
 #include "include/userspace.h"
 #include "mem.h"
 #include "pagetable.h"
+#include "smp.h"        /* FIXED (v4.11.0): P0-5 — int smp_tlb_shootdown_all() */
 #include "user.h"
 #include "aslr.h"
 #include "sched.h"
@@ -1104,6 +1105,26 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
             return NULL;
         }
 
+        /*
+         * FIXED (v4.11.0): P1-23a — W^X enforcement for user PT_LOAD
+         * segments.  p_flags are attacker/supplier-controlled ELF input, and
+         * the old code happily mapped a PF_W|PF_X segment RW+X: a user
+         * process could then run self-modifying code, defeating the whole
+         * W^X split the page tables otherwise provide.  A loadable segment
+         * may be writable or executable, never both (EINVAL/ENOEXEC is
+         * reported to exec by the NULL return).  All programs built in this
+         * tree use the standard four-segment R--/R-X/R--/RW- layout.
+         */
+        if ((phdrs[i].p_flags & PF_W) && (phdrs[i].p_flags & PF_X)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "elf_load: segment %d is W+X (p_flags=0x%x) — refusing "
+                       "to load a writable+executable mapping\n",
+                       i, (unsigned)phdrs[i].p_flags);
+            kfree(phdrs); vfs_close(f);
+            free_pagetable(new_pml4);
+            return NULL;
+        }
+
         uint64_t page_base   = seg_vstart & ~0xFFFULL;
         uint64_t page_offset = seg_vstart & 0xFFFULL;
         uint64_t to_alloc = (page_offset + seg_memsz + 4095) & ~0xFFFULL;
@@ -1112,7 +1133,7 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
         /* permissions: user pages with NX for non-executable segments */
         uint64_t flags = PTE_USER;
         if (phdrs[i].p_flags & PF_W) flags |= PTE_RW;
-        if (!(phdrs[i].p_flags & 1)) flags |= PTE_NX; /* PF_X=0 → set NX */
+        if (!(phdrs[i].p_flags & PF_X)) flags |= PTE_NX;
 
         /*
          * FIXED (v4.1.9): Use 2MB huge pages for large, aligned segments.
@@ -1524,6 +1545,22 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
             return NULL;
         }
 
+        /*
+         * FIXED (v4.11.0): P1-23a — same W^X rule for the interpreter
+         * (ld.so).  Its PT_LOAD segments are mapped into the new address
+         * space exactly like the main program's, so a writable+executable
+         * one must be rejected here as well.
+         */
+        if ((interp_phdrs[i].p_flags & PF_W) &&
+            (interp_phdrs[i].p_flags & PF_X)) {
+            log_printf(LOG_LEVEL_ERR,
+                       "exec_elf_interp: interpreter segment %d is W+X — "
+                       "refusing writable+executable mapping\n", i);
+            kfree(interp_phdrs); vfs_close(interp_f);
+            free_pagetable(new_pml4);
+            return NULL;
+        }
+
         uint64_t page_base   = seg_vstart & ~0xFFFULL;
         uint64_t page_offset = seg_vstart & 0xFFFULL;
         uint64_t to_alloc = (page_offset + seg_memsz + 4095) & ~0xFFFULL;
@@ -1531,7 +1568,7 @@ static void *exec_elf_interp(const char *path, const char *interp_path,
 
         uint64_t flags = PTE_USER;
         if (interp_phdrs[i].p_flags & PF_W) flags |= PTE_RW;
-        if (!(interp_phdrs[i].p_flags & 1)) flags |= PTE_NX;
+        if (!(interp_phdrs[i].p_flags & PF_X)) flags |= PTE_NX;
 
         for (uint64_t p = 0; p < pages; ++p) {
             uint64_t va = page_base + p * 4096;
@@ -1792,12 +1829,37 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
      * thread-teardown handshake yet, so the address space is kept alive
      * instead of being freed under them (a bounded leak, chosen over memory
      * corruption).  See LIMITATIONS.md. */
-    extern void smp_tlb_shootdown_all(void);
     extern int sched_vm_users(uint64_t cr3, int exclude_pid);
     if (old_pml4) {
-        smp_tlb_shootdown_all();
+        /*
+         * FIXED (v4.11.0): P0-5 — release the old address space ONLY when
+         * the full TLB flush was ACKed by every online CPU.
+         *
+         * smp_tlb_shootdown_all() now reports whether each target CPU
+         * confirmed the flush (0 = all confirmed, <0 = at least one missed).
+         * Freeing the page tables after a missed ACK is a use-after-free
+         * source: that CPU still has stale translations into these page
+         * tables and can write through them after the pages went back to the
+         * buddy allocator.  On failure we deliberately leak the address
+         * space (bounded leak) and log a rate-limited warning, because a
+         * silent leak is strictly better than memory corruption.  Normally
+         * the flush is confirmed and the address space is freed as before.
+         */
+        int flush_confirmed = (smp_tlb_shootdown_all() == 0);
         int still_used = sched_vm_users(old_pml4, current->pid);
-        if (still_used == 0) {
+        if (!flush_confirmed) {
+            /* Rate-limit: a persistently failing CPU would otherwise spam
+             * the log on every exec. */
+            static unsigned tlb_fail_warned;
+            if (tlb_fail_warned < 8 || (tlb_fail_warned & 63u) == 0) {
+                log_printf(LOG_LEVEL_WARN,
+                           "exec: TLB flush not ACKed by every CPU — keeping "
+                           "old address space %p alive (stale translations "
+                           "must not outlive the page tables; warning %u)\n",
+                           (void *)(uintptr_t)old_pml4, tlb_fail_warned + 1);
+            }
+            tlb_fail_warned++;
+        } else if (still_used == 0) {
             free_pagetable(old_pml4);
         } else {
             log_printf(LOG_LEVEL_WARN,
@@ -1838,7 +1900,11 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
         }
         if (*base) {
             size_t i = 0;
-            for (; base[i] && i < sizeof(current->name) - 1; i++)
+            /* FIXED (v4.11.0): P3-cppcheck — bounds check first, then index
+             * (arrayIndexThenCheck: base[i] was read before the bound was
+             * tested, harmless only because name[] is larger than the
+             * source could be, but the order is wrong as a pattern). */
+            for (; i < sizeof(current->name) - 1 && base[i]; i++)
                 current->name[i] = base[i];
             current->name[i] = '\0';
         }
@@ -1850,7 +1916,7 @@ void *exec_elf_replace(const char *path, uint64_t *new_rsp_out,
 }
 
 /* helper to create task from ELF path (DEPRECATED — use exec_elf_replace for correct exec) */
-int exec_elf(const char *path) {
+int exec_elf_argv(const char *path, char *const argv[], char *const envp[]) {
     /* FIXED (v4.5.1): P0-6-EXEC-INTERP — this took the static
      * elf_load_pie() path and ignored PT_INTERP completely, so the
      * kernel shell's `exec /dynhello` ran the PIE WITHOUT ld.so: its
@@ -1904,19 +1970,29 @@ int exec_elf(const char *path) {
     uint64_t stack = 0;
     void *entry;
 
+    /*
+     * FIXED (v4.12.0): §6.D D14 — forward the caller's argv/envp.
+     *
+     * This always built a synthetic argv of exactly one element
+     * (argv[0] = path) and dropped the arguments the shell had parsed, so
+     * `exec /dynhello alpha beta` ran with argc == 1 and every dynamically
+     * linked program was unable to receive arguments (the shell's own comment
+     * admitted the limitation).  The dynamic and static branches now receive
+     * the real vector; exec_elf() keeps its old behaviour for callers that
+     * genuinely have none.
+     */
+    char *argv1[2] = { (char *)path, NULL };
+    char *const *use_argv = argv ? argv : argv1;
+
     if (has_interp) {
-        /* P1-EXEC-ARGV: give the program a real argv (argc=1,
-         * argv[0]=path) instead of an empty one. */
-        char *argv2[2] = { (char *)path, NULL };
         entry = exec_elf_interp(path, interp_path, &stack, &new_pml4,
-                                argv2, NULL);
+                                use_argv, envp);
     } else {
         /* FIXED (v4.6.0): RPT-§10.8 — no explicit clone here; elf_load_core
          * allocates the address space itself (the old clone leaked a PML4 on
          * every statically linked `exec` from the shell). */
         new_pml4 = 0;
-        char *argv2[2] = { (char *)path, NULL };
-        entry = elf_load_pie(path, argv2, NULL, &new_pml4, &stack);
+        entry = elf_load_pie(path, use_argv, envp, &new_pml4, &stack);
         if (!entry) {
             return -1;
         }
@@ -1941,13 +2017,20 @@ int exec_elf(const char *path) {
             }
             if (!*base) base = "user";
             size_t i = 0;
-            for (; base[i] && i < sizeof(nt->name) - 1; i++)
+            /* FIXED (v4.11.0): P3-cppcheck — check the bound before indexing. */
+            for (; i < sizeof(nt->name) - 1 && base[i]; i++)
                 nt->name[i] = base[i];
             nt->name[i] = '\0';
             task_put(nt);
         }
     }
     return pid;
+}
+
+/* FIXED (v4.12.0): §6.D D14 — compatibility wrapper: callers with no
+ * argument vector keep the historical one-element argv (argv[0] = path). */
+int exec_elf(const char *path) {
+    return exec_elf_argv(path, NULL, NULL);
 }
 
 void *elf_load_pie(const char *path, char *const argv[], char *const envp[],

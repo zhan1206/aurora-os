@@ -29,6 +29,8 @@
 #include "include/log.h"
 #include "include/errno.h"
 #include "include/hid_event.h"  /* FIXED (v4.5.0): P1-DEADLINKS */
+#include "aslr.h"              /* FIXED (v4.12.0): §6.B B7 — ChaCha20 pool */
+#include "sched.h"             /* FIXED (v4.12.0): §6.B B7 — sched_sleep_ticks */
 #include <string.h>
 #include <stdint.h>
 
@@ -141,7 +143,16 @@ static ssize_t dev_blk_read(struct file *filp, void *buf, size_t count,
         uint64_t pos = (uint64_t)(*offset + (off_t)done);
         uint64_t sector = pos / bdev->block_size;
         uint32_t off = (uint32_t)(pos % bdev->block_size);
-        if (sector >= bdev->total_sectors * (bdev->block_size / 512)) break;
+        /*
+         * FIXED (v4.11.0): P2-32 — capacity is expressed in DEVICE BLOCKS by
+         * the block layer (block_dev_read/write take a sector number in
+         * bdev->block_size units and validate it against total_sectors), so
+         * the range check is simply `sector >= total_sectors`.  The old
+         * formula multiplied total_sectors by (block_size / 512) — e.g. on a
+         * 4K-block device the limit was 8x too high (64x the correct byte
+         * capacity), making this defence-in-depth check useless.
+         */
+        if (sector >= bdev->total_sectors) break;
 
         if (off == 0 && (count - done) >= bdev->block_size) {
             if (block_dev_read(bdev, out + done, sector, 1,
@@ -178,7 +189,9 @@ static ssize_t dev_blk_write(struct file *filp, const void *buf, size_t count,
         uint64_t pos = (uint64_t)(*offset + (off_t)done);
         uint64_t sector = pos / bdev->block_size;
         uint32_t off = (uint32_t)(pos % bdev->block_size);
-        if (sector >= bdev->total_sectors * (bdev->block_size / 512)) break;
+        /* FIXED (v4.11.0): P2-32 — sector numbers are in device blocks; see
+         * dev_blk_read(). */
+        if (sector >= bdev->total_sectors) break;
 
         if (off == 0 && (count - done) >= bdev->block_size) {
             if (block_dev_write(bdev, in + done, sector, 1,
@@ -255,128 +268,70 @@ static ssize_t dev_console_write(struct file *filp, const void *buf, size_t coun
 }
 
 /*
- * rdrand32: Get a 32-bit random value using RDRAND instruction.
- * Returns 1 on success, 0 if RDRAND is not available or failed.
+ * FIXED (v4.12.0): §6.B B7 — /dev/random and /dev/urandom were the same
+ * implementation behind a boolean, and the "software fallback" was a
+ * xorshift64* generator seeded from one TSC read: completely predictable
+ * given an approximate boot time, which is a poor answer for the device GNU
+ * software asks for key material.
  *
- * FIXED (v4.1.4): Added retry limit to prevent infinite loop on CPUs
- * without RDRAND support.  RDRAND can fail transiently when the hardware
- * RNG is exhausted, but on CPUs without RDRAND, CF is always 0.  The
- * instruction itself is encoded as `rdrand` which faults (#UD) on CPUs
- * that do not support it; callers guard with the CPUID feature bit (the
- * fallback below covers the non-support case reported by the caller).
- */
-static int rdrand32(uint32_t *val) {
-    uint8_t ok_byte = 0;
-    int retries = 0;
-    asm volatile (
-        "1:\n\t"
-        "rdrand %0\n\t"
-        "setc %1\n\t"
-        "testb %1, %1\n\t"
-        "jnz 2f\n\t"
-        "incl %2\n\t"
-        "cmpl $10, %2\n\t"
-        "jl 1b\n\t"
-        "2:\n\t"
-        : "=r"(*val), "=qm"(ok_byte), "+r"(retries)
-        :
-        : "cc"
-    );
-    return ok_byte;
-}
-
-/*
- * dev_has_rdrand: CPUID leaf 1, ECX bit 30.  Executing `rdrand` on a CPU
- * without the feature raises #UD — the v4.1.4 retry loop only bounded the
- * "CF==0" case and would still fault on such CPUs.  Cache the capability.
- */
-static int dev_has_rdrand(void) {
-    static int cached = -1;
-    if (cached < 0) {
-        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
-        asm volatile ("cpuid"
-                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                      : "a"(1), "c"(0));
-        (void)eax; (void)ebx; (void)edx;
-        cached = (ecx & (1u << 30)) ? 1 : 0;
-    }
-    return cached;
-}
-
-/*
- * Software random fallback.
+ * What the two devices are now:
  *
- * FIXED (v4.6.0): RPT-§10.3 — /dev/random used to `continue` forever when
- * RDRAND failed (CPUs without RDRAND, `make run` without `-cpu max`):
- * an un-preemptible infinite loop in kernel mode.  The hardware path is
- * now bounded and, when it yields nothing, the remaining bytes come from
- * this self-contained xorshift64* generator seeded from the TSC and kernel
- * addresses.  It is not a CSPRNG, but it never blocks the kernel; the
- * degradation is logged once.
+ *   /dev/urandom  — the kernel's ChaCha20 CSPRNG (aslr.c, seeded at boot from
+ *                   RDRAND when present plus RTC/TSC/PIT/CPUID deltas).  Never
+ *                   blocks, always available.
+ *   /dev/random   — the same CSPRNG, but a caller that wants "blocking
+ *                   entropy" is served only once the generator has been seeded
+ *                   from hardware (RDRAND).  When the CPU has no RDRAND there
+ *                   is no entropy source to wait for — sleeping forever is the
+ *                   defect v4.6.0 removed — so the read waits a bounded
+ *                   number of ticks, logs the degradation once, and then
+ *                   serves CSPRNG output.  The wait is never unbounded.
+ *
+ * Both paths now draw from a cryptographic generator instead of xorshift.
  */
-static uint64_t dev_rand_state = 0;
+extern int  chacha20_random_bytes(uint8_t *out, size_t len);
+extern int  chacha20_hw_seeded(void);
+
 static int dev_rand_warned = 0;
 
-static uint64_t dev_rand_next(void) {
-    uint64_t x = dev_rand_state;
-    if (x == 0) {
-        uint32_t lo = 0, hi = 0;
-        asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-        x = ((uint64_t)hi << 32) | (uint64_t)lo;
-        x ^= (uint64_t)(uintptr_t)&dev_rand_state;
-        if (x == 0) x = 0x9E3779B97F4A7C15ULL;
-    }
-    /* xorshift64* */
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    dev_rand_state = x;
-    return x * 2685821657736338717ULL;
-}
+/* Bounded blocking wait: at most DEV_RANDOM_MAX_WAIT_TICKS ticks. */
+#define DEV_RANDOM_MAX_WAIT_TICKS 20   /* ~200 ms at 100 Hz */
+
 
 /*
- * dev_random_read: Read random bytes.
+ * dev_random_read: Fill the caller's buffer with generator output.
  *
- * /dev/urandom and /dev/random share one implementation: hardware RDRAND
- * first (bounded retries per word), then the software fallback for the
- * rest.  A read therefore never loops indefinitely in the kernel.
+ * @blocking selects /dev/random semantics (see the block comment above).
  */
 static ssize_t dev_random_read(struct file *filp, void *buf, size_t count,
                                 off_t *offset, int blocking) {
     (void)filp; (void)offset;
     if (!buf || count == 0) return 0;
 
-    uint8_t *dst = (uint8_t *)buf;
-    size_t remaining = count;
-
-    if (dev_has_rdrand()) {
-        while (remaining > 0) {
-            uint32_t rand_val;
-            if (!rdrand32(&rand_val)) break;    /* bounded inside rdrand32 */
-            size_t copy = (remaining < 4) ? remaining : 4;
-            memcpy(dst, &rand_val, copy);
-            dst += copy;
-            remaining -= copy;
+    if (blocking && !chacha20_hw_seeded()) {
+        /* No hardware entropy exists to wait for; wait a bounded amount in
+         * case the pool is still being stirred, then proceed.  Never spins in
+         * kernel mode and never sleeps indefinitely. */
+        uint64_t waited = 0;
+        while (waited < DEV_RANDOM_MAX_WAIT_TICKS && !chacha20_hw_seeded()) {
+            sched_sleep_ticks(1);
+            waited++;
         }
-    }
-
-    if (remaining > 0) {
-        if (!dev_rand_warned) {
+        if (!chacha20_hw_seeded() && !dev_rand_warned) {
             dev_rand_warned = 1;
             log_printf(LOG_LEVEL_WARN,
-                       "devtmpfs: RDRAND unavailable, using software PRNG "
-                       "fallback for /dev/%s\n",
-                       blocking ? "random" : "urandom");
-        }
-        while (remaining > 0) {
-            uint64_t rv = dev_rand_next();
-            size_t copy = (remaining < sizeof(rv)) ? remaining : sizeof(rv);
-            memcpy(dst, &rv, copy);
-            dst += copy;
-            remaining -= copy;
+                       "devtmpfs: /dev/random served from the software-seeded "
+                       "ChaCha20 pool (no RDRAND; waited %llu ticks)\n",
+                       (unsigned long long)waited);
         }
     }
 
+    if (chacha20_random_bytes((uint8_t *)buf, count) != 0) {
+        /* Generator unavailable (called before aslr_init?): fill with a
+         * marker rather than uninitialised kernel memory. */
+        memset(buf, 0, count);
+        return -EIO;
+    }
     return (ssize_t)count;
 }
 
@@ -593,7 +548,9 @@ static ssize_t devtmpfs_dir_read(struct file *filp, void *buf, size_t count,
                                  off_t *offset) {
     if (!filp || !filp->inode || !filp->inode->is_dir || !buf || !offset)
         return -1;
-    if (count < 16) return 0;
+    /* FIXED (v4.11.0): P2-36 — a buffer too small for one record is EINVAL,
+     * not EOF (returning 0 silently dropped every remaining entry). */
+    if (count < 16) return -EINVAL;
 
     struct devtmpfs_inode_data *d =
         (struct devtmpfs_inode_data *)filp->inode->priv;
@@ -633,6 +590,8 @@ static ssize_t devtmpfs_dir_read(struct file *filp, void *buf, size_t count,
     }
 
     *offset = stream_pos;
+    /* FIXED (v4.11.0): P2-36 — nothing fit but entries remain: -EINVAL. */
+    if (used == 0 && stop) return -EINVAL;
     return (ssize_t)used;
 }
 

@@ -1,4 +1,46 @@
-# AuroraOS 已知限制 (v4.10.1)
+# AuroraOS 已知限制 (v4.12.0)
+
+## v4.12.0 修订说明（2026-12-13，v4.11.0 核验报告的收尾）
+
+输入是 v4.11.0 的第三方核验报告：它认可 12 项 P0 全部真实修复，但列出 §8 的 16 项
+「修复引入/暴露的新问题」、5 项被下调为「部分修复」的条目，以及 P3 里仍成立的债。
+本批把这 16 项与 5 项全部处理完，并清掉一批 P3（详见 `CHANGELOG.md`）。
+本节只列**修复后仍成立**的限制；下面 v4.11.0 及更早小节保留为历史记录。
+
+| 项 | 仍存在的限制 |
+|---|---|
+| 结构性重构（未做，明确登记） | **P2-27** `fs` 层 lookup 的 `inode->dentry` 双写并存、**P2-40** `fs.h`/`fat32.h` 结构收敛、**§6.E E2** `emit_dirent` 的七份副本合并——三者的回归面覆盖四个文件系统与全部分区路径，本批不做；保持「成立」状态，不假装已修 |
+| 密码学加固（未做） | **D5** ECDSA 模偏差 / low-s 规范化、**D6** ASN.1 高标签号、**D7** `r/s == 0` 时按 RFC 6979 续推（当前实现改的是私钥）、**D8** 口令仅「单轮 SHA-256 + 固定盐前缀」无 KDF。向量检查器 `scripts/rfc6979_check.py` 在仓库内，但**代码本身未加固**，不得用于生产信任链 |
+| 其余 P3 债（仍成立） | **D15** `run_pipeline` 竞态、**E5** `layout.h` 手写偏移、**E7** `struct flags` 恒含 USER、**E9** `elf_resolve_va` 用 0 作哨兵、**E10** MB1/MB2 启发式判别、**E12** EFI CRC 原地改写、**E13** mount 重叠未校验、**E14** 掉电测试不落盘 partial 事务、**C1** `mcs_lock` 持有者查表 O(32)、**C7** `min_vruntime` 双向 CAS。这些条目的描述在 v4.11.0 审查报告中依然成立 |
+| 用户态 errno | **仍是每进程而非每线程**：本内核的用户态 ABI 没有 TLS 块（`fs` 基址被内核金丝雀占用，`clone` 的 `tls` 参数传 NULL），所以 `errno` 是 `libc.c` 里的一个进程级 `int`。多线程程序必须用返回值判断错误，或自行用互斥量保护 errno 读取。v4.12.0 已补 `strtok_r()`（可重入分词器），`strtok()` 仍是进程级状态 |
+| 锁屏（v4.12.0 加强后） | `lock` 现在**需要口令**（默认 `unlock`，`lock <word>` 可改），输入遮蔽回显，错误保持锁定。但它**不是认证边界**：没有口令数据库可校验、没有锁定次数限制、`reboot`/`poweroff` 直接清掉。它是防旁人的屏幕锁，不是安全控制 |
+| GUI 重绘 | 合成器**每帧全量重建**：没有 per-window backing store，`drm_window::dirty` 只是写而不读的提示（v4.12.0 删掉了四个从未使用的 `dirty_region_*` 字段并修正了「damage consumed by this frame」的不实注释）。因此鼠标移动必然触发全屏重绘，属架构取舍而非缺陷 |
+| TCP 发送路径内存 | v4.11.0 为把发送移出 `tcp_lock`（P1-35）引入了 txq 帧，于是每包两次 kmalloc（txq 帧 + 以太帧）。这是**性能换正确性**的有意取舍，v4.12.0 只是登记，未做 per-CPU 帧池；突发流量下 kmalloc 压力是已知代价 |
+| TLB shootdown 与关中断等待 | 目标核在长关中断的临界区里抢 `buddy_lock`/`slab_lock` 等锁时，仍可能打印 ACK timeout（随后整刷 + 延迟释放兜底，不影响正确性）。v4.12.0 把这些锁统一回「先 CLI 再抢」——那是唯一不产生「中断被判为递归、走进临界区」窗口的顺序；ACK 饥饿由延迟队列承担，不靠缩短关中断窗口 |
+| 实体机 / 实体固件 | 同前：只有 QEMU（BIOS + OVMF）验证，实体机、实体 Secure Boot 链、真实网卡互传、GUI 逐帧目视均未做 |
+| SMP 启动稳定性 | v4.11.0 记录的「约 15 次 `-smp 4` 出现 1 次启动期 panic」在本批的多次复跑中**未再现**，但根因仍未定位；继续保持监视 |
+
+## v4.11.0 修订说明（2026-12-12，第三方深度审查修复）
+
+以第三方 2026-12-12 深度审查（12 P0 / 42 P1 / 65 P2 / ~95 P3）为输入修复并在 QEMU
+实跑回归；逐条处置台账见 `docs/AUDIT-FIX-REPORT-v4.11.0.md`。本节只列**修复后仍成立**
+的限制（下面的 v4.10.1 及更早小节保留为历史记录，其中 TLB 一节描述的"放弃后仍释放"
+缺陷已在 v4.11.0 修复）：
+
+> 自查记录：第二轮集成复核发现并修复了本版自己引入的两处缺陷——P1-4 的 GUI_MAP
+> 多页帧缓冲映射回归（PFN 空间对齐错误，已加启动自检 + `/edit` 实跑验证）与 ld.so
+> 槽位提交时机导致的失败路径地址窗口泄漏（已改为成功末尾提交 + `dynhello` 实跑验证）。
+> 失败/中断子智能体的落盘改动均单独复核，见台账 §8。
+
+| 项 | 仍存在的限制 |
+|---|---|
+| P0-2 实体机 | **仍未验证**：本环境只有 QEMU（BIOS + OVMF），没有可用的物理机；发布说明仍必须写明"仅 QEMU 验证" |
+| 真实网卡 / Secure Boot 实机链路 | 仍只有 QEMU virtio-net / OVMF；实体 NIC、实体主板 Secure Boot 链未验证 |
+| TLB shootdown | v4.11.0 已把"放弃无效化后仍释放旧页"改为**有界（256 项）延迟释放队列 + 每 CPU full-flush 确认代数**：未确认时只泄漏、不归还 buddy，泄漏有计数与限流告警；释放侧（munmap/brk/madvise/shm/swap/exec 回收）全部按确认状态处理。仍成立：① 队列的 drain 由"某次成功的全量 shootdown"触发，长期只有单页失效的负载下条目可能有界滞留（安全方向是泄漏而非 UAF）；② COW/mprotect 的**权限收紧**在 flush 未确认时只记录不重试；③ 目标核处于长关中断临界区时仍可能打印一次 ACK timeout（随后整刷恢复） |
+| 用户拷贝 TOCTOU | 已用 `__ex_table` 异常修复表覆盖 `ucopy_from_user/to_user/strncpy_from_user`：校验后被并发 munmap 的拷贝返回 EFAULT，不再内核缺页 panic（启动自检真实注入验证）。限制：修复表只覆盖这三个原语，其它手写用户指针路径仍依赖各自校验 |
+| SMP 启动稳定性 | 在约 15 次 KVM `-smp 4` 启动中观察到 **1 次**启动期 panic（`kernel not-present` 指令取指于用户地址 `0x7FFFFFFFEF70`，与信号 trampoline 页相邻）；随后 10 次连续复跑 0 复现，根因未定位。属**已知未决问题**，建议以 `-smp 4` 长跑 + panic 帧诊断继续 |
+| RLIMIT | RLIMIT_AS（mmap/brk/sbrk）与 RLIMIT_CPU（tick 投递 SIGXCPU/SIGKILL，每秒至多一次）已真实生效；**RLIMIT_DATA/STACK/NOFILE 仍无强制点** |
+| 结构性债 | ramfs/tmpfs 双实现合并、帧布局单一来源生成、fs lookup 的 `inode->dentry` 双写竞态（P2-27）、头文件边界收敛（P2-40）——列长期工作。`/proc` 可观测性一项已在 v4.12.0 部分偿还（新增 `/proc/tlb`）；其余见上方 v4.12.0 小节 |
 
 ## v4.10.1 修订说明（2026-12-06，验收回归修复）
 
@@ -157,10 +199,12 @@ The following items were reported as limitations but have been verified as fixed
 ## 可以正常工作的功能
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
-- 内核自检（1.0 基线：BIOS 单核 307 项、BIOS 2/4 核 309 项、UEFI 308 项（自研 loader + FAT ESP）、
-  UEFI 4 核 310 项；v4.8.0 历史参考：BIOS 单核 300 项、BIOS 4 核 302 项、UEFI 单核 301 项、
-  UEFI 4 核 303 项。实际数字以启动横幅为准，`make doc-check` 从构建产物反查 DOC-NUMBERS 声称的
-  BIOS 单核/四核与 UEFI 单核路径，UEFI 四核因下述 TLB 抖动不作门禁）
+- 内核自检（v4.12.0 基线：BIOS 单核 320 项、BIOS 2/4 核 322 项、UEFI 单核 321 项（自研 loader + FAT ESP）、
+  UEFI 4 核 323 项；历史参考 v4.11.0：318/320/319/321，v4.10.1：307/309/308/310，
+  v4.8.0：300/302/301/303。
+  UEFI 321 项即自研 loader + FAT ESP 路径的实测横幅，BIOS 320 项为 GRUB/multiboot2 路径。
+  实际数字以启动横幅为准，`make doc-check` 从构建产物反查 DOC-NUMBERS 声称的
+  BIOS 单核/四核与 UEFI 单核路径）
 - 内存管理 (Buddy + SLAB)
 - 挂载读写的 RamFS + ext2/FAT32/sysfs/procfs/devtmpfs（FAT32 以读为主）；ext2 磁盘根
   （`root=ext2` + `build/disk.img`）与 squashfs 只读镜像（MB2 module → `/squashfs`）
@@ -335,7 +379,7 @@ The following items were reported as limitations but have been verified as fixed
   BIOS 下如实 `mode=off`
 - 动态链接器 ld-so: 自研 ~1350 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定）；v4.6.0 曾把 PLT 蹦床栈偏移写错（差 8 字节），v4.7.0 修复后 `exec /dynhello` 实测输出 `dynamic link OK (libdyn.so)`
 - 自研 libc: printf（%d/%s/%x/%p/%0Nd/%ll 等）/malloc(brk)/文件流（fopen 全模式）/errno/全套系统调用包装（mmap/munmap/msync/lseek/fstat/pipe/dup/getdents/uid/access/times/getcwd 等）；无 scanf、无 setjmp /* FIXED (v4.5.1) */
-- 用户态程序：hello、shell、syscall_test（38 项断言）、fault_test（NULL 读/取指/MAP_FIXED 回归）、cat、echo、ls、dynhello + libdyn.so + ld.so /* FIXED (v4.7.0) */
+- 用户态程序：hello、shell、syscall_test（50 项断言，含 P0-1/2/3/4 与 seccomp ABI/fork 继承回归）、fault_test（NULL 读/取指/MAP_FIXED 回归）、cat、echo、ls、dynhello + libdyn.so + ld.so /* FIXED (v4.7.0) */
 
 ### 内核模块系统
 - mod load: 需要签名，签名为 ECDSA P-256 公钥验证 (v4.2.0) /* FIXED (v4.3.6) */
@@ -400,8 +444,8 @@ L5 不再依赖任何外部签名工具（sbsign 仅作为可选的交叉验证�
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
 <!-- DOC-NUMBERS: subset checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=307
-uefi_smp1=308
+bios_smp1=320
+uefi_smp1=321
 <!-- /DOC-NUMBERS -->
 
 完整机器可读块在 README.md；本文件只声明与限制说明直接相关的子集。

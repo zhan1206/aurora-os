@@ -35,6 +35,16 @@ TIMEOUT="${AURORA_SB_TIMEOUT:-120}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.secboot.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 WORK="$(mktemp -d /tmp/verify_l5.XXXXXX)" || exit 2
+# FIXED (v4.11.0): AUDIT-P1-40 follow-up — running acceptance used to revoke the
+# enrolled db certificate directly in the tracked tools/keys/sb/platform.json and
+# write dbx-*.der next to it; repeated runs are how that file accumulated six
+# duplicate self-revocation records.  Run against a scratch copy of the platform
+# state so acceptance never mutates the repository (an explicit AURORA_SB_DIR is
+# honoured as-is).
+if [ -z "${AURORA_SB_DIR:-}" ]; then
+    cp -a "$SB" "$WORK/sb"
+    SB="$WORK/sb"
+fi
 FAILS=0
 
 pass() { echo "  [PASS] $*"; }
@@ -233,7 +243,10 @@ fi
 # ------------------------------------------------------- E: revocation
 echo "  ....  boot E: revoke the db certificate"
 python3 tools/secboot.py --dir "$SB" revoke "$SB/db.crt" >"$WORK/revoke.log" 2>&1
-python3 tools/secboot.py --dir "$SB" enroll --out "$WORK/enroll2" >/dev/null 2>&1
+# FIXED (v4.11.0): the enrolment builder now refuses a platform state whose db
+# certificate is on its own revocation list (that is the self-destruct the audit
+# found).  Boot E only needs the dbx payload, so build it explicitly.
+python3 tools/secboot.py --dir "$SB" enroll --dbx-only --out "$WORK/enroll2" >/dev/null 2>&1
 if [ -f "$WORK/enroll2/dbx.auth" ]; then
     cp "$WORK/enroll2/dbx.auth" "$WORK/enroll/dbx.auth"
     mk_esp "$WORK/esp5.img" "$SIGNED" 1 1

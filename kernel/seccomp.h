@@ -145,13 +145,25 @@ struct seccomp_data {
  * ================================================================ */
 
 /*
- * seccomp_filter: Combined bitmap + BPF filter.
+ * FIXED (v4.11.0): P2-20 — the BPF program is a flexible array member instead
+ * of a fixed SECCOMP_MAX_BPF_LEN array.
+ *
+ * The old layout embedded 4096 instructions (32 KiB) in every filter, so
+ *   1. a 2-instruction filter allocated 32 KiB, and
+ *   2. the PR_SET_SECCOMP path allocated it TWICE (once for the userspace
+ *      copy, then seccomp_set_filter() deep-copied the whole struct again)
+ *      for 64 KiB per filter install.
+ * A filter is now ONE exact-size allocation:
+ *   kmalloc(sizeof(struct seccomp_filter) + bpf_len * sizeof(struct sock_filter))
+ * and the task owns it until seccomp_set_filter() stores it (or the caller
+ * frees it on rejection).  Since v4.11.0 it is also released in task_free()
+ * and duplicated across fork(), so a sandbox cannot be escaped by forking.
  *
  * Modes:
- *   - bpf_len == 0: bitmap-only mode.  syscall_mask[4] is used.
+ *   - bpf_len == 0: bitmap-only mode.  syscall_mask[SECCOMP_BITMAP_WORDS] is
+ *     used.
  *   - bpf_len > 0:  BPF mode.  The BPF program is executed against
- *                    seccomp_data.  bitmap is still checked first as
- *                    a fast-path optimization.
+ *     seccomp_data; the bitmap is still checked first as a fast path.
  */
 #define SECCOMP_MAX_BPF_LEN  4096
 
@@ -165,7 +177,8 @@ struct seccomp_data {
 struct seccomp_filter {
     uint64_t syscall_mask[SECCOMP_BITMAP_WORDS]; /* bitmap: 384 bits (fast-path) */
     uint16_t bpf_len;             /* number of BPF instructions (0 = none) */
-    struct sock_filter bpf_prog[SECCOMP_MAX_BPF_LEN];  /* BPF program */
+    uint16_t reserved;            /* keep bpf_prog 4-byte aligned (zero) */
+    struct sock_filter bpf_prog[]; /* BPF program, bpf_len entries (P2-20) */
 };
 
 /* ================================================================
@@ -174,11 +187,30 @@ struct seccomp_filter {
 
 /*
  * seccomp_set_filter: Install a syscall filter for a task.
- * @task:    Target task (must be current or a child).
- * @filter:  Filter to install (copied into kernel memory).
+ * @task:    Target task (usually current).
+ * @filter:  Filter to install.  OWNERSHIP TRANSFERS to the task on success:
+ *           this must be a single kmalloc()ed block of
+ *           sizeof(struct seccomp_filter) + bpf_len * sizeof(struct sock_filter)
+ *           (see seccomp_alloc_filter()).  On rejection the caller keeps it.
  * Returns:  0 on success, -1 on error.
  */
 int seccomp_set_filter(struct task_struct *task, struct seccomp_filter *filter);
+
+/*
+ * FIXED (v4.11.0): P2-20 — one exact-size filter allocation:
+ * sizeof(struct seccomp_filter) + bpf_len instructions.  Filled with the
+ * "allow" bitmap defaults; the caller copies the program into ->bpf_prog and
+ * sets ->bpf_len.  Returns NULL on invalid length / ENOMEM.
+ */
+struct seccomp_filter *seccomp_alloc_filter(uint16_t bpf_len);
+
+/*
+ * FIXED (v4.11.0): §6.A — deep-copy a filter (fork/clone inheritance).
+ * seccomp is a per-task sandbox: a filter-inheriting process that could fork
+ * and have the child run unfiltered would trivially escape it.  Returns NULL
+ * on ENOMEM.
+ */
+struct seccomp_filter *seccomp_dup(const struct seccomp_filter *src);
 
 /* FIXED (v4.5.0): SEC-SECCOMP — real prctl entry point implemented in
  * seccomp.c.  The old inline always returned 0, so PR_SET_SECCOMP

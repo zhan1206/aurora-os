@@ -23,11 +23,52 @@
 #include "mem.h"
 #include "smp.h"
 #include "include/log.h"
+#include "include/errno.h"   /* FIXED (v4.11.0): P1-22 — EFBIG/ENOSPC/ENOMEM */
 #include <string.h>
 #include <stdint.h>
 
 /* Device id for tmpfs instances (diagnostics / *at paths). */
 #define TMPFS_DEV_ID   0x00000200u
+
+/* ================================================================
+ * FIXED (v4.11.0): P1-22 — bounded sparse-write allocation.
+ *
+ * tmpfs stores file data in individually allocated pages indexed by a flat
+ * pointer array, so `lseek(fd, 100 GiB); write(fd, "x", 1)` used to grow the
+ * page array to 100 GiB/4 KiB = 25 Mi entries (a 200 MiB kmalloc!) before a
+ * single data page was needed — one syscall could drain the kernel heap, and
+ * the sparse "hole" walk also touched every intermediate slot.
+ *
+ * Three limits now apply:
+ *   - per file: TMPFS_MAX_FILE_BYTES -> EFBIG (also bounds the page array
+ *     itself to 16 Ki entries = 128 KiB, and growth is geometric so a long
+ *     append does not realloc the array on every write);
+ *   - data pages: at most 1/4 of physical RAM (>= 4 MiB floor, never more
+ *     than half of RAM) -> ENOSPC when the page budget is exhausted,
+ *     tracked exactly in tmpfs_total_pages;
+ *   - one page-array growth is bounded by the per-file limit instead of by
+ *     the caller's offset (a huge offset is rejected by the per-file cap
+ *     before any allocation).
+ * ================================================================ */
+#define TMPFS_MAX_FILE_BYTES  (64u * 1024u * 1024u)
+/* Initial page-array capacity: growing in geometric steps keeps appending
+ * amortised O(n) and avoids a 4 KiB allocation for every two-page file. */
+#define TMPFS_PAGE_TABLE_INIT 256u
+
+static size_t tmpfs_total_pages = 0;   /* live data pages, guarded by tmpfs_lock */
+
+/* Data-page budget: a quarter of physical RAM, floored at 4 MiB, never more
+ * than half of RAM.  Returned in pages. */
+static size_t tmpfs_page_budget(void) {
+    uint64_t total = 0;
+    mem_get_stats(&total, NULL, NULL);
+    uint64_t bytes = total / 4;
+    if (bytes < 4u * 1024u * 1024u) bytes = 4u * 1024u * 1024u;
+    if (total != 0 && bytes > total / 2) bytes = total / 2;
+    size_t pages = (size_t)(bytes / PAGE_SIZE);
+    if (pages == 0) pages = 1;
+    return pages;
+}
 
 /* ================================================================
  * tmpfs inode private data
@@ -91,17 +132,22 @@ static void tmpfs_inode_init(struct tmpfs_inode *n, const char *name,
 
 /* Free all data pages of a node.  Called from the release callback. */
 static void tmpfs_free_pages_locked(struct tmpfs_inode *n) {
+    size_t freed = 0;
     if (n->pages) {
         for (size_t i = 0; i < n->num_pages; i++) {
             if (n->pages[i]) {
                 free_page(n->pages[i]);
                 n->pages[i] = NULL;
+                freed++;
             }
         }
         kfree(n->pages);
         n->pages = NULL;
     }
     n->num_pages = 0;
+    /* FIXED (v4.11.0): P1-22 — keep the global page accounting exact. */
+    if (tmpfs_total_pages >= freed) tmpfs_total_pages -= freed;
+    else tmpfs_total_pages = 0;
 }
 
 /* Release the whole node (called by vfs_iput through release_inode). */
@@ -184,6 +230,14 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
     if ((size_t)(*offset) > SIZE_MAX - count) return -1;
     size_t new_size = (size_t)(*offset) + count;
 
+    /*
+     * FIXED (v4.11.0): P1-22 — reject an impossible file size before the
+     * lock and before any allocation.  Without this a sparse write at a huge
+     * offset grew the page-pointer array to huge_offset/PAGE_SIZE entries
+     * (lseek(100 GiB) => 200 MiB kmalloc) just to store one data page.
+     */
+    if (new_size > TMPFS_MAX_FILE_BYTES) return -EFBIG;
+
     spin_lock(&tmpfs_lock);
 
     /* FIXED (v4.3.8): TMPFS-002 — Use alloc_page for page cache.
@@ -194,26 +248,40 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
      * FIXED (v4.6.0): RPT-§10.2 — page count is size_t and both the
      * multiplication and the page-array growth are overflow-checked, so a
      * huge offset either allocates correctly or fails with ENOMEM/EFBIG
-     * instead of silently truncating data. */
+     * instead of silently truncating data.
+     * FIXED (v4.11.0): P1-22 — geometric, per-file-bounded growth. */
     size_t needed_pages = (new_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (needed_pages > TMPFS_MAX_FILE_BYTES / PAGE_SIZE) {
+        spin_unlock(&tmpfs_lock);
+        return -EFBIG;
+    }
     if (needed_pages > n->num_pages) {
-        if (needed_pages > SIZE_MAX / sizeof(void *)) {
+        size_t target = n->num_pages ? n->num_pages : TMPFS_PAGE_TABLE_INIT;
+        while (target < needed_pages) {
+            size_t next = target * 2;
+            if (next < target || next > TMPFS_MAX_FILE_BYTES / PAGE_SIZE) {
+                target = needed_pages;
+                break;
+            }
+            target = next;
+        }
+        if (target > SIZE_MAX / sizeof(void *)) {
             spin_unlock(&tmpfs_lock);
-            return -1;
+            return -EFBIG;
         }
         /* Grow the page pointer array */
-        void **new_pages = (void **)kmalloc(needed_pages * sizeof(void *));
-        if (!new_pages) { spin_unlock(&tmpfs_lock); return -1; }
+        void **new_pages = (void **)kmalloc(target * sizeof(void *));
+        if (!new_pages) { spin_unlock(&tmpfs_lock); return -ENOMEM; }
         if (n->pages) {
             memcpy(new_pages, n->pages, n->num_pages * sizeof(void *));
             kfree(n->pages);
         }
         /* Initialize new slots to NULL */
-        for (size_t i = n->num_pages; i < needed_pages; i++) {
+        for (size_t i = n->num_pages; i < target; i++) {
             new_pages[i] = NULL;
         }
         n->pages = new_pages;
-        n->num_pages = needed_pages;
+        n->num_pages = target;
     }
 
     /*
@@ -225,16 +293,29 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
     size_t tmpfs_old_size = n->inode.size;
 
     /* Allocate pages for the write range */
+    int budget_hit = 0;
+    int alloc_failed = 0;
+    size_t budget_pages = tmpfs_page_budget();
     size_t start_page = (size_t)(*offset) / PAGE_SIZE;
     size_t end_page = (new_size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (end_page > n->num_pages) end_page = n->num_pages;
     for (size_t pi = start_page; pi < end_page; pi++) {
         if (!n->pages[pi]) {
+            /*
+             * FIXED (v4.11.0): P1-22 — the filesystem-wide page budget is
+             * enforced before every page allocation; the write loop below
+             * then stores what fits and reports the partial length.
+             */
+            if (tmpfs_total_pages >= budget_pages) {
+                budget_hit = 1;
+                break;
+            }
             n->pages[pi] = alloc_page();
             if (!n->pages[pi]) {
-                spin_unlock(&tmpfs_lock);
-                return -1;
+                alloc_failed = 1;
+                break;
             }
+            tmpfs_total_pages++;
         }
     }
 
@@ -281,7 +362,12 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
                 n->mtime = 1;   /* "modified" marker; see the note below */
             }
             spin_unlock(&tmpfs_lock);
-            return (total > 0) ? (ssize_t)total : -1;
+            /* FIXED (v4.11.0): P1-22 — a failed/partial write now reports
+             * the real reason: ENOSPC when the page budget ran out, ENOMEM
+             * when the page allocator failed. */
+            if (total > 0) return (ssize_t)total;
+            if (budget_hit) return -ENOSPC;
+            return alloc_failed ? -ENOMEM : -EIO;
         }
         total += chunk;
         cur_off += (off_t)chunk;
@@ -642,7 +728,8 @@ static ssize_t tmpfs_dir_read(struct file *filp, void *buf, size_t count,
                               off_t *offset) {
     struct tmpfs_inode *dir = (struct tmpfs_inode *)filp->inode->priv;
     if (!dir || !dir->inode.is_dir || !buf || !offset) return -1;
-    if (count < 16) return 0;
+    /* FIXED (v4.11.0): P2-36 — too small for one dirent is EINVAL, not EOF. */
+    if (count < 16) return -EINVAL;
 
     uint8_t *out = (uint8_t *)buf;
     size_t used = 0;
@@ -669,6 +756,8 @@ static ssize_t tmpfs_dir_read(struct file *filp, void *buf, size_t count,
 
     *offset = stream_pos;
     spin_unlock(&tmpfs_lock);
+    /* FIXED (v4.11.0): P2-36 — entries remain but none fit: -EINVAL. */
+    if (used == 0 && stop) return -EINVAL;
     return (ssize_t)used;
 }
 
@@ -700,16 +789,25 @@ static int tmpfs_truncate_size(struct inode *inode, size_t size) {
     struct tmpfs_inode *n = (struct tmpfs_inode *)inode->priv;
     if (!n || n->inode.is_dir) return -1;
 
+    /* FIXED (v4.11.0): P1-22 — a logical size beyond the per-file cap would
+     * later need a page array that the cap is supposed to bound. */
+    if (size > TMPFS_MAX_FILE_BYTES) return -EFBIG;
+
     spin_lock(&tmpfs_lock);
 
     if (size < n->inode.size) {
         size_t keep = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+        size_t freed = 0;
         for (size_t i = keep; i < n->num_pages; i++) {
             if (n->pages && n->pages[i]) {
                 free_page(n->pages[i]);
                 n->pages[i] = NULL;
+                freed++;
             }
         }
+        /* FIXED (v4.11.0): P1-22 — keep the global page accounting exact. */
+        if (tmpfs_total_pages >= freed) tmpfs_total_pages -= freed;
+        else tmpfs_total_pages = 0;
         size_t tail = size % PAGE_SIZE;
         if (tail && keep > 0 && n->pages && keep <= n->num_pages &&
             n->pages[keep - 1]) {

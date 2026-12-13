@@ -7,7 +7,33 @@
 #include "apic.h"
 #include "log.h"
 #include "perf.h"
+#include "mcs_lock.h"   /* FIXED (v4.11.0): P1-32 — current_cpu_id/MAX_CPUS */
 #include <stdint.h>
+
+/*
+ * FIXED (v4.11.0): P1-32 — per-CPU "inside the COM1 RX interrupt" depth.
+ *
+ * com1_serial_irq() must not spend seconds polling the UART transmitter:
+ * console_poll_serial() echoes every received byte back through
+ * console_putc() -> serial_echo() -> serial_putc(), and each serial_putc()
+ * used to wait up to SERIAL_TIMEOUT LSR polls.  With a 64-byte RX drain that
+ * is tens of millions of cycles with interrupts disabled, delaying every
+ * other interrupt on the CPU.
+ *
+ * The flag lets the TX path tell IRQ context from task/boot context.  In IRQ
+ * context the transmitter wait is cut to a tiny budget (only whatever the
+ * 16-byte FIFO can accept right now; a byte that cannot be queued is dropped
+ * rather than stalling the interrupt) and the echo-bus guard spin is
+ * likewise bounded.  Task-context output keeps the generous timeout, so
+ * boot logs and the serial console remain usable.
+ */
+static volatile int serial_irq_ctx[MAX_CPUS];
+
+static inline int serial_in_irq_ctx(void) {
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    return serial_irq_ctx[cpu] != 0;
+}
 
 void serial_init(void) {
     outb(0x3F8 + 1, 0x00);   /* Disable interrupts */
@@ -28,10 +54,16 @@ static int serial_is_transmit_empty(void) {
     return inb(0x3F8 + 5) & 0x20;
 }
 
-/* Serial putc with timeout to prevent infinite hang on hardware failure */
-#define SERIAL_TIMEOUT 100000
+/* Serial putc with timeout to prevent infinite hang on hardware failure.
+ * FIXED (v4.11.0): P1-32 — the budget is tiny in IRQ context (see the
+ * serial_irq_ctx comment above); a byte that cannot be queued before the
+ * budget expires is dropped instead of holding the interrupt for seconds. */
+#define SERIAL_TIMEOUT       100000
+#define SERIAL_IRQ_TX_LIMIT  4096
+
 static void serial_putc(char c) {
-    int timeout = SERIAL_TIMEOUT;
+    int irq_ctx = serial_in_irq_ctx();
+    int timeout = irq_ctx ? SERIAL_IRQ_TX_LIMIT : SERIAL_TIMEOUT;
     while (!serial_is_transmit_empty() && --timeout > 0) {
         asm volatile ("pause" ::: "memory");
     }
@@ -52,7 +84,12 @@ static volatile int serial_echo_busy = 0;
 
 void serial_echo(char c) {
     int got = 0;
-    for (int spin = 0; spin < 100000; spin++) {
+    /* FIXED (v4.11.0): P1-32 — bounded guard wait in IRQ context; the old
+     * 100000-iteration scan could itself stall the interrupt for a long
+     * time.  Losing the guard just interleaves bytes (see the comment
+     * above); dropping a character is better than stalling the CPU. */
+    int limit = serial_in_irq_ctx() ? 256 : 100000;
+    for (int spin = 0; spin < limit; spin++) {
         if (__sync_bool_compare_and_swap(&serial_echo_busy, 0, 1)) {
             got = 1;
             break;
@@ -178,11 +215,23 @@ void com1_serial_irq(void *frame) {
     /* P0-2 evidence: count real deliveries so /proc/interrupts shows whether
      * terminal input is interrupt-driven or still only polled. */
     perf_irq_inc(COM1_IRQ_VECTOR, "serial");
+    /*
+     * FIXED (v4.11.0): P1-32 — mark this CPU's IRQ context for the TX path
+     * so the per-character echo cannot spin for seconds inside the
+     * interrupt.  An interrupt gate has interrupts disabled here, so the
+     * flag cannot nest on this CPU; it is still per-CPU because two CPUs
+     * can be in the handler at the same time.
+     */
+    int cpu = current_cpu_id();
+    if (cpu < 0 || cpu >= MAX_CPUS) cpu = 0;
+    serial_irq_ctx[cpu]++;
     /* Drain every received byte into the line editor.  console_poll_serial()
      * reads until the FIFO is empty, translates '\r' to '\n' (a terminal's
      * Return key) and takes the input lock with interrupts disabled, so it
-     * is safe from IRQ context. */
+     * is safe from IRQ context.  The echo inside is bounded by the flag
+     * above instead of polling the transmitter to completion. */
     console_poll_serial();
+    serial_irq_ctx[cpu]--;
     lapic_eoi();
     outb(0x20, 0x20);        /* master-PIC EOI (harmless while masked) */
 }

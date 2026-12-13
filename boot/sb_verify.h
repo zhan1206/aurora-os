@@ -49,12 +49,16 @@ struct sb_signature_header {
  * sb_parse_signature - validate and unpack a detached signature file.
  *
  * buf:  pointer to the file contents (must be readable for len bytes)
- * len:  number of available bytes (>= SB_SIGNATURE_FILE_SIZE required)
+ * len:  number of available bytes; must be EXACTLY SB_SIGNATURE_FILE_SIZE.
+ *       A longer buffer means trailing data after the fixed-size record and
+ *       is rejected (FIXED (v4.11.0): AUDIT-6D-SIGTRAIL - the old
+ *       "len >= size" prefix match silently ignored appended bytes).
  * out:  destination header (may be unaligned; fields are copied byte-wise)
  *
- * Returns 0 on success, -1 if the buffer is NULL, too short, or the magic /
- * version / algo / reserved fields are not the v1 values.  An unknown
- * key_id is structurally valid and is rejected later by sb_verify_digest().
+ * Returns 0 on success, -1 if the buffer is NULL, not exactly
+ * SB_SIGNATURE_FILE_SIZE bytes, or the magic / version / algo / reserved
+ * fields are not the v1 values.  An unknown key_id is structurally valid and
+ * is rejected later by sb_verify_digest().
  */
 int sb_parse_signature(const void *buf, uint64_t len,
                        struct sb_signature_header *out);

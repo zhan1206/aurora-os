@@ -19,6 +19,7 @@
 #include "include/portio.h"
 #include "include/log.h"
 #include "include/kstdio.h"
+#include "include/pit.h"   /* FIXED (v4.11.0): P2-50 — real tick rate */
 #include <stdint.h>
 
 /* RTC I/O ports */
@@ -31,7 +32,8 @@
 
 /* Uptime tracking — incremented by PIT interrupt */
 static volatile uint64_t g_uptime_seconds = 0;
-/* Sub-second phase (0..99 at 100 Hz) for gettimeofday's tv_usec. */
+/* Sub-second phase (0..tick_hz-1) for gettimeofday's tv_usec; the tick rate
+ * is pit_get_freq(), not a hardcoded 100 Hz (FIXED (v4.11.0): P2-50). */
 static volatile uint32_t g_tick_phase = 0;
 
 /*
@@ -254,22 +256,49 @@ uint64_t rtc_get_uptime_seconds(void) {
     return g_uptime_seconds;
 }
 
+/*
+ * Tick -> microsecond conversion helper.
+ *
+ * FIXED (v4.11.0): P2-50 — the tick rate used to be hardcoded to 100 Hz
+ * (both the second boundary here and the "phase * 10000" conversions
+ * below).  pit_init() programs the real rate and pit_get_freq() is the
+ * system's single source of truth for it (perf.c already asks it), so a
+ * PIT re-tuned to e.g. 250 Hz no longer makes the wall clock run at 2.5x
+ * speed.  g_tick_phase counts 0..hz-1 within the current second.
+ */
+static uint32_t rtc_tick_hz(void) {
+    uint32_t hz = pit_get_freq();
+    return (hz == 0) ? 100U : hz;
+}
+
+static uint64_t rtc_usec_from_phase(void) {
+    uint32_t hz = rtc_tick_hz();
+    uint64_t usec = (uint64_t)g_tick_phase * 1000000ULL / (uint64_t)hz;
+    return (usec > 999999ULL) ? 999999ULL : usec;
+}
+
 /* Called from PIT tick handler to increment uptime counter */
 void rtc_tick_update(void) {
-    /* PIT runs at 100 Hz, so increment every 100 ticks */
+    /* FIXED (v4.11.0): P2-50 — a full second is rtc_tick_hz() ticks, not a
+     * hardcoded 100. */
+    uint32_t hz = rtc_tick_hz();
     static uint32_t tick_counter = 0;
     /* Bug #38: use atomic increment to avoid race condition on SMP */
     uint32_t new_tick = __sync_add_and_fetch(&tick_counter, 1);
-    g_tick_phase = (new_tick > 100) ? 99 : new_tick;   /* for tv_usec */
-    if (new_tick >= 100) {
-        /* Only the CPU that crosses the threshold resets the counter */
-        if (new_tick == 100) {
-            tick_counter = 0;
+    if (new_tick >= hz) {
+        /* Only the caller that crosses the threshold resets the counter;
+         * a second caller that raced past the boundary must not add another
+         * second.  The remaining ticks carry over as the new phase. */
+        if (__sync_bool_compare_and_swap(&tick_counter, new_tick, 0)) {
             g_uptime_seconds++;
+            new_tick = 0;
+        } else {
+            /* Somebody else already reset it: re-base against the counter. */
+            new_tick = __sync_add_and_fetch(&tick_counter, 0);
+            if (new_tick > hz) new_tick = hz - 1U;
         }
-        /* Other CPUs will see tick_counter >= 100 and skip the increment
-         * until the resetting CPU clears it. This avoids lost ticks on SMP. */
     }
+    g_tick_phase = new_tick;   /* for tv_usec, scaled by rtc_tick_hz() */
 }
 
 /* ================================================================
@@ -343,14 +372,14 @@ void rtc_get_timeval(uint64_t *tv_sec, uint64_t *tv_usec) {
 
     if (g_boot_epoch_valid) {
         *tv_sec  = g_boot_epoch + g_uptime_seconds;
-        *tv_usec = (uint64_t)g_tick_phase * 10000ULL;   /* 100 Hz phase */
+        *tv_usec = rtc_usec_from_phase();   /* FIXED (v4.11.0): P2-50 */
         if (*tv_usec > 999999ULL) *tv_usec = 999999ULL;
         return;
     }
 
     /* No cached epoch (RTC absent): fall back to uptime only, and read the
      * RTC once as a last resort WITHOUT adding uptime to it. */
-    *tv_usec = (uint64_t)g_tick_phase * 10000ULL;
+    *tv_usec = rtc_usec_from_phase();       /* FIXED (v4.11.0): P2-50 */
     struct rtc_time tm;
     if (g_rtc_ready && rtc_read_time(&tm) == 0 &&
         tm.month >= 1 && tm.month <= 12) {

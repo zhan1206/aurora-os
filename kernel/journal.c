@@ -415,7 +415,7 @@ int journal_begin(uint32_t max_blocks) {
         }
     }
 
-    g_journal.txn_fs_blocks = (uint32_t *)kmalloc(max_blocks * sizeof(uint32_t));
+    g_journal.txn_fs_blocks = (uint64_t *)kmalloc(max_blocks * sizeof(uint64_t));
     g_journal.txn_data = (uint8_t **)kmalloc(max_blocks * sizeof(uint8_t *));
     if (!g_journal.txn_fs_blocks || !g_journal.txn_data) {
         if (g_journal.txn_fs_blocks) kfree(g_journal.txn_fs_blocks);
@@ -430,7 +430,7 @@ int journal_begin(uint32_t max_blocks) {
         return -1;
     }
 
-    memset(g_journal.txn_fs_blocks, 0, max_blocks * sizeof(uint32_t));
+    memset(g_journal.txn_fs_blocks, 0, max_blocks * sizeof(uint64_t));
     memset(g_journal.txn_data, 0, max_blocks * sizeof(uint8_t *));
     g_journal.txn_blocks = 0;
     g_journal.txn_capacity = max_blocks;
@@ -467,43 +467,107 @@ int journal_begin_compound(uint32_t max_blocks) {
 }
 
 int journal_end_compound(void) {
-    if (!g_journal_initialized || !g_journal.in_transaction) return -1;
+    if (!g_journal_initialized) return -1;
+
+    /*
+     * FIXED (v4.11.0): P1-21 — the depth bookkeeping and the owner check are
+     * one critical section.  The old code read/decremented txn_depth without
+     * any lock and never checked the owner, so another task could close (and
+     * commit) a transaction it did not open.  The commit itself runs outside
+     * the lock because it performs device I/O and takes the lock again.
+     */
+    spin_lock(&journal_lock);
+    if (!g_journal.in_transaction || g_journal.txn_owner != current) {
+        spin_unlock(&journal_lock);
+        return -1;
+    }
     if (g_journal.txn_depth > 1) {
         g_journal.txn_depth--;
+        spin_unlock(&journal_lock);
         return 0;
     }
+    spin_unlock(&journal_lock);
     return journal_commit();
 }
 
 int journal_compound_active(void) {
-    return g_journal_initialized && g_journal.in_transaction &&
-           g_journal.txn_depth > 0;
+    /*
+     * FIXED (v4.11.0): P1-21 — "active" must mean "active for the CURRENT
+     * task": ext2 uses this test to decide whether to append to the open
+     * transaction, and only the opening task may do so.  A foreign task now
+     * correctly falls through to journal_begin() (which fails while a
+     * transaction is open) and then to its documented direct-write fallback,
+     * instead of having its block refused by journal_write().
+     */
+    int active;
+    spin_lock(&journal_lock);
+    active = g_journal_initialized && g_journal.in_transaction &&
+             g_journal.txn_depth > 0 && g_journal.txn_owner == current;
+    spin_unlock(&journal_lock);
+    return active;
 }
 
 int journal_write(uint64_t fs_block, const void *data) {
     if (!g_journal_initialized || !g_journal.in_transaction) return -1;
-    if (g_journal.txn_blocks >= g_journal.txn_capacity) return -1;
+    if (!data) return -1;
+    /*
+     * FIXED (v4.11.0): P2-34 — the target block number is 64-bit from end to
+     * end.  Validate it against the filesystem range before consuming a
+     * journal slot: an out-of-range block can never be replayed anyway.
+     * (The in-memory transaction array is now uint64_t* too; the old
+     * uint32_t array silently truncated the block number.)
+     */
+    if (g_journal.fs_total_blocks > 0 && fs_block >= g_journal.fs_total_blocks)
+        return -EINVAL;
 
-    uint32_t idx = g_journal.txn_blocks;
-    g_journal.txn_fs_blocks[idx] = (uint32_t)fs_block;
+    uint32_t block_size = g_journal.block_size;
+    uint8_t *copy = (uint8_t *)kmalloc(block_size);
+    if (!copy) return -1;
+    memcpy(copy, data, block_size);
 
-    g_journal.txn_data[idx] = (uint8_t *)kmalloc(g_journal.block_size);
-    if (!g_journal.txn_data[idx]) return -1;
-
-    memcpy(g_journal.txn_data[idx], data, g_journal.block_size);
-    g_journal.txn_blocks++;
+    /*
+     * FIXED (v4.11.0): P1-21 — append under the journal lock with an owner
+     * check and an atomic capacity test.  Previously tasks B and C could add
+     * blocks to task A's transaction (B's half-finished metadata would be
+     * committed with A's), and two concurrent writers could both pass the
+     * "txn_blocks < txn_capacity" test and write past the end of the arrays.
+     */
+    spin_lock(&journal_lock);
+    if (!g_journal.in_transaction || g_journal.txn_owner != current ||
+        g_journal.txn_blocks >= g_journal.txn_capacity ||
+        !g_journal.txn_data || !g_journal.txn_fs_blocks) {
+        spin_unlock(&journal_lock);
+        kfree(copy);
+        return -1;
+    }
+    uint32_t idx = g_journal.txn_blocks++;
+    g_journal.txn_fs_blocks[idx] = fs_block;
+    g_journal.txn_data[idx] = copy;
+    spin_unlock(&journal_lock);
 
     return 0;
 }
 
 int journal_commit(void) {
     if (!g_journal_initialized || !g_journal.in_transaction) return -1;
+    /*
+     * FIXED (v4.11.0): P1-21 — only the transaction owner may commit.  The
+     * depth check is done under the lock; the rest of the commit (device I/O,
+     * superblock writes) runs outside it because it takes device locks.
+     */
+    spin_lock(&journal_lock);
+    if (!g_journal.in_transaction || g_journal.txn_owner != current) {
+        spin_unlock(&journal_lock);
+        return -1;
+    }
     /* Only journal_end_compound() should reach a commit with depth 1; an
      * inner scope closing through here just decrements (defensive). */
     if (g_journal.txn_depth > 1) {
         g_journal.txn_depth--;
+        spin_unlock(&journal_lock);
         return 0;
     }
+    spin_unlock(&journal_lock);
     if (g_journal.txn_blocks == 0) {
         free_transaction();
         return 0;
@@ -609,12 +673,24 @@ int journal_commit(void) {
 
 int journal_rollback(void) {
     if (!g_journal_initialized || !g_journal.in_transaction) return -1;
+    /*
+     * FIXED (v4.11.0): P1-21 — only the owner may roll back; without this a
+     * different task could discard an in-flight transaction's pending blocks
+     * (and free its buffers) while the owner was still adding to it.
+     */
+    spin_lock(&journal_lock);
+    if (!g_journal.in_transaction || g_journal.txn_owner != current) {
+        spin_unlock(&journal_lock);
+        return -1;
+    }
     /* FIXED (v4.6.0): RPT-§10.4 — only the outermost rollback discards the
      * transaction; inner scopes detach without destroying the outer work. */
     if (g_journal.txn_depth > 1) {
         g_journal.txn_depth--;
+        spin_unlock(&journal_lock);
         return 0;
     }
+    spin_unlock(&journal_lock);
 
     log_printf(LOG_LEVEL_DEBUG, "journal: rolling back transaction (%u blocks)\n",
                g_journal.txn_blocks);

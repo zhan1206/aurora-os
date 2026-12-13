@@ -31,6 +31,10 @@
  * deferred to the next tick so the IRQ handler stays bounded. */
 #define PIT_WAKE_BATCH    16
 
+/* Per-CPU run queues (sched.c).  FIXED (v4.11.0): P2-54 — the timer IRQ
+ * only ever touches the current CPU's queue (see the sleep/wake block). */
+extern struct run_queue per_cpu_rq[];
+
 /* FIXED (v4.2.8): BUG-TCP-RETRANSMIT — TCP retransmit timer */
 extern void tcp_retransmit_timer(void);
 
@@ -88,37 +92,60 @@ void pit_irq_c_handler(void *rsp) {
      * FIXED (v4.6.0): RPT-§15.4 — the old code kept the value from BEFORE
      * the increment, so every `sleep_until <= tick` comparison woke a
      * task one tick late.  Use the post-increment tick number. */
-    uint64_t tick = __sync_fetch_and_add(&perf.uptime_ticks, 1) + 1;
+    (void)__sync_fetch_and_add(&perf.uptime_ticks, 1);
 
     /* Update RTC uptime counter */
     rtc_tick_update();
 
-    /* === Sleep/Wakeup: Check all tasks for timeout ===
-     * Walk the run queue and wake up any task whose sleep_until
-     * has expired. This is a simple O(n) scan; for production
-     * use a timer wheel or priority queue would be better.
+    /* FIXED (v4.5.2): SMP-TICK-GUARD — only the CPU that actually runs
+     * the scheduler may do scheduling work from the timer tick.
+     *
+     * With more than one CPU this handler runs on every core, but the
+     * APs currently park after bring-up and never install a `current`
+     * task.  Running schedule_tick()/load balancing there locked a
+     * run queue that has no scheduler owner and panicked:
+     *   MCS LOCK PANIC: stage=7 lock=per_cpu_rq[1].lock caller=smp_schedule
+     * (cpu1, depth=2) — an unbalanced unlock inside smp_schedule's
+     * two-queue acquire path, reached from IRQ context.
+     *
+     * The scheduler core runs on the BSP, so gate all per-task work on
+     * `current` being valid, and restrict load balancing to CPU 0 until
+     * AP scheduling is re-enabled. */
+    }  /* my_cpu == 0: global tick work */
+
+    /* === Sleep/Wakeup: expired timeout check (every CPU, own run queue) ===
+     *
+     * FIXED (v4.11.0): P2-54 — the old code did this scan on the BSP only
+     * and, for each CPU in turn, acquired that CPU's run-queue lock from
+     * timer-IRQ context with interrupts already disabled.  P2-54 suspected
+     * an AB-BA between that scan and the two-queue scheduler paths; the
+     * current scheduler does take two run-queue locks, always in CPU-id
+     * order and with IRQs disabled, while the scan held only one lock at a
+     * time, so the AB-BA cycle itself is NOT reachable.  The cross-CPU lock
+     * acquisition from an IRQ handler is still unnecessary risk (and the
+     * scan is O(num_cpus * queue length) with interrupts off), so each CPU
+     * now wakes the sleepers parked on its own queue, exactly like the real
+     * per-CPU timer ticks that already drive time-slice accounting.  No
+     * other CPU's run-queue lock is ever acquired inside a timer IRQ.
+     *
+     * The trylock is deliberate: if the local queue is locked (a scheduler
+     * critical section on this CPU that the IRQ interrupted), skip this
+     * tick and retry on the next one instead of spinning in the handler.
+     * A missed tick only delays a timeout wake by the tick period (10 ms at
+     * 100 Hz); the task's sleep_until is unchanged.
      */
-    {
-        /* NOTE: This code runs in interrupt context (PIT/APIC timer IRQ),
-         * so interrupts are already disabled on this CPU. The spin_lock
-         * here is safe because the target CPU cannot hold the rq lock
-         * with IRQs enabled while we are in our IRQ handler. If the
-         * target CPU holds the lock, it will release it without needing
-         * IRQs to be enabled on our side. */
-        extern struct run_queue per_cpu_rq[];
-        extern int num_cpus;
+    if (g_sleeping_tasks > 0 && my_cpu >= 0 && my_cpu < num_cpus &&
+        my_cpu < MAX_CPUS) {
+        struct run_queue *rq = &per_cpu_rq[my_cpu];
         struct task_struct *wake_list[PIT_WAKE_BATCH];
         int wake_count = 0;
         int bad_ptr = 0;
+        /* Read the BSP-maintained global tick.  A slightly stale value on an
+         * AP can postpone a wake by a tick, never lose it. */
+        uint64_t tick = __atomic_load_n(&perf.uptime_ticks, __ATOMIC_RELAXED);
 
-        if (g_sleeping_tasks > 0) {
-            for (int cpu = 0; cpu < num_cpus && cpu < MAX_CPUS; cpu++) {
-                struct run_queue *rq = &per_cpu_rq[cpu];
-                spin_lock((spinlock_t*)&rq->lock);  /* FIXED: protect run queue traversal */
-                if (!rq->head || rq->count == 0) {
-                    spin_unlock((spinlock_t*)&rq->lock);
-                    continue;
-                }
+        if (spin_trylock((spinlock_t *)&rq->lock)) {
+            if (rq->head && rq->count > 0) {
                 struct task_struct *t = rq->head;
                 int scanned = 0;
                 do {
@@ -135,11 +162,9 @@ void pit_irq_c_handler(void *rsp) {
                     }
                     if (t->state == TASK_BLOCKED && t->sleep_until > 0 &&
                         t->sleep_until <= tick) {
-                        /* FIXED (v4.6.0): RPT-§15.4 — the wake itself is
-                         * deferred until the run-queue lock is dropped:
-                         * task_wakeup() is the only legal wakeup entry
-                         * (idempotent, takes rq->lock itself), so the
-                         * old inline rb_insert protocol is gone. */
+                        /* The wake itself is deferred until the run-queue
+                         * lock is dropped: task_wakeup() is the only legal
+                         * wakeup entry (idempotent, takes rq->lock itself). */
                         if (wake_count < PIT_WAKE_BATCH) {
                             t->sleep_until = 0;
                             wake_list[wake_count++] = t;
@@ -151,8 +176,8 @@ void pit_irq_c_handler(void *rsp) {
                     t = t->next;
                     scanned++;
                 } while (t != rq->head && scanned < rq->count + 1);
-                spin_unlock((spinlock_t*)&rq->lock);  /* FIXED: release run queue lock */
             }
+            spin_unlock((spinlock_t *)&rq->lock);
         }
 
         /* Log outside the run-queue lock: printf may take console locks. */
@@ -173,22 +198,6 @@ void pit_irq_c_handler(void *rsp) {
             sched_mark_resched();
         }
     }
-
-    /* FIXED (v4.5.2): SMP-TICK-GUARD — only the CPU that actually runs
-     * the scheduler may do scheduling work from the timer tick.
-     *
-     * With more than one CPU this handler runs on every core, but the
-     * APs currently park after bring-up and never install a `current`
-     * task.  Running schedule_tick()/load balancing there locked a
-     * run queue that has no scheduler owner and panicked:
-     *   MCS LOCK PANIC: stage=7 lock=per_cpu_rq[1].lock caller=smp_schedule
-     * (cpu1, depth=2) — an unbalanced unlock inside smp_schedule's
-     * two-queue acquire path, reached from IRQ context.
-     *
-     * The scheduler core runs on the BSP, so gate all per-task work on
-     * `current` being valid, and restrict load balancing to CPU 0 until
-     * AP scheduling is re-enabled. */
-    }  /* my_cpu == 0: global tick work */
 
     /* === Preemptive Scheduling: Time Slice Accounting (every CPU) ===
      * Each CPU charges the task it actually runs; `current` is GS-relative

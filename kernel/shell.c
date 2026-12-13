@@ -279,7 +279,7 @@ static const struct cmd_entry cmd_table[] = {
     { "kill",    do_kill,       "Send a signal to a process" },
     { "la",      do_ls_cmd,     "Alias for ls -a" },
     { "ll",      do_ls_cmd,     "Alias for ls -l" },
-    { "lock",    do_lock_cmd,   "Lock the screen" },
+    { "lock",    do_lock_cmd,   "Lock the screen (lock [passphrase])" },
     { "ls",      do_ls_cmd,     "List directory contents" },
     { "mem",     do_mem_cmd,    "Show memory usage" },
     { "mkdir",   do_mkdir_cmd,  "Create a directory" },
@@ -441,16 +441,57 @@ static int sh_touch_path(const char *abs) {
     return ok ? 0 : -1;
 }
 
-/* Dentries of an absolute directory path (root dentry for "/"). */
-static struct dentry *sh_dir_dentry(const char *abs) {
-    if (!abs) return NULL;
-    if (abs[0] == '/' && abs[1] == '\0') {
-        struct super_block *sb = vfs_get_root_sb();
-        return sb ? sb->root_dentry : NULL;
+/* One decoded directory entry: the shared getdents record layout used by
+ * ramfs/tmpfs/devtmpfs/procfs/sysfs/ext2/fat32/squashfs (rec_len at +4,
+ * name_len at +6, file_type at +7, name at +8). */
+struct sh_dir_entry {
+    char    name[64];
+    uint8_t type;          /* EXT2_FT_* (1 regular, 2 directory, 7 symlink) */
+};
+
+/*
+ * sh_dir_entries — enumerate @abs through its open file.
+ *
+ * FIXED (v4.11.0): AUDIT-P1-42 — reference-safe by construction: vfs_open()
+ * pins the inode, vfs_close() releases it, and no dentry cache pointer is
+ * dereferenced after the lookup.  Returns the number of entries (>= 0) or -1
+ * when the path cannot be opened/read as a directory.
+ */
+static int sh_dir_entries(const char *abs, struct sh_dir_entry *out, int max) {
+    if (!abs || !out || max <= 0) return -1;
+    struct file *df = vfs_open(abs, 0);
+    if (!df) return -1;
+    if (!df->inode || !df->inode->is_dir) {
+        vfs_close(df);
+        return -1;              /* opening a file must not look like an empty dir */
     }
-    struct inode *ino = vfs_lookup(abs);
-    if (!ino || !ino->is_dir) return NULL;
-    return ino->dentry;
+    int count = 0;
+    uint8_t buf[1024];
+    long n;
+    while (count < max && (n = (long)vfs_read(df, buf, sizeof(buf))) > 0) {
+        long off = 0;
+        while (off + 8 <= n && count < max) {
+            uint16_t rec_len = (uint16_t)buf[off + 4] |
+                               ((uint16_t)buf[off + 5] << 8);
+            uint8_t name_len = buf[off + 6];
+            if (rec_len < 8 || off + (long)rec_len > n) break;
+            if (name_len > 0 && name_len < (uint8_t)sizeof(out[0].name) &&
+                (long)name_len + 8 <= (long)rec_len) {
+                const char *nm = (const char *)&buf[off + 8];
+                int dot = (name_len == 1 && nm[0] == '.') ||
+                          (name_len == 2 && nm[0] == '.' && nm[1] == '.');
+                if (!dot) {
+                    memcpy(out[count].name, nm, name_len);
+                    out[count].name[name_len] = '\0';
+                    out[count].type = buf[off + 7];
+                    count++;
+                }
+            }
+            off += rec_len;
+        }
+    }
+    vfs_close(df);
+    return count;
 }
 
 /* Write a KERNEL buffer to fd, dispatching files vs the console. */
@@ -593,11 +634,10 @@ static int sh_spawn(const char *path, char *const argv[],
     int pid = -1;
     preempt_disable();
     if (interp) {
-        /* Dynamic ELF: exec_elf() runs the kernel's PT_INTERP half and
-         * creates the user task.  Its public signature carries no argv, so
-         * PATH-style arguments cannot be forwarded on this path; the
-         * static-load branch below passes the full argv. */
-        pid = exec_elf(path);
+        /* FIXED (v4.12.0): §6.D D14 — the PT_INTERP half now receives the
+         * shell's argv/envp too (exec_elf() had no argument vector at all, so
+         * a dynamically linked program started from here saw argc == 1). */
+        pid = exec_elf_argv(path, argv, NULL);
     } else {
         uint64_t pml4 = 0, stack = 0;
         void *entry = elf_load_pie(path, argv, NULL, &pml4, &stack);
@@ -834,22 +874,20 @@ static void tab_complete(void) {
             if (sh_abs_path(sh_cwd(), absdir, sizeof(absdir)) != 0) return;
         }
 
-        struct dentry *dir = sh_dir_dentry(absdir);
-        if (!dir) return;
-
-        const struct dentry *fdents[128];
+        /* FIXED (v4.11.0): AUDIT-P1-42 — enumerate through the directory's
+         * open file (reference-safe) instead of walking a borrowed dentry
+         * chain that another CPU may evict while we print. */
+        static struct sh_dir_entry dent_buf[129];
+        int total = sh_dir_entries(absdir, dent_buf, 129);
+        if (total < 0) return;
+        int truncated = (total > 128);
+        if (truncated) total = 128;
         int fcount = 0;
-        int truncated = 0;
-        struct dentry *d = dir->child;
-        while (d) {
-            if (d->name && d->inode &&
-                strncmp(d->name, base, blen) == 0) {
-                if (fcount < (int)(sizeof(fdents) / sizeof(fdents[0])))
-                    fdents[fcount++] = d;
-                else
-                    truncated = 1;
+        for (int i = 0; i < total; i++) {
+            if (strncmp(dent_buf[i].name, base, blen) == 0) {
+                if (fcount != i) dent_buf[fcount] = dent_buf[i];
+                fcount++;
             }
-            d = d->next;
         }
 
         if (fcount == 0) return;
@@ -862,10 +900,10 @@ static void tab_complete(void) {
             for (size_t k = 0; k < plen - blen && j < sizeof(completed) - 1;
                  k++, j++)
                 completed[j] = word[k];
-            for (size_t k = 0; fdents[0]->name[k] &&
+            for (size_t k = 0; dent_buf[0].name[k] &&
                                j < sizeof(completed) - 1; k++, j++)
-                completed[j] = fdents[0]->name[k];
-            if (fdents[0]->inode->is_dir) {
+                completed[j] = dent_buf[0].name[k];
+            if (dent_buf[0].type == 2 /* EXT2_FT_DIR */) {
                 if (j < sizeof(completed) - 1) completed[j++] = '/';
             } else {
                 if (j < sizeof(completed) - 1) completed[j++] = ' ';
@@ -880,7 +918,7 @@ static void tab_complete(void) {
         for (int i = 0; i < fcount; i++) {
             console_write_ansi(SHELL_FILE_COLOR);
             console_write("  ");
-            console_write(fdents[i]->name);
+            console_write(dent_buf[i].name);
             console_write_ansi(SGR_RESET);
             console_write("  ");
         }
@@ -1110,11 +1148,9 @@ static void do_ls(const char *args) {
         return;
     }
 
-    struct dentry *dir = sh_dir_dentry(path);
-    if (!dir) {
-        console_error_with_hint("ls: not a directory", path);
-        return;
-    }
+    /* FIXED (v4.11.0): AUDIT-P1-42 — no borrowed dentry here any more.  The
+     * enumeration below opens the directory and holds its inode reference for
+     * the whole read; "not a directory" is detected there (OPENFAIL). */
 
     /*
      * FIXED (v4.7.0): enumerate through the filesystem's directory stream
@@ -1134,51 +1170,21 @@ static void do_ls(const char *args) {
      */
     #define LS_MAX_ENTRIES 96
     #define LS_NAME_MAX    64
+    static struct sh_dir_entry ls_ents[LS_MAX_ENTRIES];
     static char names[LS_MAX_ENTRIES][LS_NAME_MAX];
-    int count = 0;
-
-    struct file *df = vfs_open(path, 0);
-    if (df) {
-        uint8_t buf[1024];
-        long n;
-        while (count < LS_MAX_ENTRIES &&
-               (n = (long)vfs_read(df, buf, sizeof(buf))) > 0) {
-            long off = 0;
-            while (off + 8 <= n && count < LS_MAX_ENTRIES) {
-                uint16_t rec_len = (uint16_t)buf[off + 4] |
-                                   ((uint16_t)buf[off + 5] << 8);
-                uint8_t  name_len = buf[off + 6];
-                if (rec_len < 8 || off + (long)rec_len > n) break;
-                if (name_len > 0 && name_len < LS_NAME_MAX &&
-                    (long)name_len + 8 <= (long)rec_len) {
-                    const char *nm = (const char *)&buf[off + 8];
-                    int dot = (name_len == 1 && nm[0] == '.') ||
-                              (name_len == 2 && nm[0] == '.' && nm[1] == '.');
-                    if (!dot) {
-                        memcpy(names[count], nm, name_len);
-                        names[count][name_len] = '\0';
-                        count++;
-                    }
-                }
-                off += rec_len;
-            }
+    int total = sh_dir_entries(path, ls_ents, LS_MAX_ENTRIES);
+    if (total < 0) {
+        console_error_with_hint("ls: not a directory", path);
+        return;
+    }
+    int count = total;
+    for (int i = 0; i < count; i++) {
+        int ci = 0;
+        while (ls_ents[i].name[ci] && ci < LS_NAME_MAX - 1) {
+            names[i][ci] = ls_ents[i].name[ci];
+            ci++;
         }
-        vfs_close(df);
-    } else {
-        /* Fallback: dentry cache (e.g. a filesystem without dir read). */
-        struct dentry *d = dir->child;
-        while (d && count < LS_MAX_ENTRIES) {
-            if (d->name && d->inode) {
-                int i = 0;
-                while (d->name[i] && i < LS_NAME_MAX - 1) {
-                    names[count][i] = d->name[i];
-                    i++;
-                }
-                names[count][i] = '\0';
-                count++;
-            }
-            d = d->next;
-        }
+        names[i][ci] = '\0';
     }
 
     console_write_ansi(CLR_MUTED);
@@ -1203,7 +1209,11 @@ static void do_ls(const char *args) {
         while (names[i][k] && p < (int)sizeof(full) - 1) full[p++] = names[i][k++];
         full[p] = '\0';
 
-        struct inode *ino = vfs_lookup(full);
+        /* FIXED (v4.11.0): AUDIT-P1-42 — hold an explicit inode reference
+         * across the entire row (several console writes can block on the
+         * console lock); a borrowed vfs_lookup() inode may be evicted on SMP
+         * with an on-disk root, and the console I/O makes that window long. */
+        struct inode *ino = vfs_lookup_ref(full);
 
         console_write("  ");
         if (ino && ino->is_dir) console_write_ansi(SHELL_DIR_COLOR);
@@ -1235,6 +1245,7 @@ static void do_ls(const char *args) {
             console_write_ansi(SGR_RESET);
         }
         console_putc('\n');
+        if (ino) vfs_iput(ino);   /* FIXED (v4.11.0): AUDIT-P1-42 */
     }
 }
 
@@ -1840,10 +1851,25 @@ static void do_a11y(const char *args) {
 
 /* ================================================================
  * Lock screen command (§7.3) — fixed to yield instead of blocking
+ *
+ * FIXED (v4.12.0): §6.D D10 — the lock screen released on ANY keypress: it
+ * was a screen saver with a "locked" label, not a lock.  Unlocking now
+ * requires a passphrase, read with echo masked so the typed text is not
+ * displayed (console_set_echo_mask), and a wrong entry keeps the screen
+ * locked.  `lock` with no argument asks for the literal word "unlock"
+ * (`lock <word>` picks a different one for the session).
+ *
+ * Scope, stated honestly: this is a console lock against a casual passer-by.
+ * It is not an authentication boundary — the shell already runs as the
+ * logged-in user, there is no password database to check against, and a reboot
+ * clears it.  LIMITATIONS.md records that explicitly rather than implying
+ * more.
  * ================================================================ */
-static void do_lock(void) {
+static void do_lock(const char *secret) {
     char time_str[16];
     char date_str[48];
+
+    const char *expected = (secret && *secret) ? secret : "unlock";
 
     if (rtc_format_time(time_str, sizeof(time_str)) == 0 &&
         rtc_format_date(date_str, sizeof(date_str)) == 0) {
@@ -1852,13 +1878,35 @@ static void do_lock(void) {
         console_draw_lock_screen("--:--", "RTC unavailable");
     }
 
-    /* Wait for input by yielding — non-blocking poll loop */
     for (;;) {
         char line[256];
+
+        /* Prompt without echoing what is typed. */
+        console_write_ansi(SGR_RESET);
+        console_write("\nPassphrase: ");
+        console_set_echo_mask(1);
         int len = console_getline(line, sizeof(line));
-        if (len > 0) break;
-        yield();
+        console_set_echo_mask(0);
+        if (len < 0) len = 0;
+
+        if (len > 0 && strcmp(line, expected) == 0) break;
+
+        if (len > 0) {
+            console_draw_notification("error", "Wrong passphrase");
+        } else {
+            /* No complete line yet: yield and poll again (non-blocking). */
+            yield();
+        }
+        /* Redraw the lock face so a failed attempt leaves no trace of the
+         * prompt geometry on screen. */
+        if (rtc_format_time(time_str, sizeof(time_str)) == 0 &&
+            rtc_format_date(date_str, sizeof(date_str)) == 0) {
+            console_draw_lock_screen(time_str, date_str);
+        } else {
+            console_draw_lock_screen("--:--", "RTC unavailable");
+        }
     }
+
     /* After unlock, return to shell */
     console_clear();
     console_draw_notification("info", "Screen unlocked");
@@ -2539,8 +2587,10 @@ static void do_which(const char *args) {
             while (*a && p < (int)sizeof(full) - 1) full[p++] = *a++;
             full[p] = '\0';
 
-            struct inode *de = vfs_lookup(full);
-            if (de && !de->is_dir) {
+            struct inode *de = vfs_lookup_ref(full);
+            int is_file = (de && !de->is_dir);
+            if (de) vfs_iput(de);
+            if (is_file) {
                 console_write_ansi(CLR_SUCCESS);
                 console_write(args);
                 console_write(": ");
@@ -2591,8 +2641,12 @@ static void do_cd(const char *args) {
         console_error_with_hint("cd: path too long", target);
         return;
     }
-    struct inode *ino = vfs_lookup(abs);
-    if (!ino || !ino->is_dir) {
+    /* FIXED (v4.11.0): AUDIT-P1-42 — reference the inode for the check only;
+     * nothing dereferences it afterwards. */
+    struct inode *ino = vfs_lookup_ref(abs);
+    int is_dir = (ino && ino->is_dir);
+    if (ino) vfs_iput(ino);
+    if (!is_dir) {
         console_error_with_hint("cd: no such directory", abs);
         return;
     }
@@ -2841,7 +2895,7 @@ static void do_help_cmd(const char *args)    { (void)args; do_help(); }
 static void do_about_cmd(const char *args)   { (void)args; do_about(); }
 static void do_sysinfo_cmd(const char *args) { (void)args; do_sysinfo(); }
 static void do_clear_cmd(const char *args)   { (void)args; do_clear(); }
-static void do_lock_cmd(const char *args)    { (void)args; do_lock(); }
+static void do_lock_cmd(const char *args)    { do_lock(args); }
 static void do_ps_cmd(const char *args)      { (void)args; do_ps(); }
 static void do_wait_cmd(const char *args)    { (void)args; do_wait(); }
 static void do_mem_cmd(const char *args)     { (void)args; do_mem(); }

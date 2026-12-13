@@ -71,6 +71,17 @@ struct virtio_blk_dev {
     /* Serializes request submission + completion reaping. */
     spinlock_t io_lock;
 
+    /*
+     * FIXED (v4.11.0): P1-28 — the lock above used to be held across the
+     * whole device poll (up to 5 s), so an unresponsive device froze the
+     * submitting CPU (with interrupts disabled inside a caller's irqsave
+     * section) and starved everything queued behind io_lock.  io_lock now
+     * only protects the ownership flag below; the submit/poll runs with
+     * interrupts in their normal state.
+     */
+    volatile int io_busy;   /* 1 = one caller owns the virtqueue */
+    void        *io_owner;  /* execution context that owns it */
+
     /* Device configuration */
     uint64_t capacity;      /* in 512-byte sectors, per the VirtIO spec */
     uint32_t blk_size;      /* logical block size advertised to the OS */
@@ -133,6 +144,93 @@ static inline void mmio_write64(volatile uint64_t *addr, uint64_t val) {
  * ================================================================ */
 
 /*
+ * FIXED (v4.11.0): P2-44 — DMA address discipline.
+ *
+ * Virtio descriptors carry physical addresses.  This kernel's allocators
+ * only hand out memory from the 1 GiB identity-mapped window
+ * (alloc_pages() refuses anything at/above KERNEL_PHYS_MAX and the slab heap
+ * is built from those pages), so a virtual address below KERNEL_PHYS_MAX is
+ * also its DMA address.  The driver used to cast pointers unconditionally;
+ * validate the invariant at every address that reaches the device and fail
+ * closed instead of DMAing to a bogus physical address.
+ * Returns 0 and sets *pa_out, or -EINVAL.
+ */
+static int virtio_blk_dma_phys(const void *va, uint64_t *pa_out) {
+    uintptr_t p = (uintptr_t)va;
+    if (p >= KERNEL_PHYS_MAX) return -EINVAL;
+    if (pa_out) *pa_out = (uint64_t)p;
+    return 0;
+}
+
+/*
+ * FIXED (v4.11.0): P1-28 — acquire exclusive ownership of the request
+ * virtqueue without holding a spinlock across the device wait.  io_lock is
+ * taken with IRQs disabled only for the flag update (a few instructions);
+ * the caller then submits and polls with interrupts enabled, so a timer tick
+ * can preempt the waiter and no other CPU spins with IF=0 on io_lock.
+ * Waits are wall-clock bounded (2x the device timeout) and a re-entrant
+ * submission from the same execution context is refused instead of
+ * self-deadlocking.
+ */
+#define VIRTIO_BLK_GATE_TIMEOUT_MS (2U * VIRTIO_TIMEOUT_MS)
+
+static int virtio_blk_io_acquire(struct virtio_blk_dev *dev) {
+    void *me = mcs_current_owner(mcs_lock_cpu_id());
+    uint64_t start = virtio_rdtsc();
+
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave_ex(&dev->io_lock);
+        if (!dev->io_busy) {
+            if (dev->dead) {
+                spin_unlock_irqrestore_ex(&dev->io_lock, flags);
+                return -EIO;
+            }
+            dev->io_busy  = 1;
+            dev->io_owner = me;
+            spin_unlock_irqrestore_ex(&dev->io_lock, flags);
+            return 0;
+        }
+        int reentrant = (me != NULL && dev->io_owner == me);
+        int dead = dev->dead;
+        spin_unlock_irqrestore_ex(&dev->io_lock, flags);
+
+        if (reentrant) {
+            log_printf(LOG_LEVEL_ERR,
+                       "virtio-blk: recursive I/O submission refused, device error\n");
+            return -EBUSY;
+        }
+        if (dead) return -EIO;
+        if (virtio_deadline_expired(start, VIRTIO_BLK_GATE_TIMEOUT_MS)) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: I/O ownership wait timed out\n");
+            return -ETIMEDOUT;
+        }
+        asm volatile ("pause" ::: "memory");
+    }
+}
+
+static void virtio_blk_io_release(struct virtio_blk_dev *dev) {
+    uint64_t flags = spin_lock_irqsave_ex(&dev->io_lock);
+    dev->io_busy  = 0;
+    dev->io_owner = NULL;
+    spin_unlock_irqrestore_ex(&dev->io_lock, flags);
+}
+
+/*
+ * FIXED (v4.11.0): P3 — parse_caps() records the ISR capability but the
+ * polling driver never acknowledged it.  The virtio ISR status byte is
+ * cleared by reading it; a device that raised its (level-triggered) INTx
+ * line would otherwise hold it asserted forever if that line is ever routed.
+ * The poll loops read (and thereby acknowledge) it while waiting.
+ */
+static void virtio_blk_ack_isr(struct virtio_blk_dev *dev) {
+    if (!dev->isr_cfg) return;
+    __sync_synchronize();
+    (void)*(volatile uint8_t *)dev->isr_cfg;
+    __sync_synchronize();
+}
+
+/*
  * FIXED (v4.6.0): RPT-§10.7 — the virtqueue rings are one contiguous,
  * page-aligned allocation instead of three independent kmalloc() blocks:
  *   - the legacy transport derives avail/used from the single descriptor
@@ -166,6 +264,17 @@ int virtq_init(struct virtq *vq, uint32_t queue_size) {
     void *mem = alloc_pages(order);
     if (!mem) return -ENOMEM;
     memset(mem, 0, (size_t)PAGE_SIZE << order);
+
+    /* FIXED (v4.11.0): P2-44 — the device DMAs this ring by the physical
+     * address we publish; validate the identity-map invariant before it is
+     * handed over. */
+    if ((uint64_t)(uintptr_t)mem + ((uint64_t)PAGE_SIZE << order) >
+        KERNEL_PHYS_MAX) {
+        log_printf(LOG_LEVEL_ERR,
+                   "virtq_init: ring outside the identity-mapped DMA window\n");
+        free_pages(mem, order);
+        return -ENOMEM;
+    }
 
     vq->ring_mem   = mem;
     vq->ring_order = order;
@@ -414,8 +523,31 @@ static int virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
         outw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_SELECT),
              queue_idx);
         queue_size = inw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_NUM));
-        if (queue_size == 0 || queue_size > VIRTIO_VQ_MAX_SIZE) {
+        /*
+         * FIXED (v4.11.0): P1-33 — the driver clamps the queue depth to its
+         * own ring arrays and used to leave the device believing it may use
+         * the larger advertised size: a device that reported more than
+         * VIRTIO_VQ_MAX_SIZE entries would keep writing used-ring entries
+         * past the end of the array (heap corruption).  QueueNum is
+         * read/write on the legacy transport, so write the size we actually
+         * allocated before programming the queue address.  A report of 0/1
+         * means the queue is unusable: refuse the device instead of
+         * pretending a depth it did not offer.
+         */
+        if (queue_size < 2) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: legacy queue %u unavailable (size=%u)\n",
+                       (unsigned)queue_idx, (unsigned)queue_size);
+            return -EINVAL;
+        }
+        if (queue_size > VIRTIO_VQ_MAX_SIZE) {
+            log_printf(LOG_LEVEL_WARN,
+                       "virtio-blk: legacy queue %u depth %u clamped to %u\n",
+                       (unsigned)queue_idx, (unsigned)queue_size,
+                       (unsigned)VIRTIO_VQ_MAX_SIZE);
             queue_size = VIRTIO_VQ_MAX_SIZE;
+            outw((uint16_t)(dev->legacy_io_base + VIRTIO_LEGACY_QUEUE_NUM),
+                 (uint16_t)queue_size);
         }
 
         if (virtq_init(&dev->vq, queue_size) != 0) return -ENOMEM;
@@ -445,7 +577,23 @@ static int virtio_pci_setup_virtqueue(struct virtio_blk_dev *dev,
                    (unsigned)queue_idx, (unsigned)queue_size);
         return -EINVAL;
     }
-    if (queue_size > VIRTIO_VQ_MAX_SIZE) queue_size = VIRTIO_VQ_MAX_SIZE;
+    /*
+     * FIXED (v4.11.0): P1-33 — write the depth the driver actually
+     * allocated back into QUEUE_SIZE (the field is read/write per VirtIO
+     * 1.0 §4.1.4.3.2).  Leaving the device with a larger advertised size
+     * let it write used-ring entries past the end of the driver's ring
+     * arrays.  Must happen before QUEUE_ENABLE.
+     */
+    if (queue_size > VIRTIO_VQ_MAX_SIZE) {
+        log_printf(LOG_LEVEL_WARN,
+                   "virtio-blk: queue %u depth %u clamped to %u\n",
+                   (unsigned)queue_idx, (unsigned)queue_size,
+                   (unsigned)VIRTIO_VQ_MAX_SIZE);
+        queue_size = VIRTIO_VQ_MAX_SIZE;
+        mmio_write16((volatile uint16_t *)(cc + VIRTIO_PCI_COMMON_QUEUE_SIZE),
+                     (uint16_t)queue_size);
+        __sync_synchronize();
+    }
 
     if (virtq_init(&dev->vq, queue_size) != 0) return -ENOMEM;
     dev->vq.queue_index = queue_idx;
@@ -743,6 +891,22 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
     uint64_t addrs[3];
     uint32_t lens[3];
     uint16_t flags_to_use[3];
+    uint64_t dma_pa;
+
+    /*
+     * FIXED (v4.11.0): P2-44 — every descriptor address is a physical
+     * address handed to the device; validate the identity-map invariant for
+     * all three request buffers before anything is published.
+     */
+    if (virtio_blk_dma_phys(req, &dma_pa) != 0 ||
+        virtio_blk_dma_phys(data, &dma_pa) != 0 ||
+        virtio_blk_dma_phys(status_byte, &dma_pa) != 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "virtio-blk: request buffers outside the identity-mapped DMA window\n");
+        kfree(req);
+        kfree(status_byte);
+        return -EIO;
+    }
 
     /* Descriptor 0: request header (device reads) */
     addrs[0] = (uint64_t)(uintptr_t)req;
@@ -757,11 +921,23 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
     lens[2]  = 1;
     flags_to_use[2] = VIRTQ_DESC_F_WRITE;
 
-    spin_lock(&dev->io_lock);
+    /*
+     * FIXED (v4.11.0): P1-28 — exclusive ownership of the virtqueue is
+     * taken as a short irqsave-guarded flag update; the submit and the wait
+     * below run with interrupts in their normal state, so a slow device no
+     * longer freezes the CPU (and every other CPU queued on io_lock) for
+     * the full timeout.
+     */
+    int ret = virtio_blk_io_acquire(dev);
+    if (ret < 0) {
+        kfree(req);
+        kfree(status_byte);
+        return ret;
+    }
 
     int head = virtq_add_chain(&dev->vq, addrs, lens, flags_to_use, 3);
     if (head < 0) {
-        spin_unlock(&dev->io_lock);
+        virtio_blk_io_release(dev);
         kfree(req);
         kfree(status_byte);
         return -EIO;
@@ -792,6 +968,7 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
             ++spins > VIRTIO_SPIN_MAX_ITER) {
             break;
         }
+        virtio_blk_ack_isr(dev);
         asm volatile ("pause" ::: "memory");
     }
 
@@ -802,7 +979,7 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
          */
         dev->dead = 1;
         dev->vq_ready = 0;
-        spin_unlock(&dev->io_lock);
+        virtio_blk_io_release(dev);
         log_printf(LOG_LEVEL_ERR,
                    "virtio-blk: I/O timeout; device marked dead, buffers leaked\n");
         return -ETIMEDOUT;
@@ -814,7 +991,7 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
                    (unsigned)*status_byte);
     }
 
-    spin_unlock(&dev->io_lock);
+    virtio_blk_io_release(dev);
 
     kfree(req);
     kfree(status_byte);

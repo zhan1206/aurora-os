@@ -50,17 +50,52 @@ extern int smp_ap_sched_enabled;
 extern int smp_balance_enabled;
 
 /*
- * smp_tlb_shootdown: Invalidate a TLB entry on all other CPUs.
+ * FIXED (v4.11.0): P0-5 — the shootdown now reports whether the
+ * invalidation was CONFIRMED on every online CPU.
  *
- * FIXED (v4.6.0): RPT-§4.4 — the target virtual address is now really
- * delivered to the remote CPUs (per-CPU mailbox + IPI) and the sender
- * waits for every online target to acknowledge it.  Signature frozen:
- * mem-core has 14+ call sites.
+ * The old void signature hid the two give-up paths (mailbox busy skip,
+ * ACK timeout after the retry budget).  Callers that free a physical page
+ * after invalidating its last translation treated "gave up" as "flushed"
+ * and handed a page back to the buddy allocator while a remote CPU could
+ * still use its stale TLB entry (cross-process UAF).
+ *
+ * @fail, when non-NULL, is filled on failure with the CPUs whose ACK could
+ * not be confirmed (mask) and, per such CPU, the generation of the last
+ * FULL-flush request published to it.  A later full flush whose ACK (or
+ * late IPI service) advances that CPU's confirmed-flush generation past the
+ * recorded value proves the CPU no longer holds the stale translation.
+ * See pagetable_tlb_deferred_free().
+ *
+ * Return: 0 = every online target confirmed the invalidation;
+ *        -1 = at least one target may still hold a stale translation.
  */
-void smp_tlb_shootdown(uint64_t vaddr);
+#define TLB_FLUSH_FAIL_MAX_CPUS MAX_CPUS
+struct tlb_flush_fail {
+    uint32_t mask;                       /* bit i: CPU i is not confirmed */
+    uint32_t gen[TLB_FLUSH_FAIL_MAX_CPUS]; /* required full-flush generation */
+};
 
-/* Invalidate the whole TLB on every online CPU (ACK-barriered). */
-void smp_tlb_shootdown_all(void);
+/* Invalidate one page on every other online CPU (0 = confirmed, <0 = not). */
+int smp_tlb_shootdown(uint64_t vaddr);
+
+/* Invalidate the whole TLB on every online CPU (0 = confirmed, <0 = not). */
+int smp_tlb_shootdown_all(void);
+
+/*
+ * FIXED (v4.11.0): P0-5 — same operation with failure details; @all selects
+ * the full-flush variant (@vaddr is ignored then).  Declared in smp.h so the
+ * page-table layer can defer a release that depends on this flush.
+ */
+int smp_tlb_shootdown_ex(int all, uint64_t vaddr, struct tlb_flush_fail *fail);
+
+/*
+ * FIXED (v4.11.0): P0-5 — generation of the newest FULL TLB flush that this
+ * CPU is known to have executed (either its own IPI handler published it, or
+ * a sender observed the ACK).  pagetable_tlb_deferred_drain() releases a
+ * deferred page only when this value has advanced past the recorded
+ * requirement for every CPU that missed its ACK.
+ */
+uint32_t smp_tlb_fullflush_gen(int cpu);
 
 /*
  * smp_tlb_handle_ipi: Remote side of the TLB-shootdown protocol, called

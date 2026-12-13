@@ -187,11 +187,21 @@ int dhcp_init(void) {
     dhcp_initialized = 1;
 
     /* FIXED (v4.5.2): P2-DHCP-SOCK — bind a UDP socket to the client port
-     * so the RX path delivers OFFER/ACK into our receive queue. */
+     * so the RX path delivers OFFER/ACK into our receive queue.
+     * FIXED (v4.11.0): P2-59 — udp_socket_bind() now reports a conflicting
+     * binding instead of silently sharing the port; no other client can
+     * legitimately own port 68 at this point, but fail loudly instead of
+     * receiving nothing forever. */
     if (dhcp_sock < 0) {
         dhcp_sock = udp_socket_create();
         if (dhcp_sock >= 0) {
-            udp_socket_bind(dhcp_sock, DHCP_CLIENT_PORT);
+            if (udp_socket_bind(dhcp_sock, DHCP_CLIENT_PORT) != 0) {
+                log_printf(LOG_LEVEL_ERR,
+                           "dhcp: UDP port %d already in use\n",
+                           DHCP_CLIENT_PORT);
+                udp_socket_close(dhcp_sock);
+                dhcp_sock = -1;
+            }
         }
     }
 
@@ -973,6 +983,16 @@ void dhcp_poll(void) {
                 dhcp_state = DHCP_RENEW_SENT;
                 dhcp_retry_count = 0;
                 dhcp_timeout_ticks = 0;
+                /*
+                 * FIXED (v4.11.0): P2-62 — RENEW/REBIND are new DHCP
+                 * transactions, not retransmissions of the original DORA
+                 * exchange: RFC 2131 requires a fresh unpredictable XID per
+                 * transaction.  Reusing the boot XID let an off-path
+                 * attacker who had observed it forge the renewal reply.
+                 * Retransmissions of THIS message (timeout path below) keep
+                 * the same XID, which is the correct behaviour.
+                 */
+                dhcp_new_xid();
                 if (dhcp_send_renew() < 0) {
                     dhcp_state = DHCP_ERROR;
                     dhcp_retry_count = 0;
@@ -986,6 +1006,7 @@ void dhcp_poll(void) {
                 dhcp_state = DHCP_REBIND_SENT;
                 dhcp_retry_count = 0;
                 dhcp_timeout_ticks = 0;
+                dhcp_new_xid();   /* FIXED (v4.11.0): P2-62 — new transaction */
                 if (dhcp_send_rebind() < 0) {
                     dhcp_state = DHCP_ERROR;
                     dhcp_retry_count = 0;
@@ -1184,6 +1205,7 @@ void dhcp_poll(void) {
             dhcp_state = DHCP_REBIND_SENT;
             dhcp_retry_count = 0;
             dhcp_timeout_ticks = 0;
+            dhcp_new_xid();   /* FIXED (v4.11.0): P2-62 — new transaction */
             if (dhcp_send_rebind() < 0) {
                 dhcp_state = DHCP_ERROR;
                 dhcp_retry_count = 0;
@@ -1216,6 +1238,7 @@ void dhcp_poll(void) {
                 dhcp_state = DHCP_REBIND_SENT;
                 dhcp_retry_count = 0;
                 dhcp_timeout_ticks = 0;
+                dhcp_new_xid();   /* FIXED (v4.11.0): P2-62 — new transaction */
                 if (dhcp_send_rebind() < 0) {
                     dhcp_state = DHCP_ERROR;
                     dhcp_retry_count = 0;

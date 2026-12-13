@@ -56,6 +56,44 @@ static inline void lapic_write(uint32_t offset, uint32_t val) {
 }
 
 /* ================================================================
+ * Wall-clock bounded waits
+ *
+ * FIXED (v4.11.0): P2-51 — the calibration wait and the INIT-SIPI delay
+ * loops in lapic_start_ap() were bounded by fixed iteration counts
+ * ("50000000" / "100000" loops).  That is CPU-speed dependent: on a slow CPU
+ * or emulator the loop can run far longer than the intended delay, and on a
+ * fast one the PIT-based delay could be skipped early.  All of those waits
+ * are now bounded by the invariant TSC, using the same 4 GHz upper bound as
+ * the NVMe/virtio drivers (a cycle budget of ms * 4e6 therefore corresponds
+ * to at least ms/4 of real time on a 1 GHz TSC and exactly ms on a 4 GHz
+ * one, so the bound can never be too short on real hardware).
+ * ================================================================ */
+#define APIC_TSC_CYCLES_PER_MS  4000000ULL
+#define APIC_PIT_WAIT_TIMEOUT_MS 100U   /* safety cap for PIT-based waits */
+
+static inline uint64_t apic_rdtsc(void) {
+    uint32_t lo, hi;
+    asm volatile ("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static int apic_deadline_expired(uint64_t start_tsc, uint32_t timeout_ms) {
+    uint64_t budget = (uint64_t)timeout_ms * APIC_TSC_CYCLES_PER_MS;
+    if (budget == 0U) budget = APIC_TSC_CYCLES_PER_MS;
+    return (apic_rdtsc() - start_tsc) >= budget;
+}
+
+/* Busy-wait for a wall-clock duration (see the TSC reasoning above). */
+static void apic_delay_us(uint64_t us) {
+    uint64_t budget = us * APIC_TSC_CYCLES_PER_MS / 1000ULL;
+    if (budget == 0U) budget = 1U;
+    uint64_t start = apic_rdtsc();
+    while ((apic_rdtsc() - start) < budget) {
+        asm volatile ("pause" ::: "memory");
+    }
+}
+
+/* ================================================================
  * lapic_init: Map LAPIC base, enable LAPIC, detect BSP
  * ================================================================ */
 
@@ -179,11 +217,13 @@ static void lapic_timer_calibrate(void) {
     /* Gate rising edge starts the PIT countdown. */
     outb(PIT_PORT_61, (uint8_t)((p61 & ~PIT61_SPEAKER) | PIT61_GATE2));
 
-    /* Wait for OUT2 to go high (mode 0 terminal count).  The loop bound is
-     * only a safety net: 10 ms elapse long before it on real hardware. */
-    int out_timeout = 50000000;
+    /* Wait for OUT2 to go high (mode 0 terminal count).  FIXED (v4.11.0):
+     * P2-51 — wall-clock bound instead of a fixed 50,000,000-iteration
+     * count (10 ms elapse long before this on real hardware; the TSC cap
+     * only protects against a missing/broken PIT). */
     int reached = 0;
-    while (out_timeout-- > 0) {
+    uint64_t out_start = apic_rdtsc();
+    while (!apic_deadline_expired(out_start, APIC_PIT_WAIT_TIMEOUT_MS)) {
         if (inb(PIT_PORT_61) & PIT61_OUT2) { reached = 1; break; }
         asm volatile ("pause" ::: "memory");
     }
@@ -334,23 +374,14 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
         }
     }
 
-    /* 10ms delay — use PIT for approximate delay */
-    /* FIXED (v4.4.5): P2-05 — APIC: add timeout to INIT-SIPI-SIPI PIT delay loops
-     * Without timeout, if the PIT fails to respond, the BSP spins forever. */
-    {
-        uint32_t pit_delay = 11932;  /* ~10ms */
-        outb(0x43, 0xB0);
-        outb(0x42, (uint8_t)(pit_delay & 0xFF));
-        outb(0x42, (uint8_t)((pit_delay >> 8) & 0xFF));
-        int delay_timeout = 100000;
-        while (delay_timeout-- > 0) {
-            outb(0x43, 0xE2);
-            uint8_t lo = inb(0x42);
-            uint8_t hi = inb(0x42);
-            uint16_t count = lo | ((uint16_t)hi << 8);
-            if (count == 0 || count > pit_delay) break;
-        }
-    }
+    /* 10 ms wall-clock delay between INIT assert and deassert.
+     * FIXED (v4.11.0): P2-51 — this used to program PIT channel 2 and poll
+     * its counter with a fixed 100000-iteration cap.  The channel-2 gate is
+     * not opened here, so on machines where the countdown does not start the
+     * "delay" was really "100000 port I/O operations": CPU-speed dependent.
+     * A TSC-bounded delay is a real wall-clock wait on every CPU and still
+     * bounds a broken TSC. */
+    apic_delay_us(10000);
 
     g_apic_step = 2;
     log_printf(LOG_LEVEL_INFO, "apic: step2 INIT deassert (0xD00)\n");
@@ -366,22 +397,10 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
         }
     }
 
-    /* 200us delay */
-    /* FIXED (v4.4.5): P2-05 — add timeout to PIT delay loop */
-    {
-        uint32_t pit_delay = 238;  /* ~200us */
-        outb(0x43, 0xB0);
-        outb(0x42, (uint8_t)(pit_delay & 0xFF));
-        outb(0x42, (uint8_t)((pit_delay >> 8) & 0xFF));
-        int delay_timeout = 100000;
-        while (delay_timeout-- > 0) {
-            outb(0x43, 0xE2);
-            uint8_t lo = inb(0x42);
-            uint8_t hi = inb(0x42);
-            uint16_t count = lo | ((uint16_t)hi << 8);
-            if (count == 0 || count > pit_delay) break;
-        }
-    }
+    /* 200 us wall-clock delay after the INIT deassert.
+     * FIXED (v4.11.0): P2-51 — TSC-bounded instead of a fixed iteration
+     * count (see the 10 ms delay above). */
+    apic_delay_us(200);
 
     g_apic_step = 3;
     log_printf(LOG_LEVEL_INFO, "apic: step3 SIPI x2 (vector 0x%x)\n", vector);
@@ -399,21 +418,10 @@ void lapic_start_ap(int lapic_id, uint32_t entry_addr) {
         log_trace("APIC: step4b iteration=%d ICR_LO readback=0x%x\n", i,
                   (unsigned int)lapic_read(LAPIC_ICR_LO));
 
-        /* ~200us between the two STARTUP IPIs.  Bounded PIT wait. */
-        {
-            uint32_t pit_delay = 238;  /* ~200us */
-            outb(0x43, 0xB0);
-            outb(0x42, (uint8_t)(pit_delay & 0xFF));
-            outb(0x42, (uint8_t)((pit_delay >> 8) & 0xFF));
-            int delay_timeout = 100000;
-            while (delay_timeout-- > 0) {
-                outb(0x43, 0xE2);
-                uint8_t lo = inb(0x42);
-                uint8_t hi = inb(0x42);
-                uint16_t count = lo | ((uint16_t)hi << 8);
-                if (count == 0 || count > pit_delay) break;
-            }
-        }
+        /* ~200 us between the two STARTUP IPIs.
+         * FIXED (v4.11.0): P2-51 — TSC-bounded wall-clock delay instead of a
+         * fixed iteration count (see the 10 ms delay above). */
+        apic_delay_us(200);
         log_trace("APIC: step4c iteration=%d delay done\n", i);
     }
 
@@ -478,9 +486,16 @@ void ioapic_init(uint64_t ioapic_base) {
      * but ioapic_route() had no caller anywhere in the tree.  IRQ1 therefore
      * had no delivery path at all after ACPI/IOAPIC initialisation: real
      * key presses (QEMU monitor sendkey) did nothing, while serial polling
-     * kept the shell usable and hid the defect.  IRQ1 is level-triggered,
-     * active-low on the ISA bus; the keyboard controller releases IRQ1 once
-     * its output buffer is read, which the handler does.
+     * kept the shell usable and hid the defect.
+     *
+     * FIXED (v4.11.0): P3 — the comment here used to claim IRQ1 is
+     * "level-triggered, active-low on the ISA bus", contradicting
+     * ioapic_route(), which programs fixed delivery / active-high / edge
+     * (the IOAPIC default and the ISA convention: legacy ISA IRQ lines are
+     * edge-triggered, active-high; level/active-low entries only arise from
+     * an ACPI MADT IRQ source override, and this tree does not consume MADT
+     * overrides).  The comment now matches the code instead of the code
+     * being changed to a polarity nothing here configures.
      */
     if (bsp_lapic_id >= 0 && max_redir >= 1) {
         ioapic_route(1, 0x21, bsp_lapic_id);

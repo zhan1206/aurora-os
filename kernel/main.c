@@ -1008,15 +1008,19 @@ void kernel_main(uint32_t magic, void *mb_info, uint64_t kaslr, uint64_t relocs)
                 if (vfs_mount("/fat32", fat32_sb) < 0) {
                     log_printf(LOG_LEVEL_WARN, "FAT32 mount at /fat32 failed\n");
                     kfree(fat32_sb);
-                    console_status_ok("FAT32 mount failed");
+                    /* FIXED (v4.11.0): AUDIT-P2-7 — a failed mount is not a
+                     * green "OK" status line. */
+                    console_status_error("FAT32 mount failed");
                 } else {
                     console_status_ok("FAT32 filesystem mounted at /fat32");
                 }
             } else {
-                console_status_ok("FAT32 mount skipped (not a FAT32 image)");
+                /* FIXED (v4.11.0): AUDIT-P2-7 — skipped is a warning, not OK. */
+                console_status_warn("FAT32 mount skipped (not a FAT32 image)");
             }
         } else {
-            console_status_ok("FAT32 mount skipped (no block device)");
+            /* FIXED (v4.11.0): AUDIT-P2-7 — skipped is a warning, not OK. */
+            console_status_warn("FAT32 mount skipped (no block device)");
         }
     }
     BOOT_STEP();

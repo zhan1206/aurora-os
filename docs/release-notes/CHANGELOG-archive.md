@@ -1,7 +1,209 @@
-# CHANGELOG 归档（v4.1.5 – v4.10.0）
+# CHANGELOG 归档（v4.1.5 – v4.11.0）
 
 > 从 `CHANGELOG.md` 拆出：主文件只保留最新一版，这里保存全部历史发布段落，
 > 格式与主文件一致，按时间倒序。新增条目请写进主文件，不要写在这里。
+
+---
+
+## v4.11.0 (2026-12-12) — 第三方深度审查修复批次：12 P0 / 42 P1 / 65 P2 / ~95 P3 全量回应
+
+以第三方 2026-12-12《AuroraOS 全面深度审查报告》为输入，逐条在真实代码上复核、
+修复并在真实启动的 QEMU（BIOS `-smp 1/4`，KVM）上回归。逐条处置台账（修复/降级/
+不成立 + 证据）见 [`docs/AUDIT-FIX-REPORT-v4.11.0.md`](../AUDIT-FIX-REPORT-v4.11.0.md)。
+源码里本批修复统一标注 `FIXED (v4.11.0)`。
+
+### 修复（内存安全 / 可靠性，P0）
+
+- **P0-1 `sys_pipe()` EFAULT 回滚双重释放 + UAF**：回滚只保留两次 `fd_close()`
+  （引用计数已保证 ring/inode/filp 各释放一次），删除对已释放内存的 `ri->priv`
+  读取与对 ri/wi 的重复 `kfree`；pipe 直接构造的 filp 以 refcount=1 起步，
+  `vfs_close()` 不再把"legacy 零引用"当最后引用。
+- **P0-2 `pipe_create_internal()` 半失败 UAF 写 + 双重释放**：已发布的 fd 经
+  `fd_close()` 释放，未发布端直接释放，ring 恰好释放一次；`pipe()` 在 fd 表耗尽时
+  返回 EMFILE（此前是裸 -1、errno=0）。
+- **P0-3/P0-4 `symlinkat`/`newfstatat` 裸用户指针**：先 `strncpy_from_user` 到内核
+  缓冲再解析，非法指针返回 EFAULT 而不是内核 #PF panic。顺带发现并修复根因更深
+  一层的问题：`vfs_open()` 没有 O_CREAT 分支，导致**新建符号链接永远失败**
+  （EACCES）——新增 `vfs_symlink()` 经父目录 create 创建 inode 并挂 symlink_target。
+- **P0-5 TLB shootdown "放弃后仍释放旧页"**：`smp_tlb_shootdown*()` 返回"是否全部
+  确认"；`pagetable.c` 增加有界（256 项）延迟释放队列，按目标 CPU 的 full-flush
+  确认代数回收，`TLB_BUSY_SPINS` 提到与 ACK 预算同量级；同一不变量扩展到
+  `sys_munmap`/brk/MADV_DONTNEED/shm/swap/exec 旧地址空间回收（未确认则保守泄漏 +
+  限流告警，绝不把页还给 buddy）。
+- **P0-6 panic 帧枚举错位 2 槽**：v4.9.3 给 exc_common 增加 RBX/RBP 后 C 侧枚举
+  未同步，全部 panic 报文错位。补齐枚举 + 编译期 `_Static_assert` + 启动自检真实
+  解码（新增 1 项自检）。
+- **P0-7 `fsck_fat32` 固定 512 字节缓冲 + LBA 换算**：几何 fail-closed
+  （`bps == 设备逻辑扇区`，与 FAT32 主驱动一致）、按真实扇区分配缓冲、LBA 全部字节
+  级换算，并补 FAT 容量/保留区/FSInfo 归属校验（伪造/截断卷不再被"修复"写坏）。
+- **P0-8 drm 合成器零锁**：唯一 `g_gui_lock`（irqsave）覆盖窗口链表/active_window/
+  cursor；渲染改"锁内快照 + 锁外绘制"、销毁改"锁内摘链 + 延迟回收"，IRQ 只锁存，
+  不再在中断里遍历链表/重绘。
+- **P0-9/P0-10 xHCI 超时释放仍被控制器占有的 DMA / USB 热拔悬挂 HID**：超时只泄漏
+  并把端点/控制器标 dead；热拔在 `kfree(usb_dev)` 前摘除 hid/storage 条目（storage
+  侧换 fail-closed bdev 回调），下一次 `hid_poll()` 不再解引用已释放对象。
+- **P0-11 `fd_close()`/`fd_dup2()` 无锁修改共享 fd 表**：槽位清空/交换进
+  `fd_create_lock` 临界区（资源释放移到锁外），dup 的引用获取与槽位分配同临界区；
+  CLONE_FILES 并发 close 不再双重释放。
+- **P0-12 签名私钥入库（含 UEFI PK/KEK/db）**：`tools/keys/sb/` 补显式
+  "TEST KEY / 已泄漏"警告；`platform.json` 清理 6 条自我吊销重复条目并加
+  `test_keys`/`note`；私钥生成脚本 chmod 0600；`.dockerignore` 排除
+  `tools/keys/sb/`（保留构建必需的模块测试密钥，见该文件注释）。
+
+### 修复（P1 批次，详见台账）
+
+- **进程/系统调用**：poll/select 补 `sleepers_inc` 配对与 EINTR、vfork 唤醒清零
+  前移、waitpid EINTR、5 处 task 引用泄漏、task_free 释放 seccomp、sigaction 失败
+  路径 errno、RLIMIT_AS/RLIMIT_CPU 真实生效（DATA/STACK/NOFILE 仍列后续）、read()
+  的 UDP/TCP 假 EOF、`PR_SET_SECCOMP` ABI 与 fork 继承。
+- **文件系统**：journal block_size 取真实超级块值（4K 块 WAL 不再静默失效）、
+  fat32/squashfs 失败路径泄漏、squashfs 符号链接、fat32 LFN 别名、FAT32/EXT2 写
+  路径 I/O 移出长临界区（block_dev 同步改阻塞互斥）、journal owner/容量原子、
+  W∧X 拒载 + 模块 section 级 RO+X/RW+NX、模块加载锁、FSInfo 单锁 RMW、
+  tmpfs/ramfs 稀疏写上限。
+- **驱动/GUI**：NVMe/virtio/xHCI 关中断忙等改为锁外等待、LAPIC 伪中断 0xFF 不再
+  EOI、virtio 队列尺寸写回、串口 IRQ 有界 TX、控制台/键盘/合成器并发。
+- **网络**：IPv6 `X::Y` 解析重写、TCP 发送移出 tcp_lock + RFC 6298 RTT/RTO 接线、
+  SACK 陈旧块、监听 socket 关闭泄漏、FIN 重传、UDP 端口冲突、DHCP 每轮新 xid、
+  SO_KEEPALIVE/SO_SNDBUF 生效。
+- **引导/用户态**：Secure Boot 状态 fail-closed、内核镜像一次读入消除校验/加载
+  TOCTOU、`.sig` 严格长度、尊重显式关闭的 SecureBootEnable、ld.so 库槽位按真实
+  尺寸推进 + 失败路径归还、内核 shell 借用 inode 改 `vfs_lookup_ref` + iput
+  （目录枚举与 Tab 补全改经目录文件描述符，reference-safe）。
+
+### 修复（P2/P3 批次，摘要）
+
+- 内存/并发：内存分配器"先 cli 后抢锁"→先 lock 后 irq_save；COW 克隆批量
+  shootdown；AP 独立 RSP0 栈；`map_page` 的用户映射 paddr 校验；panic 栈扫描无锁
+  走表；KASLR 下界纳入 mbi/mmap/cmdline/mods；TLB mailbox 原子序；AP 启动超时与
+  marker；slab PFN 断言。
+- **用户拷贝 TOCTOU（P2-15）**：新增 `__ex_table` 异常修复表 +
+  `arch/x86_64/user_copy.S` 受保护拷贝原语 + `user_copy.c` 查表 + `pf_handler.S`
+  fixup 钩子：用户指针在校验后被并发 munmap 时返回 EFAULT，而不是内核缺页 panic
+  （启动自检真实注入内核态缺页验证；表项用 32 位相对偏移，PIE+KASLR 安全）。
+- 其余 P2：RT/驱动等待路径、console 快照、GUI fb 槽位、USB storage 热拔、
+  procfs maps 改 VMA 渲染、getdents 缓冲不足 EINVAL、cmdline 类型、seccomp 单块
+  精确分配、sysv_ipc 的 TLB 释放闭环、UDP lock、unix 阻塞节点回收等。
+- P3：squashfs 块偏移 O(n²)→O(n)、fsck 目录树遍历（不再只查 root+12 直接块）、
+  kgdb G 包长度校验、selftest 两处假 PASS 改为真实断言、boot 安全链 4 项、
+  ld.so 有界扫描与 DT_NEEDED 路径收紧、efi_runtime 边界。
+
+### 新增（测试 / 文档）
+
+- 内核自检新增回归断言：panic 帧解码、用户拷贝 fixup（真实注入内核态缺页）、
+  IPv6 文本解析、并发 stress 真正断言 worker 完成与回收、perf 计数器真实增长、
+  **P1-4 GUI_MAP 回归**（多页 kmalloc 缓冲逐页按 PTE_USER 映射，覆盖
+  `sys_gui_map` 的真实帧缓冲形状）（BIOS 单核 307 → **318** 项）。
+- 用户态 `syscall_test` 新增 8 条 P0 回归断言（pipe EFAULT 回滚、半失败 pipe、
+  symlinkat/fstatat 坏指针与合法路径），38 → **46** 项。
+- 失败/中断子智能体改动独立复核（第二轮）：逐个核对其落盘代码的完整性并补运行时
+  验证——动态链接 `exec /dynhello` 全链通过；`/edit` 的 GUI_MAP 真实映射通过
+  （并修复其 PFN 空间对齐回归 + 新增启动自检）；KGDB RSP 短 G/P 包拒绝在启动
+  自检中真实执行；USB 存储、virtio-blk/NVMe、网络压测脚本全 PASS。详见台账 §8。
+- 新增 [`docs/AUDIT-FIX-REPORT-v4.11.0.md`](../AUDIT-FIX-REPORT-v4.11.0.md)：
+  审查 214 项逐条处置台账 + 本轮内部独立审查的确认缺陷与处置 + 已知边界。
+- README/LIMITATIONS 更新自检与断言计数、修复行数徽章、过期状态描述。
+
+### 验证
+
+- 干净全量构建：`make -j8 all` exit 0，0 error，**0 C 警告**（仅 3 条既有 ld 警告，
+  与本批 diff 无关）。
+- QEMU/KVM 实际启动：BIOS 单核 `All Tests Passed (318 executed, 318 recorded,
+  0 failed)`；BIOS 四核 `320/320/0`（此前 319 项版本连续 10 次复跑 10/10；新增
+  P1-4 自检后的 320 项版本亦多次单/四核复跑全过）；四核下 P2-1 TCP
+  loopback 四条断言全过、无 `[PF]` 诊断噪音。
+- ring-3：`SYSCALL-TEST: 46 passed, 0 failed`（含 P0-1/2/3/4 回归）；`fault_test
+  4 passed, 0 failed`（NULL 读/取指/MAP_FIXED 穿内核映射/内核存活）。
+- 子系统脚本：ext2 根（S5）、squashfs（S6）、FAT32 200MiB 写路径 + 掉电 fsck + 重启读回（M6）、
+  模块签名正/负例（L4）、pthread（L8）、userspace shell（S10）、Secure Boot 五段 OVMF
+  验收（L5）、UEFI loader OVMF 启动、USB 存储（L2）、virtio-blk+NVMe（M7）、
+  网络四阶段压测（L6）、KGDB RSP（S2）、GUI 鼠标（S1）——全部 PASS，见
+  `docs/AUDIT-FIX-REPORT-v4.11.0.md` §7/§8。
+- 文档/静态门禁：`make doc-check` **32 OK / 0 FAIL / 0 WARN / 0 PENDING**；
+  `audit_changelog.sh`、`check_eol.sh`、`check_syscall_abi.py`、`check_doc_links.py`、
+  `audit_self_developed.sh`、`check_header_includes.sh`、`check_nested_comments.sh`、
+  `check_static_vs_header.sh` 全部 PASS（`format_check.sh` 因本机 WSL 未装 clang-format
+  未执行，非代码问题）。
+- 仍未做（诚实记录）：**实体机验证**；实体固件 Secure Boot 链；GUI 逐帧目视与
+  真实网卡宿主互传同前；一次约 1/15 概率的 `-smp 4` 启动 panic 观察到但 10 次
+  连续复跑未再现（根因未定位，已登记在 LIMITATIONS / 台账 §6.6）。
+
+---
+
+---
+
+## v4.10.1 (2026-12-06) — v4.10.0 验收回归修复：单核 syscall 延迟、SMP 丢核竞态、#PF 诊断噪音、文档门禁清零
+
+以第三方 2026-12-06 验收报告（`docs/evidence/ACCEPTANCE-v4.10.0.md`）为输入，逐条复跑、
+定位并修复其未达成项；修复后的全量复跑证据见 `docs/evidence/ACCEPTANCE-v4.10.1.md`。
+源码里本批修复统一标注 `FIXED (v4.10.1)`。
+
+### 修复（功能性）
+
+- **P0-1 单核 syscall 延迟回归（验收 §1）**：v4.10.0 给调度捷径加的
+  `!rq_has_runnable_other(rq, current)` 门限在单核上恒为假——guest 内 echo 服务是
+  `net_poll()+schedule()` 忙循环、常驻 READY，于是捷径永不执行，每次系统调用重新等
+  一个 10 ms tick（验收实测 `-smp 1` `getpid` 190 → 31,596,845 cycles，`mstress pipe 300`
+  0.10 s → 8.22 s；根因已由验收报告定位到该行）。现在去掉该门限：捷径的唯一判据是
+  "current 是就绪树最小键"（`next == NULL`），公平性与设备轮询交给每 CPU 的
+  `SCHED_SHORTCUT_BUDGET=64`（用尽后交还 idle 一轮，idle 循环先轮询设备再调度）与
+  每 16 次重键。实测（KVM，`scripts/verify_p01_latency.py`）：`-smp 1/2/4/8` 的
+  `getpid` 193 / 191 / 192 / 192 cycles/op，`mstress pipe 300` 0.053 / 0.096 /
+  0.100 / 0.098 s——单核回到与多核同量级，也与 v4.9.3 的单核基线（≈190 cycles）一致。
+- **SMP exec 首帧竞态（复跑时发现的既有缺陷，最严重的 TLB 抖动来源）**：
+  `create_user_task_from_entry()` 先用 `create_task(user_trampoline)` 把任务挂进目标 CPU
+  的就绪队列并 IPI，之后才改写 `frame[6..8]`/cr3/VMA。v4.6.0 的 `preempt_disable()`
+  只能挡住本核抢占，挡不住别的 CPU；多核下目标 CPU 抢跑占位帧，`ret` 进
+  `user_trampoline` 的 `hlt` 循环（继承 IF=0），该 CPU 从此不再响应 IPI/tick——表现为
+  `-smp 4` 约 1/4 启动丢一颗 CPU、日志刷 `never acknowledged`、启动墙钟 150 s+。
+  QEMU monitor 现场（RIP=user_trampoline+9、RFLAGS.IF=0、HLT=1）与目标核
+  `pid % online_cpus` 的对应关系确认了该链路。修复采用与 v4.10.0 给 fork 的同一契约：
+  `create_task(NULL)` 创建 TASK_BLOCKED、不入队，帧/cr3/VMA 全部完成后
+  `sched_start_task()` 发布。修复后连续 6 次 `-smp 4` 启动无该风暴，启动回到 14–15 s。
+- **#PF 原始诊断噪音（验收 §3.2）**：`pf_raw_report()` 过去对**所有**缺页打印
+  （前 40 次）`[PF] CR2=... IP=... ERR=...`，正常 COW 缺页也会刷屏——验收在
+  `mstress all 1000` 的 `-smp 4` 运行里看到 5 行，用户会误以为内核在崩溃。现在默认
+  编译关闭（`-DPF_RAW_DIAG=1` 才打开），panic 前的调用无条件保留，致命缺页现场不丢失。
+- **页错误处理路径的锁纪律**：`#PF` 是中断门，handler 进入时 IF=0，若在 handler 内
+  等 `pt_lock` 就无法应答持锁 CPU 发来的 TLB shootdown（发送方要等满一次重试预算）。
+  现在 `pf_handler_c()` 在处理前 `irq_enable()`，`pt_lock` 等待遵循全内核统一的
+  `spin_lock → irq_save` 顺序，临界区仍然关中断。`#PF` 处理与 Linux 一样允许中断，
+  `iretq` 会恢复被中断的 RFLAGS。
+- **文档门禁 WARN 清零（验收 P2-1）**：`make doc-check` 从 7 条 WARN 清零到
+  **33 OK / 0 FAIL / 0 WARN**。做法不是改数字：README/LIMITATIONS 补上可机检的当前
+  基线措辞（`BIOS 单核 307 / UEFI 308` 等）；`doc_check.py` 把"明写旧版本号的同行
+  历史引用"从 WARN 改为 OK（历史引用不是漂移，与门禁自己的注释一致），语义与产物
+  计数不同、从不参与判定的信息性模式缺失时不再计 WARN。
+
+### 改进（可观测性 / 测试）
+
+- 新增 `scripts/verify_p01_latency.py`（自研、仅标准库）：同一 ISO 以 `-smp 1/2/4/8`
+  启动、串口登录、执行 `exec /mstress bench 1000` 与 `exec /mstress pipe 300`，断言
+  `getpid ≤ 1000 cycles/op`、`pipe 300 < 1 s`、启动横幅 `All Tests Passed (N/N/0)`、
+  无 panic、无 `[PF]` 噪音；检测到 LIMITATIONS 记载的 TLB 抖动风暴形态时显式重跑该
+  配置并记 `known TLB wedge` NOTE，不把它混进 P0-1 结论。
+- TLB ACK 超时日志补充目标 CPU 现场（`online` / `pid` / `state` / `mcs_depth` /
+  `last_lock` / `last_op`）与目标核持有的 MCS 锁帧（lock/caller），使"偶发不应答"
+  能直接从串口日志定位，而不再只有一句 "may be stale"。
+
+### 验证
+
+- `scripts/verify_p01_latency.py`（KVM）：`-smp 1/2/4/8` 全部 PASS，数值见上。
+- 内核自检（doc-check 的真实启动横幅）：BIOS 单核 307 / BIOS 四核 309 / UEFI 单核 308
+  （自研 loader + FAT ESP）/ UEFI 四核 310，0 失败；另跑 BIOS 双核 309、BIOS 八核 309。
+- `scripts/verify_m1_m5.sh kvm` 连续两次 PASS（含宿主 TCP 回环对端、unix/futex/pipe），
+  覆盖验收报告要求的"偶发回环握手失败"回归。
+- `scripts/verify_m10_ci.sh 10 kvm`：10/10 绿；`scripts/verify_m7_block.sh kvm`（virtio-blk +
+  NVMe 写读回 + 重启）、`scripts/verify_s10_ushell.sh kvm`、`scripts/verify_l8_pthread.sh kvm`
+  （12 项断言）、`scripts/verify_s7_timezone.sh kvm`（登录横幅与 `date` 同一 CST）全部 PASS。
+- 四核用户态压力：`mstress all 1000` @ `-smp 4`：ALL OK，全程 0 行 `[PF]` 诊断噪音。
+- 门禁：`make doc-check` 33 OK / 0 FAIL / 0 WARN；`check_doc_links.py`（54 条链接）、
+  `audit_changelog.sh`、`check_eol.sh`、头文件/嵌套注释/静态声明检查、
+  `check_syscall_abi.py`、`rfc6979_check.py`、`solinas_mirror_check.py`、
+  `audit_self_developed.sh` 全部 PASS。
+- 仍未做（诚实记录）：**实体机验证（验收 P0-2）**——本环境只有 QEMU（BIOS + OVMF），
+  没有可用物理机；真实网卡 / Secure Boot 实机链路、`__thread`/%fs TLS、异步取消同前。
+  TLB shootdown 仍有单次可恢复的超时（见 LIMITATIONS），不影响自检结果与 syscall 延迟。
 
 ---
 

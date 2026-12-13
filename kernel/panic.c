@@ -291,6 +291,41 @@ static int panic_stack_bounds(uint64_t *lo_out, uint64_t *hi_out) {
     return 0;
 }
 
+/*
+ * panic_pte_nolock — read one leaf PTE of @cr3 without taking pt_lock.
+ *
+ * FIXED (v4.11.0): AUDIT-P2-4 — the stack scanner used pagetable_get_pte(),
+ * which takes pt_lock.  panic() documents (and depends on) taking no locks:
+ * if the faulting CPU died while holding pt_lock, the dump would spin
+ * forever instead of printing.  This walk reads the page tables directly,
+ * treating any physical address outside the identity-mapped window as
+ * "not present" (fail-safe: the scanner only skips that page).
+ */
+static uint64_t panic_pte_nolock(uint64_t cr3, uint64_t vaddr) {
+    uint64_t pa = cr3 & PTE_ADDR_MASK;
+    uint64_t *pml4 = phys_to_virt(pa);
+    if (!pml4) return 0;
+    uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    if (e & PTE_PS) return e;               /* 1 GiB leaf (not used, safe) */
+
+    uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+    if (!pdpt) return 0;
+    e = pdpt[(vaddr >> 30) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    if (e & PTE_PS) return e;               /* 2 MiB leaf */
+
+    uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+    if (!pd) return 0;
+    e = pd[(vaddr >> 21) & 0x1FF];
+    if (!(e & PTE_PRESENT)) return 0;
+    if (e & PTE_PS) return e;
+
+    uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+    if (!pt) return 0;
+    return pt[(vaddr >> 12) & 0x1FF];
+}
+
 static int panic_scan_stack(uint64_t *out, int max_out,
                             uint64_t *lo_out, uint64_t *hi_out) {
     uint64_t lo = 0, hi = 0;
@@ -328,7 +363,8 @@ static int panic_scan_stack(uint64_t *out, int max_out,
     uint64_t scan_cr3;
     asm volatile ("mov %%cr3, %0" : "=r"(scan_cr3));
     for (; a + 8 <= limit && count < max_out; a += 8) {
-        uint64_t pte = pagetable_get_pte(scan_cr3, a & ~(uint64_t)0xFFF);
+        /* FIXED (v4.11.0): AUDIT-P2-4 — lock-free page walk. */
+        uint64_t pte = panic_pte_nolock(scan_cr3, a & ~(uint64_t)0xFFF);
         if (!(pte & PTE_PRESENT)) {
             a = (a & ~(uint64_t)0xFFF) + 0xFF8;   /* jump to the next page */
             continue;

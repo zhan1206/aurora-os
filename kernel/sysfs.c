@@ -30,7 +30,9 @@
 #include "include/userspace.h"
 /* FIXED (v4.3.6): UA-001 */
 #include "include/user_access.h"
-#include "pagetable.h"  /* FIXED (v4.5.0): P0-SMAP-UD — guarded stac()/clac() */
+/* FIXED (v4.11.0): P2-33 — pagetable.h is no longer needed here: the read
+ * path used it only for stac()/clac(), and the VFS staging contract means
+ * sysfs read/write callbacks always receive kernel pointers. */
 #include "mem.h"
 #include "mcs_lock.h"   /* FIXED (v4.6.0): RPT-§10.3 — spinlock_t/sysfs_lock */
 #include <string.h>
@@ -92,20 +94,20 @@ static ssize_t sysfs_read(struct file *filp, void *buf, size_t count, off_t *off
     size_t toread = count;
     if ((size_t)(*offset) + toread > (size_t)len)
         toread = (size_t)len - (size_t)(*offset);
-    {
-        /* FIXED (v4.2.7): BUG-SYSFS-SMAP - stac/clac must always be
-         * paired.  Previously stac() was unconditional but clac() was
-         * conditional on the saved RFLAGS.AC bit, which could invert
-         * the AC bit state if interrupts or context switches occurred
-         * between the pushfq and the condition check.  Now both are
-         * unconditional since sysfs_read always copies to user space.
-         * FIXED (v4.5.0): P0-SMAP-UD — the bare `asm("stac")` raised #UD
-         * on CPUs without SMAP (QEMU default); use the guarded
-         * stac()/clac() from pagetable.h (no-ops when SMAP is off). */
-        stac();
-        memcpy(buf, tmp + (*offset), toread);
-        clac();
-    }
+    /*
+     * FIXED (v4.11.0): P2-33 — no stac()/clac() around the copy.
+     *
+     * VFS contract (see vfs_read()/vfs_write()): a filesystem read/write
+     * callback always receives a KERNEL pointer — vfs_read() stages user
+     * buffers through vfs_iobuf first and passes the staging buffer down.
+     * The old stac()/clac() pair here was therefore decorative (and the
+     * sysfs_write() callback right below already documents and follows the
+     * same contract).  Wrapping an unconditional kernel copy in AC=1 only
+     * widened the SMAP window and left the AC state to be restored by a
+     * later clac(); plain memcpy is correct and consistent with every other
+     * filesystem callback.
+     */
+    memcpy(buf, tmp + (*offset), toread);
     *offset += (off_t)toread;
     return (ssize_t)toread;
 }
@@ -258,7 +260,13 @@ static ssize_t sysfs_dir_read(struct file *filp, void *buf, size_t count,
                               off_t *offset) {
     if (!filp || !filp->inode || !filp->inode->is_dir || !buf || !offset)
         return -1;
-    if (count < 16) return 0;
+    /*
+     * FIXED (v4.11.0): P2-36 — a getdents buffer that cannot hold even the
+     * smallest record is a caller error, not end-of-directory.  Returning 0
+     * made userspace treat a too-small buffer as EOF and silently lose every
+     * remaining entry; report -EINVAL instead.
+     */
+    if (count < 16) return -EINVAL;
 
     struct sysfs_inode_data *d = (struct sysfs_inode_data *)filp->inode->priv;
     if (!d || !d->entry) return -1;
@@ -285,6 +293,9 @@ static ssize_t sysfs_dir_read(struct file *filp, void *buf, size_t count,
     }
 
     *offset = stream_pos;
+    /* FIXED (v4.11.0): P2-36 — no room for ANY record while entries remain:
+     * tell the caller instead of reporting a bogus EOF. */
+    if (used == 0 && stop) return -EINVAL;
     return (ssize_t)used;
 }
 

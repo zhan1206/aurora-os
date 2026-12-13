@@ -38,7 +38,41 @@
 #include <stdint.h>
 #include <string.h>
 
-/* ================================================================
+/*
+ * FIXED (v4.11.0): P2-20 — exact-size filter allocation / duplication.
+ * See the layout note in seccomp.h: a filter is ONE kmalloc block sized for
+ * the program it actually carries, so small filters cost a few dozen bytes
+ * instead of 32 KiB and the install path no longer copies the struct twice.
+ */
+struct seccomp_filter *seccomp_alloc_filter(uint16_t bpf_len) {
+    if (bpf_len > SECCOMP_MAX_BPF_LEN) return NULL;
+    size_t bytes = sizeof(struct seccomp_filter) +
+                   (size_t)bpf_len * sizeof(struct sock_filter);
+    struct seccomp_filter *f = (struct seccomp_filter *)kmalloc(bytes);
+    if (!f) return NULL;
+    memset(f, 0, bytes);
+    /* BPF is the authority in BPF mode: allow everything at bitmap level. */
+    for (int i = 0; i < SECCOMP_BITMAP_WORDS; i++) f->syscall_mask[i] = ~0ULL;
+    f->bpf_len = bpf_len;
+    return f;
+}
+
+struct seccomp_filter *seccomp_dup(const struct seccomp_filter *src) {
+    if (!src) return NULL;
+    struct seccomp_filter *f = seccomp_alloc_filter(src->bpf_len);
+    if (!f) return NULL;
+    for (int i = 0; i < SECCOMP_BITMAP_WORDS; i++) {
+        f->syscall_mask[i] = src->syscall_mask[i];
+    }
+    if (src->bpf_len > 0) {
+        memcpy(f->bpf_prog, src->bpf_prog,
+               (size_t)src->bpf_len * sizeof(struct sock_filter));
+    }
+    f->bpf_len = src->bpf_len;
+    return f;
+}
+
+/*
  * FIXED (v4.5.0): SEC-SECCOMP — seccomp_set_filter_prctl
  *
  * Real PR_SET_SECCOMP implementation.  Copies the userspace sock_fprog,
@@ -46,7 +80,10 @@
  * the one-way-door seccomp_set_filter().  With a filter installed,
  * seccomp_check() (called from handle_syscall with the real arguments)
  * is the live gatekeeper.
- * ================================================================ */
+ *
+ * FIXED (v4.11.0): P2-20 — one exact-size allocation, copied directly from
+ * userspace into the filter body; seccomp_set_filter() takes ownership.
+ */
 int seccomp_set_filter_prctl(struct sock_fprog *uprog) {
     if (!uprog) { current->t_errno = EFAULT; return -1; }
 
@@ -67,21 +104,17 @@ int seccomp_set_filter_prctl(struct sock_fprog *uprog) {
         current->t_errno = EFAULT; return -1;
     }
 
-    struct seccomp_filter *f = (struct seccomp_filter *)kmalloc(sizeof(*f));
+    struct seccomp_filter *f = seccomp_alloc_filter(prog.len);
     if (!f) { current->t_errno = ENOMEM; return -1; }
-    memset(f, 0, sizeof(*f));
-
-    /* BPF is the authority in BPF mode: allow everything at bitmap level. */
-    for (int i = 0; i < SECCOMP_BITMAP_WORDS; i++) f->syscall_mask[i] = ~0ULL;
 
     if (copy_from_user(f->bpf_prog, prog.filter, prog_bytes) != 0) {
         kfree(f);
         current->t_errno = EFAULT;
         return -1;
     }
-    f->bpf_len = prog.len;
 
     if (seccomp_set_filter(current, f) != 0) {
+        /* Ownership was not transferred on rejection. */
         kfree(f);
         current->t_errno = EPERM;
         return -1;
@@ -139,9 +172,12 @@ int seccomp_set_filter(struct task_struct *task, struct seccomp_filter *filter) 
     }
 
     /*
-     * FIXED (v4.1.9): Validate BPF program length.
-     * Reject filters with excessively long BPF programs to prevent
-     * memory exhaustion.  (H-29: seccomp BPF validation)
+     * FIXED (v4.11.0): P2-20 — install the caller's exact-size allocation
+     * directly.  It is already kernel memory (seccomp_set_filter_prctl()
+     * copied the program from userspace into it) and its size was validated
+     * by seccomp_alloc_filter(); deep-copying the whole struct here was a
+     * second 32 KiB-scale allocation per install.  Ownership transfers to
+     * the task on success; on any rejection the caller still owns it.
      */
     if (filter->bpf_len > SECCOMP_MAX_BPF_LEN) {
         spin_unlock((spinlock_t*)&task->seccomp_lock);
@@ -150,29 +186,16 @@ int seccomp_set_filter(struct task_struct *task, struct seccomp_filter *filter) 
         return -1;
     }
 
-    /* Allocate and copy the new filter.
-     * NOTE: The filter pointer is assumed to already reference kernel memory
-     * (validated and copied by the syscall layer via copy_from_user before
-     * this function is called).  copy_from_user handles page faults in the
-     * user page, so the data is safe against concurrent user-page unmapping. */
-    size_t filter_size = sizeof(struct seccomp_filter);
-    struct seccomp_filter *new_filter = kmalloc(filter_size);
-    if (!new_filter) {
-        spin_unlock((spinlock_t*)&task->seccomp_lock);
-        return -1;
-    }
-
-    memcpy(new_filter, filter, filter_size);
-
-    /* Atomically swap in the new filter under the lock */
     struct seccomp_filter *old = task->seccomp;
-    task->seccomp = new_filter;
+    task->seccomp = filter;
     spin_unlock((spinlock_t*)&task->seccomp_lock);
 
+    /* Cannot happen today (replacement is rejected above); kept as a
+     * defensive release in case the one-way-door rule ever relaxes. */
     if (old) kfree(old);
 
     log_printf(LOG_LEVEL_INFO, "seccomp: filter installed for pid=%d (bpf_len=%u)\n",
-               task->pid, new_filter->bpf_len);
+               task->pid, filter->bpf_len);
 
     return 0;
 }
