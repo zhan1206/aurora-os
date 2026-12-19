@@ -483,12 +483,17 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
             else if (*p == '0') { pad_zero = 1; p++; }
             else break;
         }
-        while (*p >= '0' && *p <= '9') { width = width * 10 + (*p - '0'); p++; }
+        /* FIXED (v4.13.0): P3 #47 (printf half) — saturate instead of
+         * signed-int overflow on absurd width/precision digits (UB). */
+        while (*p >= '0' && *p <= '9') {
+            if (width < 1000000) width = width * 10 + (*p - '0');
+            p++;
+        }
         if (*p == '.') {
             p++;
             precision = 0;
             while (*p >= '0' && *p <= '9') {
-                precision = precision * 10 + (*p - '0');
+                if (precision < 1000000) precision = precision * 10 + (*p - '0');
                 p++;
             }
         }

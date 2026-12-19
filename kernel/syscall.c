@@ -6799,14 +6799,24 @@ static long sys_getcpu(unsigned int *cpu, unsigned int *node, void *tcache) {
     extern int smp_get_cpu_id(void);
     cpu_id = (unsigned int)smp_get_cpu_id();
 
-    if (cpu && user_addr_range_ok(cpu, sizeof(unsigned int))) {
+    /* FIXED (v4.13.0): P3 #14 (getcpu half) — invalid output pointers were
+     * silently ignored (success); they must satisfy EFAULT. */
+    if (cpu && !user_addr_range_ok(cpu, sizeof(unsigned int))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (node && !user_addr_range_ok(node, sizeof(unsigned int))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (cpu) {
         if (safe_copy_to_user(cpu, &cpu_id, sizeof(unsigned int)) != 0) {
             current->t_errno = EFAULT; return -1;
         }
     }
-    if (node && user_addr_range_ok(node, sizeof(unsigned int))) {
+    if (node) {
         unsigned int node_id = 0;
-        safe_copy_to_user(node, &node_id, sizeof(unsigned int));
+        if (safe_copy_to_user(node, &node_id, sizeof(unsigned int)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
     }
     return 0;
 }

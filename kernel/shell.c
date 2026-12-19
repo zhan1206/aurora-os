@@ -4007,8 +4007,15 @@ void shell_main(void) {
             } else {
                 run_pipeline(line);
             }
-            /* Add non-empty commands to history */
-            if (len > 0 && strcmp(line, "") != 0) history_add(line);
+            /* Add non-empty commands to history.
+             * FIXED (v4.13.0): P3 #44 (second half) — never store the lock
+             * passphrase in the command history. */
+            if (len > 0 && strcmp(line, "") != 0) {
+                if (strncmp(line, "lock ", 5) == 0 || strcmp(line, "lock") == 0)
+                    history_add("lock");
+                else
+                    history_add(line);
+            }
             print_prompt();
         }
         yield();
