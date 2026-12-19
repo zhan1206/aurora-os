@@ -62,7 +62,7 @@ fi
 QEMU_ARGS=()
 boot_guest() {
     local iso="$1" log="$2" kill_after="$3"; shift 3
-    local args=(--log "$log" --boot-timeout 240 --after 14
+    local args=(--log "$log" --boot-timeout 240 --after 14 --user root
                 --qemu-arg=-m --qemu-arg=512M
                 --qemu-arg=-cdrom --qemu-arg="$iso"
                 --qemu-arg=-no-reboot --qemu-arg=-accel --qemu-arg=tcg,thread=multi)

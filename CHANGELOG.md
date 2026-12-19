@@ -14,6 +14,86 @@
 
 ---
 
+## v4.13.0 (2026-12-19) — 深度审计报告全量修复批次（P0 x4、P1 x23、P2 关键项 + 核验报告 §7/§9）
+
+输入是两份关于 v4.12.0 快照的独立报告：`AuroraOS_v4.12.0_深度审计报告.md`
+（4 P0 / 23 P1 / ~40 P2 / ~60 P3）与 `AuroraOS-v4.12.0修复核验报告.md`
+（§7 新发现 9 项、§9 建议）。本批按严重度逐条修复，源码标注统一为
+`FIXED (v4.13.0)`；自检基线保持 320（BIOS 单核）/ 322（BIOS 四核）。
+
+### P0（用户态可触发的内核堆 UAF / double free）
+
+- **P0-1 fd_get 无引用保护**：新增 `fd_get_file()` / `fd_put_file()`——槽位查找与
+  `filp->refcount++` 在同一个 `fd_create_lock` 临界区内完成（与 `fd_close()` 清槽
+  同锁），syscall.c 全部 20 处、file.c 5 处、pipe/shell/selftest 调用点改成
+  fget/fdput 协议；`sys_mmap` 去掉 get-then-dup 窗口。
+- **P0-2 journal 双 kfree**：dirty 恢复分支删掉提前的 `kfree(io_buf)`，失败路径
+  单独释放、成功路径走公共出口。
+- **P0-3 console 重定向无锁**：新增 `console_redirect_lock` 保护
+  active/buf/len 状态；`console_putc` 捕获在锁内完成；`redirect_end` 锁内摘除
+  缓冲、锁外 `kfree`；`redirect_begin` 锁外分配。
+- **P0-4 AF_UNIX refcount 混合**：`struct unix_sock` 新增 `owner_refs`（fd/accept
+  队列/fork 的属主引用），close 以「最后一个 owner」为 teardown 条件（与在途
+  op 引用解耦），对象在总 refcount 归零时释放；listener 关闭时未 accept 的子
+  连接改走 `unix_close()`。
+
+### P1（确定性的逻辑错误 / 竞态 / 安全边界）
+
+- **P1-1 栈金丝雀**：Makefile 加 `-mstack-protector-guard=global
+  -mstack-protector-guard-symbol=__stack_chk_guard`（不再读物理地址 0x28）；
+  `stack_protect_init`/`__stack_chk_fail` 标 `no_stack_protector`。
+- **P1-2 DF**：syscall/异常/IRQ0/1/12/#PF/kgdb 入口第一条加 `cld`。
+- **P1-3 sysretq 规范形**：sigaction 安装与信号投递、sigreturn 恢复三处校验
+  handler / RCX(RIP) / RIP / RSP 为规范低半地址，非法帧回退到保存上下文。
+- **P1-4 guest 权限分级**：kernel shell 命令表新增 `root_only` 字段
+  （mod/blktest/blkverify/fsck/kill/poweroff/reboot），guest 执行返回权限拒绝；
+  自动测试驱动（interactive_shell_test.py / serial_cmd.py）支持 root 密码登录，
+  verify_s4/m7/l7 相应改用 root。
+- **P1-5 vma_set_prot_range**：头部切分把新权限写到新节点 `nn`（原来写到区间
+  外的 `v`）。
+- **P1-6 swap PTE**：`unmap_page`/`map_page` 对 swap 条目清 PTE 并释放槽位。
+- **P1-7 swap-out 排除文件页**：新增 `vma_is_anonymous_at()`，只换匿名私有页。
+- **P1-8 调度窃取窗口**：改为 finish_task_switch 模式——切前不动 `current`、
+  全程 IF=0、per-CPU 槽记录 (prev,next)，新任务栈上的 `sched_finish_switch()`
+  （新增 `task_first_run` / `syscall_first_run` / `user_first_run` 入口）发布
+  current、清 prev 的 on_cpu、释放其 running 引用；移除 exit_pending 的重复 put。
+  同时修复 P2-7（prev==自己）。
+- **P1-9 task_free**：入口处先置 TASK_DEAD 并摘除 pid_table 槽位。
+- **P1-10 阻塞丢唤醒**：`task_block_current()` 在 rq->lock 内置 BLOCKED 后重测
+  可投递信号（signal_post 先原子 OR pending 再读 state），有信号则不睡。
+- **P1-11 kill 线程扇出 / 进程组**：members 数组扩大到 MAX_THREADS_PER_GROUP+1；
+  组杀改为无固定上限的 leader 扫描；「存在但无权限」返回 EPERM。
+- **P1-12/13 FAT32**：`fat32_set_cluster` 增加全局 FAT 锁（跨 alloc/chain/inode
+  四种入口共用）；`fat32_store_dir_entry` 纳入 `fat32_dir_lock`。
+- **P1-14 UEFI KASLR**：回滚循环 `j < loaded_last`（不再 FreePages 未分配的段）。
+- **P1-15 VFS 权限**：新增 `vfs_dir_writable()`（W|X），用在 mkdir/rmdir/unlink/
+  rename/symlink/open(O_CREAT)；`vfs_chmod`/`sys_fchmod` 限 root 或 owner。
+- **P1-16 dentry 借用**：vfs_lookup 对当前 inode 持 inode 引用（`cur_ino_pin`）。
+- **P1-17**：`fd_fork_inherit` 全程持 `fd_create_lock`。
+- **P1-18/19**：pthread barrier 先读 seq 后计数、count 原子复位；attr-detached
+  线程写 `reap_tid` 进入回收扫描。
+- **P1-20/21/22**：fork 固定 flags=0；PROT_NONE 清 PTE_USER；select NULL timeout
+  不再立即返回。
+- **P1-23**：api.md 标注 4 个幽灵 syscall、README 删 exit_group、smoke_test.py
+  KASLR 断言对齐、full_smoke.sh 构建失败 fail-closed。
+
+### P2（正确性/并发/限额，选做关键项）
+
+- P2-6 mprotect 同步 swap PTE 权限位；P2-12 recvfrom 错误不再吞成 0；
+  P2-13 pselect6 按 timespec 解析；P2-14 F_DUPFD 实现 minfd；P2-9 见 P1-8；
+  P2-16 pread/pwrite/sendfile 用私有 file 副本不改共享 offset；P2-17
+  mincore/sigaltstack/get_robust_list/sched_getparam 写输出并报 EFAULT；
+  P2-18 负 dentry 解析互斥；P2-20 /proc/kmsg 改 0400；P2-25 无缓存 FAT 走设备
+  读；P2-27 LISTEN/SYN 不再报 POLLHUP；P2-33 ANSI 参数饱和；P2-34 exec 失败回收
+  注册的 VMA；P2-41 key_delete 清各线程 TSD；P2-42 .dockerignore 补漏；
+  P2-11 停止态对默认终止信号恢复；P2-38 libc 堆加自旋锁。
+
+### 核验报告 §7 / §9
+
+- 组杀截断与 EPERM 语义（§7 #1）、FIONREAD/console/CHANGELOG 等文档项随本批处理
+  或登记于 LIMITATIONS。P3 大项（W^X 恒等区、KASLR E820 校验等）见 LIMITATIONS
+  的「v4.13.0 仍未做」清单。
+
 ## v4.12.0 (2026-12-13) — 收尾批次：v4.11.0 核验报告 §8 全部 16 项 + 5 项部分修复 + P3 归档项
 
 输入是 2026-12-12《AuroraOS v4.11.0 修复核验报告》。该核验认可 12 项 P0 全部真实修复，
@@ -156,7 +236,7 @@
 - QEMU/KVM 实测（BIOS + GRUB ISO）：单核 `All Tests Passed (320 executed, 320 recorded,
   0 failed)`（v4.11.0 为 318，+2 = sleep_mutex 自检 + kill 组/探测自检）；
   四核 `322/322/0`（v4.11.0 为 320）。
-- ring-3 回归：`SYSCALL-TEST: 46 passed, 0 failed`；`fault_test 4 passed, 0 failed`；
+- ring-3 回归：`SYSCALL-TEST: 50 passed, 0 failed`；`fault_test 4 passed, 0 failed`；
   `pthread_test: ALL OK`（含 shared fd / cleanup / pthread_kill / join-self EDEADLK）。
 - 运行时新增证据：`cat /proc/tlb` → `deferred_pending: 0 / capacity: 256 /
   released: 0 / leaked: 0`；四核启动日志中的 MCS 面包屑已带真实 lock/caller。

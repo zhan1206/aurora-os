@@ -268,6 +268,7 @@ int vma_set_prot_range(struct task_struct *task, uint64_t start, uint64_t end,
                        uint64_t perm);
 /* FIXED (v4.5.0): P1-VMA-WRITE — permission flags of the VMA covering addr (0 if none). */
 uint64_t vma_flags_at(struct task_struct *task, uint64_t addr);
+int vma_is_anonymous_at(struct task_struct *task, uint64_t addr); /* FIXED (v4.13.0): P1-7 */
 /* FIXED (v4.5.0): P2-GUARD-PAGE — unmap the linker-reserved stack guard page. */
 void guard_page_unmap(void);
 

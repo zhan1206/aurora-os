@@ -18,6 +18,10 @@
     .extern lapic_eoi  /* FIXED (v4.5.0): P1-TIMER-EOI */
 
 irq0_handler:
+    /* FIXED (v4.13.0): AUDIT-P1-2 — kernel entries must clear DF: a
+     * user task that ran `std` would otherwise make every kernel string
+     * primitive (rep movsb/movsq, memcpy) run backwards on this path. */
+    cld
     /* FIXED (v4.4.4): P0-4 — Save/restore callee-saved registers (rbx, rbp, r12-r15)
      * in addition to caller-saved.  If an IRQ fires while a C function is using
      * these registers, the C handler can clobber them, corrupting the interrupted

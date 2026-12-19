@@ -77,6 +77,7 @@ int vfs_list_mounts(char *buf, size_t size);
  * Returns 0 on success, -1 on failure.
  */
 int vfs_mkdir(const char *path);
+int vfs_dir_writable(const struct inode *dir); /* FIXED (v4.13.0): AUDIT-P1-15 */
 
 /*
  * vfs_symlink: create a symbolic link at @linkpath pointing at @target.

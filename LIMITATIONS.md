@@ -458,3 +458,47 @@ uefi_smp1=321
 | PARTIAL (简化/未压测) | 7 | TCP(真实网卡未验证)、virtio_net(真实网卡)、USB 存储、大文件 EXT2 写入压测、AF_UNIX 引用计数、DHCP/DNS 完整流程、SMP 实机；UEFI 运行期服务(仅 OVMF 实测)与签名内核(开发测试密钥)随 v4.8.0 文档口径调整移入下文——它们仍是"简化/未生产化"而非"不可用" |
 | 已修复 (v4.6.0, 深度审查批次) | 24 Critical 完成代码级修复；High/Medium 大部分修复 | 详见 docs/archive/FIX-REPORTS-INDEX.md（含未修复/部分修复/明确限制清单与逐项运行时验证状态）；本文件自检数字以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准，并经 `make doc-check` 反查 |
 | 1.0 S 级差距（v4.8.0 完成） | S1–S10 全清 | 每项有 `scripts/verify_s*.sh` 验收脚本与 `docs/evidence/S*.md` 证据；清单见 docs/ROADMAP.md |
+
+---
+
+## v4.13.0（2026-12-19）状态登记
+
+### 已补齐的边界声明
+
+- **shell `guest` 与 root 不再能力等价**：`mod` / `blktest` / `blkverify` /
+  `fsck` / `kill` / `poweroff` / `reboot` 为 root-only（guest 执行返回
+  `permission denied (root only)`）。`guest` 仍是 **无口令的受限账号**，日常
+  命令（文件查看/exec 用户程序等）可用；VFS 权限检查已对目录修改类操作生效
+  （`mkdir/rmdir/unlink/rename/symlink/open(O_CREAT)` 需父目录 W|X，
+  `chmod/fchmod` 仅 root 或 owner）。
+- **默认内核 shell 任务仍以 euid 0 运行**：权限分级只针对上述 shell 内建命令；
+  用户态进程的 uid/euid 由用户程序自行设置（内核不强制降权）。
+
+### v4.13.0 仍未做 / 已知残留（如实登记）
+
+以下条目来自 2026-12-13 深度审计报告（P2/P3）与核验报告 §7，本批未改代码：
+
+- **P2-1** 完整 W^X 恒等映射（0..1GiB 仍为 RWX 直接映射；仅拒绝<1GiB的 user 映射）；
+  0 页拆分未做。
+- **P2-2** KASLR 目标未对照 E820/MB2 内存地图校验（仅看 mem_upper/kernel_end）。
+- **P2-3** COW 快路径不校验叶 PTE_USER；**P2-4** `pt_lock` 保留「先锁后 CLI」
+  （P0-5 有意设计，注释在案）；**P2-5** `user_page_present` 无锁遍历页表。
+- **P2-8** shmat 显式地址重叠检查；**P2-9** sleep_mutex 不响应信号/持有者死亡不释锁；
+  **P2-10** pid_lock 扫描热路径。
+- **P2-15** syscall 层 STAC 窗口仍覆盖整个 VFS 调用（VFS 内部已有 staging buffer）。
+- **P2-19** procfs 分页读每页重生成（procfs.c 无稳定游标）。
+- **P2-21** fsck_fat32 目录扫描栈固定 256 项；**P2-22/23/24/26** ext2/journal 写失败检查、
+  悬空目录项与 journal 兜底分类。
+- **P2-28** UDP 收包 >2048 字节截断且无 MSG_TRUNC。
+- **P2-29** AF_UNIX 引用计数已在 v4.13.0 拆分 owner/op（P0-4）；本条关闭。
+- **P2-30/31/32** xHCI CSZ=1、USB BOT STALL 恢复、xHCI Interval 速度换算（实机项）。
+- **P2-35** KGDB `Z0/z0/b/d` 地址校验；**P2-36** 模块依赖缓存 UAF；
+  **P2-37** sh_spawn 重定向 fd 安装时序；**P2-39** pthread_cancel 唤不醒阻塞等待者；
+  **P2-40** ld-so 主程序 dynamic 表校验。
+- **P2-43/44** 分发包内历史产物与 `kernel/ext2_image.c` 入库形态。
+- **P3 全量**：× 号清单见深度审计报告 §6；本批仅顺带修正与改动面直接相关的
+  项（guest 权限、P2-11 停止态、P2-38 libc 堆锁、P2-42 .dockerignore、P2-45 门禁
+  CI、P2-46 architecture.md 旧口径）。
+- **核验报告 §7**：#1 组杀截断/EPERM、#2 `g_create_task_errno` 全局变量、#3
+  `tlb_defer_lock` 两种序、#4 CHANGELOG 笔误、#5 mem.h 注释、#6 recv 错误归一、
+  #7 FIONREAD 计入编辑行、#8 /dev/random 20-tick 降级、#9 §11.2 盖章撕裂读。

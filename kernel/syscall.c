@@ -245,13 +245,16 @@ long sys_read(int fd, void *buf, size_t count) {
         if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
         if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
 
-        struct file *filp = (struct file *)fd_get(current, fd);
+        struct file *filp = fd_get_file(current, fd);
         if (!filp) { current->t_errno = EBADF; return -1; }
         /* FIXED (v4.5.0): P0-25 — SMAP: wrap the raw user pointer handed
          * to the file backends with stac()/clac(). */
         stac();
         long r = (long)vfs_read(filp, buf, count);
         clac();
+        /* FIXED (v4.13.0): AUDIT-P0-1 — drop the reference taken by
+         * fd_get_file() (pairs with the slot lookup under fd_create_lock). */
+        fd_put_file(filp);
         return r;
     }
 
@@ -390,7 +393,7 @@ long sys_write(int fd, const void *buf, size_t count) {
         if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
         if (!user_addr_range_ok(buf, count)) { current->t_errno = EFAULT; return -1; }
 
-        struct file *filp = (struct file *)fd_get(current, fd);
+        struct file *filp = fd_get_file(current, fd);
         if (!filp) { current->t_errno = EBADF; return -1; }
         /* FIXED (v4.5.1): P2-APPEND — O_APPEND: every write goes to the
          * current end of the file (atomic with respect to this write). */
@@ -401,6 +404,8 @@ long sys_write(int fd, const void *buf, size_t count) {
         stac();
         long wr = (long)vfs_write(filp, buf, count);
         clac();
+        /* FIXED (v4.13.0): AUDIT-P0-1 — drop the pinned reference. */
+        fd_put_file(filp);
         return wr;
     }
 
@@ -525,6 +530,11 @@ long sys_open(const char *path, int flags) {
             if (!parent || !parent->is_dir) {
                 current->t_errno = ENOENT; return -1;
             }
+            /* FIXED (v4.13.0): AUDIT-P1-15 — creating an entry needs W|X on
+             * the parent directory (enforced at the single O_CREAT path). */
+            if (!vfs_dir_writable(parent)) {
+                current->t_errno = EACCES; return -1;
+            }
             if (!parent->ops || !parent->ops->create) {
                 current->t_errno = EROFS; return -1;
             }
@@ -643,9 +653,10 @@ static long sys_getdents(int fd, void *dirp, size_t count) {
      * the typed lookup instead of being cast to struct file*. */
     int cap_ret = fd_validate(fd, CAP_READ);
     if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
     if (!filp->inode || !filp->inode->ops || !filp->inode->ops->read) {
+        fd_put_file(filp);
         current->t_errno = ENOTDIR;
         return -1;
     }
@@ -658,6 +669,7 @@ static long sys_getdents(int fd, void *dirp, size_t count) {
     stac();
     long d = (long)vfs_read(filp, dirp, count);
     clac();
+    fd_put_file(filp);
     return d;
 }
 
@@ -674,7 +686,7 @@ long sys_lseek(int fd, off_t offset, int whence) {
         if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
     }
 
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
 
     /* FIXED (v4.5.1): P1-LSEEK-SIZE — was a UINT64_MAX sentinel
@@ -687,11 +699,12 @@ long sys_lseek(int fd, off_t offset, int whence) {
         case 0: /* SEEK_SET */ new_offset = offset; break;
         case 1: /* SEEK_CUR */ new_offset = filp->offset + offset; break;
         case 2: /* SEEK_END */ new_offset = (off_t)file_size + offset; break;
-        default: current->t_errno = EINVAL; return -1;
+        default: fd_put_file(filp); current->t_errno = EINVAL; return -1;
     }
-    if (new_offset < 0) { current->t_errno = EINVAL; return -1; }
+    if (new_offset < 0) { fd_put_file(filp); current->t_errno = EINVAL; return -1; }
 
     filp->offset = new_offset;
+    fd_put_file(filp);
     return (long)new_offset;
 }
 
@@ -704,7 +717,7 @@ long sys_fstat(int fd, struct kstat *statbuf) {
         current->t_errno = EFAULT; return -1;
     }
 
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
 
     struct kstat ks;
@@ -732,7 +745,9 @@ long sys_fstat(int fd, struct kstat *statbuf) {
     ks.st_blksize = 4096;
     ks.st_blocks = (ks.st_size + 511) / 512;
 
-    if (safe_copy_to_user(statbuf, &ks, sizeof(ks)) != 0) {
+    int copy_rc = safe_copy_to_user(statbuf, &ks, sizeof(ks));
+    fd_put_file(filp);
+    if (copy_rc != 0) {
         current->t_errno = EFAULT; return -1;
     }
     return 0;
@@ -807,15 +822,19 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
          * file descriptor; fd_get() returns NULL for console/socket/epoll
          * entries, so a socket can never be handed to vfs_read() as a
          * struct file*. */
-        backing = (struct file *)fd_get(current, fd);
+        backing = fd_get_file(current, fd);
         if (!backing) { current->t_errno = EBADF; return -1; }
-        if (offset < 0 || (offset & (PAGE_SIZE - 1))) { current->t_errno = EINVAL; return -1; }
+        if (offset < 0 || (offset & (PAGE_SIZE - 1))) { fd_put_file(backing); current->t_errno = EINVAL; return -1; }
         /* MAP_SHARED requires the fd to be writable (write-back) */
         if (is_shared && !(backing->flags & (O_WRONLY | O_RDWR))) {
+            fd_put_file(backing);
             current->t_errno = EACCES;
             return -1;
         }
-        vfs_file_dup(backing);  /* VMA takes a reference */
+        /* FIXED (v4.13.0): AUDIT-P0-1 — fd_get_file() already took the VMA's
+         * reference atomically with the slot lookup, so no separate
+         * vfs_file_dup() here (the old get-then-dup pair had an unguarded
+         * window in which a sibling close() could free the file). */
     }
 
     if (length == 0) {
@@ -1002,7 +1021,13 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     }
     size_t alloced_count = 0;
 
-    uint64_t pte_flags = PTE_USER;
+    /* FIXED (v4.13.0): AUDIT-P1-21 — PROT_NONE (prot == 0) used to produce a
+     * fully present PTE_USER leaf, so a "guard" mapping was still readable.
+     * It is now mapped present but supervisor-only (PTE_USER clear): any
+     * user access faults (U/S violation -> page-fault handler sees VM flags 0
+     * -> SIGSEGV), user_page_present() refuses safe copies, and the page
+     * frame reference is kept intact for munmap/COW/swap. */
+    uint64_t pte_flags = (prot == 0) ? 0 : PTE_USER;
     if (prot & 2) pte_flags |= PTE_RW;      /* PROT_WRITE */
     if (!(prot & 4)) pte_flags |= PTE_NX;    /* PROT_EXEC */
 
@@ -1363,7 +1388,10 @@ static long sys_mprotect(void *addr, size_t length, int prot) {
     uint64_t va = (uint64_t)(uintptr_t)addr;
     uint64_t va_end = va + (uint64_t)length;
 
-    uint64_t new_flags = PTE_USER | PTE_PRESENT;
+    /* FIXED (v4.13.0): AUDIT-P1-21 — PROT_NONE drops PTE_USER (supervisor
+     * present leaf) instead of leaving the page user-readable. */
+    uint64_t new_flags = PTE_PRESENT;
+    if (prot != 0) new_flags |= PTE_USER;
     if (prot & 2) new_flags |= PTE_RW;      /* PROT_WRITE */
     if (!(prot & 4)) new_flags |= PTE_NX;    /* PROT_EXEC */
 
@@ -2856,7 +2884,13 @@ static long sys_recvfrom(int sockfd, void *buf, size_t len, int flags,
         struct sockaddr_un sa;
         int alen = (int)sizeof(sa);
         int ret = unix_recvfrom(usk, kbuf, (int)len, &sa, &alen);
-        if (ret < 0) { kfree(kbuf); return 0; }
+        /* FIXED (v4.13.0): AUDIT-P2-12 — errors were swallowed as a 0-byte
+         * return (fake EOF), contradicting the recv()/read() policy. */
+        if (ret < 0) {
+            kfree(kbuf);
+            current->t_errno = (ret == -EAGAIN) ? EAGAIN : EIO;
+            return -1;
+        }
         if (safe_copy_to_user(buf, kbuf, (size_t)ret) != 0) {
             kfree(kbuf);
             current->t_errno = EFAULT; return -1;
@@ -3133,11 +3167,13 @@ static int sys_resolve_dirfd_path(int dirfd, const char *upath,
     if (dirfd == AT_FDCWD) {
         strcpy(base, current->cwd);
     } else if (dirfd >= 0) {
-        struct file *f = (struct file *)fd_get(current, dirfd);
+        struct file *f = fd_get_file(current, dirfd);
         if (!f) { current->t_errno = EBADF; return -1; }
-        if (!f->inode || !f->inode->is_dir) { current->t_errno = ENOTDIR; return -1; }
+        if (!f->inode || !f->inode->is_dir) { fd_put_file(f); current->t_errno = ENOTDIR; return -1; }
         /* Reconstruct the directory's absolute path from its dentry chain. */
-        if (vfs_dentry_path(f->inode->dentry, base, sizeof(base)) != 0) {
+        int dp_rc = vfs_dentry_path(f->inode->dentry, base, sizeof(base));
+        fd_put_file(f);
+        if (dp_rc != 0) {
             current->t_errno = ENOENT;
             return -1;
         }
@@ -3489,28 +3525,29 @@ static long sys_ioctl(int fd, int request, void *arg) {
         if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
     }
 
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
 
     /* FIXED (v4.2.9): BUG-IOCTL-SIZE — use _IOC_SIZE(request); cap the
      * staging buffer at 256 bytes (largest structure any current driver
      * accepts). */
     size_t arg_size = _IOC_SIZE(request);
-    if (arg_size > 256) { current->t_errno = EINVAL; return -1; }
+    if (arg_size > 256) { fd_put_file(filp); current->t_errno = EINVAL; return -1; }
 
     uint8_t kbuf[256];
     void *karg = NULL;
     if (arg && arg_size > 0) {
         if (!user_addr_range_ok(arg, arg_size)) {
-            current->t_errno = EFAULT; return -1;
+            fd_put_file(filp); current->t_errno = EFAULT; return -1;
         }
         if (safe_copy_from_user(kbuf, arg, arg_size) != 0) {
-            current->t_errno = EFAULT; return -1;
+            fd_put_file(filp); current->t_errno = EFAULT; return -1;
         }
         karg = kbuf;
     }
 
     int ret = vfs_ioctl(filp, request, karg);
+    fd_put_file(filp);
     if (ret < 0) { current->t_errno = ENOTTY; return -1; }
 
     /* Copy the result back for _IOC_READ-style requests. */
@@ -3578,7 +3615,10 @@ static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
             }
         }
 
-        if (ready > 0 || timeout_ms == 0) break;
+        /* FIXED (v4.13.0): AUDIT-P1-22 — NULL timeout sets timeout_neg=1;
+         * the old `timeout_ms == 0` short-circuit made it return at once
+         * instead of blocking until a descriptor is ready. */
+        if (ready > 0 || (timeout_ms == 0 && !timeout_neg)) break;
 
         if (timeout_neg || waited < timeout_ms) {
             /* Yield and retry after a short delay
@@ -3691,7 +3731,7 @@ static short fd_poll_probe(int fd, short events) {
     struct unix_sock *usk = fd_to_unix_sock(fd);
     if (usk) return (short)unix_poll(usk, events);
 
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) return 0;
 
     short rev = 0;
@@ -3699,6 +3739,7 @@ static short fd_poll_probe(int fd, short events) {
         rev |= POLLIN;
     if ((events & POLLOUT) && filp->inode && !(filp->flags & O_RDONLY))
         rev |= POLLOUT;
+    fd_put_file(filp);
     return rev;
 }
 
@@ -4090,16 +4131,24 @@ static long sys_access(const char *path, int mode) {
  * ================================================================ */
 static long sys_fchmod(int fd, int mode) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
+    struct file *filp = fd_get_file(current, fd);
+    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (!filp->inode) { fd_put_file(filp); current->t_errno = EBADF; return -1; }
+    /* FIXED (v4.13.0): AUDIT-P1-15 — owner-or-root only, like vfs_chmod(). */
+    if (current->euid != 0 && (int)current->euid != filp->inode->uid) {
+        fd_put_file(filp);
+        current->t_errno = EPERM;
+        return -1;
+    }
 
     /* FIXED (v4.2.8): SEC-CHMOD — store the mode to the inode */
     filp->inode->mode = (filp->inode->mode & ~0777) | (mode & 0777);
 
     if (filp->inode->ops && filp->inode->ops->chmod) {
         int ret = filp->inode->ops->chmod(filp->inode, mode);
-        if (ret < 0) { current->t_errno = EACCES; return -1; }
+        if (ret < 0) { fd_put_file(filp); current->t_errno = EACCES; return -1; }
     }
+    fd_put_file(filp);
     return 0;
 }
 
@@ -4108,13 +4157,15 @@ static long sys_fchmod(int fd, int mode) {
  * ================================================================ */
 static long sys_fchown(int fd, int uid, int gid) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
+    struct file *filp = fd_get_file(current, fd);
+    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (!filp->inode) { fd_put_file(filp); current->t_errno = EBADF; return -1; }
 
     /* FIXED (v4.5.0): P1-FCHOWN — previously no permission check at all
      * (the path-based chown checks CAP_CHOWN; the fd variant did not). */
     if (uid != -1 || gid != -1) {
         if (!cap_can_chown(current, NULL, uid, gid)) {
+            fd_put_file(filp);
             current->t_errno = EPERM;
             return -1;
         }
@@ -4124,6 +4175,7 @@ static long sys_fchown(int fd, int uid, int gid) {
      * inode (was a no-op). */
     if (uid != -1) filp->inode->uid = uid;
     if (gid != -1) filp->inode->gid = gid;
+    fd_put_file(filp);
     return 0;
 }
 
@@ -4158,15 +4210,17 @@ static long sys_ftruncate(int fd, off_t length) {
         current->t_errno = (cap_ret == -EACCES) ? EINVAL : -cap_ret;
         return -1;
     }
-    struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
+    struct file *filp = fd_get_file(current, fd);
+    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (!filp->inode) { fd_put_file(filp); current->t_errno = EBADF; return -1; }
 
     /* The descriptor must actually be open for writing. */
     if (!(filp->flags & (O_WRONLY | O_RDWR))) {
+        fd_put_file(filp);
         current->t_errno = EINVAL;
         return -1;
     }
-    if (filp->inode->is_dir) { current->t_errno = EISDIR; return -1; }
+    if (filp->inode->is_dir) { fd_put_file(filp); current->t_errno = EISDIR; return -1; }
 
     /* Only root, the file owner, or CAP_CHOWN may change file contents
      * this way (this kernel has no CAP_FOWNER bit; CAP_CHOWN is the
@@ -4174,6 +4228,7 @@ static long sys_ftruncate(int fd, off_t length) {
     if (current->euid != 0 &&
         (uint32_t)filp->inode->uid != current->euid &&
         !cap_has_capability(CAP_CHOWN)) {
+        fd_put_file(filp);
         current->t_errno = EACCES;
         return -1;
     }
@@ -4191,11 +4246,13 @@ static long sys_ftruncate(int fd, off_t length) {
      */
     if (filp->inode->ops && filp->inode->ops->truncate_size) {
         if (filp->inode->ops->truncate_size(filp->inode, (size_t)length) < 0) {
+            fd_put_file(filp);
             current->t_errno = EIO;
             return -1;
         }
     } else if (length == 0 && filp->inode->ops && filp->inode->ops->truncate) {
         if (filp->inode->ops->truncate(filp->inode) < 0) {
+            fd_put_file(filp);
             current->t_errno = EIO;
             return -1;
         }
@@ -4208,6 +4265,7 @@ static long sys_ftruncate(int fd, off_t length) {
         filp->offset = (off_t)length;
     }
 
+    fd_put_file(filp);
     return 0;
 }
 
@@ -4216,8 +4274,9 @@ static long sys_ftruncate(int fd, off_t length) {
  * ================================================================ */
 static long sys_fsync(int fd) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
+    fd_put_file(filp);
 
     /* Every filesystem in this kernel writes synchronously:
      * ramfs/tmpfs/devtmpfs/sysfs/procfs are memory-backed, and
@@ -4932,7 +4991,8 @@ static long sys_pipe2(int *fds, int flags) {
 static long sys_fcntl(int fd, int cmd, long arg) {
     if (!current) return -1;
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
+    long rc = -1;
 
     /* FIXED (v4.6.0): RPT-§9.1 — the implicit/dup()'d console fds have no
      * struct file, but F_DUPFD/F_GETFD/F_SETFD/F_GETFL are still valid on
@@ -4961,23 +5021,38 @@ static long sys_fcntl(int fd, int cmd, long arg) {
 
     switch (cmd) {
         case 0: /* F_DUPFD — duplicate fd */
-            return (long)fd_dup(current, fd);
+            /* FIXED (v4.13.0): AUDIT-P2-14 — F_DUPFD places the new
+             * descriptor at the lowest free number >= arg (POSIX). */
+            {
+                if (arg < 0 || arg >= MAX_FDS) { current->t_errno = EINVAL; rc = -1; break; }
+                int nfd = fd_dup_from(current, fd, (int)arg);
+                if (nfd < 0) current->t_errno = EMFILE;
+                rc = (long)nfd;
+            }
+            break;
         case 1: /* F_GETFD — get fd flags */
             /* FIXED (v4.5.0): P0-23 — return FD_CLOEXEC state */
-            return (long)fd_get_flags(current, fd);
+            rc = (long)fd_get_flags(current, fd);
+            break;
         case 2: /* F_SETFD — set fd flags (FD_CLOEXEC) */
             /* FIXED (v4.5.0): P0-23 — store flags instead of swallowing */
             fd_set_flags(current, fd, (uint32_t)arg);
-            return 0;
+            rc = 0;
+            break;
         case 3: /* F_GETFL — get file status flags */
-            return filp->flags;
+            rc = filp->flags;
+            break;
         case 4: /* F_SETFL — set file status flags */
             filp->flags = (int)arg;
-            return 0;
+            rc = 0;
+            break;
         default:
             current->t_errno = EINVAL;
-            return -1;
+            rc = -1;
+            break;
     }
+    fd_put_file(filp);
+    return rc;
 }
 
 /* ================================================================
@@ -5684,13 +5759,14 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
         current->t_errno = EFAULT; return -1;
     }
 
-    struct file *filp = (struct file *)fd_get(current, (int)fd);
-    if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
+    struct file *filp = fd_get_file(current, (int)fd);
+    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (!filp->inode) { fd_put_file(filp); current->t_errno = EBADF; return -1; }
 
     /* Allocate a temporary buffer for raw directory entries */
     #define GETDENTS_BUF_SIZE 2048
     char *raw_buf = (char *)kmalloc(GETDENTS_BUF_SIZE);
-    if (!raw_buf) { current->t_errno = ENOMEM; return -1; }
+    if (!raw_buf) { fd_put_file(filp); current->t_errno = ENOMEM; return -1; }
 
     /*
      * FIXED (v4.9.3): C-GETDENTS-OFFSET — never convert more internal records
@@ -5715,12 +5791,12 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
     /* Save current offset and use vfs_read to get raw directory data */
     off_t saved_off = filp->offset;
     ssize_t raw_len = vfs_read(filp, raw_buf, raw_want);
-    if (raw_len < 0) { kfree(raw_buf); current->t_errno = (int)(-raw_len); return -1; }
-    if (raw_len == 0) { kfree(raw_buf); return 0; }
+    if (raw_len < 0) { kfree(raw_buf); fd_put_file(filp); current->t_errno = (int)(-raw_len); return -1; }
+    if (raw_len == 0) { kfree(raw_buf); fd_put_file(filp); return 0; }
 
     /* Convert raw directory entries to linux_dirent64 format */
     char *out = (char *)kmalloc((size_t)count);
-    if (!out) { kfree(raw_buf); current->t_errno = ENOMEM; return -1; }
+    if (!out) { kfree(raw_buf); fd_put_file(filp); current->t_errno = ENOMEM; return -1; }
 
     size_t out_pos = 0;
     size_t raw_pos = 0;
@@ -5762,7 +5838,7 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
 
     if (out_pos > 0) {
         if (safe_copy_to_user(dirp, out, out_pos) != 0) {
-            kfree(out); kfree(raw_buf);
+            kfree(out); kfree(raw_buf); fd_put_file(filp);
             current->t_errno = EFAULT; return -1;
         }
     }
@@ -5788,6 +5864,7 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
      * a compacted-stream offset, not a directory offset.
      */
     if (out_pos == 0 && raw_pos == 0) {
+        fd_put_file(filp);
         current->t_errno = EINVAL;
         return -1;
     }
@@ -5798,6 +5875,7 @@ long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
         filp->offset = saved_off + (off_t)raw_pos;
     }
 
+    fd_put_file(filp);
     return (long)out_pos;
 }
 
@@ -5834,9 +5912,10 @@ static long sys_acpi_reboot(void) {
  * ================================================================ */
 static long sys_fchdir(int fd) {
     if (fd < 0 || fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
-    if (!filp || !filp->inode) { current->t_errno = EBADF; return -1; }
-    if (!filp->inode->is_dir) { current->t_errno = ENOTDIR; return -1; }
+    struct file *filp = fd_get_file(current, fd);
+    if (!filp) { current->t_errno = EBADF; return -1; }
+    if (!filp->inode) { fd_put_file(filp); current->t_errno = EBADF; return -1; }
+    if (!filp->inode->is_dir) { fd_put_file(filp); current->t_errno = ENOTDIR; return -1; }
 
     /*
      * FIXED (v4.6.0): RPT-§9.1 — reconstruct the FULL absolute path of
@@ -5847,6 +5926,7 @@ static long sys_fchdir(int fd) {
     if (filp->inode->dentry) {
         if (vfs_dentry_path(filp->inode->dentry, current->cwd,
                             sizeof(current->cwd)) == 0) {
+            fd_put_file(filp);
             return 0;
         }
     }
@@ -5856,6 +5936,7 @@ static long sys_fchdir(int fd) {
     } else {
         strcpy(current->cwd, "/");
     }
+    fd_put_file(filp);
     return 0;
 }
 
@@ -7173,19 +7254,28 @@ static long sys_pread64(int fd, void *buf, size_t count, uint64_t offset) {
     if (offset > 0x7FFFFFFFFFFFFFFFULL) { current->t_errno = EINVAL; return -1; }
     int cap_ret = fd_validate(fd, CAP_READ);
     if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
-    if (count == 0) return 0;
+    if (count == 0) { fd_put_file(filp); return 0; }
     if (!buf || !user_addr_range_ok(buf, count)) {
+        fd_put_file(filp);
         current->t_errno = EFAULT; return -1;
     }
 
-    off_t saved = filp->offset;
-    filp->offset = (off_t)offset;
+    /*
+     * FIXED (v4.13.0): AUDIT-P2-16 — never save/restore the shared
+     * filp->offset here.  Two threads sharing the descriptor via
+     * CLONE_FILES (or fork) doing pread/pwrite concurrently rolled each
+     * other's saved value back, corrupting the file position.  vfs_read()
+     * only reads the position through &filp->offset, so a stack copy with
+     * the requested offset leaves the shared struct file untouched.
+     */
+    struct file pos_filp = *filp;
+    pos_filp.offset = (off_t)offset;
     stac();
-    long r = (long)vfs_read(filp, buf, count);
+    long r = (long)vfs_read(&pos_filp, buf, count);
     clac();
-    filp->offset = saved;
+    fd_put_file(filp);
     return r;
 }
 
@@ -7195,19 +7285,22 @@ static long sys_pwrite64(int fd, const void *buf, size_t count, uint64_t offset)
     if (offset > 0x7FFFFFFFFFFFFFFFULL) { current->t_errno = EINVAL; return -1; }
     int cap_ret = fd_validate(fd, CAP_WRITE);
     if (cap_ret < 0) { current->t_errno = -cap_ret; return -1; }
-    struct file *filp = (struct file *)fd_get(current, fd);
+    struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
-    if (count == 0) return 0;
+    if (count == 0) { fd_put_file(filp); return 0; }
     if (!buf || !user_addr_range_ok(buf, count)) {
+        fd_put_file(filp);
         current->t_errno = EFAULT; return -1;
     }
 
-    off_t saved = filp->offset;
-    filp->offset = (off_t)offset;
+    /* FIXED (v4.13.0): AUDIT-P2-16 — positional write through a private
+     * copy of the file description; the shared offset is never touched. */
+    struct file pos_filp = *filp;
+    pos_filp.offset = (off_t)offset;
     stac();
-    long r = (long)vfs_write(filp, buf, count);
+    long r = (long)vfs_write(&pos_filp, buf, count);
     clac();
-    filp->offset = saved;
+    fd_put_file(filp);
     return r;
 }
 
@@ -7252,34 +7345,50 @@ static long sys_sendfile(int out_fd, int in_fd, void *offset, size_t count) {
         if (cw < 0) { current->t_errno = -cw; return -1; }
     }
 
-    struct file *fin  = (struct file *)fd_get(current, in_fd);
-    struct file *fout = (struct file *)fd_get(current, out_fd);
-    if (!fin || !fout) { current->t_errno = EBADF; return -1; }
-    if (fin == fout)   { current->t_errno = EINVAL; return -1; }
+    struct file *fin  = fd_get_file(current, in_fd);
+    struct file *fout = fd_get_file(current, out_fd);
+    if (!fin || !fout) {
+        fd_put_file(fin); fd_put_file(fout);
+        current->t_errno = EBADF; return -1;
+    }
+    if (fin == fout)   {
+        fd_put_file(fin); fd_put_file(fout);
+        current->t_errno = EINVAL; return -1;
+    }
 
     char *kbuf = (char *)kmalloc(SENDFILE_CHUNK);
-    if (!kbuf) { current->t_errno = ENOMEM; return -1; }
+    if (!kbuf) {
+        fd_put_file(fin); fd_put_file(fout);
+        current->t_errno = ENOMEM; return -1;
+    }
 
     /* Linux semantics: a non-NULL offset reads from *offset and updates it,
-     * without touching the file descriptor's own position. */
-    off_t saved_off = fin->offset;
+     * without touching the file descriptor's own position.  FIXED (v4.13.0):
+     * AUDIT-P2-16 — the input position now lives in a private stack copy
+     * (rfilp.offset), so a concurrent reader/writer of the shared input
+     * description never sees a temporary offset and never gets clobbered. */
+    off_t cur_off = fin->offset;
     if (offset) {
         off_t user_off = 0;
         if (!user_addr_range_ok(offset, sizeof(off_t)) ||
             safe_copy_from_user(&user_off, offset, sizeof(off_t)) != 0) {
             kfree(kbuf);
+            fd_put_file(fin); fd_put_file(fout);
             current->t_errno = EFAULT;
             return -1;
         }
-        fin->offset = user_off;
+        cur_off = user_off;
     }
+    struct file rfilp = *fin;
 
     long total = 0;
     while ((size_t)total < count) {
         size_t want = count - (size_t)total;
         if (want > SENDFILE_CHUNK) want = SENDFILE_CHUNK;
-        long n = (long)vfs_read(fin, kbuf, want);
+        rfilp.offset = cur_off;
+        long n = (long)vfs_read(&rfilp, kbuf, want);
         if (n <= 0) break;                  /* EOF or error */
+        cur_off = rfilp.offset;
         long w = (long)vfs_write(fout, kbuf, (size_t)n);
         if (w < 0) { if (total == 0) total = w; break; }
         total += w;
@@ -7287,11 +7396,11 @@ static long sys_sendfile(int out_fd, int in_fd, void *offset, size_t count) {
     }
 
     if (offset) {
-        off_t now = fin->offset;
-        (void)safe_copy_to_user(offset, &now, sizeof(off_t));
-        fin->offset = saved_off;
+        (void)safe_copy_to_user(offset, &cur_off, sizeof(off_t));
     }
     kfree(kbuf);
+    fd_put_file(fin);
+    fd_put_file(fout);
     return total;
 }
 
@@ -7427,12 +7536,22 @@ static long sys_ppoll(struct pollfd *fds, int nfds, struct timespec *timeout,
 static long sys_pselect6(int nfds, fd_set *readfds, fd_set *writefds,
                          fd_set *exceptfds, void *timeout, void *sigmask) {
     (void)sigmask;
+    /* FIXED (v4.13.0): AUDIT-P2-13 — pselect6 takes a struct timespec
+     * (tv_sec, tv_nsec), not a timeval; reading it into timeval treated the
+     * nanosecond field as microseconds (1000x too long). */
     struct timeval tv;
     struct timeval *ptv = NULL;
     if (timeout) {
-        if (safe_copy_from_user(&tv, timeout, sizeof(tv)) != 0) {
+        struct timespec ts;
+        if (safe_copy_from_user(&ts, timeout, sizeof(ts)) != 0) {
             current->t_errno = EFAULT; return -1;
         }
+        if (ts.tv_nsec >= 1000000000UL) {
+            current->t_errno = EINVAL; return -1;
+        }
+        tv.tv_sec = ts.tv_sec;
+        /* round up so a sub-millisecond timeout does not become 0 (poll once) */
+        tv.tv_usec = (ts.tv_nsec + 999) / 1000;
         ptv = &tv;
     }
     return sys_select(nfds, readfds, writefds, exceptfds, ptv);
@@ -7632,8 +7751,23 @@ static long sys_munlockall(void) { return 0; }
 
 /* mincore: everything is resident (no swap) */
 static long sys_mincore(void *addr, size_t len, unsigned char *vec) {
-    (void)addr; (void)vec;
+    /* FIXED (v4.13.0): AUDIT-P2-17 — validate the output vector and fill it
+     * (the old stub ignored vec entirely: bad pointer was not EFAULT and the
+     * caller's buffer stayed uninitialised garbage). */
     if (len == 0) { current->t_errno = EINVAL; return -1; }
+    if (((uintptr_t)addr & (PAGE_SIZE - 1)) != 0) { current->t_errno = EINVAL; return -1; }
+    if (!vec || !user_addr_range_ok(vec, len) ||
+        !user_addr_range_ok(addr, len)) {
+        current->t_errno = EFAULT; return -1;
+    }
+    for (size_t off = 0; off < len; off += PAGE_SIZE) {
+        unsigned char one = 1;
+        size_t n = (len - off < PAGE_SIZE) ? (len - off) : PAGE_SIZE;
+        if (safe_copy_to_user(vec + off, &one, 1) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        (void)n;
+    }
     return 0;
 }
 
@@ -7643,9 +7777,30 @@ static long sys_flock(int fd, int operation) {
     return 0;
 }
 
-/* sigaltstack: no alternate signal stack — no-op */
+/* sigaltstack: no alternate signal stack — report SS_DISABLE */
 static long sys_sigaltstack(void *ss, void *old_ss) {
-    (void)ss; (void)old_ss;
+    /* FIXED (v4.13.0): AUDIT-P2-17 — old_ss is an output pointer; produce the
+     * standard "no alternate stack" record and honour EFAULT. */
+    struct { void *ss_sp; int ss_flags; int __pad; size_t ss_size; } cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.ss_flags = 2;  /* SS_DISABLE */
+    if (ss) {
+        if (!user_addr_range_ok(ss, sizeof(cur))) {
+            current->t_errno = EFAULT; return -1;
+        }
+        /* No support for enabling an alternate stack: accept only SS_DISABLE. */
+        int flags = 0;
+        if (safe_copy_from_user(&flags, (char *)ss + sizeof(void *), sizeof(flags)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+        if (!(flags & 2)) { current->t_errno = ENOMEM; return -1; }
+    }
+    if (old_ss) {
+        if (!user_addr_range_ok(old_ss, sizeof(cur)) ||
+            safe_copy_to_user(old_ss, &cur, sizeof(cur)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
     return 0;
 }
 
@@ -7864,14 +8019,34 @@ static long sys_syslog(int type, char *buf, int len) {
     }
 }
 
-/* robust lists: no futex-based robust mutexes — no-op */
+/* robust lists: no futex-based robust mutexes — validated no-op */
 static long sys_set_robust_list(void *head, size_t len) {
-    (void)head; (void)len;
+    /* FIXED (v4.13.0): AUDIT-P2-17 — Linux requires len == sizeof(robust_list_head). */
+    if (len != 24) { current->t_errno = EINVAL; return -1; }
+    if (head && !user_addr_range_ok(head, len)) { current->t_errno = EFAULT; return -1; }
     return 0;
 }
 
 static long sys_get_robust_list(int pid, void *head_ptr, size_t *len_ptr) {
-    (void)pid; (void)head_ptr; (void)len_ptr;
+    (void)pid;
+    /* FIXED (v4.13.0): AUDIT-P2-17 — output pointers are written (NULL/0) and
+     * a bad pointer reports EFAULT instead of silent success. */
+    if ((head_ptr && !user_addr_range_ok(head_ptr, sizeof(void *))) ||
+        (len_ptr && !user_addr_range_ok(len_ptr, sizeof(size_t)))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    if (head_ptr) {
+        void *nullp = NULL;
+        if (safe_copy_to_user(head_ptr, &nullp, sizeof(nullp)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
+    if (len_ptr) {
+        size_t zero = 0;
+        if (safe_copy_to_user(len_ptr, &zero, sizeof(zero)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
     return 0;
 }
 
@@ -8183,12 +8358,24 @@ static long sys_alarm(unsigned int seconds) {
 
 /* sched_*: single global scheduler policy — return defaults */
 static long sys_sched_setparam(int pid, const void *param) {
-    (void)pid; (void)param;
+    (void)pid;
+    /* FIXED (v4.13.0): AUDIT-P2-17 — input pointer must be readable. */
+    if (!param || !user_addr_range_ok(param, sizeof(int))) {
+        current->t_errno = EFAULT; return -1;
+    }
     return 0;
 }
 
 static long sys_sched_getparam(int pid, void *param) {
-    (void)pid; (void)param;
+    (void)pid;
+    /* FIXED (v4.13.0): AUDIT-P2-17 — output pointer was never written. */
+    if (!param || !user_addr_range_ok(param, sizeof(int))) {
+        current->t_errno = EFAULT; return -1;
+    }
+    int prio = current ? current->priority : 0;
+    if (safe_copy_to_user(param, &prio, sizeof(prio)) != 0) {
+        current->t_errno = EFAULT; return -1;
+    }
     return 0;
 }
 
@@ -8282,7 +8469,10 @@ long handle_syscall(int num, uint64_t a1, uint64_t a2, uint64_t a3,
         case SYS_SIGACTION: ret = wrap_sys_sigaction((int)a1, (const struct sigaction *)a2, (struct sigaction *)a3); break;
         case SYS_SIGRETURN: ret = wrap_sys_sigreturn(); break;
         case SYS_PIPE:    ret = wrap_sys_pipe((int *)a1); break;
-        case SYS_FORK:    ret = sys_fork((int)a1, 0); break;
+        case SYS_FORK:    /* FIXED (v4.13.0): AUDIT-P1-20 — POSIX fork() takes no
+                   * arguments; raw RDI must never become clone flags
+                   * (0x100 = CLONE_VM etc.). */
+                   ret = sys_fork(0, 0); break;
         case SYS_UNAME:   ret = sys_uname((struct utsname *)a1); break;
         case SYS_TIMES:   ret = sys_times((struct tms *)a1); break;
         case SYS_GETCWD:  ret = sys_getcwd((char *)a1, (size_t)a2); break;

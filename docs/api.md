@@ -1374,9 +1374,12 @@ ssize_t getrandom(void *buf, size_t buflen, unsigned int flags);
 
 ---
 
-## 17. 挂载系统调用（v4.2.6 新增）
+## 17. 挂载系统调用（未实现）
 
-### 17.1 SYS_MOUNT (165) — 挂载文件系统
+> **FIXED (v4.13.0): AUDIT-P1-23** — mount/umount 没有注册任何 syscall 号，
+> 调用会走 ENOSYS。以下条目保留为接口设计草案，**不是可用 API**。
+
+### 17.1 mount（未实现 — 无 syscall 号）— 挂载文件系统
 
 ```c
 int mount(const char *source, const char *target, const char *filesystemtype,
@@ -1399,7 +1402,7 @@ int mount(const char *source, const char *target, const char *filesystemtype,
 
 ---
 
-### 17.2 SYS_UMOUNT (166) — 卸载文件系统
+### 17.2 umount（未实现 — 无 syscall 号）— 卸载文件系统
 
 ```c
 int umount(const char *target);
@@ -1441,7 +1444,7 @@ pid_t clone(unsigned long flags, void *child_stack, int *ptid, int *ctid, unsign
 
 ---
 
-### 18.2 SYS_EXIT_GROUP (231) — 退出所有线程
+### 18.2 exit_group（未实现 — 无 syscall 号）— 退出所有线程
 
 ```c
 void exit_group(int status);
@@ -1454,7 +1457,7 @@ void exit_group(int status);
 
 ---
 
-### 18.3 SYS_GETTID (186) — 获取线程 ID
+### 18.3 gettid（未实现 — 无 syscall 号；getpid 返回任务 id）— 获取线程 ID
 
 ```c
 pid_t gettid(void);

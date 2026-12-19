@@ -62,3 +62,16 @@ Thumbs.db
 # Docker
 Dockerfile
 .dockerignore
+
+# FIXED (v4.13.0): AUDIT-P2-42 — exclude agent runtime dirs and stale
+# prebuilt userspace binaries (no-extension ELF executables in userspace/).
+.ci/
+.screenshots/
+userspace/[a-z]*
+!userspace/*.c
+!userspace/*.h
+!userspace/*.S
+!userspace/*.ld
+!userspace/*.mk
+!userspace/Makefile
+!userspace/README*

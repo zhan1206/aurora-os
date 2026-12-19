@@ -11,7 +11,7 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      12
+#define AURORAOS_MINOR      13
 #define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
@@ -137,7 +137,7 @@
  * copies, the ECDSA/ASN.1/RFC-6979 hardening) remain registered as open work
  * in LIMITATIONS.md rather than being claimed as done.
  * Source annotations for this batch read "FIXED (v4.12.0)". */
-#define AURORAOS_VERSION    "AuroraOS v4.12.0"
+#define AURORAOS_VERSION    "AuroraOS v4.13.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

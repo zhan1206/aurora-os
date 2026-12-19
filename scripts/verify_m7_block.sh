@@ -36,7 +36,7 @@ trap cleanup EXIT
 
 run_shell() {   # run_shell <log> <cmd> <extra qemu args...>
     local log="$1"; local cmd="$2"; shift 2
-    python3 scripts/interactive_shell_test.py \
+    python3 scripts/interactive_shell_test.py --user root \
         --accel "$SHELL_ACCEL" --boot-timeout "$TIMEOUT" --total-timeout "$TIMEOUT" \
         --cmd "$cmd" --log "$log" --raw-log "$log.raw" "$@" \
         >"$log.out" 2>&1

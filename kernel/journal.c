@@ -340,9 +340,16 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
             log_printf(LOG_LEVEL_INFO, "journal: recovery skipped (checksum mismatch)\n");
         } else if (g_journal.dirty) {
             log_printf(LOG_LEVEL_WARN, "journal: dirty — attempting recovery\n");
-            kfree(io_buf);
+            /* FIXED (v4.13.0): AUDIT-P0-2 — the old code kfree(io_buf) here
+             * and fell through to the shared kfree(io_buf) below: a double
+             * free on the exact branch that exists to recover a dirty journal
+             * (and journal_recover() immediately re-allocates a same-sized
+             * buffer, so the second free recycles a LIVE chunk).  Single exit:
+             * free only on the failure path, let the common exit own the
+             * success path. */
             if (journal_recover() < 0) {
                 log_printf(LOG_LEVEL_ERR, "journal: recovery failed\n");
+                kfree(io_buf);
                 return -1;
             }
             log_printf(LOG_LEVEL_INFO, "journal: recovery complete\n");

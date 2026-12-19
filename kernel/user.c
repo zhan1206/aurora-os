@@ -135,7 +135,11 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
      */
     uint64_t *frame = (uint64_t *)t->rsp;
     extern void start_user(void);
-    frame[6] = (uint64_t)(uintptr_t)start_user;
+    extern void user_first_run(void);
+    /* FIXED (v4.13.0): AUDIT-P1-8 — first run goes through the switch
+     * finisher (sched_finish_switch) before start_user: `current` is no
+     * longer published before context_switch(). */
+    frame[6] = (uint64_t)(uintptr_t)user_first_run;
     frame[7] = (uint64_t)USER_STACK_TOP;
     frame[8] = (uint64_t)entry;
 

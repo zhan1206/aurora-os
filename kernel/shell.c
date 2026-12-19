@@ -249,60 +249,65 @@ struct cmd_entry {
     const char *name;
     cmd_func_t  func;
     const char *help;
+    /* FIXED (v4.13.0): AUDIT-P1-4 — 1 = root-only.  Until v4.13.0 the login
+     * name only changed the prompt: guest could load kernel modules, write
+     * raw block devices, run fsck -FIX, power off or signal arbitrary
+     * processes exactly like root. */
+    unsigned char root_only;
 };
 
 /* Command table — keep sorted by name for binary search */
 static const struct cmd_entry cmd_table[] = {
-    { "a11y",    do_a11y,      "Accessibility settings" },
-    { "about",   do_about_cmd, "About AuroraOS" },
-    { "autotest",do_autotest_cmd,"Replay command history as automated test" }, /* FIXED (v4.3.7): BUG-3G */
-    { "cat",     do_cat,       "Display file contents" },
-    { "cd",      do_cd_cmd,    "Change current directory" },
-    { "clear",   do_clear_cmd, "Clear the screen" },
-    { "cp",      do_cp_cmd,    "Copy a file" },
-    { "date",    do_date_cmd,  "Show current date/time (date -u for UTC)" },
-    { "df",      do_df_cmd,    "Display disk space usage" },
-    { "blktest", do_blktest_cmd,"Block device write+readback (blktest [dev])" },
-    { "blkverify",do_blkverify_cmd,"Verify a blktest pattern survived reboot (blkverify [dev])" },
-    { "bigwrite", do_bigwrite_cmd,"Write a large patterned file (bigwrite <path> <MiB>) — M6" },
-    { "bigread",  do_bigread_cmd, "Verify a bigwrite file (bigread <path> <MiB>) — M6" },
-    { "echo",    do_echo,      "Print text to console" },
-    { "env",     do_env_cmd,   "Show environment variables" },
-    { "exec",    do_exec,      "Execute an ELF program" },
-    { "exit",    do_exit_cmd,  "Exit the shell" },
-    { "free",    do_free_cmd,  "Display memory usage in human-readable format" },
-    { "fsck",    do_fsck_cmd,  "Check+repair a filesystem (fsck [dev|mountpoint])" },
-    { "gui",     do_gui_cmd,    "Launch graphical user interface" },     /* FIXED (v4.3.7): BUG-3F */
-    { "head",    do_head_cmd,   "Display first lines of a file" },
-    { "help",    do_help_cmd,   "Show available commands" },
-    { "history", do_history_cmd,"Show command history" },
-    { "kill",    do_kill,       "Send a signal to a process" },
-    { "la",      do_ls_cmd,     "Alias for ls -a" },
-    { "ll",      do_ls_cmd,     "Alias for ls -l" },
-    { "lock",    do_lock_cmd,   "Lock the screen (lock [passphrase])" },
-    { "ls",      do_ls_cmd,     "List directory contents" },
-    { "mem",     do_mem_cmd,    "Show memory usage" },
-    { "mkdir",   do_mkdir_cmd,  "Create a directory" },
-    { "mod",     do_mod,        "Module management (list|load|unload)" },
-    { "perf",    do_perf_cmd,   "Performance statistics" },
-    { "ping",    do_ping_cmd,   "Send ICMP Echo Request to a host" },   /* FIXED (v4.3.7): BUG-3E */
-    { "ping6",   do_ping6_cmd,  "Send ICMPv6 Echo Request (IPv6, e.g. ping6 ::1)" }, /* 1.0 S3 */
-    { "poweroff",do_poweroff_cmd,"Power off (UEFI ResetSystem, else ACPI S5)" },
-    { "ps",      do_ps_cmd,     "List running processes" },
-    { "pwd",     do_pwd_cmd,    "Print working directory" },
-    { "reboot",  do_reboot_cmd, "Reboot (UEFI ResetSystem, else FADT reset)" },
-    { "rm",      do_rm_cmd,     "Remove a file" },
-    { "rmdir",   do_rmdir_cmd,  "Remove an empty directory" },          /* FIXED (v4.3.7): BUG-2H/3H */
-    { "sysinfo", do_sysinfo_cmd,"Show system information" },
-    { "tail",    do_tail_cmd,  "Display last lines of a file" },
-    { "theme",   do_theme,     "Switch color theme" },
-    { "touch",   do_touch_cmd, "Create an empty file" },
-    { "uname",   do_uname_cmd, "Print system information" },
-    { "uptime",  do_uptime_cmd,"Show how long the system has been running" },
-    { "wait",    do_wait_cmd,  "Wait for a background process" },
-    { "wc",      do_wc_cmd,    "Count lines, words, chars in a file" },
-    { "welcome", do_welcome_cmd,"Show welcome message" },
-    { "which",   do_which_cmd, "Locate a command" },
+    { "a11y",    do_a11y,      "Accessibility settings" , 0 },
+    { "about",   do_about_cmd, "About AuroraOS" , 0 },
+    { "autotest",do_autotest_cmd,"Replay command history as automated test" , 0 }, /* FIXED (v4.3.7): BUG-3G */
+    { "cat",     do_cat,       "Display file contents" , 0 },
+    { "cd",      do_cd_cmd,    "Change current directory" , 0 },
+    { "clear",   do_clear_cmd, "Clear the screen" , 0 },
+    { "cp",      do_cp_cmd,    "Copy a file" , 0 },
+    { "date",    do_date_cmd,  "Show current date/time (date -u for UTC)" , 0 },
+    { "df",      do_df_cmd,    "Display disk space usage" , 0 },
+    { "blktest", do_blktest_cmd,"Block device write+readback (blktest [dev])", 1 },
+    { "blkverify",do_blkverify_cmd,"Verify a blktest pattern survived reboot (blkverify [dev])", 1 },
+    { "bigwrite", do_bigwrite_cmd,"Write a large patterned file (bigwrite <path> <MiB>) — M6" , 0 },
+    { "bigread",  do_bigread_cmd, "Verify a bigwrite file (bigread <path> <MiB>) — M6" , 0 },
+    { "echo",    do_echo,      "Print text to console" , 0 },
+    { "env",     do_env_cmd,   "Show environment variables" , 0 },
+    { "exec",    do_exec,      "Execute an ELF program" , 0 },
+    { "exit",    do_exit_cmd,  "Exit the shell" , 0 },
+    { "free",    do_free_cmd,  "Display memory usage in human-readable format" , 0 },
+    { "fsck",    do_fsck_cmd,  "Check+repair a filesystem (fsck [dev|mountpoint])", 1 },
+    { "gui",     do_gui_cmd,    "Launch graphical user interface" , 0 },     /* FIXED (v4.3.7): BUG-3F */
+    { "head",    do_head_cmd,   "Display first lines of a file" , 0 },
+    { "help",    do_help_cmd,   "Show available commands" , 0 },
+    { "history", do_history_cmd,"Show command history" , 0 },
+    { "kill",    do_kill,       "Send a signal to a process", 1 },
+    { "la",      do_ls_cmd,     "Alias for ls -a" , 0 },
+    { "ll",      do_ls_cmd,     "Alias for ls -l" , 0 },
+    { "lock",    do_lock_cmd,   "Lock the screen (lock [passphrase])" , 0 },
+    { "ls",      do_ls_cmd,     "List directory contents" , 0 },
+    { "mem",     do_mem_cmd,    "Show memory usage" , 0 },
+    { "mkdir",   do_mkdir_cmd,  "Create a directory" , 0 },
+    { "mod",     do_mod,        "Module management (list|load|unload)", 1 },
+    { "perf",    do_perf_cmd,   "Performance statistics" , 0 },
+    { "ping",    do_ping_cmd,   "Send ICMP Echo Request to a host" , 0 },   /* FIXED (v4.3.7): BUG-3E */
+    { "ping6",   do_ping6_cmd,  "Send ICMPv6 Echo Request (IPv6, e.g. ping6 ::1)" , 0 }, /* 1.0 S3 */
+    { "poweroff",do_poweroff_cmd,"Power off (UEFI ResetSystem, else ACPI S5)", 1 },
+    { "ps",      do_ps_cmd,     "List running processes" , 0 },
+    { "pwd",     do_pwd_cmd,    "Print working directory" , 0 },
+    { "reboot",  do_reboot_cmd, "Reboot (UEFI ResetSystem, else FADT reset)", 1 },
+    { "rm",      do_rm_cmd,     "Remove a file" , 0 },
+    { "rmdir",   do_rmdir_cmd,  "Remove an empty directory" , 0 },          /* FIXED (v4.3.7): BUG-2H/3H */
+    { "sysinfo", do_sysinfo_cmd,"Show system information" , 0 },
+    { "tail",    do_tail_cmd,  "Display last lines of a file" , 0 },
+    { "theme",   do_theme,     "Switch color theme" , 0 },
+    { "touch",   do_touch_cmd, "Create an empty file" , 0 },
+    { "uname",   do_uname_cmd, "Print system information" , 0 },
+    { "uptime",  do_uptime_cmd,"Show how long the system has been running" , 0 },
+    { "wait",    do_wait_cmd,  "Wait for a background process" , 0 },
+    { "wc",      do_wc_cmd,    "Count lines, words, chars in a file" , 0 },
+    { "welcome", do_welcome_cmd,"Show welcome message" , 0 },
+    { "which",   do_which_cmd, "Locate a command" , 0 },
 };
 
 #define CMD_COUNT (sizeof(cmd_table) / sizeof(cmd_table[0]))
@@ -497,8 +502,8 @@ static int sh_dir_entries(const char *abs, struct sh_dir_entry *out, int max) {
 /* Write a KERNEL buffer to fd, dispatching files vs the console. */
 static long sh_fd_write(int fd, const void *buf, size_t count) {
     if (!current || !buf || count == 0) return 0;
-    struct file *f = (struct file *)fd_get(current, fd);
-    if (f) return vfs_write(f, buf, count);
+    struct file *f = fd_get_file(current, fd);
+    if (f) { long r = vfs_write(f, buf, count); fd_put_file(f); return r; }
     if (fd >= 0 && fd <= 2) {
         const char *p = (const char *)buf;
         for (size_t i = 0; i < count; i++) console_putc(p[i]);
@@ -509,8 +514,8 @@ static long sh_fd_write(int fd, const void *buf, size_t count) {
 
 static long sh_fd_read(int fd, void *buf, size_t count) {
     if (!current || !buf || count == 0) return 0;
-    struct file *f = (struct file *)fd_get(current, fd);
-    if (f) return vfs_read(f, buf, count);
+    struct file *f = fd_get_file(current, fd);
+    if (f) { long r = vfs_read(f, buf, count); fd_put_file(f); return r; }
     if (fd == 0) return console_getline(buf, count);
     return -1;
 }
@@ -3843,6 +3848,12 @@ static int sh_exec_segment(struct sh_seg *sg, const char *in_path,
     if (pid_out) *pid_out = -1;
     const struct cmd_entry *ce = sh_cmd_entry(sg->argv[0]);
     if (ce) {
+        /* FIXED (v4.13.0): AUDIT-P1-4 — capability boundary between the
+         * password-less guest account and root. */
+        if (ce->root_only && strcmp(sh_session_user, "root") != 0) {
+            console_error_with_hint(sg->argv[0], "permission denied (root only)");
+            return -1;
+        }
         if (background) {
             console_write_ansi(CLR_MUTED);
             console_write("  (built-in: running in the foreground)\n");

@@ -196,6 +196,21 @@ static int fd_alloc_slot_locked(struct task_struct *t, uintptr_t entry) {
     return -1;
 }
 
+/* FIXED (v4.13.0): AUDIT-P2-14 — F_DUPFD variant: lowest free slot >= minfd. */
+static int fd_alloc_slot_from_locked(struct task_struct *t, uintptr_t entry,
+                                     int minfd) {
+    if (!t || !t->fd_table || entry == FD_ENTRY_FREE) return -1;
+    if (minfd < 3) minfd = 3;
+    for (int i = minfd; i < MAX_FDS; ++i) {
+        if (t->fd_table[i] == FD_ENTRY_FREE) {
+            t->fd_table[i] = entry;
+            t->fd_flags[i] = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
 static int fd_alloc_slot(struct task_struct *t, uintptr_t entry) {
     if (!t || !t->fd_table || entry == FD_ENTRY_FREE) return -1;
     spin_lock(&fd_create_lock);
@@ -512,6 +527,55 @@ void *fd_get(struct task_struct *t, int fd) {
     }
 }
 
+/* ================================================================
+ * Reference-taking accessor (FIXED (v4.13.0): AUDIT-P0-1)
+ *
+ * fd_get() above returns the raw struct file* straight out of the fd
+ * table.  With CLONE_FILES, another thread can close() the same fd and
+ * vfs_close() frees the struct file while the caller is still inside
+ * vfs_read()/vfs_write()/lseek()/getdents() on it — a reachable kernel
+ * heap UAF (deterministic: one thread blocked in read on /dev/console,
+ * one thread closing that fd).
+ *
+ * fd_get_file() closes the race by doing the slot lookup AND the
+ * refcount increment inside the same fd_create_lock critical section
+ * that fd_close() uses to clear the slot.  Either the close wins (we see
+ * an empty slot and return NULL) or we win (the file is pinned and the
+ * close only drops the table's reference).  fd_put_file() drops our
+ * reference through vfs_close(), which is a decrement unless it was the
+ * last one.  vfs_file_dup() is an atomic CAS, so it is safe to call
+ * while fd_create_lock is held (no vfs_* lock was ever a nested lock
+ * inside fd_create_lock; this remains true because vfs_file_dup takes
+ * no lock at all).
+ * ================================================================ */
+struct file *fd_get_file(struct task_struct *t, int fd) {
+    if (!t || !t->fd_table || fd < 0 || fd >= MAX_FDS) return NULL;
+    struct file *f = NULL;
+    spin_lock(&fd_create_lock);
+    uintptr_t entry = t->fd_table[fd];
+    if (entry != FD_ENTRY_FREE) {
+        switch (FD_ENTRY_GET_TYPE(entry)) {
+        case FD_ENTRY_FILE:
+            f = (struct file *)(uintptr_t)FD_ENTRY_GET_PAYLOAD(entry);
+            break;
+        case FD_ENTRY_CAP: {
+            struct cap_entry *ce = fd_entry_cap(FD_ENTRY_GET_PAYLOAD(entry));
+            if (ce) f = (struct file *)ce->file;
+            break;
+        }
+        default:
+            break;
+        }
+        if (f) vfs_file_dup(f);
+    }
+    spin_unlock(&fd_create_lock);
+    return f;
+}
+
+void fd_put_file(struct file *filp) {
+    if (filp) (void)vfs_close(filp);
+}
+
 int fd_open_path(struct task_struct *t, const char *path) {
     struct file *f = vfs_open(path, 0);
     if (!f) return -1;
@@ -521,15 +585,19 @@ int fd_open_path(struct task_struct *t, const char *path) {
 }
 
 ssize_t fd_read_fd(struct task_struct *t, int fd, void *buf, size_t count) {
-    struct file *f = (struct file *)fd_get(t, fd);
+    struct file *f = fd_get_file(t, fd);
     if (!f) return -1;
-    return vfs_read(f, buf, count);
+    ssize_t r = vfs_read(f, buf, count);
+    fd_put_file(f);
+    return r;
 }
 
 ssize_t fd_write_fd(struct task_struct *t, int fd, const void *buf, size_t count) {
-    struct file *f = (struct file *)fd_get(t, fd);
+    struct file *f = fd_get_file(t, fd);
     if (!f) return -1;
-    return vfs_write(f, buf, count);
+    ssize_t r = vfs_write(f, buf, count);
+    fd_put_file(f);
+    return r;
 }
 
 /* ================================================================
@@ -696,14 +764,14 @@ void fd_close_exec(struct task_struct *t) {
  * by the same critical section.  The previous version did both unlocked and
  * could add a reference to an already-released file. */
 static int fd_dup_entry_locked(struct task_struct *t, uintptr_t entry,
-                               uint32_t flags) {
+                               uint32_t flags, int minfd) {
     int newfd = -1;
 
     switch (FD_ENTRY_GET_TYPE(entry)) {
     case FD_ENTRY_FILE: {
         struct file *filp = (struct file *)(uintptr_t)FD_ENTRY_GET_PAYLOAD(entry);
         if (!filp) return -1;
-        newfd = fd_alloc_slot_locked(t, entry);
+        newfd = fd_alloc_slot_from_locked(t, entry, minfd);
         if (newfd < 0) return -1;
         vfs_file_dup(filp);               /* atomic increment, cannot fail */
         break;
@@ -716,8 +784,8 @@ static int fd_dup_entry_locked(struct task_struct *t, uintptr_t entry,
         dup->magic = CAP_ENTRY_MAGIC;
         dup->file  = ce->file;
         dup->caps  = ce->caps;
-        newfd = fd_alloc_slot_locked(t, fd_entry_make(FD_ENTRY_CAP,
-                                                      (uintptr_t)dup));
+        newfd = fd_alloc_slot_from_locked(t, fd_entry_make(FD_ENTRY_CAP,
+                                                          (uintptr_t)dup), minfd);
         if (newfd < 0) {
             kfree(dup);
             return -1;
@@ -726,12 +794,12 @@ static int fd_dup_entry_locked(struct task_struct *t, uintptr_t entry,
         break;
     }
     case FD_ENTRY_CONSOLE:
-        newfd = fd_alloc_slot_locked(t, entry);
+        newfd = fd_alloc_slot_from_locked(t, entry, minfd);
         break;
     case FD_ENTRY_UNIX: {
         struct unix_sock *sk = fd_entry_unix(entry);
         if (!sk) return -1;
-        newfd = fd_alloc_slot_locked(t, entry);
+        newfd = fd_alloc_slot_from_locked(t, entry, minfd);
         if (newfd < 0) return -1;
         if (unix_socket_fork(sk) != 0) {   /* atomic refcount++ */
             t->fd_table[newfd] = FD_ENTRY_FREE;
@@ -750,7 +818,7 @@ static int fd_dup_entry_locked(struct task_struct *t, uintptr_t entry,
             kind = FD_SOCKREF_TCP;
             id   = (int)FD_ENTRY_GET_PAYLOAD(entry);
         }
-        newfd = fd_alloc_slot_locked(t, entry);
+        newfd = fd_alloc_slot_from_locked(t, entry, minfd);
         if (newfd < 0) return -1;
         if (fd_sockref_get(kind, id) != 0) {
             t->fd_table[newfd] = FD_ENTRY_FREE;
@@ -761,7 +829,7 @@ static int fd_dup_entry_locked(struct task_struct *t, uintptr_t entry,
     }
     case FD_ENTRY_EPOLL: {
         int idx = (int)FD_ENTRY_GET_PAYLOAD(entry);
-        newfd = fd_alloc_slot_locked(t, entry);
+        newfd = fd_alloc_slot_from_locked(t, entry, minfd);
         if (newfd < 0) return -1;
         if (fd_sockref_get(FD_SOCKREF_EPOLL, idx) != 0) {
             t->fd_table[newfd] = FD_ENTRY_FREE;
@@ -794,7 +862,28 @@ int fd_dup(struct task_struct *t, int oldfd) {
         if (oldfd > 2) return -1;
         return fd_console_install(t, oldfd);
     }
-    int newfd = fd_dup_entry_locked(t, entry, flags);
+    int newfd = fd_dup_entry_locked(t, entry, flags, 3);
+    spin_unlock(&fd_create_lock);
+    return newfd;
+}
+
+/* FIXED (v4.13.0): AUDIT-P2-14 — fcntl(F_DUPFD, arg): duplicate into the
+ * lowest free descriptor >= arg (arg below 3 is treated as 3, since the
+ * standard descriptors live there). */
+int fd_dup_from(struct task_struct *t, int oldfd, int minfd) {
+    if (!t || !t->fd_table || oldfd < 0 || oldfd >= MAX_FDS) return -1;
+    if (minfd < 0 || minfd >= MAX_FDS) return -1;
+    spin_lock(&fd_create_lock);
+    uintptr_t entry = t->fd_table[oldfd];
+    uint32_t  flags = t->fd_flags[oldfd];
+    int newfd = -1;
+    if (entry == FD_ENTRY_FREE) {
+        if (oldfd <= 2) {
+            newfd = fd_alloc_slot_from_locked(t, FD_CONSOLE_MAKE(oldfd), minfd);
+        }
+    } else {
+        newfd = fd_dup_entry_locked(t, entry, flags, minfd);
+    }
     spin_unlock(&fd_create_lock);
     return newfd;
 }
@@ -852,6 +941,13 @@ int fd_dup2(struct task_struct *t, int oldfd, int newfd) {
 void fd_fork_inherit(struct task_struct *parent, struct task_struct *child) {
     if (!parent || !child) return;
 
+    /* FIXED (v4.13.0): AUDIT-P1-17 — the whole traversal runs under
+     * fd_create_lock, the same lock fd_close()/fd_dup()/fd_dup2() use for
+     * their slot mutations.  The old unlocked walk read an entry, then
+     * called vfs_file_dup(filp) / unix_socket_fork(sk) on it; a CLONE_FILES
+     * sibling closing that slot in between freed the file/socket and the
+     * CAS ran on freed memory. */
+    spin_lock(&fd_create_lock);
     for (int i = 0; i < MAX_FDS; ++i) {
         uintptr_t entry = parent->fd_table[i];
         child->fd_table[i] = FD_ENTRY_FREE;
@@ -912,4 +1008,5 @@ void fd_fork_inherit(struct task_struct *parent, struct task_struct *child) {
             break;
         }
     }
+    spin_unlock(&fd_create_lock);
 }

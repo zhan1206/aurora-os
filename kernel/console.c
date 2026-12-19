@@ -80,17 +80,39 @@ static int    g_redirect_active = 0;
  */
 static spinlock_t console_write_lock = {0};
 
+/*
+ * FIXED (v4.13.0): AUDIT-P0-3 — the redirection state (active flag, buffer
+ * pointer, length) used to be mutated by console_redirect_end() under
+ * console_write_lock, while console_putc() read/wrote the same buffer with
+ * NO lock at all (console_putc is also reached from console_write() while
+ * console_write_lock is held, and directly from the line editor / itoa).
+ * On SMP, an AP running redirect_end() could kfree the 64 KiB buffer while
+ * a BSP producer that had just passed the active check wrote into it — a
+ * heap UAF write.  The redirection buffer now has its own short-held lock:
+ *  - console_putc() captures a character under it and releases it at once;
+ *  - redirect_end() clears active, copies the text and detaches the buffer
+ *    under the lock, then frees the detached buffer outside the lock
+ *    (kmalloc/kfree are not called with a spinlock held);
+ *  - redirect_begin() allocates before taking the lock.
+ * Lock order: console_write_lock -> console_redirect_lock (putc called from
+ * console_write); begin/end take only the redirection lock, so no cycle.
+ */
+static spinlock_t console_redirect_lock = {0};
+
 void console_redirect_begin(void) {
-    if (!g_redirect_buf) {
-        extern void *kmalloc(size_t size);
-        g_redirect_buf = (char *)kmalloc(CONSOLE_REDIRECT_BUF_SIZE);
-    }
+    extern void *kmalloc(size_t size);
+    extern void kfree(void *ptr);
+    char *nb = (char *)kmalloc(CONSOLE_REDIRECT_BUF_SIZE);
+    uint64_t irq = console_lock_irqsave(&console_redirect_lock);
+    if (nb && !g_redirect_buf) g_redirect_buf = nb;
+    else if (g_redirect_buf) { /* already have a buffer: free the new one below */ }
     if (g_redirect_buf) {
-        uint64_t irq = console_lock_irqsave(&console_write_lock);
         g_redirect_len = 0;
         g_redirect_active = 1;
-        console_unlock_irqrestore(&console_write_lock, irq);
     }
+    int spare = (nb && g_redirect_buf != nb);
+    console_unlock_irqrestore(&console_redirect_lock, irq);
+    if (spare) kfree(nb);
 }
 
 /*
@@ -99,14 +121,12 @@ void console_redirect_begin(void) {
  * the machine.  The end of a redirection is the natural release point (the
  * text has been copied into the caller's buffer by then), so the buffer is
  * freed here and re-allocated by the next console_redirect_begin().
- *
- * The whole copy/clear/free sequence runs under console_write_lock with IRQs
- * disabled, so no other console producer (including an IRQ-context log line)
- * can be inside the buffer while it is handed back to the heap.
+ * FIXED (v4.13.0): AUDIT-P0-3 — the buffer is detached under the redirection
+ * lock and freed after the unlock, so no producer can still be inside it.
  */
 void console_redirect_end(char *buf, size_t bufsize, size_t *out_len) {
     extern void kfree(void *ptr);
-    uint64_t irq = console_lock_irqsave(&console_write_lock);
+    uint64_t irq = console_lock_irqsave(&console_redirect_lock);
     g_redirect_active = 0;
     if (out_len) *out_len = g_redirect_len;
     if (buf && bufsize > 0 && g_redirect_buf && g_redirect_len > 0) {
@@ -116,15 +136,14 @@ void console_redirect_end(char *buf, size_t bufsize, size_t *out_len) {
         buf[copy] = '\0';
     }
     g_redirect_len = 0;
-    if (g_redirect_buf) {
-        kfree(g_redirect_buf);
-        g_redirect_buf = NULL;
-    }
-    console_unlock_irqrestore(&console_write_lock, irq);
+    char *old = g_redirect_buf;
+    g_redirect_buf = NULL;
+    console_unlock_irqrestore(&console_redirect_lock, irq);
+    if (old) kfree(old);
 }
 
 int console_redirect_active(void) {
-    return g_redirect_active;
+    return __atomic_load_n(&g_redirect_active, __ATOMIC_ACQUIRE);
 }
 
 /* ================================================================
@@ -604,12 +623,19 @@ uint8_t console_get_attr(void) {
  * ================================================================ */
 
 void console_putc(char c) {
-    /* If redirection is active, capture output to buffer instead of screen */
-    if (g_redirect_active && g_redirect_buf) {
-        if (g_redirect_len < CONSOLE_REDIRECT_BUF_SIZE - 1) {
-            g_redirect_buf[g_redirect_len++] = c;
+    /* If redirection is active, capture output to buffer instead of screen.
+     * FIXED (v4.13.0): AUDIT-P0-3 — capture under the redirection lock (the
+     * same lock redirect_end() uses to clear active and detach the buffer). */
+    {
+        uint64_t rirq = console_lock_irqsave(&console_redirect_lock);
+        if (g_redirect_active && g_redirect_buf) {
+            if (g_redirect_len < CONSOLE_REDIRECT_BUF_SIZE - 1) {
+                g_redirect_buf[g_redirect_len++] = c;
+            }
+            console_unlock_irqrestore(&console_redirect_lock, rirq);
+            return;
         }
-        return;
+        console_unlock_irqrestore(&console_redirect_lock, rirq);
     }
 
     /* FIXED (v4.5.1): P0-SERIAL-MIRROR — echo the character to COM1 so
@@ -732,13 +758,13 @@ void console_write_ansi(const char *s) {
             if (*s == '?') { has_qmark = 1; s++; }
 
             while (*s >= '0' && *s <= '9') {
-                params[np] = params[np] * 10 + (*s - '0');
+                params[np] = (params[np] < 100000) ? (params[np] * 10 + (*s - '0')) : params[np]; /* FIXED v4.13.0: P2-33 saturate */
                 s++;
             }
             while (*s == ';' && np < 3) {
                 np++; s++;
                 while (*s >= '0' && *s <= '9') {
-                    params[np] = params[np] * 10 + (*s - '0');
+                    params[np] = (params[np] < 100000) ? (params[np] * 10 + (*s - '0')) : params[np]; /* FIXED v4.13.0: P2-33 saturate */
                     s++;
                 }
             }
@@ -1110,7 +1136,7 @@ void console_input_char(char c) {
     }
     if (esc_state == ESC_STATE_CSI) {
         if (c >= '0' && c <= '9') {
-            esc_params[esc_param_idx] = esc_params[esc_param_idx] * 10 + (c - '0');
+            esc_params[esc_param_idx] = (esc_params[esc_param_idx] < 100000) ? (esc_params[esc_param_idx] * 10 + (c - '0')) : esc_params[esc_param_idx]; /* FIXED v4.13.0: P2-33 */
             console_unlock_irqrestore(&inbuf_lock, irq);
             return;
         }

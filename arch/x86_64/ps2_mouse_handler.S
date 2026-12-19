@@ -20,6 +20,10 @@
     .extern g_lapic_vbase
 
 irq12_handler:
+    /* FIXED (v4.13.0): AUDIT-P1-2 — kernel entries must clear DF: a
+     * user task that ran `std` would otherwise make every kernel string
+     * primitive (rep movsb/movsq, memcpy) run backwards on this path. */
+    cld
     push %rax
     push %rbx
     push %rcx

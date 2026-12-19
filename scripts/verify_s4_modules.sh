@@ -148,7 +148,7 @@ fi
 
 # -------------------------------------------- boot 2: real `mod load`
 info "booting again and driving the serial shell: mod load /mod_hello.ko; mod list"
-python3 scripts/interactive_shell_test.py \
+python3 scripts/interactive_shell_test.py --user root \
     --accel "$SHELL_ACCEL" \
     --boot-timeout "$TIMEOUT" --total-timeout "$TIMEOUT" \
     --cmd "mod load /mod_hello.ko" --cmd "mod list" \

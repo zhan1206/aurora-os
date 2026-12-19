@@ -44,6 +44,10 @@
     .set TF_BYTES, 136
 
 syscall_entry:
+    /* FIXED (v4.13.0): AUDIT-P1-2 — kernel entries must clear DF: a
+     * user task that ran `std` would otherwise make every kernel string
+     * primitive (rep movsb/movsq, memcpy) run backwards on this path. */
+    cld
     /* swapgs to use kernel GS base (both bases hold the same per-CPU
      * address today, so this neither helps nor hurts; it is kept so the
      * GS:200/GS:208 accesses below use the documented per-CPU layout). */

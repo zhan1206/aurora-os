@@ -196,9 +196,9 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 | 能力系统 | `capability.c` | 基于能力的访问控制 |
 | 栈保护 | `stack_protect.c` | 栈金丝雀保护（`-fstack-protector-strong`） |
 | ASLR | `aslr.c` | 地址空间布局随机化（ChaCha20 CSPRNG，栈/mmap 随机化） |
-| Seccomp | `seccomp.c` | 系统调用访问控制（256 位位图过滤器） |
+| Seccomp | `seccomp.c` | 系统调用访问控制（384 位位图过滤器） |
 | SMAP/SMEP | `pagetable.c` | 内核访问保护（CR4 位 20/21），已启用，STAC/CLAC 框架已集成，user_access.h 集中化管理 (v4.2.7) |
-| 模块签名 | `module_sign.c` | 内核模块完整性验证演示（占位实现，XOR 哈希 + 硬编码密钥，尚未启用） |
+| 模块签名 | `module_sign.c` | 内核模块完整性验证（ECDSA P-256 签名验证，`MODULE_SIGN_CHECK` 默认启用；测试公钥见 `tools/keys/`） |
 
 ### 3.11 ELF 加载
 
@@ -326,7 +326,7 @@ AuroraOS 是一个基于 x86_64 架构的自主研发操作系统内核，采用
 | 进程调度 | vruntime 红黑树（min-vruntime 优先） | 全局就绪队列在 CPU0 上调度；AP 只停泊/响应中断 |
 | 文件系统 | VFS + RamFS + Ext2 | 抽象层支持多种文件系统，ext2 支持持久化 |
 | 块设备 | block_dev 抽象层 + ramdisk + VirtIO | 统一块设备接口，支持多种后端 |
-| 系统调用 | SYSCALL 指令 (MSR) + seccomp 过滤 | x86_64 快速系统调用标准，256 位位图过滤 |
+| 系统调用 | SYSCALL 指令 (MSR) + seccomp 过滤 | x86_64 快速系统调用标准，384 位位图过滤 |
 | 多核支持 | SMP + APIC + 原子自旋锁 | MADT 解析，lock cmpxchg 原子操作 |
 | 安全 | ASLR + 栈金丝雀 + NX + COW + seccomp | 多层防御纵深 |
 | 性能监控 | TSC 频率校准 + 8 类计数器 | 低开销内核性能分析 |
@@ -406,7 +406,7 @@ ASLR 随机化:
 - NX 位防止用户态代码执行
 - ASLR 地址空间布局随机化（栈/mmap 随机化，ChaCha20 CSPRNG，多源熵：TSC+RDRAND）
 - 栈金丝雀保护（`-fstack-protector-strong`，随机 canary 值）
-- Seccomp 系统调用过滤（256 位位图，拒绝返回 -EPERM）
+- Seccomp 系统调用过滤（384 位位图，拒绝返回 -EPERM）
 - 能力系统提供细粒度访问控制
 - ELF 入口点验证防止任意地址执行
 - ELF 段边界验证防止越界内存访问
@@ -481,7 +481,7 @@ ASLR 随机化:
 > 当前状态见 §1-§7 与 README/LIMITATIONS；例如"per-CPU rbtree""IPv6""110 syscall"等表述
 > 是当时的目标/状态，现状以代码为准（v4.7.5 起为 per-CPU 调度、AP 真实执行任务；v4.8.0 起 KASLR 已接线）。
 
-> **v4.0.0 里程碑 (2026-07-11)**: 主要功能已实现。PIE 支持、DHCP/DNS/HTTP 客户端、FAT32 LFN + squashfs、红黑树调度器、抢占式调度、NVMe 驱动、TCP 拥塞控制 + IPv6、用户态 ELF、110 个 POSIX 系统调用、DRM/KMS 框架、模块独立编译、26 组自测试、冒烟测试、回归测试框架已集成。多架构代码已准备但未集成到构建系统。
+> **v4.0.0 里程碑 (2026-07-11)**: 主要功能已实现。PIE 支持、DHCP/DNS/HTTP 客户端、FAT32 LFN + squashfs、红黑树调度器、抢占式调度、NVMe 驱动、TCP 拥塞控制 + IPv6、用户态 ELF、已调度 200 个系统调用编号（188 个共享名，详见 docs/api.md）、DRM/KMS 框架、模块独立编译、26 组自测试、冒烟测试、回归测试框架已集成。多架构代码已准备但未集成到构建系统。
 
 ### v4.0.0 里程碑 — 已集成功能
 - ✅ **PIE 支持**: 6 种重定位类型（R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/PC32/IRELATIVE），ASLR 随机基址，argv/envp 传递
@@ -496,7 +496,7 @@ ASLR 随机化:
 - ✅ **TCP 拥塞控制**: TCP Reno（慢启动/拥塞避免/快速重传/快速恢复），RTT 估算，窗口缩放。重传定时器已接入 PIT 中断处理（v4.2.8 修复） /* FIXED (v4.2.9): DOC-TCP-RENO */
 - ✅ **IPv6**: 链路本地地址（EUI-64），NDP 邻居发现，ICMPv6 Echo
 - ✅ **用户态 ELF**: auxv 向量，用户栈设置，16 字节对齐
-- ✅ **POSIX 系统调用**: 110 个系统调用，SYS_MAX_NUM=384
+- ✅ **POSIX 系统调用**: 200 个 dispatch 编号 / 188 个共享名，SYS_MAX_NUM=384
 - ✅ **DRM/KMS**: 帧缓冲管理，8×16 字体，双缓冲 flip，GOP 集成
 - ✅ **模块独立编译**: .km 格式，版本检查，依赖检查，Makefile 模板
 - ✅ **自测试**: 26 组测试（14→26），冒烟测试，回归测试框架（5 套件）

@@ -179,6 +179,25 @@ static uint32_t fat32_next_cluster(struct fat32_sb_info *sbi, uint32_t cluster) 
         return 0x0FFFFFFF; /* EOC */
     }
 
+    /* FIXED (v4.13.0): AUDIT-P2-25 — a volume whose FAT is too large to
+     * cache (fat_cache == NULL, FAT > 16 MiB) dereferenced NULL here.  Read
+     * the single FAT entry from the device instead. */
+    if (!sbi->fat_cache) {
+        uint32_t bps = sbi->bytes_per_sector;
+        if (!bps || bps > 4096) return 0x0FFFFFFF;
+        uint8_t *sec = (uint8_t *)kmalloc(bps);
+        if (!sec) return 0x0FFFFFFF;
+        uint64_t off = (uint64_t)cluster * 4;
+        uint64_t sec_no = (uint64_t)sbi->fat_start + off / bps;
+        uint32_t in_sec = (uint32_t)(off % bps);
+        if (read_sectors(sbi->bdev, sec_no, 1, sec, bps) < 0) {
+            kfree(sec);
+            return 0x0FFFFFFF;
+        }
+        uint32_t val = *(uint32_t *)(sec + in_sec);
+        kfree(sec);
+        return val & FAT32_CLUSTER_MASK;
+    }
     return sbi->fat_cache[cluster] & FAT32_CLUSTER_MASK;
 }
 
@@ -244,6 +263,17 @@ static int fat32_read_cluster_chain(struct fat32_sb_info *sbi,
  * @value: new FAT entry value
  * Returns 0 on success, negative on error.
  */
+/*
+ * FIXED (v4.13.0): AUDIT-P1-12 — a single lock for FAT-sector
+ * read-modify-write.  fat32_set_cluster() is reached under four unrelated
+ * locks (alloc, chain, per-inode io) and from several unlocked paths, so
+ * two writers touching the same 512-byte FAT sector (128 entries) could
+ * interleave read-read-write-write and lose one entry update (cross-linked
+ * or double-allocated clusters).  Order: alloc/chain/inode_io -> fat ->
+ * block device; no path takes one of the outer locks from inside.
+ */
+static sleep_mutex_t fat32_fat_lock = SLEEP_MUTEX_INIT("fat32_fat");
+
 static int fat32_set_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
                              uint32_t value) {
     /* FIXED (v4.6.0): RPT-§4.12 — same capacity bound as the read path. */
@@ -251,6 +281,11 @@ static int fat32_set_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
         return -EINVAL;
 
     value &= FAT32_CLUSTER_MASK;
+
+    uint8_t *buf = (uint8_t *)kmalloc(sbi->bytes_per_sector);
+    if (!buf) return -ENOMEM;
+
+    sleep_mutex_lock(&fat32_fat_lock);
 
     /* Update cache if present */
     if (sbi->fat_cache) {
@@ -263,30 +298,29 @@ static int fat32_set_cluster(struct fat32_sb_info *sbi, uint32_t cluster,
                           (fat_offset / sbi->bytes_per_sector);
     uint32_t offset_in_sector = (uint32_t)(fat_offset % sbi->bytes_per_sector);
 
-    uint8_t *buf = (uint8_t *)kmalloc(sbi->bytes_per_sector);
-    if (!buf) return -ENOMEM;
-
+    int __rc = 0;
     for (uint8_t fat = 0; fat < sbi->num_fats; fat++) {
         uint64_t sec = fat_sector + (uint64_t)fat * sbi->sectors_per_fat;
 
         /* Read-modify-write */
         if (read_sectors(sbi->bdev, sec, 1, buf,
                          sbi->bytes_per_sector) < 0) {
-            kfree(buf);
-            return -EIO;
+            __rc = -EIO;
+            break;
         }
 
         *(uint32_t *)(buf + offset_in_sector) = value;
 
         if (write_sectors(sbi->bdev, sec, 1, buf,
                           sbi->bytes_per_sector) < 0) {
-            kfree(buf);
-            return -EIO;
+            __rc = -EIO;
+            break;
         }
     }
 
+    sleep_mutex_unlock(&fat32_fat_lock);
     kfree(buf);
-    return 0;
+    return __rc;
 }
 
 /*
@@ -346,6 +380,7 @@ static sleep_mutex_t fat32_dir_lock_ = SLEEP_MUTEX_INIT("fat32_dir");
  * must be a blocking mutex too.
  */
 static sleep_mutex_t fat32_fsinfo_lock = SLEEP_MUTEX_INIT("fat32_fsinfo");
+
 
 /*
  * FIXED (v4.11.0): P1-20 — per-inode write serialization without a spinlock.
@@ -1816,7 +1851,14 @@ static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
 
     uint8_t *dir_buf = (uint8_t *)kmalloc(cluster_size);
     if (!dir_buf) return -ENOMEM;
+    /* FIXED (v4.13.0): AUDIT-P1-13 — the directory-sector read-modify-write
+     * must serialize with other directory writers; it used to run only under
+     * the per-INODE io lock, so two files in the same directory could each
+     * read the directory cluster, update their own 32-byte slot and write it
+     * back, silently losing the other's size/first-cluster update. */
+    fat32_dir_lock_acq();
     if (read_cluster(sbi, info->parent_cluster, dir_buf) < 0) {
+        fat32_dir_lock_rel();
         kfree(dir_buf);
         return -EIO;
     }
@@ -1825,6 +1867,7 @@ static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
         (struct fat32_dir_entry *)(dir_buf + info->dir_entry_offset);
     if (de->name[0] == 0x00 || de->name[0] == 0xE5 ||
         de->attr == ATTR_LFN || (de->attr & ATTR_DIRECTORY)) {
+        fat32_dir_lock_rel();
         kfree(dir_buf);
         return -EIO;
     }
@@ -1836,6 +1879,7 @@ static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
     }
 
     int rc = write_cluster(sbi, info->parent_cluster, dir_buf);
+    fat32_dir_lock_rel();
     kfree(dir_buf);
     return rc;
 }

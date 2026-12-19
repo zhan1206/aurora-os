@@ -1966,6 +1966,13 @@ int exec_elf_argv(const char *path, char *const argv[], char *const envp[]) {
     kfree(phdrs);
     vfs_close(f);
 
+    /* FIXED (v4.13.0): AUDIT-P2-34 — the loader registers VMAs on `current`
+     * (the shell task) as it maps segments; when loading fails part-way those
+     * nodes stayed on the task forever (one leak per failed exec).  Detach
+     * the old list, free the partially built one on failure and restore. */
+    struct vm_area *saved_vmas = current->vm_areas;
+    current->vm_areas = NULL;
+
     uint64_t new_pml4 = 0;
     uint64_t stack = 0;
     void *entry;
@@ -1987,6 +1994,11 @@ int exec_elf_argv(const char *path, char *const argv[], char *const envp[]) {
     if (has_interp) {
         entry = exec_elf_interp(path, interp_path, &stack, &new_pml4,
                                 use_argv, envp);
+        if (!entry) {
+            elf_free_vma_list(current->vm_areas);
+            current->vm_areas = saved_vmas;
+            return -1;
+        }
     } else {
         /* FIXED (v4.6.0): RPT-§10.8 — no explicit clone here; elf_load_core
          * allocates the address space itself (the old clone leaked a PML4 on
@@ -1994,10 +2006,19 @@ int exec_elf_argv(const char *path, char *const argv[], char *const envp[]) {
         new_pml4 = 0;
         entry = elf_load_pie(path, use_argv, envp, &new_pml4, &stack);
         if (!entry) {
+            elf_free_vma_list(current->vm_areas);
+            current->vm_areas = saved_vmas;
             return -1;
         }
     }
-    if (!entry) return -1;
+    if (!entry) {
+        elf_free_vma_list(current->vm_areas);
+        current->vm_areas = saved_vmas;
+        return -1;
+    }
+    /* Success: the new image's VMAs replace the old list (same contract as
+     * exec_elf_replace). */
+    elf_free_vma_list(saved_vmas);
 
     int pid = create_user_task_from_entry((void (*)(void))entry,
                                           new_pml4, stack);

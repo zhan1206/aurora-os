@@ -295,6 +295,7 @@ struct unix_sock *unix_socket_create(int type) {
     sk->read_open  = 1;
     sk->write_open = 1;
     sk->refcount   = 1;  /* FIXED (v4.3.3): UNIX-001 — ownership reference */
+    sk->owner_refs = 1;  /* FIXED (v4.13.0): AUDIT-P0-4 — one owner reference */
     sk->magic      = UNIX_SOCK_MAGIC;  /* FIXED (v4.3.9): BOOT-03 */
     spin_init(&sk->lock);
 
@@ -1021,17 +1022,25 @@ void unix_close(struct unix_sock *sk) {
      * while the peer's close still needs it (the UAF the audit reported on
      * the old unconditional teardown). */
     if (!sk || sk->magic != UNIX_SOCK_MAGIC) return;
+    /* Self operation reference: keeps the object alive through the whole
+     * teardown even if another CPU drops the last in-flight op reference. */
     unix_sock_get(sk);
 
-    /* FIXED (v4.9.3): UNIX-CLOSE-REF — POSIX close() only drops THIS
-     * descriptor's reference.  dup()/fork() add one reference each
-     * (unix_socket_fork()), and the connection (peer link, open flags,
-     * buffers) must survive until the LAST descriptor is closed.  The old
-     * code tore the peer link down on every close, so close(dup(fd)) split
-     * a live connection. */
-    if (__sync_sub_and_fetch(&sk->refcount, 1) != 1) {
-        /* Not the last owner: just drop the self reference and keep the
-         * socket connected. */
+    /* FIXED (v4.13.0): AUDIT-P0-4 — POSIX close() only drops THIS
+     * descriptor's OWNERSHIP reference.  dup()/fork() add one owner
+     * reference each (unix_socket_fork()), and the connection (peer link,
+     * open flags, buffers) must survive until the LAST owner closes.  The
+     * old code keyed on the COMBINED refcount: a thread mid-recv/send/accept
+     * held a temporary reference, so the last fd close saw refcount != 1,
+     * skipped teardown entirely (leaving the peer's reverse pointer alive),
+     * and the later op unix_sock_put() then freed the socket with peer
+     * pointers and open flags untouched — the peer kept sending into freed
+     * memory.  Teardown now triggers exactly when the last OWNER is gone,
+     * whether or not operations are still in flight; the object itself is
+     * freed when the combined reference count reaches zero. */
+    int last_owner = (__sync_sub_and_fetch(&sk->owner_refs, 1) == 0);
+    (void)__sync_sub_and_fetch(&sk->refcount, 1);   /* drop the owner's ref */
+    if (!last_owner) {
         unix_sock_put(sk);
         return;
     }
@@ -1098,30 +1107,11 @@ void unix_close(struct unix_sock *sk) {
         struct unix_sock *child = pending;
         pending = child->next;
         child->next = NULL;
-
-        struct unix_sock *cp = NULL;
-        spin_lock(&child->lock);
-        cp = child->peer;
-        if (cp) unix_sock_get(cp);
-        child->peer = NULL;
-        child->read_open = 0;
-        child->write_open = 0;
-        child->state = UNIX_CLOSED;
-        unix_wake_all(&child->blocked_readers);
-        unix_wake_all(&child->blocked_writers);
-        spin_unlock(&child->lock);
-
-        if (cp) {
-            spin_lock(&cp->lock);
-            if (cp->peer == child) cp->peer = NULL;
-            cp->read_open = 0;
-            cp->write_open = 0;
-            unix_wake_all(&cp->blocked_readers);
-            unix_wake_all(&cp->blocked_writers);
-            spin_unlock(&cp->lock);
-            unix_sock_put(cp);
-        }
-        unix_sock_put(child);
+        /* FIXED (v4.13.0): AUDIT-P0-4 — close the never-accepted child
+         * through the ownership-aware close path (drops its queue owner
+         * reference, detaches its peer, wakes waiters, frees when no op
+         * references remain). */
+        unix_close(child);
     }
 
     /* 5. Drop the self reference taken above (frees when no peer temporary
@@ -1189,6 +1179,7 @@ void unix_task_exit(struct task_struct *t) {
 int unix_socket_fork(struct unix_sock *sock) {
     if (!sock) return -EINVAL;
     unix_sock_get(sock);  /* Child inherits reference */
+    __sync_fetch_and_add(&sock->owner_refs, 1);  /* FIXED (v4.13.0): P0-4 */
     return 0;
 }
 

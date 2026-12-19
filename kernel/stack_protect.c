@@ -62,6 +62,11 @@ static inline uint64_t sp_mix(uint64_t a, uint64_t b) {
  * Initialization
  * ================================================================ */
 
+/* FIXED (v4.13.0): AUDIT-P1-1 — with -mstack-protector-guard=global the
+ * compiler reads __stack_chk_guard directly; a function that overwrites the
+ * guard must not itself be stack-protected (its epilogue would compare the
+ * old canary against the newly written guard and panic). */
+__attribute__((no_stack_protector))
 void stack_protect_init(void) {
     uint64_t tsc0 = sp_rdtsc();
 
@@ -130,6 +135,7 @@ void stack_protect_init(void) {
 /* Called by GCC-generated code when a stack buffer overflow corrupts the
  * canary.  The stack may be compromised, so only panic's emergency output is
  * used (no formatting of attacker-influenced data). */
+__attribute__((no_stack_protector))
 void __stack_chk_fail(void) {
     extern void panic(const char *fmt, ...);
     panic("Stack smashing detected: kernel stack canary corrupted (buffer overflow?)");

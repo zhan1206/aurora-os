@@ -88,6 +88,8 @@ def main():
                          "(a real power cut, no flush, no shutdown)")
     ap.add_argument("--boot-timeout", type=float, default=600.0)
     ap.add_argument("--user", default="guest")
+    ap.add_argument("--password", default="aurora",
+                    help="root password when --user root (default aurora)")
     ap.add_argument("--qemu-arg", action="append", default=[])
     args = ap.parse_args()
 
@@ -105,7 +107,13 @@ def main():
             print("FAIL: no login prompt")
             return 3
         ser.send_slow(args.user + "\n")
-        if not ser.wait_for("guest@aurora", 90):
+        if args.user == "root":
+            # FIXED (v4.13.0): AUDIT-P1-4
+            if not ser.wait_for("Password:", 30):
+                print("FAIL: no password prompt")
+                return 3
+            ser.send_slow(args.password + "\n")
+        if not ser.wait_for(args.user + "@aurora", 90):
             print("FAIL: no shell prompt")
             return 3
 

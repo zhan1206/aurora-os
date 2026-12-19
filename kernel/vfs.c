@@ -723,6 +723,13 @@ restart_path:
     {
         struct dentry *cur = root_dentry;
         int cur_ref_held = 0;      /* is `cur` pinned by our path reference? */
+        /* FIXED (v4.13.0): AUDIT-P1-16 — an inode reference pinning
+         * cur->inode while the walk uses it without vfs_lock (filesystem
+         * lookup callback, symlink_target / is_dir reads after unlock).
+         * Without it, a concurrent unlink/rmdir invalidated the dentry,
+         * cleared child->inode and vfs_iput() freed the inode under us. */
+        struct inode *cur_ino_pin = NULL;
+        struct inode *old_ino_pin = NULL;
         int depth = 0;
         const char *p = path + 1;  /* skip leading '/' */
 
@@ -762,10 +769,17 @@ restart_path:
                     if (track_parent && par->refcount < 0x7FFFFFFF)
                         par->refcount++;
                     if (cur_ref_held && cur->refcount > 0) cur->refcount--;
+                    old_ino_pin = cur_ino_pin;
+                    cur_ino_pin = NULL;
+                    if (par->inode) {
+                        inode_ref_locked(par->inode);
+                        cur_ino_pin = par->inode;
+                    }
                     cur = par;
                     cur_ref_held = track_parent;
                 }
                 vfs_unlock();
+                if (old_ino_pin) vfs_iput(old_ino_pin);
                 continue;
             }
             if (special == 2) {
@@ -785,7 +799,11 @@ restart_path:
             vfs_lock();
             struct dentry *child = dentry_lookup_child(cur, name);
 
-            if (child && child->inode && (child->flags & DENTRY_FLAG_RESOLVING)) {
+            /* FIXED (v4.13.0): AUDIT-P2-18 — also wait while a NEGATIVE
+             * dentry is being resolved: the old `child->inode &&` test let a
+             * second lookup run the filesystem callback concurrently on the
+             * same not-yet-populated dentry (two inodes created, one leaked). */
+            if (child && (child->flags & DENTRY_FLAG_RESOLVING)) {
                 /* FIXED (v4.5.0): P1-LOOKUP-RACE — another task is inside the
                  * filesystem lookup callback for this dentry; handing out the
                  * half-initialized inode is a use-after-init bug.  Bounded
@@ -824,8 +842,14 @@ restart_path:
                 lru_touch(child);
                 if (child->refcount < 0x7FFFFFFF) child->refcount++;
                 if (cur_ref_held && cur->refcount > 0) cur->refcount--;
+                /* FIXED (v4.13.0): AUDIT-P1-16 — pin the inode itself, not
+                 * only its dentry; see cur_ino_pin. */
+                inode_ref_locked(child->inode);
+                old_ino_pin = cur_ino_pin;
+                cur_ino_pin = child->inode;
                 resolved_inode = child->inode;
                 vfs_unlock();
+                if (old_ino_pin) vfs_iput(old_ino_pin);
                 cur = child;
                 cur_ref_held = 1;
             } else {
@@ -877,8 +901,13 @@ restart_path:
                 struct inode *ino = child->inode;
                 inode_bind_locked(child, ino);
                 if (cur_ref_held && cur->refcount > 0) cur->refcount--;
+                /* FIXED (v4.13.0): AUDIT-P1-16 — pin the freshly bound inode */
+                inode_ref_locked(ino);
+                old_ino_pin = cur_ino_pin;
+                cur_ino_pin = ino;
                 resolved_inode = ino;
                 vfs_unlock();
+                if (old_ino_pin) vfs_iput(old_ino_pin);
                 cur = child;
                 cur_ref_held = 1;
             }
@@ -932,6 +961,7 @@ restart_path:
                     vfs_unlock();
                     cur_ref_held = 0;
                 }
+                if (cur_ino_pin) { vfs_iput(cur_ino_pin); cur_ino_pin = NULL; }
                 memcpy(pathbuf, newbuf, nlen + 1);
                 path = pathbuf;
                 goto restart_path;
@@ -955,6 +985,7 @@ restart_path:
             if (cur->refcount > 0) cur->refcount--;
             vfs_unlock();
         }
+        if (cur_ino_pin) { vfs_iput(cur_ino_pin); cur_ino_pin = NULL; }
         return result;
 
     fail:
@@ -963,6 +994,7 @@ restart_path:
             if (cur->refcount > 0) cur->refcount--;
             vfs_unlock();
         }
+        if (cur_ino_pin) { vfs_iput(cur_ino_pin); cur_ino_pin = NULL; }
         return NULL;
     }
 }
@@ -1002,6 +1034,19 @@ static int vfs_access_bits(const struct inode *inode) {
     if ((int)t->euid == inode->uid) return (inode->mode >> 6) & 7;
     if ((int)t->egid == inode->gid) return (inode->mode >> 3) & 7;
     return inode->mode & 7;
+}
+
+/*
+ * FIXED (v4.13.0): AUDIT-P1-15 — directory mutation authority.  The mode
+ * bits were only enforced by vfs_open(); mkdir/unlink/rmdir/rename/create
+ * never looked at the parent directory at all, so any euid could create or
+ * delete entries in a 0555 directory or unlink a mode-0000 file.
+ * POSIX requires write AND search permission on the containing directory.
+ */
+int vfs_dir_writable(const struct inode *dir) {
+    if (!dir || !dir->is_dir) return 0;
+    int bits = vfs_access_bits(dir);
+    return (bits & 3) == 3;   /* W | X */
 }
 
 struct file *vfs_open(const char *path, int flags) {
@@ -1353,6 +1398,8 @@ int vfs_mkdir(const char *path) {
     int ret = -1;
     if (!parent->is_dir) {
         vfs_set_errno(ENOTDIR);
+    } else if (!vfs_dir_writable(parent)) {
+        vfs_set_errno(EACCES);      /* FIXED (v4.13.0): AUDIT-P1-15 */
     } else if (!parent->ops || !parent->ops->mkdir) {
         vfs_set_errno(EROFS);
     } else {
@@ -1414,6 +1461,11 @@ int vfs_symlink(const char *target, int tlen, const char *linkpath) {
     if (!parent->is_dir) {
         vfs_iput(parent);
         vfs_set_errno(ENOTDIR);
+        return -1;
+    }
+    if (!vfs_dir_writable(parent)) {   /* FIXED (v4.13.0): AUDIT-P1-15 */
+        vfs_iput(parent);
+        vfs_set_errno(EACCES);
         return -1;
     }
     if (!parent->ops || !parent->ops->create) {
@@ -1486,6 +1538,8 @@ int vfs_rmdir(const char *path) {
     int ret = -1;
     if (!parent->is_dir) {
         vfs_set_errno(ENOTDIR);
+    } else if (!vfs_dir_writable(parent)) {
+        vfs_set_errno(EACCES);      /* FIXED (v4.13.0): AUDIT-P1-15 */
     } else if (!parent->ops || !parent->ops->rmdir) {
         vfs_set_errno(EROFS);
     } else {
@@ -1534,6 +1588,8 @@ int vfs_unlink(const char *path) {
     int ret = -1;
     if (!parent->is_dir) {
         vfs_set_errno(ENOTDIR);
+    } else if (!vfs_dir_writable(parent)) {
+        vfs_set_errno(EACCES);      /* FIXED (v4.13.0): AUDIT-P1-15 */
     } else if (!parent->ops || !parent->ops->unlink) {
         vfs_set_errno(EROFS);
     } else {
@@ -1640,6 +1696,8 @@ int vfs_rename(const char *oldpath, const char *newpath) {
         vfs_set_errno(EXDEV);
     } else if (!olddir->is_dir || !newdir->is_dir) {
         vfs_set_errno(ENOTDIR);
+    } else if (!vfs_dir_writable(olddir) || !vfs_dir_writable(newdir)) {
+        vfs_set_errno(EACCES);      /* FIXED (v4.13.0): AUDIT-P1-15 */
     } else if (!olddir->ops || !olddir->ops->rename) {
         vfs_set_errno(EROFS);
     } else {
@@ -1670,6 +1728,13 @@ int vfs_chmod(const char *path, int mode) {
     struct inode *inode = vfs_lookup_ref(path);
     if (!inode) {
         vfs_set_errno(ENOENT);
+        return -1;
+    }
+    /* FIXED (v4.13.0): AUDIT-P1-15 — only root or the file owner may change
+     * a file's mode; vfs_chmod had no check at all. */
+    if (current && current->euid != 0 && (int)current->euid != inode->uid) {
+        vfs_iput(inode);
+        vfs_set_errno(EPERM);
         return -1;
     }
 

@@ -4,7 +4,14 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 make iso > build/iso9.log 2>&1
-echo "ISO_EXIT=$?"
+ISO_EXIT=$?
+echo "ISO_EXIT=$ISO_EXIT"
+# FIXED (v4.13.0): AUDIT-P1-23 — fail closed when the ISO build fails; the
+# old script ignored the exit status and could report PASS on a stale os.iso.
+if [ "$ISO_EXIT" -ne 0 ]; then
+    echo "RESULT: FAIL (ISO build failed, exit=$ISO_EXIT)"
+    exit 1
+fi
 timeout 240 qemu-system-x86_64 -m 256M -cdrom os.iso -nographic -no-reboot > build/qemu_full.log 2>&1
 echo "QEMU done"
 echo "--- 关键标记 ---"

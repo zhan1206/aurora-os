@@ -131,7 +131,10 @@ static struct inode *procfs_alloc_inode(const char *name, int type, int is_dir,
     inode->priv     = data;
     inode->is_dir   = is_dir;
     inode->ops      = is_dir ? &procfs_dir_ops : &procfs_file_ops;
+    /* FIXED (v4.13.0): AUDIT-P2-20 — /proc/kmsg exposes the raw kernel log
+     * (including %p pointer values); keep it root-only instead of 0444. */
     inode->mode     = is_dir ? 0555 : 0444;
+    if (!is_dir && name && strcmp(name, "kmsg") == 0) inode->mode = 0400;
     inode->nlink    = is_dir ? 2 : 1;
     inode->refcount = 1;                 /* creation reference */
     inode->dev      = PROCFS_DEV_ID;

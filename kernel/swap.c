@@ -131,6 +131,11 @@ static int swap_try_pte(uint64_t vaddr) {
     uint64_t vflags = vma_flags_at(current, vaddr);
     if (!vflags) return 0;                        /* not in a VMA */
     if (vflags & (VM_SHM | VM_GROWSDOWN)) return 0;
+    /* FIXED (v4.13.0): AUDIT-P1-7 — only anonymous private pages are
+     * swappable.  A file-backed MAP_SHARED VMA (vm_file/vm_shared set) has
+     * no write-back path out of the swap slot, so swapping it out silently
+     * lost dirty data. */
+    if (!vma_is_anonymous_at(current, vaddr)) return 0;
 
     /* Allocate the slot and copy the page contents.  The page is writable by
      * this process, so a concurrent writer could race with the copy; the
@@ -269,7 +274,11 @@ int swap_in(uint64_t vaddr) {
     /* Restore the recorded protection: RW only if it was writable, NX only if
      * it was non-executable.  USER is always set (swap entries only come from
      * user pages). */
-    uint64_t restore = PTE_PRESENT | PTE_USER;
+    /* FIXED (v4.13.0): AUDIT-P2-6 — honour the USER flag recorded in the
+     * swap entry: mprotect(PROT_NONE) clears it (a swapped page must stay
+     * inaccessible after page-in). */
+    uint64_t restore = PTE_PRESENT;
+    if (pte & PTE_SWAP_USER_FLAG) restore |= PTE_USER;
     if (pte & PTE_SWAP_RW_FLAG) restore |= PTE_RW;
     if (pte & PTE_SWAP_NX_FLAG) restore |= PTE_NX;
     uint64_t new_pte = ((uint64_t)(uintptr_t)new_page & PTE_ADDR_MASK) | restore;

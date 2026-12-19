@@ -377,6 +377,10 @@ int pthread_create(pthread_t *tid, const pthread_attr_t *attr,
      * 两边一致。
      */
     s->self_tid = (int)pid;
+    /* FIXED (v4.13.0): AUDIT-P1-19 — an attr-detached thread had no reap_tid,
+     * so pth_sweep_detached() never reaped it: its kernel task and slot
+     * leaked until PTHREAD_MAX creations failed with EAGAIN. */
+    if (s->detached) s->reap_tid = (int)pid;
     if (tid) *tid = (pthread_t)pid;
     return 0;
 }
@@ -730,15 +734,25 @@ int pthread_barrier_destroy(pthread_barrier_t *b) { (void)b; return 0; }
 
 int pthread_barrier_wait(pthread_barrier_t *b) {
     if (!b) return PTHREAD_EINVAL;
+    /*
+     * FIXED (v4.13.0): AUDIT-P1-18 — read the generation BEFORE bumping the
+     * count.  The old order (count++ then seq read) let a preempted thread
+     * read the NEXT generation after the last arriver had already reset the
+     * count and moved seq on: it then waited for a generation change that
+     * nobody could produce until it arrived again — a barrier-reuse
+     * deadlock.  Also publish the reset with an atomic store before the seq
+     * bump (release) so a waiter never observes seq advanced with a stale
+     * non-zero count.
+     */
+    int seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
     unsigned idx = __atomic_fetch_add(&b->count, 1, __ATOMIC_ACQ_REL);
     if (idx + 1 == b->total) {
         /* 最后一个到达者：重置计数、推进代次、唤醒所有人。 */
-        b->count = 0;
+        __atomic_store_n(&b->count, 0, __ATOMIC_RELAXED);
         __atomic_fetch_add(&b->seq, 1, __ATOMIC_RELEASE);
         futex_wake((int *)&b->seq, 0x7FFFFFFF);
         return 0;                            /* 该线程返回 -1 以外的特殊值无必要 */
     }
-    int seq = __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE);
     while (__atomic_load_n(&b->seq, __ATOMIC_ACQUIRE) == seq) {
         futex_wait((int *)&b->seq, seq, -1);
     }
@@ -766,6 +780,10 @@ int pthread_key_delete(int key) {
     if (key < 0 || key >= PTHREAD_KEYS_MAX) return PTHREAD_EINVAL;
     slot_lock();
     g_key_dtor[key] = 0;
+    /* FIXED (v4.13.0): AUDIT-P2-41 — drop every thread's value for the key;
+     * a value left in a slot reappeared for a later thread that was assigned
+     * the recycled key number. */
+    for (int i = 0; i < PTHREAD_MAX; i++) g_slots[i].tsd[key] = 0;
     /* 游标回退到最低的空闲 key（只影响后续分配顺序，不改变已发出的编号）。 */
     int lowest_free = g_next_key;
     for (int k = 0; k < g_next_key; k++) {

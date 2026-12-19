@@ -86,6 +86,12 @@ jobs:
           bash scripts/check_header_includes.sh
           bash scripts/check_static_vs_header.sh
           bash scripts/audit_changelog.sh
+          # FIXED (v4.13.0): AUDIT-P2-45 — the four lightweight local gates
+          # were never wired into CI (they all pass in a few seconds).
+          bash scripts/check_eol.sh
+          python3 scripts/check_syscall_abi.py
+          python3 scripts/check_doc_links.py
+          python3 scripts/verify_workflow.py
 
       # FIXED (v4.6.0): RPT-§16.1 — the count gate only printed a WARN.
       - name: Verify selftest count

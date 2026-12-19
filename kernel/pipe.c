@@ -774,13 +774,15 @@ int pipe_lifetime_selftest(void) {
      * buffer as a user pointer (the kernel stack is not one). */
     int fds[2];
     if (pipe_create_internal(fds) == 0) {
-        struct file *wf = (struct file *)fd_get(current, fds[1]);
-        struct file *rf = (struct file *)fd_get(current, fds[0]);
+        struct file *wf = fd_get_file(current, fds[1]);
+        struct file *rf = fd_get_file(current, fds[0]);
         const char *wbuf = "M5OK";
         char rbuf[8];
         memset(rbuf, 0, sizeof(rbuf));
         ssize_t wn = wf ? vfs_write(wf, wbuf, 4) : -1;
         ssize_t rn = rf ? vfs_read(rf, rbuf, 4) : -1;
+        fd_put_file(wf);
+        fd_put_file(rf);
         selftest_check("M5: data intact after pipe churn",
                        wn == 4 && rn == 4 && memcmp(wbuf, rbuf, 4) == 0);
         fd_close(current, fds[0]);

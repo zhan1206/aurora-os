@@ -512,14 +512,16 @@ static void tlb_defer_enqueue(uint64_t pa, const struct tlb_flush_fail *fail) {
  */
 void pagetable_tlb_defer_stats(uint64_t *leaked, uint64_t *released,
                                int *pending, int *capacity) {
-    uint64_t irq = irq_save();
+    /* FIXED (v4.13.0): verification report §7 #3 — same acquire order as
+     * the enqueue/drain paths (lock, then mask interrupts). */
     spin_lock(&tlb_defer_lock);
+    uint64_t irq = irq_save();
     if (leaked)   *leaked   = tlb_defer_leaked;
     if (released) *released = tlb_defer_released;
     if (pending)  *pending  = tlb_defer_count;
     if (capacity) *capacity = TLB_DEFER_MAX;
-    spin_unlock(&tlb_defer_lock);
     irq_restore(irq);
+    spin_unlock(&tlb_defer_lock);
 }
 
 /* Release every queued page whose required full flushes have been proved. */
@@ -930,6 +932,9 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
             tlb_release_or_defer(old_page, &flush_fail);
         }
     } else {
+        /* FIXED (v4.13.0): AUDIT-P1-6 — overwriting a swap PTE replaces the
+         * mapping; release the swap slot it encoded or the slot leaks. */
+        if (swap_pte_is_swap(old_pte)) swap_slot_release_pte(old_pte);
         invlpg(vaddr);
     }
 
@@ -1258,7 +1263,22 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
     }
 
     uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
-    if (!(pt[pt_idx] & PTE_PRESENT)) goto out;
+    if (!(pt[pt_idx] & PTE_PRESENT)) {
+        /* FIXED (v4.13.0): AUDIT-P1-6 — a non-present leaf can be a SWAP
+         * entry (swap-out keeps the mapping as a swap PTE).  The old code
+         * treated it as a hole: the PTE stayed behind across munmap /
+         * MAP_FIXED, so the next page fault re-installed the page from swap
+         * (mapping resurrected after munmap) and the slot was never freed
+         * (64-slot leak).  Drop the swap entry and release its slot. */
+        uint64_t swap_pte = pt[pt_idx];
+        if (swap_pte_is_swap(swap_pte)) {
+            pt[pt_idx] = 0;
+            invlpg(vaddr);
+            (void)smp_tlb_shootdown_ex(0, vaddr, &unmap_flush);
+            swap_slot_release_pte(swap_pte);
+        }
+        goto out;
+    }
 
     /* Clear the PTE and flush TLB on all CPUs.
      *
@@ -1501,6 +1521,21 @@ int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
              * page. */
             uint64_t nv = (old & (PTE_ADDR_MASK | PTE_ACCESSED | PTE_DIRTY)) |
                           new_flags;
+            if (nv != old) {
+                *slot = nv;
+                changed++;
+            }
+        } else if (swap_pte_is_swap(old)) {
+            /* FIXED (v4.13.0): AUDIT-P2-6 — a swapped-out page kept its old
+             * protection in the swap entry low bits, so mprotect() silently
+             * reverted when the page was later paged in.  Rewrite those bits
+             * (USER / RW / NX), keeping the slot index untouched. */
+            uint64_t nv = old & ~(uint64_t)(PTE_SWAP_USER_FLAG |
+                                            PTE_SWAP_RW_FLAG |
+                                            PTE_SWAP_NX_FLAG);
+            if (new_flags & PTE_USER) nv |= PTE_SWAP_USER_FLAG;
+            if (new_flags & PTE_RW)   nv |= PTE_SWAP_RW_FLAG;
+            if (new_flags & PTE_NX)   nv |= PTE_SWAP_NX_FLAG;
             if (nv != old) {
                 *slot = nv;
                 changed++;
@@ -2267,6 +2302,29 @@ uint64_t vma_flags_at(struct task_struct *task, uint64_t addr) {
 }
 
 /*
+ * FIXED (v4.13.0): AUDIT-P1-7 — swap-out is only valid for anonymous pages.
+ * A file-backed mapping (MAP_PRIVATE or MAP_SHARED) has a backing store the
+ * swap path cannot write back (MAP_SHARED dirty pages would silently stay in
+ * the swap slot while the file on disk never sees them).  Returns 1 only for
+ * a VMA with addr inside it and no vm_file / vm_shared.
+ */
+int vma_is_anonymous_at(struct task_struct *task, uint64_t addr) {
+    if (!task) return 0;
+    int anon = 0;
+    spin_lock((spinlock_t *)&task->vma_lock);
+    struct vm_area *vma = task->vm_areas;
+    while (vma) {
+        if (addr >= vma->vm_start && addr < vma->vm_end) {
+            anon = (vma->vm_file == NULL && !vma->vm_shared);
+            break;
+        }
+        vma = vma->next;
+    }
+    spin_unlock((spinlock_t *)&task->vma_lock);
+    return anon;
+}
+
+/*
  * vma_register: Register a new VMA for a task.  The range [start, end)
  * must be page-aligned and within user space.
  *
@@ -2376,14 +2434,23 @@ int vma_set_prot_range(struct task_struct *task, uint64_t start, uint64_t end,
             v->next = nn;
             v = nn;
         } else {
-            /* Head [vm_start, end) gets the new protection. */
+            /* Head [vm_start, end) gets the new protection.
+             * FIXED (v4.13.0): AUDIT-P1-5 — the new protection used to be
+             * written to v AFTER v had been advanced past `end` (v became
+             * [end, vm_end), outside the requested range), while the new head
+             * node nn kept the OLD flags.  A single-page mprotect therefore
+             * marked the whole tail read-only in the VMA table while leaving
+             * its PTEs writable (or, upgrading, granted write permission to
+             * the part outside the range).  Write the new flags to nn and
+             * leave the remainder v untouched. */
             *nn = *v;
             nn->vm_end = end;
+            nn->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
+                           | perm;
             nn->next = v->next;
             v->vm_start = end;
             v->next = nn;
-            v->vm_flags = (v->vm_flags & ~(uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
-                          | perm;
+            v = nn;
         }
         continue;
     }

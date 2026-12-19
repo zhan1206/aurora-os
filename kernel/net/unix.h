@@ -126,7 +126,10 @@ struct unix_sock {
     spinlock_t       lock;
     int              read_open;        /* 1 = read side still open */
     int              write_open;       /* 1 = write side still open */
-    int              refcount;         /* FIXED (v4.3.3): UNIX-001 — atomic refcount */
+    int              refcount;         /* FIXED (v4.3.3): UNIX-001 — atomic refcount (owner + op refs) */
+    int              owner_refs;       /* FIXED (v4.13.0): AUDIT-P0-4 — fd/queue ownership references;
+                                        * teardown keys on this reaching 0, independent of in-flight
+                                        * operation references (refcount - owner_refs). */
 
     /* FIXED (v4.3.9): BOOT-03 — Magic value to prevent type confusion.
      * fd_to_unix_sock() validates this magic before casting an fd entry

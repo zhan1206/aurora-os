@@ -50,10 +50,15 @@ static volatile int g_task_count = 0;
  * told callers to expect a permanent failure and made heavy-but-legitimate
  * thread loads look like an OOM.  EAGAIN is the retryable answer.
  */
-static volatile int g_create_task_errno = ENOMEM;
+/* FIXED (v4.13.0): verification report §7 #2 — one per CPU: two CPUs
+ * failing create_task() concurrently used to overwrite each other's reason,
+ * so fork() could report ENOMEM for an admission-control EAGAIN. */
+static volatile int g_create_task_errno[MAX_CPUS];
 
 int sched_create_task_errno(void) {
-    return g_create_task_errno;
+    int c = current_cpu_id();
+    if (c < 0 || c >= MAX_CPUS) c = 0;
+    return g_create_task_errno[c];
 }
 
 
@@ -86,6 +91,14 @@ static void kernel_stack_guard(void *stack_base, int enable) {
  * External declarations
  * ================================================================ */
 extern void context_switch(uint64_t **old_rsp_ptr, uint64_t *new_rsp);
+
+/* FIXED (v4.13.0): AUDIT-P1-8 — per-CPU slot holding the (prev, next) pair
+ * across context_switch; consumed by sched_finish_switch() on the incoming
+ * task's stack.  See the long note at the switch site in schedule(). */
+static struct task_struct *sched_switch_prev[MAX_CPUS];
+static struct task_struct *sched_switch_next[MAX_CPUS];
+struct task_struct *sched_finish_switch(void);
+void sched_release_prev(struct task_struct *old);
 
 /* ================================================================
  * FIXED (v4.6.0): RPT-§6.1 — FPU/SSE state preservation.
@@ -247,11 +260,13 @@ static void sched_process_exit_pending(int cpu_id) {
     irq_restore(flags);
 
     if (dead) {
-        /* Running reference: created by task_get(next) in schedule(), it
-         * is the mirror of the task_put(prev) that a task performs for
-         * itself when it is resumed — an exiting task never resumes, so
-         * this is where that half of the pair is released. */
-        task_put(dead);
+        /* FIXED (v4.13.0): AUDIT-P1-8 — the running reference of a task
+         * switched out (including an exiting one) is now released by
+         * sched_finish_switch() on the incoming task's stack, at the moment
+         * the outgoing task is truly off the CPU.  The old deferred release
+         * here would put it a second time.  Nothing left to do: just clear
+         * the slot (done above). */
+        (void)dead;
     }
 }
 
@@ -578,6 +593,21 @@ void task_free(struct task_struct *t) {
     if (t == current) {
         log_printf(LOG_LEVEL_ERR, "task_free: refusing to free running task pid=%d\n", t->pid);
         return;
+    }
+
+    /* FIXED (v4.13.0): AUDIT-P1-9 — publish TASK_DEAD and detach the
+     * pid_table slot BEFORE tearing anything down.  The old code set
+     * TASK_DEAD at the very end, so for the whole (millisecond-scale)
+     * teardown task_get_by_pid() could still hand the task out with a
+     * reference; kill()/tgkill()/Ctrl+C used such a reference after
+     * task_free() had kfree'd the task_struct.  From here on, lookups see
+     * an empty slot, and the refcount path in task_put() is the only door
+     * left into task_free(). */
+    if (t->pid >= 0 && t->pid < MAX_PID) {
+        pid_lock_acq();
+        if (pid_table[t->pid] == t) pid_table[t->pid] = NULL;
+        t->state = TASK_DEAD;
+        pid_lock_rel();
     }
 
     /* FIXED (v4.11.0): P2-18 — release the create_task() slot (balanced with
@@ -928,7 +958,8 @@ struct task_struct *create_task(void (*fn)(void)) {
      * creation.  Balanced in task_free(). */
     if (__sync_fetch_and_add(&g_task_count, 1) >= MAX_TASKS) {
         __sync_fetch_and_sub(&g_task_count, 1);
-        g_create_task_errno = EAGAIN;   /* FIXED (v4.12.0): §8 #8 — retryable */
+        { int _c = current_cpu_id(); if (_c < 0 || _c >= MAX_CPUS) _c = 0;
+          g_create_task_errno[_c] = EAGAIN; }   /* FIXED (v4.12.0): §8 #8 */
         log_printf(LOG_LEVEL_WARN,
                    "create_task: task limit %d reached, refusing new task\n",
                    MAX_TASKS);
@@ -939,7 +970,8 @@ struct task_struct *create_task(void (*fn)(void)) {
     struct task_struct *t = (struct task_struct *)kmalloc(sizeof(*t));
     if (!t) {
         __sync_fetch_and_sub(&g_task_count, 1);
-        g_create_task_errno = ENOMEM;
+        { int _c = current_cpu_id(); if (_c < 0 || _c >= MAX_CPUS) _c = 0;
+          g_create_task_errno[_c] = ENOMEM; }
         return NULL;
     }
     memset(t, 0, sizeof(*t));
@@ -999,13 +1031,18 @@ struct task_struct *create_task(void (*fn)(void)) {
      */
     if (fn) {
         uint64_t *frame = sp - 9;
-        frame[0] = 0;              /* r15 (popped first by context_switch) */
+        /* FIXED (v4.13.0): AUDIT-P1-8 — the first-run trampoline pops the
+         * task body from the r15 slot and returns into task_first_run, which
+         * finishes the switch protocol before calling the body (see
+         * context.S and the switch note in schedule()). */
+        extern void task_first_run(void);
+        frame[0] = (uint64_t)fn;            /* r15 = task body */
         frame[1] = 0;              /* r14 */
         frame[2] = 0;              /* r13 */
         frame[3] = 0;              /* r12 */
         frame[4] = 0;              /* rbx */
         frame[5] = 0;              /* rbp */
-        frame[6] = (uint64_t)fn;   /* return address (popped by ret) */
+        frame[6] = (uint64_t)(uintptr_t)task_first_run; /* return address */
         frame[7] = 0;              /* user stack top (start_user, unused for kernel tasks) */
         frame[8] = 0;              /* user entry (start_user, unused for kernel tasks) */
         sp = frame;
@@ -1038,7 +1075,8 @@ struct task_struct *create_task(void (*fn)(void)) {
 
         /* --- context_switch frame at [0..6] --- */
         /* [0]=r15, [1]=r14, [2]=r13, [3]=r12, [4]=rbx, [5]=rbp — already zeroed */
-        frame_start[6] = (uint64_t)(uintptr_t)&syscall_return_point;  /* ret addr */
+        extern void syscall_first_run(void);
+        frame_start[6] = (uint64_t)(uintptr_t)&syscall_first_run;  /* FIXED (v4.13.0): P1-8 */
 
         /* --- user RSP/RIP at [7..8] (skipped by add $16, %rsp) --- */
         frame_start[7] = 0;          /* user RSP (will be set by fork) */
@@ -1921,24 +1959,68 @@ switch_to_next:
      * spurious extra switch on resumption.  Only the context_switch call
      * itself remains between irq_restore and the actual stack switch.
      */
-    sched_set_current(next);
-    if (cpu_id >= 0 && cpu_id < MAX_CPUS) {
-        cpu_data[cpu_id].current_task = next;
-    }
-    irq_restore(irq_flags);
-
+    /* FIXED (v4.13.0): AUDIT-P1-8 — paged in Linux's finish_task_switch
+     * pattern (and fixes AUDIT-P2-7 at the same time).
+     *
+     * The old code published `current = next` and `cpu_data[].current_task
+     * = next` BEFORE context_switch(), then re-enabled interrupts, and only
+     * then let context_switch() save prev->rsp.  In that window:
+     *   - prev (already READY and linked in the ready tree) was the only
+     *     task whose on_cpu still marked it as running, and the role of
+     *     `current` was the ONLY thing keeping a stealer away from it
+     *     (avoid = cpu_data[src].current_task).  Publishing next removed
+     *     that shield before prev's RSP was actually saved, so a stealer
+     *     that observed prev could resume its stale RSP on another CPU;
+     *   - an IRQ landing in the window ran with current == next on prev's
+     *     stack.
+     * Additionally, the post-switch `prev->on_cpu = 0` cleared the *resumed*
+     * task's own flag (prev == this task after resuming), so a running
+     * task always had on_cpu == 0 and the declared invariant never held.
+     *
+     * Now: the (prev, next) pair is parked in per-CPU scratch, interrupts
+     * stay DISABLED across the entire switch, `current` keeps pointing at
+     * prev until the switch completes, and the first thing the incoming
+     * task executes (resume path or task_first_run trampoline for a newly
+     * created task) is sched_finish_switch(), which publishes `current =
+     * next` on the new stack and clears the outgoing task's on_cpu / drops
+     * its reference.  A stealer can then only take prev after its RSP is
+     * saved, and only after it is really off the CPU. */
+    int cid = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? cpu_id : 0;
+    sched_switch_prev[cid] = prev;
+    sched_switch_next[cid] = next;
     context_switch(&prev->rsp, next->rsp);
-    fpu_restore(current);
 
-    /* FIXED (v4.7.5): the outgoing task's context is now fully saved on its
-     * own stack, so it may be picked up by another CPU.  This runs on the
-     * NEW task's stack (after context_switch), which is exactly why the
-     * clear is safe here and not before the switch. */
-    prev->on_cpu = 0;
-    /* REFCOUNT (v4.2.6): release reference to the task we switched away from.
-     * This runs on the NEW task's stack, so it's safe even if task_put(prev)
-     * frees prev (the old task). */
-    task_put(prev);
+    /* --- running on the incoming task's kernel stack now --- */
+    {
+        struct task_struct *old = sched_finish_switch();
+        fpu_restore(current);
+        irq_restore(irq_flags);
+        if (old) task_put(old);
+    }
+}
+
+/*
+ * FIXED (v4.13.0): AUDIT-P1-8 — runs on the incoming task's stack as the
+ * very first action after context_switch().  Called from schedule()'s
+ * resume path and, for a task that has never run, from task_first_run
+ * (arch/x86_64/context.S).  Interrupts are still disabled here.
+ * Returns the outgoing task whose reference the caller must drop once
+ * interrupts are enabled.
+ */
+struct task_struct *sched_finish_switch(void) {
+    int c = current_cpu_id();
+    if (c < 0 || c >= MAX_CPUS) c = 0;
+    struct task_struct *me  = sched_switch_next[c];
+    struct task_struct *old = sched_switch_prev[c];
+    if (me) sched_set_current(me);
+    if (old && old != me) old->on_cpu = 0;   /* now truly off this CPU */
+    return old;
+}
+
+/* Separate from sched_finish_switch() so the call happens with interrupts
+ * enabled (task_put may run task_free, which takes VFS/heap locks). */
+void sched_release_prev(struct task_struct *old) {
+    if (old) task_put(old);
 }
 
 void yield(void) {
@@ -2221,8 +2303,27 @@ void task_block_current(void) {
     uint64_t flags = irq_save();
     spin_lock(&rq->lock);
     if (t->state == TASK_RUNNING || t->state == TASK_READY) {
+        task_state_t prev_state = t->state;
         rq_tree_erase(rq, t);
         t->state = TASK_BLOCKED;
+        /*
+         * FIXED (v4.13.0): AUDIT-P1-10 — a SIGKILL (or any deliverable
+         * signal) that arrives after signal_post() read state==RUNNING but
+         * before we publish TASK_BLOCKED was lost: the sender does not wake
+         * a RUNNING task, and the target then slept with the pending signal
+         * never checked again.  Re-test the deliverable-signal condition
+         * under rq->lock after publishing BLOCKED; the sender stores pending
+         * (with a barrier in signal_post) before checking our state, so the
+         * Dekker pattern guarantees one side sees the other.  If a signal is
+         * deliverable, do not sleep at all: the caller's loop (or the
+         * syscall-return check_signals()) observes it and reports EINTR /
+         * terminates the task.
+         */
+        __sync_synchronize();
+        if (signal_would_deliver(t)) {
+            t->state = prev_state;
+            rq_tree_insert(rq, t);
+        }
     }
     spin_unlock(&rq->lock);
     irq_restore(flags);

@@ -747,7 +747,17 @@ static void heap_init(void) {
     heap_head = block;
 }
 
-void *malloc(unsigned long size) {
+/* FIXED (v4.13.0): AUDIT-P2-38 — the heap list was completely unsynchronised;
+ * two pthreads calling malloc/free concurrently corrupted its headers. */
+static volatile int g_heap_lock = 0;
+static void heap_lock_acq(void) {
+    while (__atomic_exchange_n(&g_heap_lock, 1, __ATOMIC_ACQUIRE)) { /* spin */ }
+}
+static void heap_lock_rel(void) {
+    __atomic_store_n(&g_heap_lock, 0, __ATOMIC_RELEASE);
+}
+
+static void *malloc_unlocked(unsigned long size) {
     if (!heap_initialized) heap_init();
     if (!heap_head || size == 0) return NULL;
     if (size > ~0UL - sizeof(heap_block_t) - 16) return NULL;
@@ -803,7 +813,7 @@ void *malloc(unsigned long size) {
     return (void *)((char *)new_block + sizeof(heap_block_t));
 }
 
-void free(void *ptr) {
+static void free_unlocked(void *ptr) {
     if (!ptr || !heap_head) return;
     if ((unsigned long)ptr & 7UL) return;              /* misaligned */
     heap_block_t *block =
@@ -830,6 +840,19 @@ void free(void *ptr) {
     }
 }
 
+void *malloc(unsigned long size) {
+    heap_lock_acq();
+    void *p = malloc_unlocked(size);
+    heap_lock_rel();
+    return p;
+}
+
+void free(void *ptr) {
+    heap_lock_acq();
+    free_unlocked(ptr);
+    heap_lock_rel();
+}
+
 void *calloc(unsigned long nmemb, unsigned long size) {
     /* nmemb * size can overflow, leading to a small allocation and a memset
      * that writes past the buffer. */
@@ -843,17 +866,25 @@ void *calloc(unsigned long nmemb, unsigned long size) {
 void *realloc(void *ptr, unsigned long size) {
     if (!ptr) return malloc(size);
     if (size == 0) { free(ptr); return NULL; }
+    heap_lock_acq();
+    void *res = NULL;
     heap_block_t *block =
         (heap_block_t *)((char *)ptr - sizeof(heap_block_t));
-    if (block->magic != HEAP_MAGIC || !heap_block_linked(block) || block->free)
-        return NULL;
-    unsigned long old_size = block->size - sizeof(heap_block_t);
-    if (size <= old_size) return ptr;
-    void *new_ptr = malloc(size);
-    if (!new_ptr) return NULL;
-    memcpy(new_ptr, ptr, old_size);
-    free(ptr);
-    return new_ptr;
+    if (block->magic == HEAP_MAGIC && heap_block_linked(block) && !block->free) {
+        unsigned long old_size = block->size - sizeof(heap_block_t);
+        if (size <= old_size) {
+            res = ptr;
+        } else {
+            void *new_ptr = malloc_unlocked(size);
+            if (new_ptr) {
+                memcpy(new_ptr, ptr, old_size);
+                free_unlocked(ptr);
+                res = new_ptr;
+            }
+        }
+    }
+    heap_lock_rel();
+    return res;
 }
 
 /* ================================================================

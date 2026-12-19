@@ -586,10 +586,22 @@ uint32_t fd_get_flags(struct task_struct *t, int fd);   /* FIXED (v4.5.0): P0-23
 void fd_set_flags(struct task_struct *t, int fd, uint32_t flags);
 int fd_alloc(struct task_struct *t, void *filp);
 void *fd_get(struct task_struct *t, int fd);
+/*
+ * FIXED (v4.13.0): AUDIT-P0-1 — fd_get() returns the bare struct file*
+ * with no reference taken; a concurrent close() of the same fd (possible
+ * with CLONE_FILES) frees the object while the caller still uses it.
+ * fd_get_file() resolves the slot AND increments filp->refcount inside
+ * one fd_create_lock critical section, matching the slot read in
+ * fd_close(); callers pair it with fd_put_file() (a plain vfs_close,
+ * which is a refcount decrement unless this was the last reference).
+ */
+struct file *fd_get_file(struct task_struct *t, int fd);
+void fd_put_file(struct file *filp);
 int fd_close(struct task_struct *t, int fd);
 int fd_open_path(struct task_struct *t, const char *path);
 ssize_t fd_read_fd(struct task_struct *t, int fd, void *buf, size_t count);
 int fd_dup(struct task_struct *t, int oldfd);
+int fd_dup_from(struct task_struct *t, int oldfd, int minfd);  /* FIXED (v4.13.0): P2-14 */
 int fd_dup2(struct task_struct *t, int oldfd, int newfd);
 void fd_close_all(struct task_struct *t);
 

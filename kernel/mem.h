@@ -182,9 +182,12 @@ uint64_t buddy_block_head_phys(uint64_t pa, uint32_t order);
  * otherwise not prove dead around a kmalloc()ed buffer.  It was missing on
  * both kmalloc() and the page allocators, so none of their call sites could
  * be optimised on that basis — the audit's "zero hits for a malloc
- * annotation" finding.  `alloc` (not `malloc`) is used for the page
- * allocator because callers legitimately re-derive the pointer from the
- * physical address, which `malloc` would forbid the optimiser to alias.
+ * annotation" finding.  The page allocators (alloc_page/alloc_pages) do
+ * NOT carry `alloc`/`malloc`: callers legitimately re-derive their pointers
+ * from the physical address (and from the buddy/refcount side), which both
+ * attributes would forbid the optimiser to alias.  Only kmalloc is marked.
+ * (FIXED v4.13.0: the old wording claimed the page allocator carried
+ * `alloc`, but no such attribute existed anywhere in the tree.)
  */
 void *kmalloc(size_t size) __attribute__((malloc));
 

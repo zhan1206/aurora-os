@@ -2116,8 +2116,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 break;
             }
 
-            /* Release every segment this attempt reserved, then retry. */
-            for (uint16_t j = 0; j <= loaded_last && j < ehdr.e_phnum; j++) {
+            /* Release every segment this attempt reserved, then retry.
+             * FIXED (v4.13.0): AUDIT-P1-14 — loaded_last is the index of the
+             * segment whose AllocatePages FAILED (nothing was reserved for
+             * it).  `j <= loaded_last` handed that never-allocated range to
+             * FreePages, which corrupts the firmware memory map (OVMF DEBUG
+             * asserts; RELEASE can merge it into the free list).  Only
+             * segments strictly before the failure were allocated. */
+            for (uint16_t j = 0; j < loaded_last && j < ehdr.e_phnum; j++) {
                 Elf64_Phdr *ph = &phdrs[j];
                 if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
                 uint64_t pages = (ph->p_memsz + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K;

@@ -21,6 +21,18 @@
 static spinlock_t signal_lock = {0};
 
 /*
+ * FIXED (v4.13.0): AUDIT-P1-3 — user-mode return targets (sa_handler and the
+ * sigreturn frame's RIP/RCX/RSP) must be canonical low-half addresses.
+ * SYSRET loads RIP from RCX at CPL0; a non-canonical value raises #GP in
+ * ring 0 and panics the machine (the CVE-2014-4699 failure class).  A user
+ * task can install any handler via sigaction and writes its own sigframe,
+ * so both the install point and the restore point validate.
+ */
+static inline int signal_user_addr_ok(uint64_t addr) {
+    return addr < 0x0000800000000000ULL;
+}
+
+/*
  * FIXED (v4.7.2): signal_lock is reachable from IRQ context (the keyboard
  * Ctrl+C path calls do_sys_kill() from the IRQ1 handler).  MCS identifies a
  * holder by the current *task*, which an interrupt does not change, so an
@@ -177,7 +189,7 @@ static int signal_post(struct task_struct *target, int sig) {
     sig_lock();
 
     if (target->sig) {
-        target->sig->pending |= (1ULL << sig);
+        __atomic_fetch_or(&target->sig->pending, (uint64_t)(1ULL << sig), __ATOMIC_SEQ_CST);
     } else {
         target->sig = signal_alloc();
         if (!target->sig) {
@@ -186,6 +198,9 @@ static int signal_post(struct task_struct *target, int sig) {
         }
         target->sig->pending |= (1ULL << sig);
     }
+    /* FIXED (v4.13.0): AUDIT-P1-10 — publish the pending bit before reading
+     * target->state (Dekker pairing with task_block_current's re-test). */
+    __sync_synchronize();
 
     /* FIXED (v4.6.0): RPT-§7.3 — SIGCONT resumes a SIGSTOP-stop task even
      * if the signal itself is blocked; clear the job-control stop flag. */
@@ -284,7 +299,7 @@ int do_sys_kill(int pid, int sig) {
              * Only group LEADERS (pid == tgid) are targeted so the per-thread
              * fan-out inside do_sys_kill() does not post the same signal once
              * per thread of a group. */
-            int found = 0, delivered = 0;
+            int found = 0, delivered = 0, denied = 0;
             for (int p = 2; p < 8192; p++) {
                 struct task_struct *t = task_get_by_pid(p);
                 if (!t) continue;
@@ -293,32 +308,47 @@ int do_sys_kill(int pid, int sig) {
                 if (!is_leader) continue;
                 found++;
                 if (sig == 0) continue;      /* liveness probe: no delivery */
-                if (!cap_can_kill(current, p)) continue;
+                if (!cap_can_kill(current, p)) { denied++; continue; }
                 if (do_sys_kill(p, sig) == 0) delivered++;
             }
-            if (found == 0 || (sig != 0 && delivered == 0)) {
+            if (found == 0) {
                 if (current) current->t_errno = ESRCH;
+                return -1;
+            }
+            if (sig == 0) return 0;
+            if (delivered == 0) {
+                /* FIXED (v4.13.0): AUDIT §7 #1 — "exists but not permitted"
+                 * is EPERM, not ESRCH. */
+                if (current) current->t_errno = (denied > 0) ? EPERM : ESRCH;
                 return -1;
             }
             return 0;
         }
 
-        int groups[64];
-        int n = sched_collect_pgid_groups(pgid, groups, 64);
-        if (n == 0) {
+        /* FIXED (v4.13.0): AUDIT §7 #1 — per-group leader scan with no fixed
+         * 64-entry buffer: a process group with more than 64 leaders used to
+         * be silently truncated while kill() still returned 0. */
+        int found = 0, delivered = 0, denied = 0;
+        for (int p = 2; p < 8192; p++) {
+            struct task_struct *t = task_get_by_pid(p);
+            if (!t) continue;
+            int is_leader = (t->pid == t->tgid && t->pgid == pgid);
+            task_put(t);
+            if (!is_leader) continue;
+            found++;
+            if (sig == 0) continue;
+            /* Same per-target authority check the single-pid path gets from
+             * wrap_sys_kill(); without it a group kill would bypass euid. */
+            if (!cap_can_kill(current, p)) { denied++; continue; }
+            if (do_sys_kill(p, sig) == 0) delivered++;
+        }
+        if (found == 0) {
             if (current) current->t_errno = ESRCH;
             return -1;
         }
         if (sig == 0) return 0;              /* liveness probe: the group exists */
-        int delivered = 0;
-        for (int i = 0; i < n; i++) {
-            /* Same per-target authority check the single-pid path gets from
-             * wrap_sys_kill(); without it a group kill would bypass euid. */
-            if (!cap_can_kill(current, groups[i])) continue;
-            if (do_sys_kill(groups[i], sig) == 0) delivered++;
-        }
         if (delivered == 0) {
-            if (current) current->t_errno = ESRCH;
+            if (current) current->t_errno = (denied > 0) ? EPERM : ESRCH;
             return -1;
         }
         return 0;
@@ -378,8 +408,12 @@ int do_sys_kill(int pid, int sig) {
      * contract.
      */
     {
-        int members[16];
-        int n = sched_collect_thread_group(target->tgid, members, 16);
+        /* FIXED (v4.13.0): AUDIT-P1-11 — 16-slot buffer silently signalled
+         * only the first 16 threads of a group while MAX_THREADS_PER_GROUP
+         * is 64; size it to the real per-group limit. */
+        int members[MAX_THREADS_PER_GROUP + 1];
+        int n = sched_collect_thread_group(target->tgid, members,
+                                           MAX_THREADS_PER_GROUP + 1);
         if (n > 1) {
             task_put(target);
             for (int i = 0; i < n; i++) {
@@ -428,6 +462,14 @@ int do_sys_sigaction(int signo, const struct sigaction *act,
     if (act) {
         if (copy_from_user(&newact, act, sizeof(newact)) != 0) {
             if (current) current->t_errno = EFAULT;
+            return -1;
+        }
+        /* FIXED (v4.13.0): AUDIT-P1-3 — reject a non-canonical handler
+         * address at installation (SIG_DFL=0 and SIG_IGN=1 are the
+         * distinguished non-address values). */
+        if (newact.sa_handler != SIG_DFL && newact.sa_handler != SIG_IGN &&
+            !signal_user_addr_ok((uint64_t)(uintptr_t)newact.sa_handler)) {
+            if (current) current->t_errno = EINVAL;
             return -1;
         }
         have_new = 1;
@@ -503,7 +545,13 @@ void do_sys_sigreturn(void) {
         memset(&frame, 0, sizeof(frame));
         if (copy_from_user(&frame, (void *)(uintptr_t)frame_addr,
                            sizeof(frame)) == 0 &&
-            frame.signo > 0 && frame.signo < NSIG) {
+            frame.signo > 0 && frame.signo < NSIG &&
+            /* FIXED (v4.13.0): AUDIT-P1-3 — only restore a user-mode context
+             * whose SYSRET targets (RCX=RIP and RSP) are canonical user
+             * addresses; a forged frame must not panic ring 0. */
+            signal_user_addr_ok(frame.rcx) &&
+            signal_user_addr_ok(frame.rip) &&
+            signal_user_addr_ok(frame.rsp)) {
             /* Restore all general-purpose registers from the sigframe */
             current->current_tf->r15 = frame.r15;
             current->current_tf->r14 = frame.r14;
@@ -652,9 +700,27 @@ void do_signal_default(int sig) {
             current->stopped = 1;
             while (current->stopped) {
                 /* A fatal pending signal must be able to kill a stopped
-                 * task: let check_signals() continue with it. */
-                if (current->sig && (current->sig->pending & (1ULL << SIGKILL)))
-                    break;
+                 * task: let check_signals() continue with it.
+                 * FIXED (v4.13.0): AUDIT-P2-11 — only SIGKILL was checked,
+                 * so SIGTERM/SIGINT/SIGHUP... (default-terminate) left a
+                 * stopped process stopped forever (POSIX: a pending fatal
+                 * signal resumes the process). */
+                int leave = 0;
+                if (current->sig) {
+                    sig_lock();
+                    uint64_t pend = current->sig->pending & ~current->sig->blocked;
+                    for (int s = 1; s < NSIG; s++) {
+                        if (!(pend & (1ULL << s))) continue;
+                        if (s == SIGKILL) { leave = 1; break; }
+                        const struct sigaction *sa = &current->sig->actions[s];
+                        if (sa->sa_handler == SIG_DFL &&
+                            s != SIGCHLD && s != SIGCONT && s != SIGSTOP) {
+                            leave = 1; break;
+                        }
+                    }
+                    sig_unlock();
+                }
+                if (leave) break;
                 task_block_current();
                 /* The `stopped` flag, not a distinct task_state, models the
                  * POSIX stop: task_wakeup() only knows TASK_BLOCKED, and
@@ -716,6 +782,15 @@ void check_signals(void) {
 
         if (handler == SIG_IGN) {
             continue;
+        }
+
+        /* FIXED (v4.13.0): AUDIT-P1-3 — defence in depth: never program a
+         * non-canonical handler into the SYSRET RIP slot.  The action table
+         * is only reachable through do_sys_sigaction(), which now rejects
+         * such values; treat anything else as the default action. */
+        if (!signal_user_addr_ok((uint64_t)(uintptr_t)handler)) {
+            do_signal_default(s);
+            return;
         }
 
         /*

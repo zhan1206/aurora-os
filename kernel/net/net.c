@@ -3092,6 +3092,16 @@ short tcp_poll_ready(int id) {
     case TCP_FIN_WAIT1:
     case TCP_FIN_WAIT2:
         break;
+    /* FIXED (v4.13.0): AUDIT-P2-27 — a listening socket / a handshake in
+     * progress is NOT "hangup": poll() reported POLLHUP on every listening
+     * fd.  LISTEN becomes readable (accept() can succeed), the transient
+     * SYN_SENT / SYN_RECEIVED states report no event. */
+    case TCP_LISTEN:
+        rev |= NET_POLL_IN;
+        break;
+    case TCP_SYN_SENT:
+    case TCP_SYN_RECEIVED:
+        break;
     case TCP_TIME_WAIT:
     case TCP_LAST_ACK:
     case TCP_CLOSED:

@@ -277,7 +277,7 @@ def main():
         ("scheduler ready", r"Scheduler \(vruntime RB \+ idle task \+ PID bitmap\)"),
         ("VFS mounted", r"VFS \+ RamFS mounted"),
         ("network stack ready", r"TCP/IP network stack \(ARP/IPv4/ICMP/UDP/TCP\)"),
-        ("KASLR honestly disabled", r"KASLR: not applied"),
+        ("KASLR status reported", r"KASLR: (?:PIE kernel relocated|not applied)"),
         ("no panic", r"^(?!.*KERNEL PANIC).*$"),
     ]
     clean_boot = get_clean_output()

@@ -61,6 +61,8 @@ KERNEL = $(BUILDDIR)/kernel.elf
 # 特殊上下文里（stac/clac 包裹的用户页、恒等映射区、高位窗口），内建版
 # 不认这些前提，轻则误判，重则 #PF。
 CFLAGS_BASE := -ffreestanding -fno-builtin -fpie -fstack-protector-strong \
+               -mstack-protector-guard=global \
+               -mstack-protector-guard-symbol=__stack_chk_guard \
                -m64 -mno-red-zone -mno-sse -mgeneral-regs-only \
                -std=gnu17 -Wall -Wextra -Ikernel/include \
                -DMODULE_SIGN_CHECK

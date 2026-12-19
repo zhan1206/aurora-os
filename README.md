@@ -14,7 +14,7 @@
      `make doc-check` (S8), which fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~123,000%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-320%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.12.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.13.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -455,7 +455,7 @@ AuroraOS
 | 类别 | 系统调用 |
 |------|----------|
 | I/O | `read`, `write`, `open`, `close`, `fstat`, `lseek`, `getdents`, `readv`, `writev`, `getdents64`, `pread64`, `pwrite64`, `sendfile` |
-| 进程 | `fork`, `execve`, `exit`, `getpid`, `waitpid`, `clone`, `vfork`, `exit_group` |
+| 进程 | `fork`, `execve`, `exit`, `getpid`, `waitpid`, `clone`, `vfork` |
 | 内存 | `mmap`, `mprotect`, `munmap`, `brk`, `sbrk`, `madvise`, `mremap`, `mincore` |
 | 信号 | `kill`, `sigaction`, `sigreturn`, `sigprocmask`, `tgkill`, `sigaltstack` |
 | 管道 | `pipe`, `pipe2` |
@@ -633,7 +633,7 @@ uefi_smp1=321
 uefi_smp4=323
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.12.0
+kernel_version=v4.13.0
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes

@@ -771,9 +771,10 @@ static void test_pipe(void) {
      * FIXED (v4.6.0): RPT-§15.5 — both the missing-fd case and a short
      * round-trip used to end in TEST_PASS; a broken pipe path could never
      * fail the suite.  Every step is asserted now. */
-    struct file *wfilp = (struct file *)fd_get(current, fds[1]);
-    struct file *rfilp = (struct file *)fd_get(current, fds[0]);
+    struct file *wfilp = fd_get_file(current, fds[1]);
+    struct file *rfilp = fd_get_file(current, fds[0]);
     if (!wfilp || !rfilp) {
+        fd_put_file(wfilp); fd_put_file(rfilp);
         fd_close(current, fds[0]);
         fd_close(current, fds[1]);
         TEST_FAIL("pipe: fd_get failed for pipe ends");
@@ -788,6 +789,8 @@ static void test_pipe(void) {
         ssize_t rn = vfs_read(rfilp, rbuf, 5);
         if (rn == 5 && memcmp(rbuf, msg, 5) == 0) ok = 1;
     }
+    fd_put_file(wfilp);
+    fd_put_file(rfilp);
     fd_close(current, fds[0]);
     fd_close(current, fds[1]);
     if (ok) TEST_PASS("pipe write + read roundtrip");

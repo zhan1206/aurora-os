@@ -250,6 +250,8 @@ def main():
     ap.add_argument("--smp", default="1", help="QEMU -smp value (default 1)")
     ap.add_argument("--mem", default="256M", help="QEMU -m value (default 256M)")
     ap.add_argument("--user", default="guest", help="login name (default guest)")
+    ap.add_argument("--password", default="aurora",
+                    help="root password when --user root (default aurora)")
     ap.add_argument("--cmd", dest="cmds", action="append", default=None,
                     help="command to run; repeatable (default: the R-03 set)")
     ap.add_argument("--boot-timeout", type=float, default=360.0,
@@ -317,15 +319,22 @@ def main():
         sess.mark()
         sess.banner("\n\n===== [SCRIPT] logging in as %s =====\n" % args.user)
         sess.send(args.user)
+        if args.user == "root":
+            # FIXED (v4.13.0): AUDIT-P1-4 — root is password protected and
+            # owns the privileged shell commands (mod/fsck/blktest/...).
+            if not sess.wait_for(r"Password:", 30.0, "password prompt"):
+                print("FAIL: no password prompt")
+                return 3
+            sess.send(args.password)
 
         # "Welcome, ..." is printed before the login box has finished and
         # before the shell prompt exists.  Wait for the REAL first prompt
         # (and let the shell finish printing its banner) before sending any
         # command, otherwise the first characters land while the guest is
         # not yet reading the console FIFO.
-        if not sess.wait_for(r"guest@aurora|Welcome,", 60.0, "shell prompt"):
+        if not sess.wait_for(r"(guest|root)@aurora|Welcome,", 60.0, "shell prompt"):
             print("WARN: no shell prompt after login (continuing anyway)")
-        prompt = r"guest@aurora:[^\r\n]*\$"
+        prompt = r"(guest|root)@aurora:[^\r\n]*\$"
         if sess.wait_for(prompt, 60.0, "initial shell prompt"):
             time.sleep(0.3)
 

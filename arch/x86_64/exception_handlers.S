@@ -96,6 +96,10 @@ exc_handler_\vector:
  * address (see the GS-discipline note in keyboard_handler.S).
  * ================================================================ */
 exc_common:
+    /* FIXED (v4.13.0): AUDIT-P1-2 — kernel entries must clear DF: a
+     * user task that ran `std` would otherwise make every kernel string
+     * primitive (rep movsb/movsq, memcpy) run backwards on this path. */
+    cld
     /* Save caller-saved registers */
     push %rbp
     push %rbx
@@ -304,6 +308,10 @@ exc_common_kernel:
  *   [RSP + 168] = ss  (if ring change)
  * ================================================================ */
 kgdb_exc_common:
+    /* FIXED (v4.13.0): AUDIT-P1-2 — kernel entries must clear DF: a
+     * user task that ran `std` would otherwise make every kernel string
+     * primitive (rep movsb/movsq, memcpy) run backwards on this path. */
+    cld
     push %rbp
     push %rbx
     push %r15
