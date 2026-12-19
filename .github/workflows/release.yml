@@ -187,9 +187,11 @@ jobs:
             echo "::error::$FAIL required release artifact(s) missing"
             exit 1
           fi
-          # The kernel verifier must accept the module we are about to ship.
-          python3 tools/module_chain.py --keydir tools/keys audit \
-            --header tools/keys/module_pubkey.h --signed-dir build/modules/signed
+          # The kernel verifier must accept the module we are about to ship:
+          # `make module-audit` re-signs with the committed test key, writes
+          # build/modules/signed/modules.manifest.json and audits the whole
+          # delivery (a bare `module_chain.py audit` fails without manifest).
+          make module-audit
 
       # ── QA gates on the release tree ─────────────────────────────
       # FIXED (v4.15.0): P1-J — a tag used to publish without running any
