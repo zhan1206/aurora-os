@@ -1368,7 +1368,10 @@ static void icmp_handle_packet(struct net_device *netdev,
 /* FIXED (v4.2.2): Per-packet structure for circular queue.
  * Each slot holds one received UDP datagram with source address. */
 struct udp_pkt {
-    uint8_t  data[UDP_RX_BUF_SIZE];
+    /* FIXED (v4.13.0): AUDIT-P2-28 — a datagram larger than the old fixed
+     * 2048-byte slot was silently truncated on receipt.  Each queued
+     * datagram now owns an exact-size heap buffer (up to the UDP maximum). */
+    uint8_t *data;
     int      len;
     uint8_t  src_ip[4];
     uint16_t src_port;
@@ -1424,6 +1427,11 @@ void udp_socket_close(int slot) {
     if (slot < 0 || slot >= MAX_UDP_SOCKETS) return;
     spin_lock(&udp_lock);
     if (udp_sockets[slot].in_use) {
+        /* FIXED (v4.13.0): AUDIT-P2-28 — free queued datagram buffers. */
+        for (int i = 0; i < UDP_RX_QUEUE_SIZE; i++) {
+            if (udp_sockets[slot].rx_queue[i].data)
+                kfree(udp_sockets[slot].rx_queue[i].data);
+        }
         memset(&udp_sockets[slot], 0, sizeof(udp_sockets[slot]));
     }
     spin_unlock(&udp_lock);
@@ -1630,20 +1638,25 @@ static void udp_handle_packet(const uint8_t src_ip[4],
              * to make room for the new one. */
             if (sock->rx_count >= UDP_RX_QUEUE_SIZE) {
                 /* Drop oldest: advance head, marking slot as free */
-                sock->rx_queue[sock->rx_head].valid = 0;
+                struct udp_pkt *oldp = &sock->rx_queue[sock->rx_head];
+                oldp->valid = 0;
+                if (oldp->data) { kfree(oldp->data); oldp->data = NULL; }
                 sock->rx_head = (sock->rx_head + 1) % UDP_RX_QUEUE_SIZE;
                 sock->rx_count--;
             }
 
-            /* Write new packet at tail position */
+            /* Write new packet at tail position.  65535 is the hard UDP
+             * payload ceiling; anything larger is a malformed length. */
+            if (data_len < 0 || data_len > 65535) break;
+            uint8_t *pktbuf = (uint8_t *)kmalloc(data_len > 0 ? (size_t)data_len : 1);
+            if (!pktbuf) break;
             int copy_len = data_len;
-            if (copy_len > (int)sizeof(sock->rx_queue[0].data)) {
-                copy_len = (int)sizeof(sock->rx_queue[0].data);
-            }
             if (copy_len > 0) {
-                memcpy(sock->rx_queue[sock->rx_tail].data,
-                       data + sizeof(struct udp_hdr), (size_t)copy_len);
+                memcpy(pktbuf, data + sizeof(struct udp_hdr), (size_t)copy_len);
             }
+            if (sock->rx_queue[sock->rx_tail].data)
+                kfree(sock->rx_queue[sock->rx_tail].data);
+            sock->rx_queue[sock->rx_tail].data = pktbuf;
             sock->rx_queue[sock->rx_tail].len = copy_len;
             memcpy(sock->rx_queue[sock->rx_tail].src_ip, src_ip, 4);
             sock->rx_queue[sock->rx_tail].src_port = src_port;
@@ -1676,12 +1689,14 @@ int udp_recvfrom(uint16_t port, void *buf, int max_len,
 
             int copy_len = pkt->len;
             if (copy_len > max_len) copy_len = max_len;
-            memcpy(buf, pkt->data, (size_t)copy_len);
+            if (pkt->data && copy_len > 0)
+                memcpy(buf, pkt->data, (size_t)copy_len);
             if (src_ip) memcpy(src_ip, pkt->src_ip, 4);
             if (src_port) *src_port = pkt->src_port;
 
             /* Mark slot as consumed and advance head */
             pkt->valid = 0;
+            if (pkt->data) { kfree(pkt->data); pkt->data = NULL; }
             sock->rx_head = (sock->rx_head + 1) % UDP_RX_QUEUE_SIZE;
             sock->rx_count--;
 

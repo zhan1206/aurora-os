@@ -1032,8 +1032,18 @@ static const char *procfs_self_entries[] = {
  * Procfs file operations
  * ================================================================ */
 
+/* FIXED (v4.13.0): AUDIT-P2-19 — generate a snapshot once per open so
+ * multi-page reads of dynamic files (/proc/interrupts, /proc/ps, ...) see
+ * one consistent image, and raise the buffer to 64 KiB (the old 4 KiB cap
+ * truncated /proc/interrupts at 256 vectors). */
+struct procfs_snapshot {
+    char *buf;
+    int   len;
+};
+
 static int procfs_open(struct inode *inode, struct file *filp) {
-    (void)inode; (void)filp;
+    (void)inode;
+    if (filp) filp->private_data = NULL;
     return 0;
 }
 
@@ -1053,51 +1063,52 @@ static ssize_t procfs_read(struct file *filp, void *buf, size_t count,
         (struct procfs_inode_data *)filp->inode->priv;
     if (!data) return -1;
 
-    /* Generate content into a temporary buffer, then copy to user buffer.
-     * FIXED (v4.1.4): Increased buffer from 1024 to 4096 to prevent
-     * truncation of large procfs entries like /proc/interrupts which
-     * can output up to ~10KB for 256 vectors.  (BUG 3.7)
-     * FIXED (v4.2.3): Use kmalloc instead of stack allocation.  A 4KB
-     * stack buffer consumes ~50% of the kernel stack (8KB), risking
-     * stack overflow when called from deep call chains.  (BUG-LOW-04) */
-    #define PROCFS_TMP_BUF_SIZE 4096
-    char *tmp = (char *)kmalloc(PROCFS_TMP_BUF_SIZE);
-    if (!tmp) return -ENOMEM;
-    int len = 0;
-
-    if (data->type == PROC_INODE_FILE && data->entry && data->entry->read_func) {
-        len = data->entry->read_func(tmp, PROCFS_TMP_BUF_SIZE);
-    } else if (data->type == PROC_INODE_SELF && !filp->inode->is_dir) {
-        /* /proc/self/<name> */
-        if (filp->inode->name && strcmp(filp->inode->name, "maps") == 0) {
-            len = read_self_maps(tmp, PROCFS_TMP_BUF_SIZE);
-        } else if (filp->inode->name && strcmp(filp->inode->name, "cmdline") == 0) {
-            len = read_self_cmdline(tmp, PROCFS_TMP_BUF_SIZE);
+    #define PROCFS_TMP_BUF_SIZE 65536
+    struct procfs_snapshot *snap = (struct procfs_snapshot *)filp->private_data;
+    if (!snap) {
+        snap = (struct procfs_snapshot *)kmalloc(sizeof(*snap));
+        if (!snap) return -ENOMEM;
+        snap->buf = (char *)kmalloc(PROCFS_TMP_BUF_SIZE);
+        snap->len = 0;
+        if (!snap->buf) { kfree(snap); return -ENOMEM; }
+        int len = 0;
+        if (data->type == PROC_INODE_FILE && data->entry && data->entry->read_func) {
+            len = data->entry->read_func(snap->buf, PROCFS_TMP_BUF_SIZE);
+        } else if (data->type == PROC_INODE_SELF && !filp->inode->is_dir) {
+            if (filp->inode->name && strcmp(filp->inode->name, "maps") == 0) {
+                len = read_self_maps(snap->buf, PROCFS_TMP_BUF_SIZE);
+            } else if (filp->inode->name && strcmp(filp->inode->name, "cmdline") == 0) {
+                len = read_self_cmdline(snap->buf, PROCFS_TMP_BUF_SIZE);
+            } else {
+                len = read_self_stat(snap->buf, PROCFS_TMP_BUF_SIZE);
+            }
         } else {
-            /* Default: /proc/self/stat */
-            len = read_self_stat(tmp, PROCFS_TMP_BUF_SIZE);
+            kfree(snap->buf); kfree(snap);
+            return 0;
         }
-    } else {
-        kfree(tmp);
-        return 0;
+        if (len < 0) { kfree(snap->buf); kfree(snap); return -1; }
+        if (len > PROCFS_TMP_BUF_SIZE) len = PROCFS_TMP_BUF_SIZE;
+        snap->len = len;
+        filp->private_data = snap;
     }
-
-    if (len < 0) { kfree(tmp); return -1; }
-    if (len == 0) { kfree(tmp); return 0; }
-
-    if (*offset >= (off_t)len) { kfree(tmp); return 0; }
-
+    int len = snap->len;
+    if (len == 0) return 0;
+    if (*offset >= (off_t)len) return 0;
     size_t to_copy = (size_t)len - (size_t)(*offset);
     if (to_copy > count) to_copy = count;
-    memcpy(buf, tmp + (*offset), to_copy);
+    memcpy(buf, snap->buf + (*offset), to_copy);
     *offset += (off_t)to_copy;
-    kfree(tmp);
-
     return (ssize_t)to_copy;
 }
 
 static int procfs_close(struct inode *inode, struct file *filp) {
-    (void)inode; (void)filp;
+    (void)inode;
+    if (filp && filp->private_data) {
+        struct procfs_snapshot *snap = (struct procfs_snapshot *)filp->private_data;
+        kfree(snap->buf);
+        kfree(snap);
+        filp->private_data = NULL;
+    }
     return 0;
 }
 

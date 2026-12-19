@@ -3,6 +3,7 @@
  */
 #include "user.h"
 #include "sched.h"
+#include "vfs.h"
 #include "mem.h"
 #include "include/log.h"
 #include "pagetable.h"
@@ -182,6 +183,25 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
         extern int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_t flags);
         uint64_t stack_base = USER_STACK_TOP - 2 * 4096;
         vma_register(t, stack_base, USER_STACK_TOP, VM_READ | VM_WRITE | VM_GROWSDOWN);
+    }
+
+    /* FIXED (v4.13.0): AUDIT-P2-37 — apply pending redirection fds now,
+     * while the task is still TASK_BLOCKED and unpublished. */
+    if (current->spawn_stdin || current->spawn_stdout) {
+        struct file *fi = current->spawn_stdin;
+        struct file *fo = current->spawn_stdout;
+        current->spawn_stdin = NULL;
+        current->spawn_stdout = NULL;
+        if (fi) {
+            int fd = fd_file_install(t, fi);
+            if (fd >= 0) { fd_dup2(t, fd, 0); fd_close(t, fd); }
+            else vfs_close(fi);
+        }
+        if (fo) {
+            int fd = fd_file_install(t, fo);
+            if (fd >= 0) { fd_dup2(t, fd, 1); fd_close(t, fd); }
+            else vfs_close(fo);
+        }
     }
 
     log_printf(LOG_LEVEL_INFO, "Created user task pid=%d entry=%p cr3=%p\n",

@@ -329,6 +329,12 @@ struct task_struct {
     uint32_t  fsuid;           /* file-system uid (setfsuid) */
     uint32_t  fsgid;           /* file-system gid (setfsgid) */
     uint32_t  umask_value;     /* per-process umask, consumed by create paths */
+    /* FIXED (v4.13.0): AUDIT-P2-37 — redirection descriptors handed to the
+     * next task created by this task; installed on the child BEFORE it is
+     * published (sh_spawn used to patch the running child's fd table after
+     * sched_start_task, so on SMP the child could exec without its fds). */
+    struct file *spawn_stdin;
+    struct file *spawn_stdout;
     uint32_t  groups[16];      /* supplementary groups */
     int       ngroups;
     uint64_t  fs_base;         /* arch_prctl(ARCH_SET_FS) */
@@ -585,6 +591,7 @@ int  sched_collect_thread_group(int tgid, int *out, int max);
 uint32_t fd_get_flags(struct task_struct *t, int fd);   /* FIXED (v4.5.0): P0-23 */
 void fd_set_flags(struct task_struct *t, int fd, uint32_t flags);
 int fd_alloc(struct task_struct *t, void *filp);
+int fd_file_install(struct task_struct *t, struct file *filp); /* FIXED (v4.13.0): P2-37 */
 void *fd_get(struct task_struct *t, int fd);
 /*
  * FIXED (v4.13.0): AUDIT-P0-1 — fd_get() returns the bare struct file*

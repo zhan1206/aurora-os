@@ -636,6 +636,12 @@ static int sh_spawn(const char *path, char *const argv[],
         return -1;
     }
 
+    /* FIXED (v4.13.0): AUDIT-P2-37 — hand the redirection files to the
+     * spawn hook consumed by create_user_task_from_entry() before the task
+     * is published; never patch the child after it can already run. */
+    if (fin)  { current->spawn_stdin  = fin;  fin  = NULL; }
+    if (fout) { current->spawn_stdout = fout; fout = NULL; }
+
     int pid = -1;
     preempt_disable();
     if (interp) {
@@ -654,22 +660,6 @@ static int sh_spawn(const char *path, char *const argv[],
     if (pid >= 0) {
         struct task_struct *child = task_get_by_pid(pid);
         if (child) {
-            if (fin) {
-                int fd = fd_file_install(child, fin);
-                if (fd >= 0) {
-                    fd_dup2(child, fd, 0);
-                    fd_close(child, fd);
-                    fin = NULL;   /* ownership moved to the child */
-                }
-            }
-            if (fout) {
-                int fd = fd_file_install(child, fout);
-                if (fd >= 0) {
-                    fd_dup2(child, fd, 1);
-                    fd_close(child, fd);
-                    fout = NULL;
-                }
-            }
             const char *base = sh_basename(path);
             size_t n = 0;
             for (; base[n] && n < sizeof(child->name) - 1; n++)
@@ -680,6 +670,11 @@ static int sh_spawn(const char *path, char *const argv[],
     }
     preempt_enable();
 
+    /* Spawn failed before the hook was consumed: reclaim the hand-off. */
+    if (pid < 0) {
+        if (current->spawn_stdin)  { vfs_close(current->spawn_stdin);  current->spawn_stdin  = NULL; }
+        if (current->spawn_stdout) { vfs_close(current->spawn_stdout); current->spawn_stdout = NULL; }
+    }
     if (fin) vfs_close(fin);
     if (fout) vfs_close(fout);
     if (pid < 0) {

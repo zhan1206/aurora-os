@@ -1473,7 +1473,11 @@ int module_unload(const char *name) {
     } else if (mod) {
         /* Check if any other module depends on this one */
         for (struct kernel_module *m = module_head; m; m = m->next) {
-            if (m == mod || m->state != MODULE_LIVE) continue;
+            /* FIXED (v4.13.0): AUDIT-P2-36 — a module still in MODULE_LOADING
+             * may already hold raw dependency pointers to @mod; skipping it
+             * let the dependency be unloaded/freed under the loader.  Only a
+             * module already leaving (UNLOADING) is ignored. */
+            if (m == mod || m->state == MODULE_UNLOADING) continue;
             for (int i = 0; i < m->num_deps; i++) {
                 if (m->deps && m->deps[i] == mod) { used_by = m->name; break; }
             }

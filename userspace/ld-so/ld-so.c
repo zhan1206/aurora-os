@@ -626,6 +626,7 @@ struct ld_library *ld_map_library(const char *path) {
 
     /* Parse dynamic entries */
     uint64_t hash_nchain = 0;
+    uint64_t hash_va = 0;   /* FIXED (v4.13.0): AUDIT-P2-40 — validate BEFORE deref */
     if (dyn) {
         for (int i = 0; i < lib->dyn_count; ++i) {
             switch (dyn[i].d_tag) {
@@ -653,16 +654,15 @@ struct ld_library *ld_map_library(const char *path) {
             case DT_PLTGOT:
                 lib->got = (uint64_t *)(uintptr_t)(actual_base + dyn[i].d_val);
                 break;
-            case DT_HASH: {
+            case DT_HASH:
                 /* FIXED (v4.6.0): RPT-S14.2 - use the real DT_HASH nchain
                  * as the symbol count instead of guessing from the
-                 * strtab-symtab distance (which silently truncated at
-                 * LD_SYMTAB_MAX and mis-parsed images with padding). */
-                const uint32_t *hash = (const uint32_t *)(uintptr_t)
-                    (actual_base + dyn[i].d_val);
-                hash_nchain = hash[1];
+                 * strtab-symtab distance.  FIXED (v4.13.0): AUDIT-P2-40 —
+                 * remember the address; hash[1] is read only after the
+                 * in-image validation below (it used to be dereferenced
+                 * straight from an untrusted d_val). */
+                hash_va = actual_base + dyn[i].d_val;
                 break;
-            }
             default:
                 break;
             }
@@ -712,6 +712,14 @@ struct ld_library *ld_map_library(const char *path) {
             ld_error("DT_PLTGOT outside image in ");
             ld_error(lib->name);
             goto fail_unmap;
+        }
+        if (hash_va) {
+            if (!ld_lib_contains(lib, hash_va, 8)) {
+                ld_error("DT_HASH outside image in ");
+                ld_error(lib->name);
+                goto fail_unmap;
+            }
+            hash_nchain = ((const uint32_t *)(uintptr_t)hash_va)[1];
         }
 
         if (lib->strsz > LD_STRSZ_MAX) {
@@ -1349,11 +1357,22 @@ __attribute__((used)) static void ld_start(uint64_t *sp) {
 
     ld_strcpy(main_lib->name, "main");
 
-    /* Find PT_DYNAMIC for the main binary */
+    /* Find PT_DYNAMIC for the main binary.
+     * FIXED (v4.13.0): AUDIT-P2-40 — the main executable's dynamic section
+     * and every table it names used to be trusted blindly (the .so path had
+     * in-image validation since v4.7.2, the main path had none): a crafted
+     * main binary made ld.so read arbitrary user memory.  Validate the
+     * dynamic section and all table pointers against the main's PT_LOADs,
+     * and never dereference DT_HASH before that check. */
     for (int i = 0; i < main_lib->phnum; ++i) {
         if (main_lib->phdr[i].p_type == PT_DYNAMIC) {
-            main_lib->dynamic = (Elf64_Dyn *)(uintptr_t)
-                (main_lib->base + main_lib->phdr[i].p_vaddr);
+            uint64_t dyn_va = main_lib->base + main_lib->phdr[i].p_vaddr;
+            if (!ld_lib_contains(main_lib, dyn_va, main_lib->phdr[i].p_filesz) ||
+                main_lib->phdr[i].p_filesz < sizeof(Elf64_Dyn)) {
+                ld_error("main PT_DYNAMIC outside image\n");
+                ld_exit(127);
+            }
+            main_lib->dynamic = (Elf64_Dyn *)(uintptr_t)dyn_va;
             main_lib->dyn_count = (int)(main_lib->phdr[i].p_filesz / sizeof(Elf64_Dyn));
             break;
         }
@@ -1361,6 +1380,7 @@ __attribute__((used)) static void ld_start(uint64_t *sp) {
 
     /* Parse dynamic entries for the main binary */
     uint64_t main_hash_nchain = 0;
+    uint64_t main_hash_va = 0;
     if (main_lib->dynamic) {
         for (int i = 0; i < main_lib->dyn_count; ++i) {
             Elf64_Dyn *d = &main_lib->dynamic[i];
@@ -1389,15 +1409,38 @@ __attribute__((used)) static void ld_start(uint64_t *sp) {
             case DT_PLTGOT:
                 main_lib->got = (uint64_t *)(uintptr_t)(main_lib->base + d->d_val);
                 break;
-            case DT_HASH: {
-                const uint32_t *hash = (const uint32_t *)(uintptr_t)
-                    (main_lib->base + d->d_val);
-                main_hash_nchain = hash[1];
+            case DT_HASH:
+                main_hash_va = main_lib->base + d->d_val;
                 break;
-            }
             default:
                 break;
             }
+        }
+        /* Same in-image validation the library path applies. */
+        if (main_lib->symtab && !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->symtab, sizeof(Elf64_Sym))) {
+            ld_error("main DT_SYMTAB outside image\n"); ld_exit(127);
+        }
+        if (main_lib->strtab && (!ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->strtab, 1) ||
+            (main_lib->strsz > LD_STRSZ_MAX) ||
+            (main_lib->strsz > 0 && !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->strtab, main_lib->strsz)))) {
+            ld_error("main DT_STRTAB outside image\n"); ld_exit(127);
+        }
+        if (main_lib->rela && main_lib->relasz > 0 &&
+            !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->rela, main_lib->relasz)) {
+            ld_error("main DT_RELA outside image\n"); ld_exit(127);
+        }
+        if (main_lib->jmprel && main_lib->pltrelsz > 0 &&
+            !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->jmprel, main_lib->pltrelsz)) {
+            ld_error("main DT_JMPREL outside image\n"); ld_exit(127);
+        }
+        if (main_lib->got && !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->got, 8)) {
+            ld_error("main DT_PLTGOT outside image\n"); ld_exit(127);
+        }
+        if (main_hash_va) {
+            if (!ld_lib_contains(main_lib, main_hash_va, 8)) {
+                ld_error("main DT_HASH outside image\n"); ld_exit(127);
+            }
+            main_hash_nchain = ((const uint32_t *)(uintptr_t)main_hash_va)[1];
         }
         /* Symbol count: DT_HASH nchain when present, else the
          * dynsym/dynstr adjacency estimate (same rule as ld_map_library). */

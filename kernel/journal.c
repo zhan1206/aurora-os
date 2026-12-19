@@ -34,6 +34,10 @@
  * ================================================================ */
 static struct journal_handle g_journal;
 static int g_journal_initialized = 0;
+/* FIXED (v4.13.0): AUDIT-P2-23 — set when a checkpoint fails part-way:
+ * the committed transaction is still in the journal at head and must be
+ * replayed by recovery, so NO new transaction may overwrite it. */
+static int g_journal_poisoned = 0;
 static spinlock_t journal_lock = {0};
 
 /* ================================================================
@@ -380,6 +384,7 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
 
 int journal_begin(uint32_t max_blocks) {
     if (!g_journal_initialized) return -1;
+    if (g_journal_poisoned) return -1;
     if (max_blocks == 0) max_blocks = 1;
 
     /* A plain journal_begin() while a transaction is active is an error; use
@@ -454,6 +459,7 @@ int journal_begin(uint32_t max_blocks) {
  */
 int journal_begin_compound(uint32_t max_blocks) {
     if (!g_journal_initialized) return -1;
+    if (g_journal_poisoned) return -1;
 
     spin_lock(&journal_lock);
     if (g_journal.in_transaction) {
@@ -655,8 +661,17 @@ int journal_commit(void) {
         if (block_dev_write(g_journal.bdev, g_journal.txn_data[i],
                             sector, (int)sectors_per_block,
                             (size_t)block_size) < 0) {
-            log_printf(LOG_LEVEL_ERR, "journal: checkpoint write failed for block %llu\n",
+            log_printf(LOG_LEVEL_ERR,
+                       "journal: checkpoint write failed for block %llu — journal "
+                       "poisoned until reboot (recovery will replay the committed txn)\n",
                        (unsigned long long)g_journal.txn_fs_blocks[i]);
+            /* FIXED (v4.13.0): AUDIT-P2-23 — a partial checkpoint must not be
+             * followed by a new transaction overwriting the committed record:
+             * refuse all further transactions and persist the dirty flag so
+             * the next mount replays the complete transaction from the log. */
+            g_journal_poisoned = 1;
+            g_journal.dirty = 1;
+            (void)write_jsb();
             free_transaction();
             return -1;
         }
@@ -1097,4 +1112,16 @@ void journal_crash_test(void) {
     } else {
         log_printf(LOG_LEVEL_WARN, "journal: crash recovery test FAILED — journal not clean\n");
     }
+}
+
+int journal_transaction_open(void) {
+    int open;
+    spin_lock(&journal_lock);
+    open = g_journal_initialized && g_journal.in_transaction;
+    spin_unlock(&journal_lock);
+    return open;
+}
+
+int journal_poisoned(void) {
+    return g_journal_poisoned;
 }

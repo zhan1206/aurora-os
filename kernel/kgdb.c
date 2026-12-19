@@ -150,6 +150,12 @@ const char *kgdb_lookup_symbol(uint64_t addr, uint64_t *offset) {
  * KGDB (v4.2.6) - Breakpoint engine
  * ================================================================ */
 int kgdb_breakpoint_set(uint64_t addr) {
+    /* FIXED (v4.13.0): AUDIT-P2-35 — breakpoints patch a byte at @addr; an
+     * unvalidated address (typo'd console command, forged Z0 packet) caused
+     * a ring-0 #PF -> whole-machine panic.  Only the identity-mapped kernel
+     * image window is writable via this path (mirrors kgdb_rsp_addr_ok). */
+    if (addr < 0x1000ULL || addr >= KERNEL_PHYS_MAX) return -1;
+
     if (g_kgdb.bp_count >= KGDB_MAX_BREAKPOINTS) return -1;
 
     /* Check for duplicate */
@@ -185,6 +191,9 @@ int kgdb_breakpoint_set(uint64_t addr) {
 }
 
 int kgdb_breakpoint_clear(uint64_t addr) {
+    /* FIXED (v4.13.0): AUDIT-P2-35 — reject out-of-window addresses. */
+    if (addr < 0x1000ULL || addr >= KERNEL_PHYS_MAX) return -1;
+
     for (int i = 0; i < KGDB_MAX_BREAKPOINTS; i++) {
         if (g_kgdb.bps[i].active && g_kgdb.bps[i].addr == addr) {
             /* FIXED (v4.2.7): BUG-KGDB-SMP-BP - Restore original byte with

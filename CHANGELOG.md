@@ -88,6 +88,28 @@
   注册的 VMA；P2-41 key_delete 清各线程 TSD；P2-42 .dockerignore 补漏；
   P2-11 停止态对默认终止信号恢复；P2-38 libc 堆加自旋锁。
 
+### 第二批（提交 9b21e3f 之后的剩余清理）
+
+- **P2-8** `shmat()` 显式地址与现有 VMA 重叠检查（EINVAL）。
+- **P2-19** procfs 每 open 生成一次快照（filp->private_data，close 释放），
+  缓冲由 4 KiB 提升到 64 KiB（不再截断 /proc/interrupts，分页读无撕裂）。
+- **P2-21** fsck_fat32 目录栈动态翻倍扩容；push_dir 失败置 fatal 中止 FIX。
+- **P2-22** ext2 分配/释放位图、GD、超级块写全部检查返回值并回滚内存计数。
+- **P2-23** journal checkpoint 部分失败后毒化 journal（写 dirty JSB，拒绝新事务，
+  下次挂载回放已提交事务）。
+- **P2-24** ext2_create 失败回滚时清除已写入的目录项（不再指向空闲 inode）。
+- **P2-25**（已修）fat32 无缓存 FAT 走设备读；**P2-26** ext2 直写兜底区分
+  journal「被占/毒化」(EIO) 与「不存在」。
+- **P2-27/28** TCP poll 状态修正；UDP 收包改为每数据报精确 kmalloc（上限 65535），
+  出队/丢弃/关槽均释放，不再 2048 截断。
+- **P2-33/34/35/36/37/38/39/40/41/42** 见第一批；本批新增：KGDB b/d/Z0/z0 地址
+  校验；模块卸载依赖扫描纳入 LOADING；sh_spawn 通过 spawn 钩子在发布前安装
+  重定向 fd；pthread futex 等待 50ms 分片并在返回后检查取消；ld.so 主程序
+  PT_DYNAMIC 与全部动态表指针 in-image 校验、DT_HASH 先校验后解引用。
+- **核验报告 §7**：#2 per-CPU `g_create_task_errno`；#3 `tlb_defer_lock` 统一
+  先锁后 CLI；#4 CHANGELOG 50 passed；#5 mem.h 注释如实；#7 FIONREAD 只计
+  已提交行（并修 `console_has_input` 重复 unlock）。
+
 ### 核验报告 §7 / §9
 
 - 组杀截断与 EPERM 语义（§7 #1）、FIONREAD/console/CHANGELOG 等文档项随本批处理

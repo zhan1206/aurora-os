@@ -292,6 +292,24 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
         if (map_va == 0 || (map_va & (PAGE_SIZE - 1))) {
             spin_unlock(&shm_lock); current->t_errno = EINVAL; return -1;
         }
+        /* FIXED (v4.13.0): AUDIT-P2-8 — an explicit shmaddr that overlapped
+         * an existing mapping silently overwrote it (including the signal
+         * trampoline / stack / heap).  POSIX requires EINVAL. */
+        {
+            uint64_t end = map_va + (uint64_t)npages * PAGE_SIZE;
+            int overlap = 0;
+            if (end < map_va) overlap = 1;
+            else {
+                spin_lock((spinlock_t *)&current->vma_lock);
+                for (struct vm_area *v = current->vm_areas; v; v = v->next) {
+                    if (v->vm_start < end && v->vm_end > map_va) { overlap = 1; break; }
+                }
+                spin_unlock((spinlock_t *)&current->vma_lock);
+            }
+            if (overlap) {
+                spin_unlock(&shm_lock); current->t_errno = EINVAL; return -1;
+            }
+        }
     } else {
         /* FIXED (v4.7.0): the default address is the same mmap region
          * sys_mmap() uses (ASLR_MMAP_BASE, well below the stack) and the

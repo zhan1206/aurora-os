@@ -59,15 +59,22 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f) {
  * 合起来就是 pth_spawn 内联汇编里的立即数 0x01211D00。
  */
 
+void pthread_testcancel(void);
 static long futex_wait(int *uaddr, int val, long timeout_ms) {
     struct { long sec; long nsec; } ts;
     long tptr = 0;
-    if (timeout_ms >= 0) {
-        ts.sec  = timeout_ms / 1000;
-        ts.nsec = (timeout_ms % 1000) * 1000000L;
-        tptr = (long)&ts;
-    }
-    return sys6(SYS_futex, (long)uaddr, FUTEX_WAIT, (long)val, tptr, 0, 0);
+    /* FIXED (v4.13.0): AUDIT-P2-39 — an unbounded wait never returned when
+     * another thread called pthread_cancel(): futex_wake(&s->cancel) wakes
+     * nobody waiting on a condvar/mutex/barrier futex.  Wait in bounded
+     * slices and check cancellation after each return; callers' loops
+     * re-test their condition on a timeout, so slicing is transparent. */
+    if (timeout_ms < 0) timeout_ms = 50;
+    ts.sec  = timeout_ms / 1000;
+    ts.nsec = (timeout_ms % 1000) * 1000000L;
+    tptr = (long)&ts;
+    long r = sys6(SYS_futex, (long)uaddr, FUTEX_WAIT, (long)val, tptr, 0, 0);
+    pthread_testcancel();
+    return r;
 }
 
 static long futex_wake(int *uaddr, int n) {
@@ -76,9 +83,11 @@ static long futex_wake(int *uaddr, int n) {
 
 /* 绝对实时时钟上的等待（FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME）。 */
 static long futex_wait_abs(int *uaddr, int val, const struct timespec *abs) {
-    return sys6(SYS_futex, (long)uaddr,
-                FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME,
-                (long)val, (long)abs, 0, ~0);
+    long r = sys6(SYS_futex, (long)uaddr,
+                  FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME,
+                  (long)val, (long)abs, 0, ~0);
+    pthread_testcancel();
+    return r;
 }
 
 /* struct pth_cleanup 与两个 impl 原型现在在 pthread.h 里声明（宏需要完整的

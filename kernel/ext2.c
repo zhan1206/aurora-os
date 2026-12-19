@@ -209,6 +209,17 @@ static int write_block(struct block_device *bdev, uint32_t block_size,
                        "ext2: journal write failed for block %u\n", block_num);
             return -EIO;
         }
+        /* FIXED (v4.13.0): AUDIT-P2-26 — distinguish "journal is occupied by
+         * another transaction / poisoned" from "no journal": only the latter
+         * may fall back to a direct write.  While another transaction is open
+         * (or the log is poisoned) a direct write would bypass WAL and race
+         * with its commit. */
+        if (journal_transaction_open() || journal_poisoned()) {
+            log_printf(LOG_LEVEL_ERR,
+                       "ext2: journal busy/poisoned — direct write of block %u refused\n",
+                       block_num);
+            return -EIO;
+        }
         log_printf(LOG_LEVEL_WARN,
                    "ext2: journal unavailable, direct write of block %u\n",
                    block_num);
@@ -934,13 +945,27 @@ static uint32_t ext2_alloc_block(struct ext2_sb_info *sbi) {
                 if (!(bitmap[byte_idx] & (1u << bit_idx))) {
                     /* Found a free block — mark it used */
                     bitmap[byte_idx] |= (uint8_t)(1u << bit_idx);
-                    write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+                    /* FIXED (v4.13.0): AUDIT-P2-22 — every metadata write on
+                     * the allocation path is now checked; a silent failure
+                     * left the bitmap/counters disagreeing (double alloc). */
+                    if (write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
+                        log_printf(LOG_LEVEL_ERR, "ext2: block bitmap write failed (group %u)\n", group);
+                        kfree(bitmap);
+                        return 0;
+                    }
                     sbi->gd[group].bg_free_blocks_count--;
-                    ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
-                    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — superblock counter. */
+                    if (ext2_write_gd(sbi, group) < 0) {
+                        log_printf(LOG_LEVEL_ERR, "ext2: group descriptor write failed (group %u)\n", group);
+                        sbi->gd[group].bg_free_blocks_count++;
+                        bitmap[byte_idx] &= (uint8_t)~(1u << bit_idx);
+                        (void)write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+                        kfree(bitmap);
+                        return 0;
+                    }
                     if (sbi->sb_raw->s_free_blocks_count > 0)
                         sbi->sb_raw->s_free_blocks_count--;
-                    (void)ext2_write_sb(sbi);
+                    if (ext2_write_sb(sbi) < 0)
+                        log_printf(LOG_LEVEL_WARN, "ext2: superblock counter write failed (alloc block)\n");
                     found = group_start + i;
                     kfree(bitmap);
                     return found;
@@ -991,13 +1016,24 @@ static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
                 uint32_t bit_idx  = i % 8;
                 if (!(bitmap[byte_idx] & (1u << bit_idx))) {
                     bitmap[byte_idx] |= (uint8_t)(1u << bit_idx);
-                    write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+                    if (write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
+                        log_printf(LOG_LEVEL_ERR, "ext2: inode bitmap write failed (group %u)\n", group);
+                        kfree(bitmap);
+                        return 0;
+                    }
                     sbi->gd[group].bg_free_inodes_count--;
-                    ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
-                    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — superblock counter. */
+                    if (ext2_write_gd(sbi, group) < 0) {
+                        log_printf(LOG_LEVEL_ERR, "ext2: group descriptor write failed (group %u)\n", group);
+                        sbi->gd[group].bg_free_inodes_count++;
+                        bitmap[byte_idx] &= (uint8_t)~(1u << bit_idx);
+                        (void)write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+                        kfree(bitmap);
+                        return 0;
+                    }
                     if (sbi->sb_raw->s_free_inodes_count > 0)
                         sbi->sb_raw->s_free_inodes_count--;
-                    (void)ext2_write_sb(sbi);
+                    if (ext2_write_sb(sbi) < 0)
+                        log_printf(LOG_LEVEL_WARN, "ext2: superblock counter write failed (alloc inode)\n");
                     kfree(bitmap);
                     return group * sbi->inodes_per_group + i + 1;
                 }
@@ -1036,12 +1072,23 @@ static void ext2_free_block(struct ext2_sb_info *sbi, uint32_t blk) {
     uint32_t byte_idx = index / 8;
     uint32_t bit_idx  = index % 8;
     bitmap[byte_idx] &= (uint8_t)~(1u << bit_idx);
-    write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+    if (write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
+        log_printf(LOG_LEVEL_ERR, "ext2: block bitmap write failed (free, group %u)\n", group);
+        kfree(bitmap);
+        return;
+    }
     sbi->gd[group].bg_free_blocks_count++;
-    ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
-    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — keep the superblock counter in sync. */
+    if (ext2_write_gd(sbi, group) < 0) {
+        log_printf(LOG_LEVEL_ERR, "ext2: group descriptor write failed (free, group %u)\n", group);
+        sbi->gd[group].bg_free_blocks_count--;
+        bitmap[byte_idx] |= (uint8_t)(1u << bit_idx);
+        (void)write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+        kfree(bitmap);
+        return;
+    }
     sbi->sb_raw->s_free_blocks_count++;
-    (void)ext2_write_sb(sbi);
+    if (ext2_write_sb(sbi) < 0)
+        log_printf(LOG_LEVEL_WARN, "ext2: superblock counter write failed (free block)\n");
     kfree(bitmap);
 }
 
@@ -1071,12 +1118,23 @@ static void ext2_free_inode(struct ext2_sb_info *sbi, uint32_t ino) {
     uint32_t byte_idx = index / 8;
     uint32_t bit_idx  = index % 8;
     bitmap[byte_idx] &= (uint8_t)~(1u << bit_idx);
-    write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+    if (write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
+        log_printf(LOG_LEVEL_ERR, "ext2: inode bitmap write failed (free, group %u)\n", group);
+        kfree(bitmap);
+        return;
+    }
     sbi->gd[group].bg_free_inodes_count++;
-    ext2_write_gd(sbi, group);  /* FIXED (v4.1.4): sync GD to disk (BUG 4.11) */
-    /* FIXED (v4.9.3): C-EXT2-SBCOUNT — keep the superblock counter in sync. */
+    if (ext2_write_gd(sbi, group) < 0) {
+        log_printf(LOG_LEVEL_ERR, "ext2: group descriptor write failed (free, group %u)\n", group);
+        sbi->gd[group].bg_free_inodes_count--;
+        bitmap[byte_idx] |= (uint8_t)(1u << bit_idx);
+        (void)write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
+        kfree(bitmap);
+        return;
+    }
     sbi->sb_raw->s_free_inodes_count++;
-    (void)ext2_write_sb(sbi);
+    if (ext2_write_sb(sbi) < 0)
+        log_printf(LOG_LEVEL_WARN, "ext2: superblock counter write failed (free inode)\n");
     kfree(bitmap);
 }
 
@@ -2035,6 +2093,14 @@ static struct inode *ext2_create(struct inode *dir,
     uint32_t new_blk = 0;
     uint8_t *block_buf = NULL;
 
+    /* FIXED (v4.13.0): AUDIT-P2-24 — set once the new directory entry has
+     * been written to the parent directory: any later failure must clear
+     * that entry before freeing the inode, otherwise it stays pointing at
+     * a FREE inode (fsck error; next lookup resurrects it). */
+    int      de_committed = 0;
+    uint32_t de_blk_idx = 0;
+    uint32_t de_blk_off = 0;
+
     /* Allocate a new inode */
     new_ino = ext2_alloc_inode(sbi);
     if (new_ino == 0) goto out_free_inode;
@@ -2108,6 +2174,9 @@ static struct inode *ext2_create(struct inode *dir,
                                               block_buf) < 0) {
                         goto out_free_inode;
                     }
+                    de_committed = 1;
+                    de_blk_idx = last_block_idx;
+                    de_blk_off = off + min_rec;
                     found_slot = 1;
                     break;
                 }
@@ -2180,6 +2249,9 @@ static struct inode *ext2_create(struct inode *dir,
         if (write_block(sbi->bdev, block_size, phys_block, block_buf) < 0) {
             goto out_free_block;
         }
+        de_committed = 1;
+        de_blk_idx = blk_idx;
+        de_blk_off = blk_off;
 
         dir_info->raw.i_size = (blk_idx + 1) * block_size;
     }
@@ -2253,6 +2325,19 @@ static struct inode *ext2_create(struct inode *dir,
 out_free_block:
     ext2_free_block(sbi, new_blk);
 out_free_inode:
+    /* FIXED (v4.13.0): AUDIT-P2-24 — withdraw a directory entry that was
+     * already written before rolling the inode back. */
+    if (de_committed && block_buf) {
+        if (ext2_read_data_block(sbi, &dir_info->raw, de_blk_idx, block_buf) == 0 &&
+            de_blk_off + sizeof(struct ext2_dir_entry) <= block_size) {
+            struct ext2_dir_entry *de =
+                (struct ext2_dir_entry *)(block_buf + de_blk_off);
+            if (de->inode == new_ino) {
+                de->inode = 0;
+                (void)ext2_write_data_block(sbi, &dir_info->raw, de_blk_idx, block_buf);
+            }
+        }
+    }
     /* FIXED (v4.2.7): BUG-EXT2-CREATE-PUT — ensure the newly allocated
      * inode is properly freed on all error paths.  ext2_free_inode()
      * clears the inode bitmap and decrements the free inode count. */

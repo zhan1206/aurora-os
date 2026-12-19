@@ -385,9 +385,24 @@ static uint32_t walk_chain(struct scan_state *s, uint32_t first,
 }
 
 static int push_dir(struct scan_state *s, uint32_t cluster) {
-    if (s->stack_top >= s->stack_cap) return -ENOSPC;
     if (cluster < 2 || cluster >= s->g.total_clusters + 2) return -EINVAL;
     if (bit_test(s->dir_seen, cluster)) return 0;     /* already queued/walked */
+    /* FIXED (v4.13.0): AUDIT-P2-21 — the fixed 256-entry stack made push_dir
+     * return ENOSPC, and the caller ignored the result: directories beyond
+     * depth/width 256 were silently never scanned, their clusters reported
+     * as orphaned and FREED under FIX (repair tool corrupting a good
+     * volume).  Grow the stack dynamically. */
+    if (s->stack_top >= s->stack_cap) {
+        uint32_t ncap = s->stack_cap ? s->stack_cap * 2 : 256;
+        if (ncap < s->stack_cap || ncap > s->g.total_clusters + 2) return -ENOSPC;
+        uint32_t *ns = (uint32_t *)kmalloc((size_t)ncap * sizeof(uint32_t));
+        if (!ns) return -ENOSPC;
+        if (s->stack && s->stack_top)
+            memcpy(ns, s->stack, (size_t)s->stack_top * sizeof(uint32_t));
+        if (s->stack) kfree(s->stack);
+        s->stack = ns;
+        s->stack_cap = ncap;
+    }
     bit_set(s->dir_seen, cluster);
     s->stack[s->stack_top++] = cluster;
     return 0;
@@ -473,7 +488,12 @@ static void scan_directory(struct scan_state *s, uint32_t dir_cluster) {
             }
             if (is_dir) {
                 s->st->dirs++;
-                push_dir(s, cluster);
+                if (push_dir(s, cluster) != 0) {
+                    log_printf(LOG_LEVEL_ERR,
+                               "fat32fsck: directory stack exhausted at cluster %u (fix aborted)\n",
+                               cluster);
+                    s->st->fatal = 1;
+                }
             } else {
                 s->st->files++;
             }
@@ -580,7 +600,10 @@ int fat32_fsck(struct block_device *bdev, uint32_t flags,
      * walked nothing and every live cluster looked like an orphan. */
     bit_set(s.referenced, s.g.root_cluster);
     s.stack_top = 0;
-    push_dir(&s, s.g.root_cluster);
+    if (push_dir(&s, s.g.root_cluster) != 0) {
+        stats->fatal = 1;
+        goto out;
+    }
 
     while (s.stack_top > 0 && !stats->fatal) {
         uint32_t dir = s.stack[--s.stack_top];

@@ -267,3 +267,8 @@ void journal_fault_injection_test(void);
 void journal_crash_test(void);
 
 #endif /* JOURNAL_H */
+
+/* FIXED (v4.13.0): AUDIT-P2-26 — journal state queries used by ext2's
+ * direct-write fallback to tell "occupied/poisoned" from "not present". */
+int journal_transaction_open(void);
+int journal_poisoned(void);
