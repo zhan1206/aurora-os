@@ -75,6 +75,20 @@ gdt_start:
 
 gdt_end:
 
+    /*
+     * FIXED (v4.14.0): P2-19 (DT_TEXTREL) — the GDTR pseudo-descriptor used
+     * to live in .text with an absolute `.quad gdt_start`.  That single
+     * R_X86_64_64 relocation against a read-only section made a PIE link
+     * emit "relocation in read-only section .text" and "creating DT_TEXTREL
+     * in a PIE".  Keep it in .data instead: `.quad gdt_start` is then covered
+     * by the .rela.data R_X86_64_RELATIVE entry that the Multiboot stub and
+     * the UEFI loader both apply, so lgdt still sees the slid runtime address.
+     */
+    .align 8
+gdt_descriptor:
+    .word gdt_end - gdt_start - 1
+    .quad gdt_start
+
     .section .text
     .global load_gdt
     .type load_gdt,@function
@@ -150,11 +164,6 @@ load_gdt:
     call tss_init
 
     ret
-
-    .align 8
-gdt_descriptor:
-    .word gdt_end - gdt_start - 1
-    .quad gdt_start
 
     /* Mark stack as non-executable */
     .section .note.GNU-stack,"",@progbits

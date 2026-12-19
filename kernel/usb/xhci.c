@@ -15,6 +15,7 @@
 #include "../pci.h"
 #include "../include/log.h"
 #include "../include/string.h"
+#include "../include/errno.h"   /* FIXED (v4.14.0): -EAGAIN for a busy transfer ring */
 #include "../include/arch.h"
 #include "../smp.h"
 #include "../mem.h"
@@ -1916,16 +1917,25 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     usbcmd |= XHCI_CMD_HCRST;
     xhci_write_op(hc, XHCI_REG_USBCMD, usbcmd);
 
-    int timeout = 5000000;
-    while (timeout-- > 0) {
+    /*
+     * FIXED (v4.14.0): P2-18 — wall-clock bounded reset wait.  The old
+     * nested iteration-count loop declared a healthy controller dead on a
+     * fast CPU and could stall for tens of seconds on a slow one.  This uses
+     * the same TSC-based deadline helper as the port-reset wait.
+     */
+    uint64_t reset_start = xhci_rdtsc();
+    int reset_complete = 0;
+    for (;;) {
         usbcmd = xhci_read_op(hc, XHCI_REG_USBCMD);
         uint32_t usbsts = xhci_read_op(hc, XHCI_REG_USBSTS);
-        if (!(usbcmd & XHCI_CMD_HCRST) && !(usbsts & XHCI_STS_CNR)) break;
-        for (volatile int i = 0; i < 1000; i++) {
-            asm volatile ("pause" ::: "memory");
+        if (!(usbcmd & XHCI_CMD_HCRST) && !(usbsts & XHCI_STS_CNR)) {
+            reset_complete = 1;
+            break;
         }
+        if (xhci_deadline_expired(reset_start, XHCI_TIMEOUT_MS)) break;
+        asm volatile ("pause" ::: "memory");
     }
-    if (timeout <= 0) {
+    if (!reset_complete) {
         log_printf(LOG_LEVEL_ERR, "xHCI: controller reset timed out\n");
         xhci_controller_cleanup(hc);
         return -1;
@@ -2067,16 +2077,23 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     usbcmd |= XHCI_CMD_RS;
     xhci_write_op(hc, XHCI_REG_USBCMD, usbcmd);
 
-    /* Wait for controller to be ready */
-    timeout = 5000000;
-    while (timeout-- > 0) {
+    /*
+     * Wait for controller to be ready.  FIXED (v4.14.0): P2-18 — a wall-clock
+     * deadline (same helper as the reset/port-reset waits) replaces the
+     * CPU-speed-dependent iteration count.
+     */
+    uint64_t start_tsc = xhci_rdtsc();
+    int controller_started = 0;
+    for (;;) {
         uint32_t usbsts = xhci_read_op(hc, XHCI_REG_USBSTS);
-        if (!(usbsts & XHCI_STS_HCH)) break;
-        for (volatile int i = 0; i < 1000; i++) {
-            asm volatile ("pause" ::: "memory");
+        if (!(usbsts & XHCI_STS_HCH)) {
+            controller_started = 1;
+            break;
         }
+        if (xhci_deadline_expired(start_tsc, XHCI_TIMEOUT_MS)) break;
+        asm volatile ("pause" ::: "memory");
     }
-    if (timeout <= 0) {
+    if (!controller_started) {
         log_printf(LOG_LEVEL_ERR, "xHCI: controller failed to start\n");
         /* FIXED (v4.2.7): BUG-XHCI-INIT-LEAK — Free all allocated resources
          * on the error path (slots, contexts, endpoint rings, scratchpads,
@@ -2485,7 +2502,16 @@ int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
 
     struct xhci_transfer_ring *ring = &slot->ep_ring[ep_id];
     if (!ring->trbs || ring->dead) return -1;
-    if (ring->pending) return 0;          /* one TD in flight per endpoint */
+    /*
+     * FIXED (v4.14.0): P1 — a TD is already in flight on this endpoint.
+     * Returning 0 here claimed success for a transfer that was never
+     * submitted: the BOT caller then advanced to the next stage while the
+     * previous TD still owned its bounce buffer, desynchronising the
+     * CBW/data/CSW sequence.  -EAGAIN is an honest "not submitted, try
+     * again"; every caller (usb/storage.c bot_transfer) treats any non-zero
+     * result as a failed transport stage instead of continuing.
+     */
+    if (ring->pending) return -EAGAIN;
     if (len > XHCI_TRB_LEN_MASK) return -1;
 
     /*
@@ -2502,8 +2528,8 @@ int xhci_bulk_transfer(struct xhci_controller *hc, uint8_t slot_id,
     void *dma_buf = NULL;
     if (len) {
         dma_buf = xhci_dma_alloc(len, &dma_phys);
-        /* -1 (not -ENOMEM): this translation unit does not include errno.h and
-         * every other error path in this function returns -1. */
+        /* -1: every other error path in this function returns -1 and all
+         * callers only test for a non-zero result. */
         if (!dma_buf) return -1;
         if (!is_in) memcpy(dma_buf, buf, (size_t)len);
     }

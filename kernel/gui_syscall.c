@@ -253,7 +253,15 @@ static long sys_gui_map(int wid) {
                                   ASLR_MMAP_LIMIT);
     if (!start) return -ENOMEM;
 
-    const uint64_t pte = PTE_PRESENT | PTE_RW | PTE_USER;
+    /*
+     * FIXED (v4.14.0): P2-1 — the framebuffer is a kmalloc block owned by
+     * the compositor window, not a refcounted user allocation.  Mark every
+     * leaf PTE_DONTCOPY so fork leaves a hole, page-table teardown never
+     * page_ref_dec()s the compositor's pages (freeing interior pages of an
+     * order-N kmalloc block), and munmap/madvise never drop a reference
+     * this mapping never took.  The software bit is preserved by mprotect.
+     */
+    const uint64_t pte = PTE_PRESENT | PTE_RW | PTE_USER | PTE_DONTCOPY;
     for (uint64_t i = 0; i < pages; i++) {
         if (map_page(current->cr3, start + i * PAGE_SIZE,
                      (fb & ~(PAGE_SIZE - 1)) + i * PAGE_SIZE, pte) != 0) {
@@ -262,7 +270,14 @@ static long sys_gui_map(int wid) {
             return -ENOMEM;
         }
     }
-    if (vma_register(current, start, start + len, VM_READ | VM_WRITE) != 0) {
+    /*
+     * FIXED (v4.14.0): P2-1 — VM_DONTCOPY mirrors the PTE bit so
+     * vma_clone() does not give a fork child a VMA for the parent's
+     * framebuffer.  VM_SHM additionally keeps swap_out_any() away from
+     * this non-anonymous, kernel-owned mapping.
+     */
+    if (vma_register(current, start, start + len,
+                     VM_READ | VM_WRITE | VM_SHM | VM_DONTCOPY) != 0) {
         for (uint64_t i = 0; i < pages; i++)
             unmap_page(current->cr3, start + i * PAGE_SIZE);
         return -ENOMEM;

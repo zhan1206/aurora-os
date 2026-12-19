@@ -38,10 +38,14 @@
     .type syscall_entry,@function
 
 .extern syscall_trap
+.extern do_exit_current
 
 /* Bytes of the 17-slot trapframe.  The exit path uses it to find slot 0
  * (user RSP) relative to the kernel stack top after the register pops. */
     .set TF_BYTES, 136
+/* After one 8-byte push below the stack top, slot 0 (user RSP) sits at
+ * 8 - TF_BYTES relative to the new RSP. */
+    .set TF_USER_RSP_PUSHED, 8 - TF_BYTES
 
 syscall_entry:
     /* FIXED (v4.13.0): AUDIT-P1-2 — kernel entries must clear DF: a
@@ -179,10 +183,44 @@ syscall_return_point:
      *                              and R11 = user RFLAGS were restored
      *                              from the frame above.
      */
+    /*
+     * FIXED (v4.14.0): P2-24 — the ordinary SYSRET exit used to consume the
+     * user-controlled RSP without any canonicality check (the signal return
+     * paths validate RCX/RIP/RSP via signal_user_addr_ok).  Check the exact
+     * frame slot the sysretq setup below is about to load, plus RCX (the RIP
+     * SYSRET will load), using the same policy as the signal path: the
+     * address must be in the canonical lower half (< 0x0000800000000000).
+     * RAX (the syscall return value) is saved on the kernel stack only for
+     * the duration of the test.  A bad context is terminated in the kernel
+     * instead of executing SYSRET with a non-canonical register: no ring-0
+     * #GP, and the task dies with SIGSEGV.
+     */
+    push %rax
+    movq TF_USER_RSP_PUSHED(%rsp), %rax   /* frame slot 0: user RSP */
+    shr $47, %rax
+    jnz .Lbad_user_ctx
+    mov %rcx, %rax                        /* user RIP for SYSRET */
+    shr $47, %rax
+    jnz .Lbad_user_ctx
+    pop %rax
+
     cli
     swapgs
     movq -TF_BYTES(%rsp), %rsp
     sysretq
+
+.Lbad_user_ctx:
+    /* RSP = kernel_stack_top - 8 here (the saved RAX).  Drop it so the call
+     * sees the ABI's 16-byte-aligned stack.  We have not executed swapgs, so
+     * GS is still the kernel GS, and interrupts are as syscall_trap() left
+     * them.  do_exit_current() does not return; halt if it ever does. */
+    add $8, %rsp
+    mov $139, %edi                        /* 128 + SIGSEGV */
+    call do_exit_current
+.Lbad_user_halt:
+    cli
+    hlt
+    jmp .Lbad_user_halt
 
     /* Mark stack as non-executable */
     .section .note.GNU-stack,"",@progbits

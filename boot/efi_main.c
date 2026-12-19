@@ -114,6 +114,7 @@ typedef struct {
 #define PTE_RW          0x002ULL
 #define PTE_PWT         0x008ULL  /* write-through (MMIO framebuffer) */
 #define PTE_PS          0x080ULL  /* 2MB page size */
+#define PTE_NX          (1ULL << 63)  /* no-execute (EFER.NXE enabled before the CR3 switch) */
 
 /*
  * The kernel's address-space model keeps exactly ONE shared identity
@@ -468,12 +469,19 @@ static uint64_t find_table(uint64_t root_pa, int use_xsdt, uint32_t root_len,
             ? ((const uint64_t *)(base + sizeof(struct acpi_hdr_l)))[i]
             : (uint64_t)((const uint32_t *)(base + sizeof(struct acpi_hdr_l)))[i];
         uint32_t len = 0;
-        if (e == 0 || e + sizeof(struct acpi_hdr_l) > KERNEL_IDENTITY_LIMIT) {
-            /* Out of the kernel window: still inspectable from the loader,
-             * which runs on the firmware page tables. */
+        /* FIXED (v4.14.0): P3 — validate the entry BEFORE dereferencing it.
+         * The old high-address branch went straight to h->length for an
+         * arbitrary 64-bit e, and e + sizeof() could wrap back into the low
+         * window (where sdt_ok() then read the wild address).  The loader
+         * only has a validated identity map for the first 4 GiB
+         * (BOOT_IDENTITY_SIZE); anything outside that window is skipped. */
+        if (e < PAGE_SIZE_4K || e >= BOOT_IDENTITY_SIZE) continue;
+        if (e + sizeof(struct acpi_hdr_l) > KERNEL_IDENTITY_LIMIT) {
+            /* Out of the kernel window but inside the loader's 4 GiB map:
+             * still inspectable from the loader. */
             struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)e;
-            if (e == 0) continue;
             if (h->length < sizeof(struct acpi_hdr_l) || h->length > 0x100000u) continue;
+            if (e + h->length > BOOT_IDENTITY_SIZE) continue;
             if (sum8(h, h->length) != 0) continue;
             if (h->sig[0] == sig[0] && h->sig[1] == sig[1] &&
                 h->sig[2] == sig[2] && h->sig[3] == sig[3])
@@ -534,10 +542,23 @@ static struct acpi_handoff acpi_prepare(EFI_BOOT_SERVICES *bs,
     else if (rsdt && sdt_ok(rsdt, &root_len)) { root = rsdt; use_xsdt = 0; }
     else {
         uint32_t tmp = 0;
-        if (xsdt) { struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)xsdt;
-                    if (h->length >= 36 && h->length <= 0x100000u) { root = xsdt; use_xsdt = 1; root_len = h->length; } }
-        if (!root && rsdt) { struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)rsdt;
-                    if (h->length >= 36 && h->length <= 0x100000u) { root = rsdt; use_xsdt = 0; root_len = h->length; } }
+        /* FIXED (v4.14.0): P3 — this fallback used to dereference xsdt/rsdt
+         * before any range check (same high-address class as find_table).
+         * Require the root table to be inside the loader's 4 GiB window. */
+        if (xsdt && xsdt >= PAGE_SIZE_4K && xsdt < BOOT_IDENTITY_SIZE) {
+            struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)xsdt;
+            if (h->length >= 36 && h->length <= 0x100000u &&
+                xsdt + h->length <= BOOT_IDENTITY_SIZE) {
+                root = xsdt; use_xsdt = 1; root_len = h->length;
+            }
+        }
+        if (!root && rsdt && rsdt >= PAGE_SIZE_4K && rsdt < BOOT_IDENTITY_SIZE) {
+            struct acpi_hdr_l *h = (struct acpi_hdr_l *)(uintptr_t)rsdt;
+            if (h->length >= 36 && h->length <= 0x100000u &&
+                rsdt + h->length <= BOOT_IDENTITY_SIZE) {
+                root = rsdt; use_xsdt = 0; root_len = h->length;
+            }
+        }
         (void)tmp;
     }
     if (!root) return r;
@@ -1228,6 +1249,58 @@ static uint64_t build_fb_mapping(uint64_t pt_base, uint64_t fb_pa,
     return FB_VA_BASE + page_off;
 }
 
+/*
+ * FIXED (v4.14.0): P2-19 — seal the kernel's .bootstub 2 MiB page.
+ *
+ * linker.ld places .bootstub on its own 2 MiB-aligned page in its own
+ * PT_LOAD.  The UEFI path never executes the 32-bit stub, but the identity
+ * map built above maps every page RWX by default.  Once the loader has
+ * finished with the image (segments copied, relocations applied), set NX on
+ * the huge PDE covering that page.  The bootstrap page tables inside it must
+ * stay writable, so the result is RW+NX (W^X) — the same end state the
+ * Multiboot path reaches in kernel/entry.S's boot_enter_kernel.
+ *
+ * Returns 1 when NX was set; 0 (fail open, with a warning) if the PDE is
+ * not the huge page linker.ld promised.
+ */
+static int protect_bootstub_huge(uint64_t pt_base, uint64_t start,
+                                 uint64_t end) {
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)pt_base;
+    uint64_t *pdpt = pml4 + 512;
+    uint64_t *pd;
+    uint64_t idx, pde;
+
+    if (!start || end <= start) return 0;
+    if ((start & (PAGE_SIZE_2M - 1)) != 0) return 0;      /* linker.ld ALIGN */
+    if (((end - 1) & ~(PAGE_SIZE_2M - 1)) != (start & ~(PAGE_SIZE_2M - 1)))
+        return 0;                                         /* must be one huge page */
+    if (start >= KERNEL_IDENTITY_LIMIT) return 0;
+
+    if (!(pml4[0] & PTE_PRESENT) || !(pdpt[0] & PTE_PRESENT)) return 0;
+    pd = (uint64_t *)(uintptr_t)(pdpt[0] & ~(PAGE_SIZE_4K - 1));
+    idx = (start >> 21) & 511;
+    pde = pd[idx];
+    if (!(pde & PTE_PRESENT) || !(pde & PTE_PS)) return 0;
+    pd[idx] = pde | PTE_NX;
+    return 1;
+}
+
+/*
+ * FIXED (v4.14.0): P2-19 — make sure EFER.NXE is set before the loader
+ * activates a CR3 whose bootstub PDE carries bit 63 (matches the two 32-bit
+ * EFER sites in kernel/entry.S).  Firmware normally enables NXE already;
+ * this is defensive for the UEFI handoff path, which does not execute the
+ * Multiboot stub.
+ */
+static void loader_enable_efer_nxe(void) {
+    uint32_t lo, hi;
+    asm volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+    if (!(lo & (1u << 11))) {
+        lo |= (1u << 11);
+        asm volatile ("wrmsr" :: "a"(lo), "d"(hi), "c"(0xC0000080u) : "memory");
+    }
+}
+
 /* ================================================================
  * UEFI entry point
  * ================================================================ */
@@ -1318,68 +1391,71 @@ static void ldr_trace_hex(uint64_t value) {
 static const EFI_GUID gImageSecurityDbGuid =
     {0xD719B2CB, 0x3D3A, 0x4596, {0xA3, 0xBC, 0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F}};
 
-/* Read a whole file from the first volume that has it.  The caller owns the
- * buffer (AllocatePool'd) and must FreePool it. */
-static uint8_t *aurora_read_file(EFI_BOOT_SERVICES *bs, const char *path,
-                                 uint64_t *out_len) {
-    EFI_HANDLE *vols = (void *)0;
-    uint64_t count = 0;
+/* Read a whole file from the volume that loaded this loader.
+ *
+ * FIXED (v4.14.0): P2-22 — this used to walk EVERY SimpleFileSystem volume
+ * and return the first file matching the path.  While the firmware is in
+ * Setup Mode, a second, attacker-controlled volume (e.g. a USB stick) could
+ * therefore supply \EFI\AURORA\enroll\PK.auth / KEK.auth / db.auth and get
+ * its own platform keys enrolled.  Enrollment (and the dbx update, which
+ * reads the same directory) is now pinned to the loader's own DeviceHandle
+ * from EFI_LOADED_IMAGE_PROTOCOL: only that single handle is asked for the
+ * SimpleFileSystem protocol and no enumerated volume is ever visited.  A
+ * missing or NULL own handle fails closed: nothing is read or enrolled.
+ *
+ * The caller owns the buffer (AllocatePool'd) and must FreePool it. */
+static uint8_t *aurora_read_file(EFI_BOOT_SERVICES *bs, EFI_HANDLE own_volume,
+                                 const char *path, uint64_t *out_len) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = (void *)0;
+    EFI_FILE_PROTOCOL *root = (void *)0;
     uint8_t *result = (void *)0;
 
     if (out_len) *out_len = 0;
-    if (!bs || !bs->LocateHandleBuffer) return (void *)0;
-    if (EFI_ERROR(bs->LocateHandleBuffer(2 /* ByProtocol */,
-                                         (EFI_GUID *)&gSfsGuid, (void *)0,
-                                         &count, &vols)) || !vols)
+    if (!bs || !bs->HandleProtocol || !bs->AllocatePool || !bs->FreePool)
         return (void *)0;
+    if (!own_volume) return (void *)0;
 
-    for (uint64_t v = 0; v < count && !result; v++) {
-        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = (void *)0;
-        EFI_FILE_PROTOCOL *root = (void *)0;
+    if (EFI_ERROR(bs->HandleProtocol(own_volume, (EFI_GUID *)&gSfsGuid,
+                                     (void **)&sfs)) || !sfs)
+        return (void *)0;
+    if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root) return (void *)0;
 
-        if (EFI_ERROR(bs->HandleProtocol(vols[v], (EFI_GUID *)&gSfsGuid,
-                                         (void **)&sfs)) || !sfs)
-            continue;
-        if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root) continue;
-
-        CHAR16 wpath[160];
-        EFI_FILE_PROTOCOL *f = (void *)0;
-        ascii_to_wide(wpath, path);
-        if (!EFI_ERROR(root->Open(root, &f, wpath, EFI_FILE_MODE_READ, 0)) && f) {
-            uint64_t info_size = 0;
-            EFI_FILE_INFO *info = (void *)0;
-            /* A NULL buffer makes GetInfo return EFI_BUFFER_TOO_SMALL and
-             * fill in the required size - that is the documented idiom, not
-             * an error. */
-            EFI_STATUS gs = f->GetInfo(f, (EFI_GUID *)&gFileInfoGuid,
-                                       &info_size, (void *)0);
-            if ((!EFI_ERROR(gs) || gs == EFI_BUFFER_TOO_SMALL) && info_size) {
-                if (!EFI_ERROR(bs->AllocatePool(4 /* EfiLoaderData */, info_size,
-                                                (void **)&info)) && info) {
-                    if (!EFI_ERROR(f->GetInfo(f, (EFI_GUID *)&gFileInfoGuid,
-                                              &info_size, info)) &&
-                        info->FileSize > 0 && info->FileSize < (1u << 20)) {
-                        uint64_t size = info->FileSize;
-                        uint8_t *buf = (void *)0;
-                        if (!EFI_ERROR(bs->AllocatePool(4, size + 8,
-                                                        (void **)&buf)) && buf) {
-                            uint64_t got = size;
-                            if (!EFI_ERROR(f->Read(f, &got, buf))) {
-                                result = buf;
-                                if (out_len) *out_len = got;
-                            } else {
-                                bs->FreePool(buf);
-                            }
+    CHAR16 wpath[160];
+    EFI_FILE_PROTOCOL *f = (void *)0;
+    ascii_to_wide(wpath, path);
+    if (!EFI_ERROR(root->Open(root, &f, wpath, EFI_FILE_MODE_READ, 0)) && f) {
+        uint64_t info_size = 0;
+        EFI_FILE_INFO *info = (void *)0;
+        /* A NULL buffer makes GetInfo return EFI_BUFFER_TOO_SMALL and
+         * fill in the required size - that is the documented idiom, not
+         * an error. */
+        EFI_STATUS gs = f->GetInfo(f, (EFI_GUID *)&gFileInfoGuid,
+                                   &info_size, (void *)0);
+        if ((!EFI_ERROR(gs) || gs == EFI_BUFFER_TOO_SMALL) && info_size) {
+            if (!EFI_ERROR(bs->AllocatePool(4 /* EfiLoaderData */, info_size,
+                                            (void **)&info)) && info) {
+                if (!EFI_ERROR(f->GetInfo(f, (EFI_GUID *)&gFileInfoGuid,
+                                          &info_size, info)) &&
+                    info->FileSize > 0 && info->FileSize < (1u << 20)) {
+                    uint64_t size = info->FileSize;
+                    uint8_t *buf = (void *)0;
+                    if (!EFI_ERROR(bs->AllocatePool(4, size + 8,
+                                                    (void **)&buf)) && buf) {
+                        uint64_t got = size;
+                        if (!EFI_ERROR(f->Read(f, &got, buf))) {
+                            result = buf;
+                            if (out_len) *out_len = got;
+                        } else {
+                            bs->FreePool(buf);
                         }
                     }
-                    bs->FreePool(info);
                 }
+                bs->FreePool(info);
             }
-            f->Close(f);
         }
-        root->Close(root);
+        f->Close(f);
     }
-    if (vols) bs->FreePool(vols);
+    root->Close(root);
     return result;
 }
 
@@ -1487,10 +1563,10 @@ static int aurora_setup_mode(EFI_RUNTIME_SERVICES *rt) {
 }
 
 static void aurora_enroll_one(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
-                              EFI_SYSTEM_TABLE *st, const CHAR16 *name,
-                              const char *path) {
+                              EFI_SYSTEM_TABLE *st, EFI_HANDLE own_volume,
+                              const CHAR16 *name, const char *path) {
     uint64_t len = 0;
-    uint8_t *blob = aurora_read_file(bs, path, &len);
+    uint8_t *blob = aurora_read_file(bs, own_volume, path, &len);
     if (!blob) {
         conout(st, (CHAR16 *)L"    (no ");
         conout(st, (CHAR16 *)(name));
@@ -1528,7 +1604,7 @@ static void aurora_enroll_one(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
  * variable keeps the append from repeating on every boot.
  */
 static void aurora_apply_dbx(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
-                             EFI_SYSTEM_TABLE *st) {
+                             EFI_SYSTEM_TABLE *st, EFI_HANDLE own_volume) {
     uint8_t marker = 0;
     uint64_t marker_size = sizeof(marker);
     uint64_t len = 0;
@@ -1540,7 +1616,8 @@ static void aurora_apply_dbx(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
                                    (void *)0, &marker_size, &marker)))
         return;                                  /* already applied once */
 
-    blob = aurora_read_file(bs, "\\EFI\\AURORA\\enroll\\dbx.auth", &len);
+    blob = aurora_read_file(bs, own_volume,
+                            "\\EFI\\AURORA\\enroll\\dbx.auth", &len);
     if (!blob) return;
 
     EFI_STATUS status = rt->SetVariable(
@@ -1567,7 +1644,7 @@ static void aurora_apply_dbx(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
 /* Provision PK/KEK/db(+dbx) from the ESP when the firmware is in Setup Mode.
  * Returns 1 when keys were enrolled (the next boot is enforced). */
 static int aurora_try_enroll(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
-                             EFI_SYSTEM_TABLE *st) {
+                             EFI_SYSTEM_TABLE *st, EFI_HANDLE own_volume) {
     int setup = aurora_setup_mode(rt);
 
     ldr_trace("LDR:rt=");
@@ -1590,9 +1667,9 @@ static int aurora_try_enroll(EFI_BOOT_SERVICES *bs, EFI_RUNTIME_SERVICES *rt,
     }
 
     conout(st, (CHAR16 *)L"Secure Boot: Setup Mode - provisioning platform keys\r\n");
-    aurora_enroll_one(bs, rt, st, L"PK",  "\\EFI\\AURORA\\enroll\\PK.auth");
-    aurora_enroll_one(bs, rt, st, L"KEK", "\\EFI\\AURORA\\enroll\\KEK.auth");
-    aurora_enroll_one(bs, rt, st, L"db",  "\\EFI\\AURORA\\enroll\\db.auth");
+    aurora_enroll_one(bs, rt, st, own_volume, L"PK",  "\\EFI\\AURORA\\enroll\\PK.auth");
+    aurora_enroll_one(bs, rt, st, own_volume, L"KEK", "\\EFI\\AURORA\\enroll\\KEK.auth");
+    aurora_enroll_one(bs, rt, st, own_volume, L"db",  "\\EFI\\AURORA\\enroll\\db.auth");
     conout(st, (CHAR16 *)L"Secure Boot: enrollment done (dbx applied on next boot if present)\r\n");
     return 1;
 }
@@ -1638,6 +1715,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uint64_t kaslr_slide = 0;      /* L1: applied to every segment */
     uint64_t rela_start = 0;       /* L1: .rela.dyn bounds (link-time) */
     uint64_t rela_end = 0;
+    uint64_t bootstub_start = 0;   /* P2-19: .bootstub bounds (link-time) */
+    uint64_t bootstub_end = 0;
 
     /* Frame buffer description (filled before EBS, consumed by the kernel) */
     int fb_valid = 0;
@@ -1661,12 +1740,28 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     ldr_trace("\r\nLDR:start\r\n");
 
+    /*
+     * FIXED (v4.14.0): P2-22 — resolve our own load device BEFORE the
+     * first-boot enrollment step.  Enrollment may only read *.auth from the
+     * volume that loaded this loader; a second SimpleFileSystem volume must
+     * never be able to inject PK/KEK/db while the firmware is in Setup Mode.
+     * (This used to be Step 1 below, i.e. AFTER enrollment had already
+     * scanned every SFS volume.)
+     */
+    status = BS->HandleProtocol(ImageHandle, (EFI_GUID *)&gLoadedImageGuid,
+                                (void **)&LoadedImage);
+    if (EFI_ERROR(status) || !LoadedImage) {
+        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot get LoadedImageProtocol\r\n");
+        return status;
+    }
+
     /* L5: first boot after provisioning media is built - enroll the platform
      * keys before anything else looks at Secure Boot state.  The firmware has
      * to be switched on first: with the enable flag clear it refuses the
      * authenticated writes outright. */
     aurora_enable_secureboot(SystemTable->RuntimeServices, SystemTable);
-    if (aurora_try_enroll(BS, SystemTable->RuntimeServices, SystemTable)) {
+    if (aurora_try_enroll(BS, SystemTable->RuntimeServices, SystemTable,
+                          LoadedImage->DeviceHandle)) {
         conout(SystemTable,
                (CHAR16 *)L"Secure Boot: reboot to boot with enforcement active\r\n");
     }
@@ -1676,7 +1771,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * This call was lost once when the enrollment block above was rewritten;
      * the acceptance script only notices because the *next* boot must refuse
      * the revoked signer, so keep the two together. */
-    aurora_apply_dbx(BS, SystemTable->RuntimeServices, SystemTable);
+    aurora_apply_dbx(BS, SystemTable->RuntimeServices, SystemTable,
+                     LoadedImage->DeviceHandle);
 
     /* FIXED (v4.7.9): signed-kernel authentication result (published in
      * boot_info v3; the kernel logs it instead of assuming a policy). */
@@ -1704,14 +1800,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     /* ============================================================
-     * Step 1: Get the Loaded Image Protocol
+     * Step 1: the Loaded Image Protocol was resolved before enrollment
+     * (FIXED (v4.14.0): P2-22 — see the start of efi_main).
      * ============================================================ */
-    status = BS->HandleProtocol(ImageHandle, (EFI_GUID *)&gLoadedImageGuid,
-                                (void **)&LoadedImage);
-    if (EFI_ERROR(status) || !LoadedImage) {
-        conout(SystemTable, (CHAR16 *)L"\r\nERROR: Cannot get LoadedImageProtocol\r\n");
-        return status;
-    }
 
     /* ============================================================
      * Step 2: Find the kernel image on any SimpleFileSystem volume.
@@ -2234,6 +2325,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                         rela_start = syms[i].st_value;
                     else if (str_eq_limited(nm, avail, "__rela_end"))
                         rela_end = syms[i].st_value;
+                    else if (str_eq_limited(nm, avail, "__bootstub_start"))
+                        bootstub_start = syms[i].st_value;
+                    else if (str_eq_limited(nm, avail, "__bootstub_end"))
+                        bootstub_end = syms[i].st_value;
                 }
                 if (syms[i].st_shndx == 0) continue;            /* undefined */
                 if (syms[i].st_value == 0) continue;
@@ -2629,6 +2724,23 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
 
+    /*
+     * FIXED (v4.14.0): P2-19 — the Multiboot stub (and the bootstrap page
+     * tables beside it) occupies its own 2 MiB-aligned page.  This UEFI path
+     * never runs that stub, so its huge page can be made non-executable now:
+     * the page tables inside stay writable, which gives W^X (RW+NX).
+     */
+    if (bootstub_start && bootstub_end > bootstub_start) {
+        if (protect_bootstub_huge(pt_base, bootstub_start + kaslr_slide,
+                                  bootstub_end + kaslr_slide)) {
+            conout(SystemTable, (CHAR16 *)L"W^X: boot stub page marked NX\r\n");
+        } else {
+            conout(SystemTable, (CHAR16 *)L"WARNING: boot stub page is not NX (unexpected layout)\r\n");
+        }
+    } else {
+        conout(SystemTable, (CHAR16 *)L"WARNING: no __bootstub_* symbols; boot stub page not sealed\r\n");
+    }
+
     /* The loader's own code, stack and data must be reachable through the
      * new CR3.  Everything below 4GiB is; refuse to switch otherwise. */
     if ((uint64_t)(uintptr_t)&status >= BOOT_IDENTITY_SIZE ||
@@ -2688,6 +2800,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                                     desc_version, boot_info);
     }
 
+    /* FIXED (v4.14.0): P2-19 — activate NXE before a CR3 with an NX PDE. */
+    loader_enable_efer_nxe();
     asm volatile ("cli" ::: "memory");
     asm volatile ("mov %0, %%cr3" : : "r"(pml4_pa) : "memory");
 

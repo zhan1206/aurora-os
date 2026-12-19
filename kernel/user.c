@@ -116,6 +116,56 @@ int create_user_task_from_entry(void (*entry)(void), uint64_t pml4_phys,
     }
 
     /*
+     * FIXED (v4.14.0): P0-3 - create_task() zero-fills the new task_struct,
+     * so every task it produced started with euid == 0.  This entry point is
+     * the one used by exec_elf_argv()/elf_load_pie()+sh_spawn(), and it never
+     * copied the caller's credentials: a guest logging in and running
+     * `exec /shell` therefore became full root.  Copy the complete
+     * credential set from the creating task BEFORE the child is published
+     * (sched_start_task() below is the first point at which it can run, so
+     * it can never be scheduled with the zero-filled euid == 0).
+     *
+     * The kernel shell temporarily applies the logged-in session identity to
+     * `current` (sh_cred_enter_session()/sh_cred_restore_session() in
+     * shell.c): for guest sessions all three uid values, all three gid
+     * values and fsuid/fsgid are 1000 and the capability sets are 0.  Thus
+     * the child inherits a fully non-privileged identity - not merely a
+     * non-zero euid with a saved uid of 0 that seteuid(0) could restore.
+     * Boot-time callers (fs.c exec_elf("/hello")) run in the root bootstrap
+     * context and keep inheriting uid 0 exactly as before.
+     *
+     * Deliberately NOT inherited (create_task() left them zeroed, so the
+     * child starts clean): the seccomp filter, signal dispositions/pending
+     * signals (signal_reset_on_exec() also runs below), the fd table and
+     * spawn_stdin/spawn_stdout (only the explicit redirection hand-off
+     * below installs descriptors), t_errno, exit state, pgid/session_id and
+     * scheduling state.  NOTE: struct task_struct has no cap_inheritable
+     * field (only cap_effective and cap_permitted) - those two are the
+     * complete kernel capability state copied here.
+     */
+    if (current) {
+        t->uid           = current->uid;
+        t->euid          = current->euid;
+        t->suid          = current->suid;
+        t->gid           = current->gid;
+        t->egid          = current->egid;
+        t->sgid          = current->sgid;
+        t->fsuid         = current->fsuid;
+        t->fsgid         = current->fsgid;
+        t->cap_effective = current->cap_effective;
+        t->cap_permitted = current->cap_permitted;
+        t->umask_value   = current->umask_value;
+        int ng = current->ngroups;
+        if (ng < 0) ng = 0;
+        if (ng > 16) ng = 16;
+        t->ngroups = ng;
+        memcpy(t->groups, current->groups, sizeof(t->groups));
+    }
+    /* current->spawn_stdin/spawn_stdout are consumed below, never copied. */
+    t->seccomp = NULL;
+    t->sig     = NULL;
+
+    /*
      * FIXED (v4.5.0): P0-3 — The task's kernel stack already contains
      * create_task()'s context_switch frame at t->rsp:
      *   [0..5] = 0 (r15, r14, r13, r12, rbx, rbp)

@@ -227,22 +227,37 @@ static const char *fs_fat32_root_request(void) {
  * ================================================================ */
 static int fs_read_ext2_sb(struct block_device *bdev, struct ext2_superblock *out) {
     if (!bdev || !out || bdev->block_size == 0) return -1;
-    uint8_t raw[1024];
+    /*
+     * FIXED (v4.14.0): P1-6 — this buffer is the destination of
+     * block_dev_read(), which on virtio-blk/NVMe is a DMA target.  A
+     * 1024-byte kernel-stack array must not be handed to the device: the
+     * controller can still write it after an aborted/timeout request.  Use a
+     * heap buffer and free it on every exit path.
+     */
+    uint8_t *raw = (uint8_t *)kmalloc(1024);
+    if (!raw) return -1;
+    int read_rc = 0;
     if (bdev->block_size <= 1024) {
-        if ((1024u % bdev->block_size) != 0) return -1;
-        uint64_t sector = 1024u / bdev->block_size;
-        int count = (int)(1024u / bdev->block_size);
-        if (block_dev_read(bdev, raw, sector, count, sizeof(raw)) < 0) return -1;
+        if ((1024u % bdev->block_size) != 0) read_rc = -1;
+        else {
+            uint64_t sector = 1024u / bdev->block_size;
+            int count = (int)(1024u / bdev->block_size);
+            if (block_dev_read(bdev, raw, sector, count, 1024) < 0)
+                read_rc = -1;
+        }
     } else {
         uint8_t *tmp = (uint8_t *)kmalloc(bdev->block_size);
-        if (!tmp) return -1;
-        int rc = block_dev_read(bdev, tmp, 0, 1, bdev->block_size);
-        if (rc == 0) memcpy(raw, tmp + 1024, sizeof(raw));
-        kfree(tmp);
-        if (rc < 0) return -1;
+        if (!tmp) read_rc = -1;
+        else {
+            int rc = block_dev_read(bdev, tmp, 0, 1, bdev->block_size);
+            if (rc == 0) memcpy(raw, tmp + 1024, 1024);
+            kfree(tmp);
+            if (rc < 0) read_rc = -1;
+        }
     }
-    memcpy(out, raw, sizeof(*out));
-    return 0;
+    if (read_rc == 0) memcpy(out, raw, sizeof(*out));
+    kfree(raw);
+    return read_rc;
 }
 
 /* ================================================================
@@ -474,14 +489,22 @@ int ext2_root_selftest(void) {
     if (g_ext2_root_bdev &&
         g_ext2_root_bdev->block_size >= 512 &&
         g_ext2_root_bdev->block_size <= 1024) {
-        uint8_t raw_sb[1024];
-        uint64_t sector = 1024u / g_ext2_root_bdev->block_size;
-        int count = (int)(1024u / g_ext2_root_bdev->block_size);
-        if (block_dev_read(g_ext2_root_bdev, raw_sb, sector, count,
-                           sizeof(raw_sb)) == 0) {
-            const struct ext2_superblock *esb =
-                (const struct ext2_superblock *)raw_sb;
-            magic_ok = (esb->s_magic == EXT2_SUPER_MAGIC);
+        /*
+         * FIXED (v4.14.0): P1-6 — same class as fs_read_ext2_sb(): this
+         * block_dev_read() is a DMA target on virtio-blk/NVMe, so the
+         * superblock buffer must be heap, not a 1 KiB stack array.
+         */
+        uint8_t *raw_sb = (uint8_t *)kmalloc(1024);
+        if (raw_sb) {
+            uint64_t sector = 1024u / g_ext2_root_bdev->block_size;
+            int count = (int)(1024u / g_ext2_root_bdev->block_size);
+            if (block_dev_read(g_ext2_root_bdev, raw_sb, sector, count,
+                               1024) == 0) {
+                const struct ext2_superblock *esb =
+                    (const struct ext2_superblock *)raw_sb;
+                magic_ok = (esb->s_magic == EXT2_SUPER_MAGIC);
+            }
+            kfree(raw_sb);
         }
     }
     failed += !selftest_check(

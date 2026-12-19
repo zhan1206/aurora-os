@@ -40,6 +40,17 @@ static int g_journal_initialized = 0;
 static int g_journal_poisoned = 0;
 static spinlock_t journal_lock = {0};
 
+/*
+ * FIXED (v4.14.0): P0-2 — journal_init() runs recovery *before* it publishes
+ * g_journal_initialized = 1.  The public journal_recover() refuses to run
+ * while that flag is clear, so the dirty branch of journal_init() could
+ * never recover anything.  The actual recovery body lives in an internal
+ * helper that does not depend on the publication flag (init has already
+ * populated every g_journal field it needs and no other task can use the
+ * journal yet); the public entry point keeps its fail-closed check.
+ */
+static int journal_recover_impl(void);
+
 /* ================================================================
  * Internal helpers
  * ================================================================ */
@@ -51,10 +62,13 @@ static spinlock_t journal_lock = {0};
  * to avoid a 1 KiB lookup table.  The journal format is self-contained, so no
  * compatibility shim is needed: an old on-disk journal simply fails the
  * superblock checksum validation and is reset as clean. */
-static uint32_t calc_checksum(const void *data, size_t len) {
+static uint32_t calc_checksum_skip(const void *data, size_t len,
+                                   size_t skip_off, size_t skip_len) {
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; i++) {
+        if (skip_len != 0 && i >= skip_off && i < skip_off + skip_len)
+            continue;
         crc ^= p[i];
         for (int b = 0; b < 8; b++) {
             uint32_t mask = (uint32_t)0u - (crc & 1u);
@@ -62,6 +76,37 @@ static uint32_t calc_checksum(const void *data, size_t len) {
         }
     }
     return ~crc;
+}
+
+static uint32_t calc_checksum(const void *data, size_t len) {
+    return calc_checksum_skip(data, len, 0, 0);
+}
+
+/*
+ * FIXED (v4.14.0): P0-2/P1-5 follow-up — the descriptor and commit records
+ * used to be "checksummed" over `sizeof(record) - 4` bytes starting at
+ * offset 0.  Both structs keep their checksum field in the MIDDLE
+ * (jbh_checksum at offset 16 of 36, jcr_checksum at offset 12 of 32), so
+ * the range included the checksum field itself.  At write time the field
+ * was still zero (record memset), and the computed value was then stored
+ * into that very field; at verification time the field held the stored
+ * value, so recomputing over it could never reproduce the stored CRC.
+ * Result: every descriptor and every commit record failed validation and
+ * journal_recover() silently replayed NOTHING even once the init-flag
+ * deadlock (P0-2) was fixed.  Compute the CRC with the checksum field
+ * excluded (treated as zero), symmetrically on write and on every
+ * verification site.
+ */
+static uint32_t journal_hdr_checksum(const struct journal_block_header *h) {
+    return calc_checksum_skip(h, sizeof(*h),
+                              offsetof(struct journal_block_header, jbh_checksum),
+                              sizeof(h->jbh_checksum));
+}
+
+static uint32_t journal_commit_checksum(const struct journal_commit_record *c) {
+    return calc_checksum_skip(c, sizeof(*c),
+                              offsetof(struct journal_commit_record, jcr_checksum),
+                              sizeof(c->jcr_checksum));
 }
 
 /* Convert journal-relative offset to device-absolute block number */
@@ -278,6 +323,12 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
         return -EROFS;
     }
 
+    /* FIXED (v4.14.0): P2-12 — an explicit (re)initialisation starts from a
+     * clean publication state: the old handle must not stay "initialized"
+     * while being rebuilt, and a poison left over from a previous mount must
+     * not disable the newly initialised journal. */
+    g_journal_initialized = 0;
+    g_journal_poisoned = 0;
     memset(&g_journal, 0, sizeof(g_journal));
     g_journal.bdev            = bdev;
     g_journal.block_size      = block_size;
@@ -351,7 +402,11 @@ int journal_init(struct block_device *bdev, uint64_t journal_start,
              * buffer, so the second free recycles a LIVE chunk).  Single exit:
              * free only on the failure path, let the common exit own the
              * success path. */
-            if (journal_recover() < 0) {
+            /* FIXED (v4.14.0): P0-2 — call the internal recovery body: the
+             * public wrapper would reject the call because the publication
+             * flag is only set at the end of this function.  Recovery now
+             * really replays committed transactions during boot. */
+            if (journal_recover_impl() < 0) {
                 log_printf(LOG_LEVEL_ERR, "journal: recovery failed\n");
                 kfree(io_buf);
                 return -1;
@@ -609,7 +664,7 @@ int journal_commit(void) {
         jdbs[i].jdb_checksum = calc_checksum(g_journal.txn_data[i], block_size);
     }
 
-    hdr->jbh_checksum = calc_checksum(hdr, sizeof(struct journal_block_header) - sizeof(uint32_t));
+    hdr->jbh_checksum = journal_hdr_checksum(hdr);
 
     /* Mark journal dirty */
     g_journal.dirty = 1;
@@ -640,19 +695,49 @@ int journal_commit(void) {
         }
     }
 
-    /* Phase 3: Write commit record */
-    struct journal_commit_record commit;
-    memset(&commit, 0, sizeof(commit));
-    commit.jcr_magic    = JOURNAL_MAGIC_COMMIT;
-    commit.jcr_sequence = seq;
-    commit.jcr_checksum = calc_checksum(&commit, sizeof(commit) - sizeof(uint32_t));
-
-    if (journal_write_block(journal_pos_add(g_journal.head,
-                                            1 + (uint64_t)g_journal.txn_blocks),
-                            &commit) < 0) {
+    /* Phase 3: Write commit record.
+     *
+     * FIXED (v4.14.0): P0-1 — the commit record used to be a 32-byte packed
+     * stack object whose address was handed to the block layer as one whole
+     * journal block.  block_dev_write() copies/transfers g_journal.block_size
+     * bytes (1-4 KiB) from that pointer, so every commit read past the end of
+     * the stack object: kernel stack contents were persisted into the journal
+     * (information leak) and the read was undefined behaviour.  Use a
+     * zero-filled block-sized heap buffer exactly like write_jsb() does. */
+    uint8_t *commit_buf = (uint8_t *)kmalloc(block_size);
+    if (!commit_buf) {
         free_transaction();
         return -1;
     }
+    memset(commit_buf, 0, block_size);
+    struct journal_commit_record *commit =
+        (struct journal_commit_record *)commit_buf;
+    commit->jcr_magic    = JOURNAL_MAGIC_COMMIT;
+    commit->jcr_sequence = seq;
+    commit->jcr_checksum = journal_commit_checksum(commit);
+    int commit_ret = journal_write_block(
+        journal_pos_add(g_journal.head, 1 + (uint64_t)g_journal.txn_blocks),
+        commit_buf);
+    kfree(commit_buf);
+    if (commit_ret < 0) {
+        free_transaction();
+        return -1;
+    }
+
+    /* FIXED (v4.14.0): P1-5 — the commit point is the head advance, and it
+     * must happen BEFORE the checkpoint touches filesystem blocks.
+     *
+     * Previously head was only advanced after every checkpoint write had
+     * succeeded.  Recovery scans [tail, head), so a checkpoint that failed
+     * half-way (journal poisoned, dirty flag persisted) left the committed
+     * record at/after head: the next mount could not see it and the promised
+     * replay never happened.  Publishing the durable commit record by
+     * advancing head first makes the transaction visible to recovery for the
+     * whole checkpoint window; a crash before this point is a plain
+     * uncommitted transaction.  If a later checkpoint write fails the poison
+     * path persists dirty=1 with head already past the transaction, so the
+     * next boot replays it (idempotently). */
+    advance_head(total_blocks);
 
     /* Phase 4: Checkpoint — write data to actual filesystem locations */
     uint32_t sectors_per_block = block_size / g_journal.bdev->block_size;
@@ -677,14 +762,12 @@ int journal_commit(void) {
         }
     }
 
-    /* Phase 5: Advance head and mark clean.
-     * FIXED (v4.6.0): RPT-§10.4 — mark clean *before* advance_head(), which
-     * writes the superblock once; the old code wrote it a third time right
-     * after.  A crash between the journal commit record and this update still
-     * replays the transaction (idempotent checkpoint), so the ordering stays
-     * crash-safe. */
+    /* Phase 5: mark clean.  head/tail were already published in Phase 3/4;
+     * one superblock write records that the checkpoint is complete.  A crash
+     * at any point before this write leaves dirty=1 on disk, so the next
+     * mount replays the committed transaction (idempotent checkpoint). */
     g_journal.dirty = 0;
-    advance_head(total_blocks);
+    write_jsb();
 
     log_printf(LOG_LEVEL_DEBUG, "journal: committed transaction %llu (%u blocks)\n",
                (unsigned long long)seq, g_journal.txn_blocks);
@@ -721,9 +804,7 @@ int journal_rollback(void) {
     return 0;
 }
 
-int journal_recover(void) {
-    if (!g_journal_initialized) return -1;
-
+static int journal_recover_impl(void) {
     uint32_t block_size = g_journal.block_size;
     uint64_t pos = g_journal.tail;
     uint64_t head = g_journal.head;
@@ -765,7 +846,7 @@ int journal_recover(void) {
         if (journal_read_block(pos, block_buf) < 0) break;
         struct journal_block_header *hdr = (struct journal_block_header *)block_buf;
         if (hdr->jbh_magic != JOURNAL_MAGIC_DESC ||
-            hdr->jbh_checksum != calc_checksum(hdr, sizeof(struct journal_block_header) - sizeof(uint32_t))) {
+            hdr->jbh_checksum != journal_hdr_checksum(hdr)) {
             /* Not a valid descriptor — resync one block forward. */
             pos = journal_pos_add(pos, 1);
             continue;
@@ -794,7 +875,7 @@ int journal_recover(void) {
         struct journal_commit_record *cmt = (struct journal_commit_record *)block_buf;
         if (cmt->jcr_magic != JOURNAL_MAGIC_COMMIT ||
             cmt->jcr_sequence != seq ||
-            cmt->jcr_checksum != calc_checksum(cmt, sizeof(struct journal_commit_record) - sizeof(uint32_t))) {
+            cmt->jcr_checksum != journal_commit_checksum(cmt)) {
             /* No valid commit — transaction was interrupted, resync. */
             pos = journal_pos_add(pos, 1);
             continue;
@@ -868,6 +949,16 @@ int journal_recover(void) {
     return 0;
 }
 
+/*
+ * FIXED (v4.14.0): P0-2 — public entry point keeps the original contract
+ * (an uninitialised journal cannot be recovered); boot-time recovery inside
+ * journal_init() goes through journal_recover_impl() instead.
+ */
+int journal_recover(void) {
+    if (!g_journal_initialized) return -1;
+    return journal_recover_impl();
+}
+
 int journal_sync(void) {
     if (!g_journal_initialized) return -1;
     return write_jsb();
@@ -939,8 +1030,7 @@ int journal_validate_transaction(struct journal_block_header *txn_hdr,
     }
 
     /* Verify transaction header checksum */
-    uint32_t computed = calc_checksum(txn_hdr,
-        sizeof(struct journal_block_header) - sizeof(uint32_t));
+    uint32_t computed = journal_hdr_checksum(txn_hdr);
     if (computed != txn_hdr->jbh_checksum) {
         log_printf(LOG_LEVEL_ERR,
                    "journal: header checksum mismatch in transaction %llu\n",
@@ -1124,4 +1214,136 @@ int journal_transaction_open(void) {
 
 int journal_poisoned(void) {
     return g_journal_poisoned;
+}
+
+/*
+ * FIXED (v4.14.0): P2-12 — self-test isolation for the journal singleton.
+ *
+ * The kernel has exactly one journal handle.  The self-test used to call
+ * journal_init() on ramdisk0 while the root filesystem's journal (e.g. an
+ * ext2 volume on vda) was still live in g_journal: the test replaced the
+ * handle for the rest of the boot, so every later journal_check_bdev() for
+ * the real root failed and its writes silently bypassed the WAL.  The test
+ * now brackets itself with these helpers: the live handle (and its flags,
+ * including a possible poison) is parked, the test owns the singleton only
+ * for its own duration, and the original state is restored afterwards.
+ */
+static struct journal_handle g_journal_saved;
+static int g_journal_saved_initialized;
+static int g_journal_saved_poisoned;
+static int g_journal_saved_valid;
+
+void journal_test_isolate(void) {
+    if (g_journal_saved_valid) return;
+    g_journal_saved = g_journal;
+    g_journal_saved_initialized = g_journal_initialized;
+    g_journal_saved_poisoned = g_journal_poisoned;
+    g_journal_saved_valid = 1;
+    memset(&g_journal, 0, sizeof(g_journal));
+    g_journal_initialized = 0;
+    g_journal_poisoned = 0;
+}
+
+void journal_test_restore(void) {
+    if (!g_journal_saved_valid) return;
+    g_journal = g_journal_saved;
+    g_journal_initialized = g_journal_saved_initialized;
+    g_journal_poisoned = g_journal_saved_poisoned;
+    memset(&g_journal_saved, 0, sizeof(g_journal_saved));
+    g_journal_saved_initialized = 0;
+    g_journal_saved_poisoned = 0;
+    g_journal_saved_valid = 0;
+}
+
+/*
+ * FIXED (v4.14.0): P0-2/P1-5 regression — "dirty journal reboot" replay.
+ *
+ * Commits a one-block transaction to a scratch fs block, then rewinds that
+ * block and marks the on-disk journal dirty with the committed record still
+ * inside [tail, head) — the exact state a crash during checkpointing (or
+ * during boot recovery) leaves behind.  journal_init() on the same device is
+ * the real reboot path: it must observe the dirty flag, run recovery through
+ * the init-time helper, replay the block and clear the dirty flag.  Returns
+ * 0 on success, -1 on any mismatch; the scratch block is restored.
+ */
+int journal_boot_recovery_test(void) {
+    if (!g_journal_initialized || !g_journal.bdev) {
+        log_printf(LOG_LEVEL_WARN, "journal: boot recovery test skipped (no journal)\n");
+        return -1;
+    }
+    struct block_device *bdev = g_journal.bdev;
+    uint32_t block_size = g_journal.block_size;
+    uint64_t journal_start = g_journal.journal_start;
+    uint64_t journal_blocks = g_journal.journal_blocks;
+    uint64_t fs_total = g_journal.fs_total_blocks;
+    uint64_t scratch_block = 6;
+    if (fs_total < 8 || scratch_block >= fs_total) return -1;
+
+    uint32_t spb = block_size / bdev->block_size;
+    if (spb == 0) return -1;
+    uint8_t *orig = (uint8_t *)kmalloc(block_size);
+    uint8_t *want = (uint8_t *)kmalloc(block_size);
+    uint8_t *got  = (uint8_t *)kmalloc(block_size);
+    if (!orig || !want || !got) {
+        if (orig) kfree(orig);
+        if (want) kfree(want);
+        if (got) kfree(got);
+        return -1;
+    }
+    uint64_t sector = scratch_block * spb;
+    if (block_dev_read(bdev, orig, sector, (int)spb, block_size) < 0) {
+        kfree(orig); kfree(want); kfree(got);
+        return -1;
+    }
+    for (uint32_t i = 0; i < block_size; i++)
+        want[i] = (uint8_t)(0xA5u ^ (i * 7u));
+    memset(got, 0, block_size);
+
+    int rc = 0;
+    if (journal_begin(1) < 0) rc = -1;
+    if (rc == 0 && journal_write(scratch_block, want) < 0) {
+        journal_rollback();
+        rc = -1;
+    }
+    if (rc == 0 && journal_commit() < 0) rc = -1;
+    if (rc == 0) {
+        /* Rewind the checkpointed block, then persist dirty=1: a crash
+         * between the checkpoint write and the final clean superblock. */
+        if (block_dev_write(bdev, orig, sector, (int)spb, block_size) < 0) {
+            rc = -1;
+        } else {
+            g_journal.dirty = 1;
+            if (write_jsb() < 0) rc = -1;
+        }
+    }
+    if (rc == 0) {
+        /* Reboot path: re-open the very same journal.  With the v4.13.0
+         * ordering/flag bug this call could only fail (or silently skip the
+         * committed record), leaving got == orig and the journal dirty. */
+        if (journal_init(bdev, journal_start, journal_blocks, block_size,
+                         fs_total) < 0) {
+            rc = -1;
+        }
+    }
+    if (rc == 0) {
+        if (block_dev_read(bdev, got, sector, (int)spb, block_size) < 0)
+            rc = -1;
+        else if (memcmp(got, want, block_size) != 0) {
+            log_printf(LOG_LEVEL_ERR,
+                       "journal: boot recovery test: committed block was not replayed\n");
+            rc = -1;
+        }
+        if (rc == 0 && !journal_is_clean()) {
+            log_printf(LOG_LEVEL_ERR,
+                       "journal: boot recovery test: journal still dirty after recovery\n");
+            rc = -1;
+        }
+    }
+    (void)block_dev_write(bdev, orig, sector, (int)spb, block_size);
+    kfree(orig); kfree(want); kfree(got);
+    if (rc == 0)
+        log_printf(LOG_LEVEL_INFO, "journal: dirty-boot recovery test PASSED\n");
+    else
+        log_printf(LOG_LEVEL_ERR, "journal: dirty-boot recovery test FAILED\n");
+    return rc;
 }

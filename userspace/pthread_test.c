@@ -360,12 +360,15 @@ int main(void) {
 
     /* ---- 共享 fd（CLONE_FILES）：主线程 open，工作线程 read ---- */
     {
-        int wfd = open("/pthf", 0x42 /*O_CREAT|O_RDWR*/);
-        int ok = 0;
-        if (wfd >= 0) {
-            write(wfd, "SHARED", 6);
-            close(wfd);
-            g_share_fd = open("/pthf", 0 /*O_RDONLY*/);
+  /* FIXED (v4.14.0): P0-3 — interactive runs log in as the unprivileged
+   * guest (uid 1000), which cannot create entries in the root-owned 0755
+   * directory "/".  Use the 01777 /tmp scratch area like the other tests. */
+  int wfd = open("/tmp/pthf", 0x42 /*O_CREAT|O_RDWR*/);
+  int ok = 0;
+  if (wfd >= 0) {
+  write(wfd, "SHARED", 6);
+  close(wfd);
+  g_share_fd = open("/tmp/pthf", 0 /*O_RDONLY*/);
             if (g_share_fd >= 0) {
                 pthread_t rd;
                 void *rv = 0;
@@ -374,7 +377,7 @@ int main(void) {
                     ok = ((long)rv == 1);
                 }
                 close(g_share_fd);
-                unlink("/pthf");
+  unlink("/tmp/pthf");
             }
         }
         printf("PTHREAD: shared fd across threads %s\n", ok ? "works" : "FAILED");

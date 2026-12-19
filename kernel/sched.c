@@ -138,6 +138,107 @@ static inline void fpu_restore(struct task_struct *t) {
     asm volatile ("fxrstor64 %0" :: "m"(t->fpu_state) : "memory");
 }
 
+/*
+ * FIXED (v4.14.0): AUDIT-P0-4 — first-run FPU restore.
+ *
+ * The context-switch resume path restores the incoming task's FPU image
+ * only after context_switch() returns inside schedule().  A task that has
+ * never run takes the first-run trampolines instead (task_first_run /
+ * syscall_first_run / user_first_run in arch/x86_64/context.S) and never
+ * executes that resume path, so its XMM/YMM registers used to hold
+ * whatever the previous task on this CPU left behind (a cross-process
+ * information leak, and a broken FXSAVE image for the new task).
+ *
+ * Those trampolines call this helper after sched_finish_switch() has
+ * published `current` and with interrupts still disabled, before the task
+ * body runs / before the syscall or user return path.  fpu_state_init()
+ * and create_task() guarantee a valid 512-byte FXSAVE64 image, so the
+ * unconditional fxrstor64 is always architecturally legal.  The helper
+ * returns the outgoing-task pointer it was given (caller-saved %rdi is
+ * clobbered by the call, and the trampolines still need that pointer for
+ * sched_release_prev()).  A task takes exactly one of the two paths, so
+ * the restore is not duplicated.
+ */
+struct task_struct *sched_first_run_fpu(struct task_struct *old) {
+    if (current) fpu_restore(current);
+    return old;
+}
+
+/* ================================================================
+ * FIXED (v4.14.0): audit P2-23 — deferred final task_put from IRQ context.
+ *
+ * pit_handler.c now takes a task_get() reference on every waiter it
+ * collects under rq->lock, so the bare pointer cannot be freed between
+ * dropping the lock and task_wakeup().  The matching put, however, runs
+ * in timer-IRQ context; if it were the last reference (the task ran,
+ * exited and was reaped on another CPU in that window) task_put() would
+ * call task_free() from the IRQ handler, which takes VFS / page-table /
+ * heap locks and must never run there.
+ *
+ * sched_task_put_irq() therefore drops the reference exactly like
+ * task_put(); if it was the final reference of a ZOMBIE/DEAD task, the
+ * task_struct is parked on this small queue instead and task_free() is
+ * run later from task context by sched_task_put_drain() (called at every
+ * schedule() and check_resched() entry with interrupts enabled).  The
+ * queue can only fill if more than 32 final references pile up without
+ * any scheduling round or syscall return; in that practically
+ * unreachable case the already-dead task is leaked (safe) rather than
+ * freed from IRQ context.
+ * ================================================================ */
+#define SCHED_DEFER_PUT_MAX 32
+static struct task_struct *sched_defer_put_q[SCHED_DEFER_PUT_MAX];
+static int sched_defer_put_n;
+static spinlock_t sched_defer_put_lock = {0};
+
+static inline int sched_irqs_enabled(void) {
+    uint64_t f;
+    asm volatile ("pushfq\n\tpopq %0" : "=r"(f) :: "memory");
+    return (f & 0x200ULL) != 0;
+}
+
+void sched_task_put_irq(struct task_struct *t) {
+    if (!t) return;
+    if (__sync_sub_and_fetch(&t->ref_count, 1) != 0) return;
+    if (t->state != TASK_ZOMBIE && t->state != TASK_DEAD) return;
+
+    int queued = 0;
+    /* IRQ context: mask interrupts before taking the lock (cli-first). */
+    uint64_t flags = irq_save();
+    spin_lock(&sched_defer_put_lock);
+    if (sched_defer_put_n < SCHED_DEFER_PUT_MAX) {
+        sched_defer_put_q[sched_defer_put_n++] = t;
+        queued = 1;
+    }
+    spin_unlock(&sched_defer_put_lock);
+    irq_restore(flags);
+
+    if (!queued) {
+        log_printf(LOG_LEVEL_ERR,
+                   "sched: deferred-put queue full, leaking dead pid=%d\n",
+                   t->pid);
+    }
+}
+
+/* Task context only: runs task_free() for final references dropped in IRQ. */
+void sched_task_put_drain(void) {
+    if (!sched_irqs_enabled()) return;
+
+    struct task_struct *batch[SCHED_DEFER_PUT_MAX];
+    int n;
+    uint64_t flags = irq_save();
+    spin_lock(&sched_defer_put_lock);
+    n = sched_defer_put_n;
+    for (int i = 0; i < n; i++) {
+        batch[i] = sched_defer_put_q[i];
+        sched_defer_put_q[i] = NULL;
+    }
+    sched_defer_put_n = 0;
+    spin_unlock(&sched_defer_put_lock);
+    irq_restore(flags);
+
+    for (int i = 0; i < n; i++) task_free(batch[i]);
+}
+
 /* ================================================================
  * Ready-tree helpers (all of these run with rq->lock held)
  * ================================================================ */
@@ -952,6 +1053,30 @@ void scheduler_init(void) {
  */
 extern void syscall_return_point(void);
 
+/*
+ * FIXED (v4.14.0): AUDIT-P1-7 — destination-queue vruntime inheritance.
+ *
+ * FIXED (1.0): SCHED-VRUNTIME-INHERIT joined the destination queue's own
+ * vruntime scale inside create_task()'s enqueue block.  Since
+ * create_task(NULL) no longer enqueues at all, that adjustment moved here
+ * so a fork/clone child is still initialised against the queue it is about
+ * to join (sched_start_task() is now the first enqueue for those tasks).
+ * Caller holds rq->lock.  Skips the idle sentinel (pid 0 / UINT64_MAX) and
+ * leaves t->vruntime at the global floor when the queue has no other task.
+ */
+static void rq_inherit_vruntime(struct run_queue *rq, struct task_struct *t) {
+    struct rb_node *mn = rb_find_min(&rq->ready_tree);
+    while (mn) {
+        struct task_struct *mt =
+            (struct task_struct *)((uintptr_t)mn - offsetof(struct task_struct, rb_node));
+        if (mt->pid != 0 && mt->vruntime != UINT64_MAX) {
+            t->vruntime = mt->vruntime;
+            break;
+        }
+        mn = rb_next(mn);
+    }
+}
+
 struct task_struct *create_task(void (*fn)(void)) {
     /* FIXED (v4.11.0): P2-18 — fail closed once the task ceiling is reached
      * instead of letting the heap/PID space run out in the middle of a task
@@ -1097,7 +1222,14 @@ struct task_struct *create_task(void (*fn)(void)) {
     t->stack_phys  = stack_page;
     t->stack_phys2 = NULL;
     t->user_stack_phys = NULL;
-    t->state       = TASK_READY;
+    /*
+     * FIXED (v4.14.0): AUDIT-P1-7 — a create_task(NULL) child (fork/clone or
+     * create_user_task_from_entry) is never advertised as runnable until its
+     * caller has finished building the frame and calls sched_start_task().
+     * Keeping it TASK_BLOCKED from the very start (instead of READY followed
+     * by an enqueue/dequeue dance) is what closes the steal window.
+     */
+    t->state       = fn ? TASK_READY : TASK_BLOCKED;
     t->priority    = 128;        /* default medium priority */
     t->time_slice  = BASE_SLICE * (256 - t->priority) / 256;
     if (t->time_slice < 1) t->time_slice = 1;
@@ -1128,6 +1260,23 @@ struct task_struct *create_task(void (*fn)(void)) {
      * FPU usage at runtime, assume every task uses FPU. */
     t->fpu_used    = 1;
     fpu_state_init(t);         /* FIXED (v4.6.0): RPT-§6.1 — valid initial FXSAVE image */
+    /*
+     * FIXED (v4.14.0): AUDIT-P0-4 — fork/clone children must inherit the
+     * creator's FPU/SSE image as it was at fork time.  sys_fork() only
+     * copies the GP trapframe and the scheduler's normal fpu_save() runs
+     * only when the *parent* next switches out, so without this snapshot a
+     * child would start with the reset image (losing x87/SSE state across
+     * fork).  Capture the live registers now (fxsave64 is non-destructive)
+     * and copy the 512-byte FXSAVE64 image.  create_user_task_from_entry()
+     * also calls create_task(NULL); there the creating (exec'ing) task's
+     * image is a valid FXSAVE64 state too and POSIX keeps the FPU
+     * environment across exec, so the same copy is harmless.  Kernel
+     * threads (fn != NULL) keep the clean reset image from
+     * fpu_state_init(). */
+    if (!fn && current) {
+        fpu_save(current);
+        memcpy(t->fpu_state, current->fpu_state, sizeof(t->fpu_state));
+    }
     /* FIXED (v4.6.0): RPT-§4.2 — a new task starts with NO capabilities.
      * The old code granted 0xFFFF... to every task, which made every
      * capability check (setuid(0), chown, ...) succeed for unprivileged
@@ -1196,86 +1345,60 @@ struct task_struct *create_task(void (*fn)(void)) {
     }
     t->cpu_id = target_cpu;  /* FIXED (v4.3.4): SMP-001 — track assigned CPU */
 
-    /* Add to the target CPU's run queue.
-     * CRITICAL: Acquire rq->lock with IRQ disabled to prevent races
-     * with the timer interrupt handler which also modifies the queue. */
-    struct run_queue *rq = &per_cpu_rq[target_cpu];
-    uint64_t create_irq_flags = irq_save();
-    spin_lock(&rq->lock);
-    {
-        /* FIXED (1.0): SCHED-VRUNTIME-INHERIT — join the destination queue's
-         * own vruntime scale instead of a possibly unrelated global floor.
-         *
-         * The idle task sits in the same tree with vruntime = UINT64_MAX
-         * (it only runs when nothing else can), so taking the tree minimum
-         * blindly handed a brand-new task that sentinel value: it could then
-         * never become the minimum and never ran at all.  That is exactly the
-         * boot-time symptom observed after the first version of this fix —
-         * echo_server_task (queue without idle) started, bootstrap_task
-         * (queue holding idle) never did, so the self-test never printed.
-         * Skip pid 0 and fall back to the global floor when only idle is
-         * present. */
-        struct rb_node *mn = rb_find_min(&rq->ready_tree);
-        while (mn) {
-            struct task_struct *mt =
-                (struct task_struct *)((uintptr_t)mn - offsetof(struct task_struct, rb_node));
-            if (mt->pid != 0 && mt->vruntime != UINT64_MAX) {
-                t->vruntime = mt->vruntime;
-                break;
-            }
-            mn = rb_next(mn);
-        }
-    }
-    if (rq->head == NULL) {
-        t->next = t;
-        rq->head = t;
-    } else {
-        t->next = rq->head->next;
-        rq->head->next = t;
-    }
-    rq->count++;
-    /* Also insert into red-black tree for O(log n) scheduling */
-    rq_tree_insert(rq, t);   /* FIXED (v4.6.0): RPT-§6.1 — tracks tree membership */
-    spin_unlock(&rq->lock);
-    irq_restore(create_irq_flags);
-
     /*
-     * FIXED (1.0): FORK-FRAME-RACE — a fork/clone child must NOT be published
-     * as runnable here.
+     * FIXED (v4.14.0): AUDIT-P1-7 — only a fully formed task (fn != NULL) is
+     * linked into the run queue here.  A fork/clone child is created with
+     * fn == NULL and its kernel frame still holds the placeholder return
+     * values (user RIP 0x400000, user RSP 0) until sys_fork() fills them
+     * from the parent's trapframe *after* create_task() returns.  Such a
+     * child must not be visible to any scheduler until its caller calls
+     * sched_start_task().
      *
-     * create_task(NULL) returns a child whose kernel frame still holds the
-     * placeholder return values (user RIP 0x400000, user RSP 0).  sys_fork()
-     * fills the real ones from the parent's trapframe *after* create_task()
-     * returns.  Until v4.9.3 the child was enqueued and an IPI was sent from
-     * inside create_task(), so on any SMP boot another CPU could switch to it
-     * in that window and return to user with the placeholder frame — observed
-     * as "Page fault: unhandled at CR2=0x400000 RIP=0x400000 RSP=0x0" followed
-     * by a kernel #PF when the stack slot was later reused.  That is why L8
-     * (pthread) passed on -smp 1 and crashed on -smp 2 and above.
-     *
-     * Such a child is created TASK_BLOCKED and left off every queue;
-     * sys_fork() calls sched_start_task() once the frame is complete.
+     * FIXED (1.0): FORK-FRAME-RACE introduced "enqueue now, dequeue below";
+     * that left a steal window between the two rq->lock critical sections
+     * in which the child sat in the ready tree (TASK_READY, on_cpu == 0)
+     * with the placeholder frame and a work-stealing CPU could pick it up.
+     * The dequeue is gone: for fn == NULL the enqueue block is never
+     * executed at all, the task has been TASK_BLOCKED since creation and
+     * remains off every queue.  sched_start_task() is the single
+     * publication point (it links the task and sets TASK_READY under the
+     * same rq->lock), so the window is exactly zero and create_task(NULL)'s
+     * documented contract is now what the code actually does.
      */
-    if (!fn) {
-        /* Undo the enqueue performed above: keep the child invisible. */
-        uint64_t f2 = irq_save();
+    if (fn) {
+        /* Add to the target CPU's run queue.
+         * CRITICAL: Acquire rq->lock with IRQ disabled to prevent races
+         * with the timer interrupt handler which also modifies the queue. */
+        struct run_queue *rq = &per_cpu_rq[target_cpu];
+        uint64_t create_irq_flags = irq_save();
         spin_lock(&rq->lock);
-        rq_tree_erase(rq, t);
-        rq_list_unlink(rq, t);
-        if (rq->count > 0) rq->count--;
+        /* FIXED (1.0): SCHED-VRUNTIME-INHERIT — join the destination queue's
+         * own vruntime scale instead of a possibly unrelated global floor
+         * (see rq_inherit_vruntime() for the idle-sentinel rationale). */
+        rq_inherit_vruntime(rq, t);
+        if (rq->head == NULL) {
+            t->next = t;
+            rq->head = t;
+        } else {
+            t->next = rq->head->next;
+            rq->head->next = t;
+        }
+        rq->count++;
+        /* Also insert into red-black tree for O(log n) scheduling */
+        rq_tree_insert(rq, t);   /* FIXED (v4.6.0): RPT-§6.1 — tracks tree membership */
         spin_unlock(&rq->lock);
-        irq_restore(f2);
-        t->state = TASK_BLOCKED;
-    }
+        irq_restore(create_irq_flags);
 
-    /*
-     * FIXED (v4.7.4): the target CPU may be parked in `hlt` inside its idle
-     * loop; without an IPI the task would wait for the next timer tick.
-     * The reschedule IPI wakes it out of hlt and it re-enters schedule().
-     * Skipped for a fork child: it is not on any queue yet (see above).
-     */
-    if (fn && target_cpu != current_cpu_id()) {
-        smp_send_ipi(target_cpu, IPI_RESCHED_VECTOR);
+        /*
+         * FIXED (v4.7.4): the target CPU may be parked in `hlt` inside its
+         * idle loop; without an IPI the task would wait for the next timer
+         * tick.  The reschedule IPI wakes it out of hlt and it re-enters
+         * schedule().  A fork child is not on any queue yet, so its caller
+         * sends the IPI from sched_start_task() instead.
+         */
+        if (target_cpu != current_cpu_id()) {
+            smp_send_ipi(target_cpu, IPI_RESCHED_VECTOR);
+        }
     }
 
     add_child(current, t);
@@ -1315,6 +1438,11 @@ void sched_start_task(struct task_struct *t) {
     uint64_t f = irq_save();
     spin_lock(&rq->lock);
     if (!t->in_ready_tree) {
+        /* FIXED (v4.14.0): AUDIT-P1-7 — this is the first enqueue for a
+         * create_task(NULL) child (create_task skipped it entirely), so the
+         * destination-queue vruntime inheritance that used to happen in
+         * create_task()'s enqueue block has to run here, under rq->lock. */
+        rq_inherit_vruntime(rq, t);
         if (rq->head == NULL) {
             t->next = t;
             rq->head = t;
@@ -1402,6 +1530,11 @@ void sched_note_poll_run(int cpu) {
 
 void schedule(void) {
     if (!current) return;
+
+    /* FIXED (v4.14.0): audit P2-23 — run task_free() for final references
+     * dropped by the timer IRQ (see sched_task_put_irq).  schedule() is
+     * task context; the drain itself checks that interrupts are enabled. */
+    sched_task_put_drain();
 
     /* FIXED (v4.5.0): P2-INIT-REAP — reap init's orphan zombies on every
      * scheduling round so reparented children cannot leak.  Must run
@@ -2053,6 +2186,10 @@ void yield(void) {
 }
 
 void check_resched(void) {
+    /* FIXED (v4.14.0): audit P2-23 — syscall-return path: also a safe
+     * task-context point to finish deferred IRQ frees even when no
+     * reschedule is pending (see sched_task_put_irq). */
+    sched_task_put_drain();
     if (!current) return;
     /* FIXED (v4.7.5): consume THIS CPU's request, not a global flag. */
     int pending = sched_take_resched();
@@ -3060,5 +3197,3 @@ int sched_render_task_list(char *buf, size_t size) {
     buf[len] = '\0';
     return len;
 }
-
-

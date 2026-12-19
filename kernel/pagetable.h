@@ -33,6 +33,17 @@
 #define PTE_DIRTY      0x040ULL  /* FIXED (v4.5.1): dirty bit (leaf PTEs) */
 #define PTE_PS         0x080ULL  /* Page Size (2MB in PD, 1GB in PDPT) */
 #define PTE_NX         (1ULL << 63)
+/*
+ * FIXED (v4.14.0): P2-1 — software-only leaf bit (x86_64 bit 9 is AVAIL:
+ * ignored by the MMU).  It marks a mapping whose physical frames are owned
+ * by someone else (the kernel GUI window framebuffer) and therefore must
+ * NOT be reference-counted through this PTE: fork does not clone the leaf,
+ * free_pagetable() does not page_ref_dec() it, and an explicit unmap must
+ * not release it.  mprotect/COW preserve the bit.
+ */
+#ifndef PTE_DONTCOPY
+#define PTE_DONTCOPY   (1ULL << 9)
+#endif
 
 /* SMAP/SMEP: Supervisor Mode Access/Execution Prevention
  * STAC sets AC flag (temporarily allow kernel to access user pages).
@@ -82,6 +93,17 @@ static inline void clac(void) {
 #define KERNEL_WINDOW_BASE  0xFFFF808000000000ULL  /* PML4[257]: 0xFFFF800000000000 is the UEFI framebuffer */
 #define KERNEL_WINDOW_SIZE  0x100000000ULL          /* 4 GiB */
 #define KERNEL_WINDOW_END   (KERNEL_WINDOW_BASE + KERNEL_WINDOW_SIZE)
+
+/*
+ * FIXED (v4.14.0): P2-1 — VMA counterpart of PTE_DONTCOPY: a VMA carrying
+ * this flag is not copied into a fork child.  The definition lives here
+ * next to the PTE bit it pairs with (the other VM_* bits are in sched.h,
+ * which is concurrently edited by another subsystem); it can be moved to
+ * sched.h later without changing the value.
+ */
+#ifndef VM_DONTCOPY
+#define VM_DONTCOPY    0x400ULL
+#endif
 
 /* Map the window (idempotent; called from page_table_init). */
 void kernel_window_init(void);
@@ -160,6 +182,30 @@ int map_user_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t f
  *    are released, shared kernel tables never are.
  */
 void unmap_page(uint64_t pml4_phys, uint64_t vaddr);
+
+/*
+ * FIXED (v4.14.0): P1-1 — unmap @vaddr and return the physical address of
+ * the leaf whose mapping reference the caller now owns.  Unlike
+ * pagetable_get_pte(), this also resolves a 2MB huge PDE and returns the
+ * order-9 block base, so munmap() releases exactly one reference for the
+ * whole huge page (the same unit free_pagetable_subtree() drops on exit).
+ *
+ * Returns 0 for holes, swap entries (the swap slot is released here and
+ * there is no page reference to drop), kernel identity mappings, and
+ * PTE_DONTCOPY foreign mappings (which never owned a reference).  A TLB
+ * invalidation has been issued; the caller must confirm it (see
+ * tlb_confirm_and_release in syscall.c) before calling page_ref_dec().
+ */
+uint64_t pagetable_unmap_for_release(uint64_t pml4_phys, uint64_t vaddr);
+
+/*
+ * FIXED (v4.14.0): P1-1 — locked leaf peek that also exposes huge entries
+ * (PS set in the PD/PDPT entry), unlike pagetable_get_pte() which
+ * contractually returns 0 for huge pages.  Used by MAP_FIXED validation so
+ * that a huge mapping is actually seen and refused instead of silently
+ * skipped.  A swap entry is returned as-is; holes return 0.
+ */
+uint64_t pagetable_peek_leaf(uint64_t pml4_phys, uint64_t vaddr);
 
 /*
  * FIXED (v4.6.0): RPT-§5.3 — lock-protected leaf PTE access for the swap
@@ -244,8 +290,21 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp);
  */
 struct vm_area;
 struct task_struct;
+struct file;
 /* Register a VMA for a task.  Returns 0 on success, -1 on failure. */
 int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_t flags);
+/*
+ * FIXED (v4.14.0): P2-3 — register a VMA and return the exact node that
+ * was installed.  @file (may be NULL) is attached, together with @offset
+ * and @shared, BEFORE the node is linked under vma_lock; on success the
+ * node owns the caller's @file reference.  This replaces sys_mmap's old
+ * "current->vm_areas is my new node" guess, which lost the backing file
+ * when a CLONE_VM sibling prepended another VMA concurrently.
+ */
+struct vm_area *vma_register_node(struct task_struct *task, uint64_t start,
+                                  uint64_t end, uint64_t flags,
+                                  struct file *file, uint64_t offset,
+                                  int shared);
 /* FIXED (v4.5.1): PERF-BRK — idempotent brk-heap registration (see
  * pagetable.c): extends the existing heap VMA in place instead of
  * prepending a duplicate on every brk()/sbrk() call. */

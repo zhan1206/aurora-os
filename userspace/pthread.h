@@ -21,8 +21,11 @@
  *     pthread_getspecific / setspecific。
  *   - **取消是延迟的**：只在线程自己调用 pthread_testcancel() 或本层的取消点
  *     时生效；PTHREAD_CANCEL_ASYNCHRONOUS 会返回 EINVAL（不做假实现）。
- *   - 线程栈是静态分配的（PTHREAD_MAX × PTHREAD_STACK_SIZE），attr 里的
- *     stacksize 超过该上限会返回 EINVAL，不会被静默截断。
+ *   - 线程栈大小上限为 PTHREAD_STACK_SIZE；attr 里的 stacksize 超过该上限
+ *     会返回 EINVAL，不会被静默截断。FIXED (v4.14.0): AUDIT-P1-8 — 每个
+ *     线程的栈不再嵌在槽位元数据里，而是独立的匿名 mmap（上限
+ *     PTHREAD_STACK_SIZE），最低地址另有一页 PROT_NONE 保护页；栈溢出会
+ *     在保护页上触发 SIGSEGV，而不会静默破坏相邻槽位的 tid/used/retval。
  *   - 错误码遵循 POSIX：返回 0 表示成功，返回正数 errno 表示失败（不是 -1）。
  */
 #ifndef AURORAOS_PTHREAD_H
@@ -39,7 +42,10 @@ struct timespec { long tv_sec; long tv_nsec; };
 
 typedef unsigned long pthread_t;
 
-/* 线程数量上限与每线程栈大小（静态，避免多线程竞争 libc 的 malloc）。 */
+/* 线程数量上限与每线程栈大小上限。
+ * FIXED (v4.14.0): AUDIT-P1-8 — 每线程栈由 pthread.c 用原始
+ * mmap/mprotect 系统调用独立分配（底部带 PROT_NONE 保护页），不再静态
+ * 内嵌于槽位结构；PTHREAD_STACK_SIZE 是单线程可用栈的上限。 */
 #define PTHREAD_MAX          8
 #define PTHREAD_STACK_SIZE   (64 * 1024)
 #define PTHREAD_KEYS_MAX     8

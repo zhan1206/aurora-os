@@ -2022,6 +2022,17 @@ int exec_elf_argv(const char *path, char *const argv[], char *const envp[]) {
      * exec_elf_replace). */
     elf_free_vma_list(saved_vmas);
 
+    /*
+     * FIXED (v4.14.0): P0-3 — create_user_task_from_entry() now copies the
+     * caller's complete credential set (uid/euid/suid, gid/egid/sgid,
+     * fsuid/fsgid, cap_effective/cap_permitted) from `current` BEFORE the
+     * new task is published.  The kernel shell's sh_spawn() invokes this
+     * function (and elf_load_pie() below) with the logged-in session
+     * identity applied to `current`, so a guest's `exec` creates a uid-1000,
+     * zero-capability task from the very first schedule and never a task
+     * that starts as euid 0.  Do not call this on behalf of a guest from a
+     * context that still carries the kernel shell's root euid.
+     */
     int pid = create_user_task_from_entry((void (*)(void))entry,
                                           new_pml4, stack);
 

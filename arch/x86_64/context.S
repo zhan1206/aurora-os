@@ -57,9 +57,24 @@ context_switch:
 task_first_run:
     call sched_finish_switch
     mov %rax, %rdi
+    /* FIXED (v4.14.0): AUDIT-P0-4 — restore current->fpu_state before the
+     * task body can execute.  sched_finish_switch() has just published
+     * `current` on this stack; sched_first_run_fpu() performs the
+     * fxrstor64 and returns the outgoing task pointer so %rdi still
+     * carries it for sched_release_prev().  RSP is already 16-byte
+     * aligned on this path (frame[7] == stack_top - 16), so no extra
+     * padding is needed around the calls. */
+    call sched_first_run_fpu
+    mov %rax, %rdi
     sti
     call sched_release_prev
     call *%r15
+    /* FIXED (v4.14.0): AUDIT-P2-6 — a kernel thread body that returns
+     * must leave the scheduler, not park this CPU in a cli/hlt loop
+     * forever.  do_exit_current() is noreturn (it context-switches away
+     * in schedule()); the hlt loop below is only a defensive fallback. */
+    xor %edi, %edi
+    call do_exit_current
 1:  cli
     hlt
     jmp 1b
@@ -77,6 +92,10 @@ task_first_run:
 syscall_first_run:
     sub $8, %rsp
     call sched_finish_switch
+    mov %rax, %rdi
+    /* FIXED (v4.14.0): AUDIT-P0-4 — first-run FPU restore (see
+     * task_first_run).  Returns the outgoing task pointer in %rax. */
+    call sched_first_run_fpu
     mov %rax, %rdi
     sti
     call sched_release_prev
@@ -96,6 +115,10 @@ syscall_first_run:
 user_first_run:
     sub $8, %rsp
     call sched_finish_switch
+    mov %rax, %rdi
+    /* FIXED (v4.14.0): AUDIT-P0-4 — first-run FPU restore (see
+     * task_first_run).  Returns the outgoing task pointer in %rax. */
+    call sched_first_run_fpu
     mov %rax, %rdi
     sti
     call sched_release_prev

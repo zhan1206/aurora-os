@@ -926,7 +926,12 @@ int map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags)
         struct tlb_flush_fail flush_fail;
         (void)smp_tlb_shootdown_ex(0, vaddr, &flush_fail);
         uint64_t old_page = old_pte & PTE_ADDR_MASK;
-        if (old_page && old_page != new_page) {
+        /*
+         * FIXED (v4.14.0): P2-1 — a PTE_DONTCOPY leaf is a borrowed
+         * mapping (kernel GUI framebuffer); it never took a page reference,
+         * so replacing it must not drop one.
+         */
+        if (old_page && old_page != new_page && !(old_pte & PTE_DONTCOPY)) {
             /* One mapping fewer for the old page; frees it when this was
              * the last mapping (or hands the 2MB block back for huge). */
             tlb_release_or_defer(old_page, &flush_fail);
@@ -1105,9 +1110,30 @@ int map_huge_page_2mb(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64
         uint64_t *old_pt_v = phys_to_virt(old_pt);
         for (int i = 0; i < 512; i++) {
             uint64_t pte = old_pt_v[i];
-            if ((pte & PTE_PRESENT) && !(pte & PTE_PS)) {
-                tlb_release_or_defer(pte & PTE_ADDR_MASK, &flush_fail);
+            /*
+             * FIXED (v4.14.0): P2-4 — this was the third PTE teardown site
+             * (map_page() and unmap_page() got AUDIT-P1-6 in v4.13.0).  A
+             * swapped-out leaf in the old page table has PRESENT=0, so the
+             * old `if (present)` loop dropped it without returning its swap
+             * slot.  Release the slot here; assert the entry really is a
+             * swap encoding and never a reference-carrying 4KB leaf.
+             */
+            if (swap_pte_is_swap(pte)) {
+                ASSERT(!(pte & PTE_PRESENT));
+                swap_slot_release_pte(pte);
+                continue;
             }
+            if (pte & PTE_PRESENT) {
+                /* A PT leaf can never be a huge-page entry (PS is PAT at
+                 * this level); assert the invariant instead of silently
+                 * leaking the page. */
+                ASSERT(!(pte & PTE_PS));
+                if (!(pte & PTE_DONTCOPY))
+                    tlb_release_or_defer(pte & PTE_ADDR_MASK, &flush_fail);
+                continue;
+            }
+            /* Neither mapped nor a swap entry: the slot must be untouched. */
+            ASSERT(pte == 0);
         }
         tlb_release_or_defer(old_pt, &flush_fail);
     }
@@ -1153,7 +1179,9 @@ fail:
  * kernel guard path re-maps the identity page before its buddy reference is
  * dropped by free_pages).
  */
-void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
+static void unmap_page_common(uint64_t pml4_phys, uint64_t vaddr,
+                              uint64_t *released_phys) {
+    if (released_phys) *released_phys = 0;
     if (!pml4_phys) return;
 
     /*
@@ -1203,6 +1231,7 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
 
     if (pd[pd_idx] & PTE_PS) {
         uint64_t huge_va = vaddr & ~0x1FFFFFULL;
+        uint64_t huge_entry = pd[pd_idx];
 
         if (vaddr < KERNEL_PHYS_MAX) {
             /*
@@ -1257,6 +1286,21 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
          * FIXED (v4.11.0): P0-5 — the confirmed/unconfirmed status gates the
          * upper-level table release below. */
         (void)smp_tlb_shootdown_ex(1, 0, &unmap_flush);
+        /*
+         * FIXED (v4.14.0): P1-1 — report the block whose single mapping
+         * reference the caller now owns.  The old caller (munmap) read the
+         * leaf with pagetable_get_pte(), which returns 0 for a huge PDE, so
+         * the order-9 block was never page_ref_dec()'d on explicit munmap
+         * (every 2MB munmap leaked the whole block).  This helper returns
+         * the block base for exactly this one PDE; subsequent 4KB addresses
+         * inside the same range find no PDE and return 0.  Kernel-identity
+         * huge entries (handled above) and PTE_DONTCOPY foreign mappings
+         * own no reference and stay 0.
+         */
+        if (released_phys && (huge_entry & PTE_USER) &&
+            !(huge_entry & PTE_DONTCOPY)) {
+            *released_phys = huge_entry & PTE_ADDR_MASK;
+        }
         /* Fall through to empty-table cleanup of the upper levels (there is
          * no PT level for this entry). */
         goto cleanup_pd;
@@ -1288,6 +1332,7 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
      * leading to use-after-free or access to freed physical pages.
      * FIXED (v4.11.0): P0-5 — remember whether the invalidation was
      * confirmed; only then may the now-empty page-table pages be released. */
+    uint64_t old_pte = pt[pt_idx];
     pt[pt_idx] = 0;
     invlpg(vaddr);
     (void)smp_tlb_shootdown_ex(0, vaddr, &unmap_flush);
@@ -1299,6 +1344,17 @@ void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
      * pages inside one 2MB region); never release it from here.
      */
     if (vaddr < KERNEL_PHYS_MAX) goto out;
+
+    /*
+     * FIXED (v4.14.0): P1-1 — the 4KB leaf's mapping reference now belongs
+     * to the caller when it asked for the released address.  PTE_DONTCOPY
+     * leaves (GUI framebuffer) are borrowed mappings and own none; swap
+     * entries were already released above and return 0.
+     */
+    if (released_phys && (old_pte & PTE_ADDR_MASK) &&
+        !(old_pte & PTE_DONTCOPY)) {
+        *released_phys = old_pte & PTE_ADDR_MASK;
+    }
 
     /* FIXED (v4.2.8): BUG-UNMAP-PAGE-LEAK — release empty page-table pages
      * so repeated map/unmap cycles do not leak intermediate tables. */
@@ -1340,6 +1396,22 @@ cleanup_pd:
 out:
     irq_restore(irq_flags);
     spin_unlock(&pt_lock);
+}
+
+void unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
+    unmap_page_common(pml4_phys, vaddr, NULL);
+}
+
+/*
+ * FIXED (v4.14.0): P1-1 — see pagetable.h.  munmap()/MAP_FIXED/brk/madvise
+ * use this instead of peek-then-unmap so the address they release is the
+ * one actually removed (including a 2MB huge PDE's block base), and so a
+ * PTE_DONTCOPY leaf never leaks into page_ref_dec().
+ */
+uint64_t pagetable_unmap_for_release(uint64_t pml4_phys, uint64_t vaddr) {
+    uint64_t pa = 0;
+    unmap_page_common(pml4_phys, vaddr, &pa);
+    return pa;
 }
 
 /* ================================================================
@@ -1388,6 +1460,46 @@ uint64_t pagetable_get_pte(uint64_t pml4_phys, uint64_t vaddr) {
             if ((e & PTE_PRESENT) && !(e & PTE_PS)) {
                 uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
                 result = pt[(vaddr >> 12) & 0x1FF];
+            }
+        }
+    }
+
+    irq_restore(irq_flags);
+    spin_unlock(&pt_lock);
+    return result;
+}
+
+/*
+ * FIXED (v4.14.0): P1-1 — huge-aware locked leaf peek (see pagetable.h).
+ * pagetable_get_pte() must keep returning 0 for huge pages for its swap
+ * callers, so MAP_FIXED validation gets this separate accessor instead.
+ */
+uint64_t pagetable_peek_leaf(uint64_t pml4_phys, uint64_t vaddr) {
+    if (!pml4_phys) return 0;
+    uint64_t result = 0;
+
+    spin_lock(&pt_lock);
+    uint64_t irq_flags = irq_save();
+
+    uint64_t *pml4 = phys_to_virt(pml4_phys);
+    uint64_t e = pml4[(vaddr >> 39) & 0x1FF];
+    if (e & PTE_PRESENT) {
+        uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+        e = pdpt[(vaddr >> 30) & 0x1FF];
+        if (e & PTE_PRESENT) {
+            if (e & PTE_PS) {
+                result = e;                       /* 1GB huge page */
+            } else {
+                uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+                e = pd[(vaddr >> 21) & 0x1FF];
+                if (e & PTE_PRESENT) {
+                    if (e & PTE_PS) {
+                        result = e;               /* 2MB huge page */
+                    } else {
+                        uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+                        result = pt[(vaddr >> 12) & 0x1FF];
+                    }
+                }
             }
         }
     }
@@ -1519,7 +1631,8 @@ int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
              * in the caller's protection.  PWT/PCD belong to the old
              * mapping's cache policy, so they are dropped for a normal user
              * page. */
-            uint64_t nv = (old & (PTE_ADDR_MASK | PTE_ACCESSED | PTE_DIRTY)) |
+            uint64_t nv = (old & (PTE_ADDR_MASK | PTE_ACCESSED | PTE_DIRTY |
+                                  PTE_DONTCOPY)) |
                           new_flags;
             if (nv != old) {
                 *slot = nv;
@@ -1612,6 +1725,7 @@ int pagetable_next_user_page(uint64_t start_va, uint64_t *out_va) {
                      l < 512; ++l) {
                     uint64_t pte = pt[l];
                     if (!(pte & PTE_PRESENT)) continue;
+                    if (pte & PTE_DONTCOPY) continue;   /* FIXED (v4.14.0): P2-1 — borrowed mapping, never swappable */
                     uint64_t cand = (i << 39) | (j << 30) | (k << 21) | (l << 12);
                     if (cand < va) continue;
                     if (cand < KERNEL_PHYS_MAX) continue;   /* kernel identity */
@@ -1679,6 +1793,21 @@ static int clone_leaf_cow(uint64_t *src_pt, uint64_t *dst_pt, int l,
                           uint64_t va, int *parent_ro) {
     uint64_t src_pte = src_pt[l];
     if (src_pte & PTE_PRESENT) {
+        /*
+         * FIXED (v4.14.0): P2-1 — PTE_DONTCOPY marks a borrowed,
+         * kernel-owned mapping (the GUI window framebuffer).  It must not
+         * be inherited by fork: sharing it would let the child read pages
+         * after the parent's gui_release_pid() kfree()d them, and the extra
+         * page_ref_inc() would even let a child teardown free pages of the
+         * parent's kmalloc block.  Leave a hole in the child; vma_clone()
+         * drops the matching VMA.  NOTE: this test must stay inside the
+         * PRESENT branch — bit 9 is also part of the swap-slot index in a
+         * non-present swap PTE (PRESENT=0, swap mark set).
+         */
+        if (src_pte & PTE_DONTCOPY) {
+            dst_pt[l] = 0;
+            return 0;
+        }
         uint64_t phys_page  = src_pte & PTE_ADDR_MASK;
         uint64_t old_flags  = src_pte & ~PTE_ADDR_MASK;
         (void)page_ref_inc(phys_page);
@@ -2330,18 +2459,34 @@ int vma_is_anonymous_at(struct task_struct *task, uint64_t addr) {
  * checking adjacent VMAs for merge and performing the merge.
  * (BUG 3.1)
  */
-int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_t flags) {
-    if (!task) return -1;
-    if (start >= end) return -1;
-    if (end > 0x00007FFFFFFFFFFFULL) return -1;
+struct vm_area *vma_register_node(struct task_struct *task, uint64_t start,
+                                  uint64_t end, uint64_t flags,
+                                  struct file *file, uint64_t offset,
+                                  int shared) {
+    if (!task) return NULL;
+    if (start >= end) return NULL;
+    if (end > 0x00007FFFFFFFFFFFULL) return NULL;
 
     struct vm_area *vma = (struct vm_area *)kmalloc(sizeof(*vma));
-    if (!vma) return -1;
+    if (!vma) return NULL;
     memset(vma, 0, sizeof(*vma));
 
     vma->vm_start = start;
     vma->vm_end   = end;
     vma->vm_flags = flags;
+    /*
+     * FIXED (v4.14.0): P2-3 — attach the backing-file fields BEFORE the
+     * node becomes visible in task->vm_areas.  The old sys_mmap() registered
+     * a bare VMA and then guessed that current->vm_areas was its new node;
+     * a CLONE_VM sibling prepending another VMA won that race and left
+     * MAP_SHARED mappings without vm_file (dirty pages never written back,
+     * file reference leaked).  Returning the exact node (and filling it
+     * under vma_lock) removes both the guess and the half-initialised
+     * window.
+     */
+    vma->vm_file   = file;
+    vma->vm_offset = offset;
+    vma->vm_shared = shared;
 
     /* FIXED (v4.2.7): BUG-VMA-MERGE-ATOMIC — hold vma_lock while modifying the list */
     spin_lock((spinlock_t*)&task->vma_lock);
@@ -2349,7 +2494,12 @@ int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_
     task->vm_areas = vma;
     spin_unlock((spinlock_t*)&task->vma_lock);
 
-    return 0;
+    return vma;
+}
+
+int vma_register(struct task_struct *task, uint64_t start, uint64_t end, uint64_t flags) {
+    /* FIXED (v4.14.0): P2-3 — existing callers keep the int status API. */
+    return vma_register_node(task, start, end, flags, NULL, 0, 0) ? 0 : -1;
 }
 
 /*
@@ -2660,6 +2810,15 @@ int vma_clone(struct task_struct *parent, struct task_struct *child) {
     struct vm_area *tail = NULL;
 
     while (src) {
+        /*
+         * FIXED (v4.14.0): P2-1 — a VM_DONTCOPY VMA (the kernel-owned GUI
+         * framebuffer mapping) is not inherited by the fork child.  The
+         * matching PTE was already dropped by clone_leaf_cow().
+         */
+        if (src->vm_flags & VM_DONTCOPY) {
+            src = src->next;
+            continue;
+        }
         struct vm_area *vma = (struct vm_area *)kmalloc(sizeof(*vma));
         if (!vma) {
             spin_unlock((spinlock_t*)&parent->vma_lock);
@@ -2796,7 +2955,9 @@ static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
     memcpy(new_page, (void *)(uintptr_t)(vaddr & ~0xFFFULL), PAGE_SIZE);
     clac();
 
-    uint64_t new_flags = (pte & (PTE_USER | PTE_NX)) | PTE_PRESENT | PTE_RW;
+    /* FIXED (v4.14.0): P2-1 — never lose the DONTCOPY mark on COW. */
+    uint64_t new_flags = (pte & (PTE_USER | PTE_NX | PTE_DONTCOPY)) |
+                         PTE_PRESENT | PTE_RW;
     uint64_t new_pte = ((uint64_t)(uintptr_t)new_page & PTE_ADDR_MASK) | new_flags;
     *slot = new_pte;
     irq_restore(irq_flags);
@@ -3581,7 +3742,9 @@ static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx) {
 
             if (pde & PTE_PS) {
                 /* 2MB huge page: one block reference per address space. */
-                (void)page_ref_dec(pde & PTE_ADDR_MASK);
+                /* FIXED (v4.14.0): P2-1 — borrowed DONTCOPY mappings own no reference. */
+                if (!(pde & PTE_DONTCOPY))
+                    (void)page_ref_dec(pde & PTE_ADDR_MASK);
                 continue;
             }
 
@@ -3602,6 +3765,13 @@ static void free_pagetable_subtree(uint64_t pdpt_phys, int start_idx) {
                     continue;
                 }
                 if (!(pte & PTE_PRESENT)) continue;
+                /*
+                 * FIXED (v4.14.0): P2-1 — a PTE_DONTCOPY leaf points at
+                 * kernel-owned memory (GUI framebuffer) and never took a
+                 * page reference; dropping one here would free a page of
+                 * the kmalloc block (or underflow its head) on exit/exec.
+                 */
+                if (pte & PTE_DONTCOPY) continue;
                 (void)page_ref_dec(pte & PTE_ADDR_MASK);
             }
             release_table_page(pt_phys);

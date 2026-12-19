@@ -85,6 +85,12 @@ int vfs_dir_writable(const struct inode *dir); /* FIXED (v4.13.0): AUDIT-P1-15 *
  * FIXED (v4.11.0): AUDIT-FOLLOWUP — the symlink syscalls previously built
  * the inode through vfs_open(O_CREAT), which cannot create, so creating a
  * link always failed with EACCES.  Returns 0 on success, -1 with errno.
+ * FIXED (v4.14.0): P2-10 — links are only created on filesystems that can
+ * persist inode->symlink_target across dentry eviction (ramfs/tmpfs, the
+ * embedded-inode filesystems).  The ext2/FAT32 drivers have no symlink
+ * read or create path, so vfs_symlink() now fails with EOPNOTSUPP there
+ * instead of leaving an empty regular file behind.  Existing on-disk
+ * symlinks on read-only squashfs images still resolve via lookup/readlink.
  */
 int vfs_symlink(const char *target, int tlen, const char *linkpath);
 

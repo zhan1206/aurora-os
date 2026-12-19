@@ -39,6 +39,8 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f) {
     return ret;
 }
 #define SYS_mmap             9
+#define SYS_mprotect        10
+#define SYS_munmap          11
 #define SYS_getpid          39
 #define SYS_clone           56
 #define SYS_exit            60
@@ -109,7 +111,15 @@ struct pth_slot {
     void *arg;
     void *retval;
     void *tsd[PTHREAD_KEYS_MAX];
-    char  stack[PTHREAD_STACK_SIZE] __attribute__((aligned(16)));
+    /*
+     * FIXED (v4.14.0): AUDIT-P1-8 — the thread stack no longer lives inside
+     * this metadata struct.  Each stack is its own anonymous mmap of
+     * [guard page | usable stack]; the lowest page is mprotect(PROT_NONE)
+     * so a downward overflow faults on the guard page instead of silently
+     * overwriting the neighbouring slot's tid/used/retval fields.
+     */
+    void  *stack_map;        /* mmap base (guard page at the lowest address) */
+    size_t stack_map_len;    /* total mapped bytes, guard page included */
 };
 
 static struct pth_slot g_slots[PTHREAD_MAX];
@@ -125,6 +135,51 @@ static void slot_lock(void) {
     }
 }
 static void slot_unlock(void) { __atomic_store_n(&g_slot_lock, 0, __ATOMIC_RELEASE); }
+
+/* FIXED (v4.14.0): AUDIT-P1-8 — one PROT_NONE guard page per thread stack. */
+#define PTHREAD_GUARD_SIZE 4096
+
+/*
+ * Allocate [guard page | want bytes of stack].  Both pages come from one
+ * anonymous private mmap so the guard is directly below the stack (which
+ * grows downward); mprotect(PROT_NONE) on the lowest page makes it
+ * supervisor-only in the page table (the v4.13.0 AUDIT-P1-21 semantics:
+ * PROT_NONE maps the page present without PTE_USER, so user access faults
+ * and the page-fault handler delivers SIGSEGV).  Returns 0 on success.
+ */
+static int pth_stack_alloc(struct pth_slot *s, size_t want) {
+    if (!s || want == 0) return -1;
+    long total = (long)(PTHREAD_GUARD_SIZE + want);
+    long base = sys6(SYS_mmap, 0, total, 3 /*PROT_READ|PROT_WRITE*/,
+                     0x22 /*MAP_PRIVATE|MAP_ANONYMOUS*/, -1, 0);
+    if (base <= 0) return -1;
+    if (sys6(SYS_mprotect, base, (long)PTHREAD_GUARD_SIZE, 0 /*PROT_NONE*/,
+             0, 0, 0) != 0) {
+        (void)sys6(SYS_munmap, base, total, 0, 0, 0, 0);
+        return -1;
+    }
+    s->stack_map = (void *)(unsigned long)base;
+    s->stack_map_len = (size_t)total;
+    return 0;
+}
+
+/*
+ * Release a thread stack.  mprotect() split the original VMA at the guard
+ * page boundary (vma_set_prot_range), and sys_munmap() only accepts a range
+ * that exactly matches one registered VMA — so unmap the guard page and the
+ * usable stack with two calls.  Called only after the owning task has been
+ * reaped (pthread_join / pth_sweep_detached / pthread_detach).
+ */
+static void pth_stack_free(struct pth_slot *s) {
+    if (!s || !s->stack_map) return;
+    long base = (long)(unsigned long)s->stack_map;
+    long total = (long)s->stack_map_len;
+    (void)sys6(SYS_munmap, base, (long)PTHREAD_GUARD_SIZE, 0, 0, 0, 0);
+    (void)sys6(SYS_munmap, base + (long)PTHREAD_GUARD_SIZE,
+               total - (long)PTHREAD_GUARD_SIZE, 0, 0, 0, 0);
+    s->stack_map = 0;
+    s->stack_map_len = 0;
+}
 
 static struct pth_slot *slot_alloc(void) {
     struct pth_slot *s = 0;
@@ -147,12 +202,18 @@ static struct pth_slot *slot_alloc(void) {
         s->arg = 0;
         s->retval = 0;
         for (int k = 0; k < PTHREAD_KEYS_MAX; k++) s->tsd[k] = 0;
+        s->stack_map = 0;
+        s->stack_map_len = 0;
     }
     slot_unlock();
     return s;
 }
 
 static void slot_free(struct pth_slot *s) {
+    if (!s) return;
+    /* FIXED (v4.14.0): AUDIT-P1-8 — unmap the slot's stack (guard + usable)
+     * outside the slot lock, only after the task has really been reaped. */
+    pth_stack_free(s);
     slot_lock();
     s->used = 0;
     s->tid = 0;
@@ -367,13 +428,22 @@ int pthread_create(pthread_t *tid, const pthread_attr_t *attr,
     if (attr && attr->detach_state == PTHREAD_CREATE_DETACHED) s->detached = 1;
 
     /*
-     * FIXED (1.0): attr->stack_size 参与栈顶计算。栈本体仍来自静态池
-     * （超过 PTHREAD_STACK_SIZE 会在 pthread_attr_setstacksize 处被拒绝），
-     * 小请求则真的只使用前 stack_size 字节，而不是被无声忽略。
+     * FIXED (1.0): attr->stack_size 参与栈顶计算。
+     * FIXED (v4.14.0): AUDIT-P1-8 — 每线程栈改为独立匿名 mmap（大小
+     * want，向上取整到页），并在最低地址额外映射一页 PROT_NONE 保护页。
+     * 栈向下增长，溢出落到保护页 → 用户态访问 fault → SIGSEGV，不再
+     * 破坏相邻 g_slots[] 的元数据。mmap/mprotect/munmap 失败则明确让
+     * pthread_create 失败（返回 PTHREAD_EAGAIN），不做无保护的降级。
      */
     size_t want = (attr && attr->stack_size) ? attr->stack_size : PTHREAD_STACK_SIZE;
+    if (want < 16 * 1024) want = 16 * 1024;
     if (want > PTHREAD_STACK_SIZE) want = PTHREAD_STACK_SIZE;
-    void *top = (void *)((((unsigned long)s->stack) + want) & ~0xFUL);
+    want = (want + 0xFFFUL) & ~(size_t)0xFFFUL;   /* whole pages, 16-byte aligned */
+    if (pth_stack_alloc(s, want) != 0) {
+        slot_free(s);
+        return PTHREAD_EAGAIN;
+    }
+    void *top = (void *)((char *)s->stack_map + PTHREAD_GUARD_SIZE + want);
 
     long pid = pth_spawn(top, (void *)&s->tid, s);
     if (pid <= 0) {                         /* clone 失败：归还槽位 */

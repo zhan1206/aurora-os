@@ -1558,11 +1558,13 @@ void smp_send_ipi(int cpu_id, int vector) {
  *            It takes NO lock, so it can always run and acknowledge even
  *            when the sending CPU is spinning with locks held.
  *
- * Deadlock safety: the sender re-enables interrupts while waiting for the
- * ACKs (so a symmetric shootdown from the target CPU can still deliver its
- * IPI and be acknowledged), the remote handler never acquires the mailbox
- * spin or any other lock, and every wait is bounded: if a target is wedged
- * the sender gives up (and logs) instead of hanging the whole machine.
+ * Deadlock safety: the sender keeps interrupts disabled while waiting for
+ * the ACKs (v4.14.0: forcing them on while pt_lock is held was a same-CPU
+ * IRQ re-entry hole) and polls its own mailbox with smp_tlb_handle_ipi()
+ * instead, so a symmetric shootdown from the target CPU can still be
+ * acknowledged.  The remote handler never acquires the mailbox spin or any
+ * other lock, and every wait is bounded: if a target is wedged the sender
+ * gives up (and logs) instead of hanging the whole machine.
  * ================================================================ */
 
 /* One mailbox per target CPU.  64-byte stride: no false sharing between
@@ -1712,24 +1714,37 @@ static int tlb_shootdown_common(int all, uint64_t vaddr,
     tlb_flush_local(all, vaddr);
 
     /*
-     * FIXED (v4.7.5): wait for the ACKs with interrupts FORCED enabled.
+     * FIXED (v4.14.0): audit P1 (TLB ACK wait / pt_lock IRQ re-entry).
      *
-     * The caller always enters with IF=0 (it holds pt_lock taken under
-     * irq_save()), so `irq_restore(flags)` used to leave the CPU DEAF while it
-     * waited.  Two CPUs doing page-table work at the same time then deadlocked
-     * each other's shootdowns — each waited for an ACK the other could not
-     * service — until the retry budget ran out:
-     *   MCS: lock ... (pt_lock) wait exceeded budget
-     *   tlb: ACK timeout from CPU 3 (sender CPU 0 pid 0 idle, target-pid 3)
-     *   tlb: CPU 3 never acknowledged a full flush — its TLB may be stale
-     * (reproduced on every -smp 4 boot during the page-table self-tests).
-     * The page-table mutation is complete before this wait starts, and the
-     * ACK handler never takes pt_lock, so enabling interrupts here cannot
-     * corrupt the walk.  The caller's original IF is restored afterwards, so
-     * the critical section still ends with interrupts disabled.
+     * v4.7.5 used to force interrupts ON here (`sti`) to let this CPU service
+     * other CPUs' TLB IPIs.  That opened a same-CPU re-entry hole: the caller
+     * (page-table layer) enters with pt_lock held and IF=0, and an IRQ taken
+     * in this window runs on the same `current` task.  The MCS lock identifies
+     * the holder by task, so a handler that reaches map_page()/unmap_page()/
+     * pagetable_* (for example an allocation that takes the swap-out path
+     * under memory pressure) is treated as a *recursive* pt_lock acquisition
+     * and walks straight into the critical section this CPU is still inside.
+     * This is the same failure mechanism as the v4.12.0 buddy_lock fix, just
+     * in the opposite direction.
+     *
+     * Interrupts now stay DISABLED for the whole ACK wait, so no IRQ can
+     * re-enter the page-table code.  What the forced-sti window was actually
+     * needed for — two CPUs in tlb_shootdown_common() each waiting for the
+     * other's ACK — is preserved by polling our own mailbox from the wait
+     * loop: smp_tlb_handle_ipi() takes no lock and only performs invlpg/CR3
+     * reload plus the ack store, so it is safe to call with pt_lock held.
+     * Other IPIs are asynchronous and remain pending until the caller
+     * restores its interrupt flag (irq_restore(caller_flags) below).
+     *
+     * A target that is genuinely not servicing interrupts still hits the
+     * bounded retry / give-up path; v4.11.0's P0-5 deferred-release protocol
+     * then keeps any page whose invalidation was not confirmed out of the
+     * buddy allocator instead of freeing a possibly still-translated page.
      */
     uint64_t caller_flags = flags;
-    asm volatile ("sti" ::: "memory");
+
+    /* Answer any TLB request addressed to this CPU before spinning. */
+    smp_tlb_handle_ipi();
 
     for (int k = 0; k < targets; k++) {
         int cpu = cpus[k];
@@ -1738,7 +1753,13 @@ static int tlb_shootdown_common(int all, uint64_t vaddr,
         int gave_up = 0;
         while (__atomic_load_n(&tlb_mbox[cpu].ack, __ATOMIC_ACQUIRE) != gens[k]) {
             asm volatile ("pause" ::: "memory");
-            if (++spins > TLB_ACK_SPINS) {
+            ++spins;
+            /* FIXED (v4.14.0): audit P1 — with interrupts kept off, poll our
+             * own mailbox so a peer waiting for our ACK can make progress.
+             * Every 256 pauses keeps the poll cheap while making a symmetric
+             * shootdown resolve in well under a microsecond. */
+            if ((spins & 0xFFu) == 0) smp_tlb_handle_ipi();
+            if (spins > TLB_ACK_SPINS) {
                 /*
                  * FIXED (v4.10.1): when a target fails to ACK, say what it
                  * was doing.  The v4.10.0 acceptance runs could show

@@ -542,6 +542,27 @@ static inline void task_release(struct task_struct *t) {
     task_put(t);
 }
 
+/*
+ * FIXED (v4.14.0): audit P0-4 / P2-23 — scheduler helpers added by the
+ * v4.14.0 repair round.
+ *
+ * sched_first_run_fpu: called by the three first-run trampolines in
+ * arch/x86_64/context.S after sched_finish_switch() published `current`
+ * and before the task body / user return is entered.  Restores
+ * current->fpu_state (fxrstor64) and returns @old unchanged so the
+ * trampoline still has the outgoing task pointer for sched_release_prev().
+ *
+ * sched_task_put_irq: task_put() variant for timer-IRQ context.  Drops the
+ * reference synchronously; if it was the final reference of a ZOMBIE/DEAD
+ * task, the task_free() is deferred to task context instead of running
+ * VFS/page-table teardown inside the IRQ handler.
+ * sched_task_put_drain: runs those deferred frees; called with interrupts
+ * enabled from schedule() and check_resched().
+ */
+struct task_struct *sched_first_run_fpu(struct task_struct *old);
+void sched_task_put_irq(struct task_struct *t);
+void sched_task_put_drain(void);
+
 /* ============ Process tree ============ */
 
 void reparent_children_to_init(struct task_struct *task);

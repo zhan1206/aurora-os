@@ -1,4 +1,7 @@
-# AuroraOS 已知限制 (v4.12.0)
+# AuroraOS 已知限制 (v4.14.0)
+
+> 最新一版（v4.14.0，2026-12-19）的边界登记在文末
+> [「v4.14.0 状态登记」](#v4140状态登记2026-12-19)；下面各节按时间倒序保留为历史记录。
 
 ## v4.12.0 修订说明（2026-12-13，v4.11.0 核验报告的收尾）
 
@@ -199,10 +202,10 @@ The following items were reported as limitations but have been verified as fixed
 ## 可以正常工作的功能
 
 - x86_64 引导 (Multiboot1/2 + UEFI 桥接入口；UEFI 实测路径是 GRUB→multiboot2→kernel)
-- 内核自检（v4.12.0 基线：BIOS 单核 320 项、BIOS 2/4 核 322 项、UEFI 单核 321 项（自研 loader + FAT ESP）、
-  UEFI 4 核 323 项；历史参考 v4.11.0：318/320/319/321，v4.10.1：307/309/308/310，
-  v4.8.0：300/302/301/303。
-  UEFI 321 项即自研 loader + FAT ESP 路径的实测横幅，BIOS 320 项为 GRUB/multiboot2 路径。
+- 内核自检（v4.14.0 基线：BIOS 单核 324 项、BIOS 2/4 核 326 项、UEFI loader 单核 325 项（自研 loader + FAT ESP）、
+  UEFI loader 4 核 327 项；历史参考 v4.12.0：320/322/321/323，v4.11.0：318/320/319/321，
+  v4.10.1：307/309/308/310，v4.8.0：300/302/301/303。
+  UEFI 325 项即自研 loader + FAT ESP 路径的实测横幅，BIOS 324 项为 GRUB/multiboot2 路径。
   实际数字以启动横幅为准，`make doc-check` 从构建产物反查 DOC-NUMBERS 声称的
   BIOS 单核/四核与 UEFI 单核路径）
 - 内存管理 (Buddy + SLAB)
@@ -444,8 +447,8 @@ L5 不再依赖任何外部签名工具（sbsign 仅作为可选的交叉验证�
 ## 文档数字口径（由 `make doc-check` 从构建产物反查校验）
 
 <!-- DOC-NUMBERS: subset checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=320
-uefi_smp1=321
+bios_smp1=324
+uefi_smp1=325
 <!-- /DOC-NUMBERS -->
 
 完整机器可读块在 README.md；本文件只声明与限制说明直接相关的子集。
@@ -521,3 +524,160 @@ P2-4 为已论证的有意例外（`pagetable.c` 注释，配合 P0-5 的 TLB AC
 P2-9（sleep_mutex 信号/持有者死亡）、P2-10（pid 扫描性能）、P2-31（USB BOT
 STALL 恢复——驱动无 EP0 控制传输 API）、P2-43/44（分发形态/大生成物入库），
 以及 P3 §6 其余条目（约 42 条，主要是实机驱动、性能与测试工程）。
+
+
+---
+
+## v4.14.0（2026-12-19）状态登记
+
+输入是 2026-12-19 的《AuroraOS 首发正式版·终极审查报告》（审查对象为 v4.13.0
+快照；4 项 P0、10 项 P1、P2 全表与发布流程项）。本节只登记**修复后仍成立**的
+限制与边界；逐条修复明细见 `CHANGELOG.md` 的 v4.14.0 小节。最终自检计数与
+仍未关闭的条目以主代理实机回归后的清单为准。
+
+### 已关闭、不再作为限制（避免旧文误导）
+
+- **P0-1 journal 提交记录栈越界读**：commit 记录改由按块大小分配的清零缓冲
+  承载，不再从 32 字节栈对象按 block_size 越界读。
+- **P0-2 journal 崩溃恢复 / 启动期 fsck**：dirty 分支的恢复路径可达，启动期
+  WAL 回放与 fsck 不再因初始化标志时序被跳过。**同批根因**：descriptor/commit
+  的 CRC 把 checksum 字段本身算进去，导致所有回放校验必失败——已修复；P1-5
+  改为 commit 记录落盘后先推进 head 再 checkpoint（已提交事务在毒化路径可达）；
+  P2-12 自测改为隔离句柄、不再抢占全局 journal 单例；新增「dirty journal 重启
+  回放」自检（自检 +1）。
+- **P0-4 首跑任务 FPU 残值**：三个首跑 trampoline 在进入任务前恢复
+  `current->fpu_state`（fxrstor64）；新任务首次上 CPU 不再继承同一 CPU 上一个
+  任务的 XMM/YMM 状态。
+- **P2-19 `.bootstub` 永久 RWX**：`.bootstub` 改为独立的 2 MiB 对齐 R E 段；
+  启动后由 `entry.S` / EFI loader 改为 RW+NX 并启用 `EFER.NXE`，链接器
+  `LOAD segment with RWX permissions` 警告消失。`gdt_descriptor`、kgdb 两条
+  `movabs` 与 `.bootstub` 的绝对指针表（`__lma_* = ABSOLUTE(...)`、GDTR 基址
+  运行时填写）已消除真实 textrel：最终 ELF 的 `.rela.dyn` 中指向 `.bootstub`
+  的重定位为 0（用 ELF 解析脚本核验）。GNU ld 仍对 `.bootstub` 打印一条
+  `relocation against __lma_* ... creating DT_TEXTREL` 的保守诊断——这是
+  bootstub 引导期自重定位布局触发的链接器告警，最终产物里没有对应的动态
+  重定位，也不影响运行期 NX。该页必须保留可写（内含引导页表），所以结果是
+  RW+NX 而非 RO+NX；其余 2 MiB 恒等大页的旧债见下。
+- **P2-10 symlink 持久化口径**：ramfs/tmpfs 的内存 symlink 仍支持；ext2/FAT32
+  不支持持久 symlink，`vfs_symlink` 改为返回 `EOPNOTSUPP`（不再在磁盘上留下
+  空普通文件）；squashfs 只读镜像里的 symlink 可解析。
+- **P2-7 / P2-15 / P2-20**：sleep_mutex 阻塞者收到 SIGKILL 可退出；`fd_send`
+  先清槽再释放（关闭 UAF 窗口）；`lock` 改为 root_only。
+- **P2-17 UEFI ISO 无显示** 与 **P2-21 squashfs/ISO 时间戳漂移**：见下方边界；
+  两者都**不是**无条件承诺。
+
+### 账号与权限边界（P0-3 修复后仍成立）
+
+- **guest 已真实降权**：`guest` 会话固定 uid/euid/suid/fsuid=1000、
+  gid/egid/sgid/fsgid=1000、零 capabilities。内核 shell 的所有内置命令（包括
+  重定向、Tab 枚举、/tmp pipeline 临时文件与 root_only 表）都在会话凭据下执行
+  并真实走 VFS 的 DAC：guest 无法删除/改写 root 拥有的文件，也不能在根目录
+  创建条目；`sh_spawn`（动态/静态两路）在发布子任务前把完整凭据写入子任务；
+  `/tmp` 为 01777，其中新建文件的属主为当前 fsuid/fsgid。`root` 会话保持 uid 0。
+- **仍不是多用户安全系统**：`root` 口令只是编译进 `kernel/shell.c` 的单个
+  SHA-256 摘要（默认口令见 README/代码注释）；没有口令数据库、没有失败次数
+  限制、没有审计、没有用户命名空间。能修改内核镜像或已经拿到 root 会话的人
+  不受这套边界约束；`guest` 降权只约束经过 shell/内核入口创建的进程，**不是**
+  针对恶意内核代码、物理访问或固件层的安全边界。
+- `lock` 自 v4.14.0 起为 root_only（guest 调用返回权限拒绝）；它仍只是屏幕锁，
+  不是认证边界：没有口令数据库，`reboot`/`poweroff` 为 root-only，可清掉锁屏。
+- root-only 命令集合（v4.14.0）：`lock`/`mod`/`blktest`/`blkverify`/`fsck`/
+  `kill`/`poweroff`/`reboot`；其余文件类命令的权限由 euid/uid 与 VFS 的 DAC
+  判定。
+- 设备与 /proc 权限（v4.14.0）：`/dev/sd0`、`/dev/usb/kbd0`、`/dev/usb/mouse0`
+  为 0600；其余伪设备 0666；`/proc/kmsg` 的读请求对 guest 返回权限拒绝。
+- **sticky 位尚未在 VFS 强制（v4.14.0 新登记）**：`/tmp` 的模式已是 01777，但
+  VFS 的 unlink/rename 尚未执行 sticky 位的“仅文件属主/目录属主/root 可删除”
+  限制，任意用户仍可能删除 `/tmp` 中他人的文件。单用户演示环境下影响有限，
+  登记为已知限制。
+
+### 模块签名与 Secure Boot 的演示性质（未变）
+
+- `tools/keys/module_signing_key.hex` 是**仓库内公开的测试私钥**，内核嵌入其
+  对应公钥。签名验证（ECDSA P-256 + SHA-256、RFC 6979 向量通过）真实，未签名/
+  篡改模块仍然 fail-closed；但**任何拿到仓库的人都能签出被接受的模块**，因此
+  它不构成对恶意模块的信任边界。正式部署用 `make module-rotate` 或
+  `tools/module_sign.py gen-key` + `emit-header` 换入不在仓库里的密钥对。
+- 自研 EFI loader 的 Secure Boot 测试密钥（`tools/keys/aurora_test_signing_key.json`
+  等）同样是公开的开发测试材料：loader 自身未由平台密钥签名，**不构成真实
+  Secure Boot 信任链**；实体固件/实体 Secure Boot 链未验证。
+
+### KASLR 熵（P3，登记保留）
+
+- 内核 KASLR 的 slide 候选最多 64 个 2 MiB slot（`kernel/entry.S` 的上限），
+  即 **≤6 bit 熵**；RDRAND 只采一次、失败不重试。它能抬高盲目定位内核的门槛，
+  但**不是**针对本地信息泄露/侧信道/暴力探测的防护。
+- KASLR 目标仍未对照 E820/Multiboot2 内存地图校验（v4.13.0 P2-2 仍开）。
+
+### UEFI ISO 的显示 / serial 边界（P2-17 修复后）
+
+- ISO 的 UEFI 启动走 GRUB→multiboot2→kernel。v4.14.0 的 grub.cfg 增加 EFI
+  分支：先启用 COM1 串口并保留 console+serial 输出，`insmod all_video`（UEFI
+  上即 efi_gop），按 `1024x768x32,800x600x32,640x480x32,auto` 选择固件支持的
+  模式，仅在 `terminal_output --append gfxterm` 成功时 `set gfxpayload=keep`
+  把 framebuffer tag 交给内核。
+- **v4.14.0 实测（OVMF + GRUB ISO）**：不再出现 `no suitable video mode
+  found`；GRUB 从候选列表选中 800×600、24bpp 的 GOP 模式，内核打印
+  `drm: GOP framebuffer 800x600 24bpp initialized` 与
+  `drm: compositor initialized`，自检 **324/324 PASS**（与 BIOS 单核同数）。
+  注意这是固件 GOP 提供的 24bpp 帧缓冲，不是 BIOS 的 VBE 模式。
+- **仍成立**：若固件没有可用的 GOP 视频模式（或 QEMU 以 `-vga none`/
+  `-nographic` 之类启动而没有 VGA 设备），gfxterm 初始化失败，菜单与内核输出
+  只剩串口/固件控制台，GUI 不可用；串口自检仍应通过。物理主板固件未验证，
+  只测了 OVMF（QEMU）。
+- BIOS 默认路径仍是 VGA 文本控制台（不向内核传 framebuffer tag）；需要 BIOS
+  图形输出时仍用 `make iso GFXPAYLOAD=...`（VBE），与之前一致。
+- 自研 loader 路径（`make uefi` + FAT ESP）与 ISO 的 GRUB 路径是两条独立
+  启动链，自检计数不同（以启动横幅为准）。
+
+### 可复现构建的范围（P2-21 修复后）
+
+- `build/aurora.sqfs`：staging mtime 固定为 2026-01-01 01:01:01 UTC
+  （`SOURCE_DATE_EPOCH` 可覆盖），`umask 022`、`-all-root`；mksquashfs 传
+  `-mkfs-time`（必需；squashfs-tools < 4.4 直接失败）、`-all-time` 与
+  `-processors 1`（本机支持时）。脚本读取 `SOURCE_DATE_EPOCH` 后即 `unset`，
+  **不**把它和命令行时间选项同时交给 mksquashfs（4.6+ 视为致命冲突）。同一
+  mksquashfs 版本 + 同一输入 → 字节一致。
+- `os.iso`：`iso/` 暂存树 mtime 固定到同一 epoch，`SOURCE_DATE_EPOCH` 传给
+  `grub-mkrescue`，并以 `TZ=UTC` + 仅构建期的 `build/fixed_time.so`（LD_PRELOAD
+  垫片，自写 `scripts/fixed_time.c`，不链接进内核）让 grub-mkrescue 的 `time()`
+  返回固定 epoch。原因：上游 GRUB 2.12 的 grub-mkrescue 不认 `SOURCE_DATE_EPOCH`，
+  会把 `time(NULL)` 写进卷日期与时间戳 UUID（EFI core 内嵌 + `.disk/<uuid>.uuid`
+  文件名）。**该垫片依赖 glibc 的 LD_PRELOAD（本项目支持的 Ubuntu/Debian/WSL
+  构建环境）**；在其它 libc/静态 grub-mkrescue 环境下不保证 ISO 字节一致。此外
+  内核二进制必须未变（同一提交/工具链/UTC 日期或显式 SOURCE_DATE_EPOCH）。
+- `scripts/normalize_iso.py`（v4.14.0 追加，仍是自写工具）：grub-mkrescue
+  自己创建的 `/.disk/...`、`/System` 等目录的 mtime 取自构建时钟，且
+  mformat/mcopy 生成的 `efi.img` 空闲簇与 ISO 中 `efi.img` 后的未引用填充
+  区带有进程内存残值——只靠 fixed_time.so 仍会漂移。脚本把 ISO9660 目录
+  记录与 Rock Ridge `TF` 时间戳钉到 `ISO_EPOCH`（只改日期字段），只清零
+  FAT 项为 0 的空闲簇和目录树/引导目录/CE 均未引用的填充扇区。本机
+  （Ubuntu 24.04 工具链）实测连续两次 `make iso`：`build/aurora.sqfs`
+  与 `os.iso` 的 sha256 两次均逐字节一致；归一化后的 ISO 仍通过
+  OVMF+GRUB 实机启动（324/324，GOP 800x600 24bpp）。
+- 不保证跨编译器/链接器/binutils/squashfs-tools/grub/xorriso/mtools 版本、
+  跨源码路径、跨 locale 的一致；`GIT_HASH` 随提交变化，`git` 不可用时为
+  `unknown`；构建整体串行（`.NOTPARALLEL:`），`-j` 不会加速。
+
+### 已知限制 / 未覆盖验证条件（v4.14.0 最终清单；不是未修 P0/P1/P2）
+
+以下均**不是**本批未修的发布阻塞或 P1/P2 缺陷，而是保留的已知限制或尚未覆盖的
+验证条件（主代理回归后的最终清单）：
+
+- **TCP 关闭**：`tcp_close` 在发送队列满时 FIN 可能被丢弃，而状态仍进入
+  FIN_WAIT1（由 reaper 兜底回收）；TIME_WAIT 收到 RST 不拆除（无害）。
+- **futex / pthread 取消粒度**：futex 等待按 50 ms 切片、每片调用
+  `pthread_testcancel`，N 线程锁竞争时存在周期性唤醒；取消路径可能泄漏
+  `PTHREAD_MAX` 槽位。**用户态 pthread 由非 leader 线程创建线程的路径未完整
+  验证**。
+- **sticky 位**：`/tmp` 的 01777 已设置，但 VFS 的 unlink/rename 尚未执行
+  sticky 的删除限制（见上「账号与权限边界」）。
+- **真机 / 外设未覆盖**：除 QEMU（BIOS + OVMF）外，实体机、真实 NVMe/USB
+  设备、实体网卡互传、实体主板固件与实体 Secure Boot 链、GUI 逐帧目视均未
+  验证；NVMe 与 USB 存储只在 QEMU 模拟设备上回归。真实硬件上仍可能暴露
+  virtio/NVMe DMA 超时或 xHCI 兼容性问题。
+- **旧债（v4.13.0 及更早小节登记的未做项）**：完整 W^X 恒等映射、KASLR 对照
+  E820/Multiboot2 内存地图等长期项**仍按 v4.13.0 小节原文保留**（它们不属于
+  本批终极审查报告 §3/§4/§5 的 P0/P1/P2 清单，未在本批宣称关闭）；审查报告
+  §6 的其余 P3 备忘（`tcp_close`、futex、W^X 恒等映射、ld.so/libc 细项等）同样
+  继续登记为后续工作。

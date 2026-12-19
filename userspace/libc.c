@@ -756,7 +756,11 @@ static void heap_init(void) {
  * two pthreads calling malloc/free concurrently corrupted its headers. */
 static volatile int g_heap_lock = 0;
 static void heap_lock_acq(void) {
-    while (__atomic_exchange_n(&g_heap_lock, 1, __ATOMIC_ACQUIRE)) { /* spin */ }
+    while (__atomic_exchange_n(&g_heap_lock, 1, __ATOMIC_ACQUIRE)) {
+        /* FIXED (v4.14.0): P3 — a pure spin on an exchange burns an SMT
+         * sibling's issue slots while the lock owner runs; emit PAUSE. */
+        __asm__ volatile ("pause");
+    }
 }
 static void heap_lock_rel(void) {
     __atomic_store_n(&g_heap_lock, 0, __ATOMIC_RELEASE);
@@ -1049,6 +1053,21 @@ struct libc_env_entry {
 static struct libc_env_entry env_cache[LIBC_ENV_MAX];
 static int env_next_victim = 0;
 
+/* FIXED (v4.14.0): P3 — env_cache is process-wide and was read/modified by
+ * getenv()/setenv() without synchronisation; two pthreads could observe a
+ * half-filled entry or race on env_next_victim.  Use the same spinlock
+ * convention as the heap lock (acquire via exchange, release store, PAUSE
+ * while spinning).  env_find()/env_slot()/env_store() callers hold it. */
+static volatile int g_env_lock = 0;
+static void env_lock_acq(void) {
+    while (__atomic_exchange_n(&g_env_lock, 1, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile ("pause");
+    }
+}
+static void env_lock_rel(void) {
+    __atomic_store_n(&g_env_lock, 0, __ATOMIC_RELEASE);
+}
+
 static struct libc_env_entry *env_find(const char *name) {
     for (int i = 0; i < LIBC_ENV_MAX; i++) {
         if (env_cache[i].used && strcmp(env_cache[i].name, name) == 0)
@@ -1080,8 +1099,14 @@ char *getenv(const char *name) {
      * can match it: the answer is NULL without a syscall. */
     if (strlen(name) >= LIBC_ENV_NAME) return NULL;
 
+    env_lock_acq();
     struct libc_env_entry *e = env_find(name);
-    if (e) return e->value;
+    if (e) {
+        char *hit = e->value;
+        env_lock_rel();
+        return hit;
+    }
+    env_lock_rel();
 
     char value[LIBC_ENV_VAL];
     for (unsigned long i = 0; i < sizeof(value); i++) value[i] = '\0';
@@ -1090,11 +1115,18 @@ char *getenv(const char *name) {
     if (ret < 0) return NULL;   /* ENOENT: the variable does not exist */
     value[sizeof(value) - 1] = '\0';
 
-    e = env_slot();
-    e->used = 1;
-    env_store(e->name, sizeof(e->name), name);
-    env_store(e->value, sizeof(e->value), value);
-    return e->value;
+    env_lock_acq();
+    /* Another thread may have filled the entry while the syscall ran. */
+    e = env_find(name);
+    if (!e) {
+        e = env_slot();
+        env_store(e->name, sizeof(e->name), name);
+        env_store(e->value, sizeof(e->value), value);
+        e->used = 1;            /* publish the slot last, under the lock */
+    }
+    char *out = e->value;
+    env_lock_rel();
+    return out;
 }
 
 int setenv(const char *name, const char *value, int overwrite) {
@@ -1116,19 +1148,23 @@ int setenv(const char *name, const char *value, int overwrite) {
                      (long)sizeof(probe)) >= 0) {
             /* Already set: POSIX says the value must not change.  Keep the
              * cache coherent with the kernel's (unchanged) value. */
+            env_lock_acq();
             struct libc_env_entry *ce = env_find(name);
             if (ce) env_store(ce->value, sizeof(ce->value), probe);
+            env_lock_rel();
             return 0;
         }
     }
 
     if (sys_call(SYS_setenv, (long)name, (long)value, 0) < 0) return -1;
 
+    env_lock_acq();
     struct libc_env_entry *e = env_find(name);
     if (!e) e = env_slot();
-    e->used = 1;
     env_store(e->name, sizeof(e->name), name);
     env_store(e->value, sizeof(e->value), value);
+    e->used = 1;
+    env_lock_rel();
     return 0;
 }
 

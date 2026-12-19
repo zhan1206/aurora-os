@@ -184,8 +184,17 @@ start:
     jae .Lmb2_no_extent
     mov %eax, %esi
 .Lmb2_no_extent:
+    xor %ebp, %ebp                    /* tag-walk step counter (slide is 0 here) */
     lea 8(%edi), %edi
 .Lmb2_tag_loop:
+    /* FIXED (v4.14.0): P3 — a corrupt tag list with a tiny step could make
+     * this loop scan far past the Multiboot info block (or forever).  Bound
+     * it to 128K iterations (~1 MiB at the minimum 8-byte step, the same
+     * size as the total_size sanity limit above).  %ebp is free here: the
+     * KASLR slide is only computed after this walk. */
+    inc %ebp
+    cmp $0x20000, %ebp
+    ja .Lkaslr_no_info
     mov (%edi), %eax
     test %eax, %eax
     jz .Lkaslr_no_info
@@ -285,6 +294,7 @@ start:
     loop .Lmb1_mod_loop
 
 .Lkaslr_no_info:
+    xor %ebp, %ebp                    /* restore slide=0 after the MB2 counter */
     /* ---- RAM ceiling in MiB; default to 128 MiB when unreported. */
     mov OFF_MEMKB(%ebx), %eax
     test %eax, %eax
@@ -522,15 +532,22 @@ start:
 
     mov %esi, %cr3
 
-    mov $0xC0000080, %ecx             /* EFER.LME */
+    mov $0xC0000080, %ecx             /* EFER.LME|NXE */
     rdmsr
-    or $0x100, %eax
+    or $0x900, %eax
     wrmsr
 
     mov %cr0, %eax                    /* CR0.PG */
     or $0x80000000, %eax
     mov %eax, %cr0
 
+    /* FIXED (v4.14.0): P2-19 (DT_TEXTREL) — fill the GDTR pseudo-descriptor's
+     * base at runtime instead of storing an absolute `.quad gdt64` in the
+     * (now read-only) .bootstub section.  %ebx is the link-time stub base
+     * (the original copy, which is still identity-mapped); its gdt64 is the
+     * same table the old static descriptor pointed at. */
+    lea OFF_GDT64(%ebx), %eax
+    mov %eax, OFF_GDTDESC+2(%ebx)
     lgdt OFF_GDTDESC(%ebx)
 
     lea OFF_LONG(%ebx), %eax
@@ -603,13 +620,15 @@ start:
 
     mov $0xC0000080, %ecx
     rdmsr
-    or $0x100, %eax
+    or $0x900, %eax                   /* LME | NXE */
     wrmsr
 
     mov %cr0, %eax
     or $0x80000000, %eax
     mov %eax, %cr0
 
+    lea OFF_GDT64(%ebx), %eax
+    mov %eax, OFF_GDTDESC+2(%ebx)     /* slide == 0 here: runtime == link-time */
     lgdt OFF_GDTDESC(%ebx)
 
     lea OFF_LONG(%ebx), %eax
@@ -747,11 +766,12 @@ long_mode_start:
     lea reloc_applied(%rip), %rax
     mov (%rax), %ecx
 
-    call kernel_main
-
-    cli
-1:  hlt
-    jmp 1b
+    /* FIXED (v4.14.0): P2-19 — the stub page is about to be made NX.  Finish
+     * in the kernel's .text (boot_enter_kernel): it seals the stub's 2 MiB
+     * page, flushes the TLB and only then calls kernel_main with the
+     * arguments prepared above.  Nothing may execute from .bootstub after
+     * that point. */
+    jmp boot_enter_kernel
 
 /* ================================================================
  * Stub data block (same input section as the code, see the note at the top)
@@ -809,7 +829,10 @@ gdt64_end:
 
 gdt64_desc:
     .word gdt64_end - gdt64 - 1
-    .quad gdt64
+    /* Base is written by the 32-bit stub just before each `lgdt` (see the
+     * FIXED P2-19 DT_TEXTREL note there).  Keeping it zero removes the last
+     * absolute relocation from .bootstub. */
+    .quad 0
 
 /* Early KASLR trace strings */
 msg_kaslr:      .asciz "\nKASLR: relocate slide="
@@ -829,6 +852,7 @@ msg_nl:         .asciz "\n"
 .set OFF_SKIP,    reloc_skipped - stub_base
 .set OFF_PML4,    pml4 - stub_base
 .set OFF_GDTDESC, gdt64_desc - stub_base
+.set OFF_GDT64,   gdt64 - stub_base
 .set OFF_LONG,    long_mode_start - stub_base
 .set OFF_MSG_SLIDE, msg_kaslr - stub_base
 .set OFF_MSG_DEST,  msg_kaslr_dest - stub_base
@@ -851,6 +875,95 @@ msg_nl:         .asciz "\n"
 .set PTR_BSS_END,      ptr_table + 48 - stub_base
 .set PTR_RELA_START,   ptr_table + 56 - stub_base
 .set PTR_RELA_END,     ptr_table + 64 - stub_base
+
+/* ================================================================
+ * FIXED (v4.14.0): P2-19 — seal the boot stub page after relocation.
+ *
+ * .bootstub is 2 MiB aligned and has its own PT_LOAD (see linker.ld), so
+ * the 2 MiB identity-map PDE covering it covers nothing else.  This routine
+ * runs from the kernel's .text, after the last instruction of the 32-bit
+ * stub has executed.  It sets the NX bit on that PDE (and on the link-time
+ * copy's PDE when KASLR moved the image), then reloads CR3 so stale
+ * executable translations are dropped before kernel_main runs.
+ *
+ * The stub page also holds the bootstrap page tables, which must stay
+ * writable for the lifetime of the kernel, so the result is RW+NX (W^X)
+ * rather than RO+NX.  The Multiboot page tables are built with 2 MiB pages,
+ * hence the PDE is huge and can be NX'd in place without allocating a PT.
+ * ================================================================ */
+.section .text
+.code64
+.global boot_enter_kernel
+.type boot_enter_kernel,@function
+.p2align 4
+boot_enter_kernel:
+    push %rdi
+    push %rsi
+    push %rdx
+    push %rcx
+
+    /* FIXED (v4.14.0): P2-19 follow-up — EFER.NXE must be enabled BEFORE a
+     * page-table entry with bit 63 (NX) is activated.  The 32-bit EFER setup
+     * above only sets LME; with NXE clear the NX bit is reserved and the
+     * CR3 reload below raised a #PF/#GP (observed as a triple fault right
+     * after the KASLR trace).  Both the KASLR and link-base paths converge
+     * here, so enable LME|NXE (bits 8 and 11) once before touching the PDE. */
+    mov $0xC0000080, %ecx
+    rdmsr
+    or $0x900, %eax                   /* LME | NXE */
+    wrmsr
+
+    mov %cr3, %r11
+    and $-4096, %r11                  /* PML4 (identity mapped, low half) */
+    testb $1, (%r11)
+    jz .Lwx_done
+    mov (%r11), %rdx
+    and $-4096, %rdx                  /* PDPT for the low half */
+    testb $1, (%rdx)
+    jz .Lwx_done
+    mov (%rdx), %rdx
+    and $-4096, %rdx                  /* PD for 0..1 GiB */
+
+    lea __bootstub_start(%rip), %r10  /* relocated copy of the stub */
+    mov %r10, %rcx
+    shr $21, %rcx
+    and $511, %ecx
+    mov (%rdx,%rcx,8), %r11
+    testb $0x80, %r11b                /* only a huge PDE is handled in place */
+    jz .Lwx_link
+    movabs $0x8000000000000000, %r11
+    or %r11, (%rdx,%rcx,8)
+.Lwx_link:
+    /* The link-time (unrelocated) copy of the stub is the relocated address
+     * minus the KASLR slide, which %rbp still carries from long_mode_start
+     * (zero on the no-KASLR path).  Computing it here avoids keeping
+     * absolute bootstub addresses in the read-only ptr_table: those .quad
+     * entries were the last R_X86_64_RELATIVE relocations inside .bootstub
+     * and therefore the last DT_TEXTREL source. */
+    lea __bootstub_start(%rip), %r10
+    sub %rbp, %r10
+    mov %r10, %rcx
+    shr $21, %rcx
+    and $511, %ecx
+    mov (%rdx,%rcx,8), %r11
+    testb $0x80, %r11b
+    jz .Lwx_flush
+    movabs $0x8000000000000000, %r11
+    or %r11, (%rdx,%rcx,8)
+.Lwx_flush:
+    mov %cr3, %rax
+    mov %rax, %cr3
+
+.Lwx_done:
+    pop %rcx
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    call kernel_main
+    cli
+1:  hlt
+    jmp 1b
+.size boot_enter_kernel, .-boot_enter_kernel
 
 .section .bss
 .global bss_start, bss_end

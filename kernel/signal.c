@@ -500,6 +500,39 @@ int do_sys_sigaction(int signo, const struct sigaction *act,
 }
 
 /* ================================================================
+ * FIXED (v4.14.0): P2-5 — signal frame placement and SysV stack alignment
+ *
+ * The AMD64 SysV ABI promises a handler RSP % 16 == 8 on entry (as if a
+ * CALL had just pushed the return address; the handler's own push then
+ * makes it 16-byte aligned so aligned SSE accesses work).  The old code
+ * used new_rsp = user_rsp - frame_size with frame_size = sizeof(sigframe)
+ * + 8 + 16 = 192 (0 mod 16), so an interrupted context whose RSP was
+ * 16-byte aligned entered the handler with RSP % 16 == 0 and a movaps on
+ * its stack raised #GP.  Round down to an RSP that is 8 mod 16 while
+ * keeping new_rsp <= user_rsp - frame_size (return slot, trampoline slot
+ * and frame all live above it).  That may leave an 8-byte alignment gap
+ * directly below user_rsp, so do_sys_sigreturn() must derive the frame
+ * address through the same helper rather than assuming
+ * "user_rsp - sizeof(sigframe)".
+ *
+ * Layout (low to high):
+ *   [new_rsp]                         return address (8)
+ *   [new_rsp + 8]                     trampoline slot (16)
+ *   [new_rsp + 8 + 16]                struct sigframe (168)
+ *   [user_rsp]                        original interrupted RSP (saved in frame.rsp)
+ * ================================================================ */
+#define SIG_TRAMPOLINE_SIZE 16
+_Static_assert((sizeof(struct sigframe) & 0xF) == 8,
+               "sigframe size must be 8 mod 16 for the handler-ABI formula");
+static uint64_t sigframe_new_rsp(uint64_t user_rsp) {
+    uint64_t frame_size = sizeof(struct sigframe) + 8 + SIG_TRAMPOLINE_SIZE;
+    return ((user_rsp - frame_size - 8) & ~0xFULL) + 8;
+}
+static uint64_t sigframe_addr_for(uint64_t user_rsp) {
+    return sigframe_new_rsp(user_rsp) + 8 + SIG_TRAMPOLINE_SIZE;
+}
+
+/* ================================================================
  * do_sys_sigreturn: Restore user context from sigframe
  *
  * When a user signal handler returns, it calls the sigreturn syscall.
@@ -521,21 +554,22 @@ void do_sys_sigreturn(void) {
 
     if (current->sig->saved_rip) {
         /*
-         * Restore the sigframe from the user stack. The sigframe was
-         * placed at user_rsp - sizeof(struct sigframe) by check_signals(),
-         * where user_rsp is the original RSP before signal delivery.
+         * Restore the sigframe from the user stack.  check_signals()
+         * placed it at new_rsp + 8 + SIG_TRAMPOLINE_SIZE, where new_rsp is
+         * the 16-byte-ABI-aligned frame base derived from the original RSP
+         * (user_rsp) by sigframe_new_rsp().  FIXED (v4.14.0): P2-5 — the
+         * frame is NOT always at user_rsp - sizeof(sigframe) any more
+         * because an alignment gap may sit below it; use the same helper.
          *
          * Stack layout (low to high):
          *   [new_rsp]         = return addr (8 bytes) → consumed by handler's ret
          *   [new_rsp+8]       = trampoline (16 bytes)
          *   [new_rsp+24]      = sigframe (sizeof(struct sigframe) bytes)
+         *   (optional 8-byte alignment gap)
          *   [orig user_rsp]   = original stack top
-         *
-         * new_rsp = user_rsp - (sizeof(sigframe) + 8 + TRAMPOLINE_SIZE)
-         * sigframe is at: user_rsp - sizeof(sigframe)
          */
         uint64_t user_rsp = current->sig->saved_rsp;
-        uint64_t frame_addr = user_rsp - sizeof(struct sigframe);
+        uint64_t frame_addr = sigframe_addr_for(user_rsp);
 
         struct sigframe frame;
         /* FIXED (v4.6.0): RPT-§7.3 — zero the local before copy_from_user:
@@ -842,7 +876,6 @@ void check_signals(void) {
 
         /* Trampoline code: mov eax, SYS_SIGRETURN; syscall (7 bytes)
          * Named SIG_TRAMPOLINE_SIZE to avoid conflict with smp.h's TRAMPOLINE_SIZE */
-        #define SIG_TRAMPOLINE_SIZE 16  /* 16-byte aligned for safety */
         uint64_t frame_size = sizeof(struct sigframe) + 8 + SIG_TRAMPOLINE_SIZE;
 
         /* Check user stack bounds */
@@ -852,7 +885,15 @@ void check_signals(void) {
             return;
         }
 
-        uint64_t new_rsp = user_rsp - frame_size;
+        /*
+         * FIXED (v4.14.0): P2-5 — place the handler stack so that its
+         * entry RSP % 16 == 8 (SysV AMD64 ABI).  This can be up to 8
+         * bytes lower than the old user_rsp - frame_size; the frame
+         * address is computed with sigframe_addr_for() below and on
+         * sigreturn.  frame.rsp still records the ORIGINAL user_rsp so
+         * rt_sigreturn restores the interrupted stack exactly.
+         */
+        uint64_t new_rsp = sigframe_new_rsp(user_rsp);
 
         /* Validate new_rsp is still in user address space (not wrapped to kernel) */
         if (new_rsp > user_rsp) {
@@ -947,7 +988,8 @@ void check_signals(void) {
          * returns -EFAULT and we fail closed through the same path as the
          * other "stack unusable" branches above. */
         {
-            uint64_t frame_addr = new_rsp + 8 + SIG_TRAMPOLINE_SIZE;
+            /* FIXED (v4.14.0): P2-5 — same placement helper as sigreturn. */
+            uint64_t frame_addr = sigframe_addr_for(user_rsp);
             if (ucopy_to_user((void *)(uintptr_t)frame_addr, &frame,
                               sizeof(frame)) != 0) {
                 log_printf(LOG_LEVEL_ERR,

@@ -58,7 +58,7 @@ python3 scripts/regression_test.py   # 引导日志 + 交互命令回归（输�
 | `make uefi` | 构建自研 EFI loader（OVMF + FAT ESP 实测启动；v4.11.0 起签名链 fail-closed 与校验/加载 TOCTOU 加固） |
 | `make clean` | 清 `build/`、`build/debug/`、`os.iso`、`iso/`、用户态二进制、`kernel/embedded_files.c` |
 | `make distclean` | clean + 删除 `iso/` 等全部生成物 |
-| `SOURCE_DATE_EPOCH=0 make` | 同日可复现构建（Makefile 未注入 BUILD_DATE，跨日会变） |
+| `SOURCE_DATE_EPOCH=0 make` | 固定 BUILD_DATE/BUILD_TIME 的可复现构建（Makefile 注入 `-D`；不设置时 BUILD_DATE 是当前 UTC 日期，跨日会变） |
 
 > 不存在 `make help` / `make checksum` / `make test` / `make ARCH=...`。
 > 校验和用 `sha256sum os.iso`；自检用 `scripts/*.sh` 或 `python3 scripts/smoke_test.py`。
@@ -74,8 +74,8 @@ python3 tools/module_sign.py gen-key keys/modkey.priv.hex keys/modkey.pub.hex
 # 2. 生成 build/pubkey.h（MODULE_PUBKEY_QX0..QY3）
 python3 tools/module_sign.py emit-header keys/modkey.pub.hex --output build/pubkey.h
 
-# 3. 让新公钥进入内核：当前 Makefile 不会自动 -include build/pubkey.h，
-#    需把宏手工加入 CFLAGS，然后：
+# 3. 让新公钥进入内核：把生成的公钥头替换 tools/keys/module_pubkey.h
+#    （make module-rotate 会自动完成换钥 + 重签 + 重生成），然后：
 make clean && make iso
 
 # 4. 构建并签名模块
@@ -88,10 +88,13 @@ python3 tools/module_sign.py verify build/modules/mod_hello.ko.signed --key keys
 python3 tools/module_sign.py self-test
 ```
 
-- 公钥注入方式：`-DMODULE_PUBKEY_QX0=...` 等宏（`build/pubkey.h` 由离线工具生成；
-  自动 `-include` 尚未接入 Makefile，属后续构建系统改动）。
-- 未配置密钥时**失败关闭**：所有模块拒载（boot 日志有
-  "using unprovisioned development key" 告警），绝不静默放行。
+- 仓库当前默认内嵌的是**发布测试密钥**（`tools/keys/module_pubkey.h`，私钥
+  `tools/keys/module_signing_key.hex` 随仓库公开）。它让干净 checkout 无需额外
+  配置就能跑通签名/验签全链，但**没有安全性**：任何拿到仓库的人都能签出被接受
+  的模块。`make check-module-key` 校验公钥头与密钥文件一致；默认构建用它给
+  `/mod_hello.ko` 签名并嵌入镜像。
+- 未签名或篡改的模块**失败关闭**（`mod load` 拒绝）；换钥用 `make module-rotate`
+  或上面的 `gen-key`/`emit-header` 手工流程，新私钥不得提交。
 - 内核内签名栈全自研：有限域/点运算/SHA-256/ECDSA；
   `tools/module_sign.py` 为离线工具（gen-key/sign/verify/emit-header/self-test）。
 

@@ -1,4 +1,4 @@
-# AuroraOS 配置手册（v4.6.0）
+# AuroraOS 配置手册（v4.14.0）
 
 本文档汇总 AuroraOS 的**构建期配置**与**运行期配置**。所有列出的目标/选项都以
 仓库当前 `Makefile` 与代码为准；不存在的目标不再写入文档（v4.6.0 修正了
@@ -47,32 +47,48 @@ release 与 debug 使用**独立的中间目录**（`build/` 与 `build/debug/`�
 ### 1.4 可复现构建
 
 ```bash
-SOURCE_DATE_EPOCH=0 make
+SOURCE_DATE_EPOCH=1700000000 make
 ```
 
-**现状（v4.6.0 核实）**：根 Makefile 未把 `SOURCE_DATE_EPOCH` 转换为
-`-DBUILD_DATE/-DBUILD_TIME`；内核版本串里嵌入的是编译器 `__DATE__`（只到日期，
-没有时间），所以**同一 UTC 日期内的两次构建产物字节一致，跨日期则不同**。
-CI 的“可复现构建”检查验证的正是同日两次构建的 `cmp` 相等。
-完整的 `SOURCE_DATE_EPOCH` 注入需要在 Makefile 的 CFLAGS 中加入
-`-DBUILD_DATE=... -DBUILD_TIME=...`（`version.h` 已预留 `#ifndef` 保护，等构建系统接线）。
+**现状（v4.14.0）**：根 Makefile 在设置 `SOURCE_DATE_EPOCH` 时把它转换为
+`-DBUILD_DATE`/`-DBUILD_TIME`（并并入 `CFLAGS_SIG`，值变才重编），`GIT_HASH`
+取当前 HEAD。未设置时 `BUILD_DATE` 是构建当天的 UTC 日期：同一天内的两次
+`make` 产物字节一致，跨日不同。CI 的“可复现构建检查”就是在
+`SOURCE_DATE_EPOCH=0` 下重建两次并 `cmp build/kernel.elf`。
+
+`make iso` 还固定文件系统镜像的时间戳：squashfs 打包脚本把 staging 树
+mtime 固定为 2026-01-01 01:01:01 UTC（可用 `SOURCE_DATE_EPOCH` 覆盖），并给
+mksquashfs 传 `-mkfs-time`（必需，squashfs-tools < 4.4 会直接报错）以及
+`-all-time`/`-processors 1`（本机支持时）；脚本只通过命令行选项传时间，
+会把继承来的 `SOURCE_DATE_EPOCH` 取消设置（4.6+ 将二者同时出现判为致命冲突）。
+iso 目标固定 `iso/` 暂存树 mtime，并把 `SOURCE_DATE_EPOCH` 交给
+`grub-mkrescue`，同时以 `TZ=UTC` 和构建期垫片 `build/fixed_time.so`
+（`scripts/fixed_time.c`，LD_PRELOAD）固定 grub-mkrescue 的 `time()`——上游
+GRUB 2.12 的 grub-mkrescue 不认 `SOURCE_DATE_EPOCH`，否则卷日期与时间戳 UUID
+会漂移。**逐字节可复现只在限定条件下成立**（同一工具链版本、glibc 构建环境、
+内核本身未变），完整范围见 README 的“可复现构建范围”。
 
 ### 1.5 模块签名密钥
 
 内核以**编译期 ECDSA P-256 公钥**验证模块签名（`-DMODULE_SIGN_CHECK` 默认开启）。
-默认公钥是**未开通的开发值**（`0xDEADBEEF...`），此时 `mod load` 一律失败关闭
-（fail-closed），绝不会静默放行未签名模块。
+当前仓库内嵌的是**发布测试密钥**（`tools/keys/module_pubkey.h`，对应
+`tools/keys/module_signing_key.hex`）：私钥随仓库公开，**没有安全性，仅用于演示
+完整链路**；未签名/篡改模块仍然 fail-closed。若嵌入的公钥头与密钥文件不一致，
+`make check-module-key` 会失败。默认构建会用这把测试密钥给示例模块签名，并把
+签名后的 `/mod_hello.ko` 嵌进镜像（`tools/keys/README.md`）。
 
-真实的密钥流程使用离线工具 `tools/module_sign.py`（纯标准库，无第三方依赖）：
+换用不在仓库里的私有密钥对：`make module-key-init` / `make module-rotate` /
+`make module-audit`（`tools/module_chain.py`，`KEYDIR` 可指向外部密钥目录），
+或直接使用离线工具 `tools/module_sign.py`（纯标准库，无第三方依赖）：
 
 ```bash
 # 1. 生成密钥对（私钥不要提交到仓库！）
 python3 tools/module_sign.py gen-key keys/modkey.priv.hex keys/modkey.pub.hex
 
-# 2. 从公钥生成 build/pubkey.h（MODULE_PUBKEY_QX0..QY3 宏）
+# 2. 从公钥生成公钥头（MODULE_PUBKEY_QX0..QY3 宏）
 python3 tools/module_sign.py emit-header keys/modkey.pub.hex --output build/pubkey.h
 
-# 3. 让内核信任新公钥：把宏加入构建（见下方“现状”）
+# 3. 用新公钥头替换 tools/keys/module_pubkey.h 后重建镜像
 make clean && make iso
 
 # 4. 签名模块（示例：make modules 产出的 mod_hello.ko）
@@ -83,10 +99,6 @@ python3 tools/module_sign.py sign build/modules/mod_hello.ko \
 python3 tools/module_sign.py verify build/modules/mod_hello.ko.signed --key keys/modkey.pub.hex
 python3 tools/module_sign.py self-test
 ```
-
-**现状（v4.6.0 核实）**：根 Makefile **没有**自动 `-include build/pubkey.h`，因此第 3 步
-目前需要手工把 `-DMODULE_PUBKEY_QX0=...` 等宏追加进 CFLAGS（或改 Makefile 接入，
-属后续构建系统改动）。未注入时内核保持开发公钥 + fail-closed，这是有意的安全默认。
 
 ### 1.6 内核模块构建
 
@@ -178,7 +190,7 @@ make debug                  # debug 内核（build/debug/kernel.elf）
 make BUILD_TYPE=debug iso   # debug ISO
 make iso                    # 内核 + 混合 ISO（BIOS/UEFI 由 GRUB 引导）
 make run                    # 构建 ISO 并在 QEMU 运行（-cpu max，hostfwd 仅 127.0.0.1）
-make uefi                   # 自研 UEFI loader（实验，未在固件下验证）
+make uefi                   # 自研 UEFI loader（实验；OVMF + FAT ESP 下已实测启动）
 make modules                # 构建示例模块 build/modules/mod_hello.ko
 make userspace              # 只构建用户态程序
 make embed                  # 生成 kernel/embedded_files.c

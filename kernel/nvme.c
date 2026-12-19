@@ -21,6 +21,8 @@
 static inline uint64_t nvme_rdtsc(void);
 static uint32_t nvme_timeout_ms(struct nvme_controller *ctrl);
 static int nvme_deadline_expired(uint64_t start_tsc, uint32_t timeout_ms);
+/* FIXED (v4.14.0): P1-6 — timeout fence (defined after nvme_wait_csts()). */
+static int nvme_controller_fence(struct nvme_controller *ctrl);
 
 /* ================================================================
  * NVMe Device List
@@ -661,10 +663,18 @@ out:
          * still read/write the SQ/CQ and PRP memory.  Mark the controller
          * dead and never free those buffers (the caller leaks the data
          * buffer on this path too); a UAF DMA is worse than a leak.
+         *
+         * FIXED (v4.14.0): P1-6 — fence the controller as well: clear CC.EN
+         * and wait for CSTS.RDY=0 so a late DMA stops targeting admin/PRP
+         * memory.  The callers still leak their data page on -ETIMEDOUT; the
+         * controller stays dead regardless of the fence outcome.
          */
         ctrl->dead = 1;
+        int fenced = nvme_controller_fence(ctrl);
         log_printf(LOG_LEVEL_ERR,
-                   "nvme: admin command timed out, controller marked dead\n");
+                   "nvme: admin command timed out, controller marked dead%s\n",
+                   fenced ? " (fenced: CC.EN=0, CSTS.RDY=0)"
+                          : "; fence unconfirmed, controller may still DMA");
     }
     nvme_cmd_gate_release(gate);
     return ret;
@@ -693,6 +703,29 @@ static int nvme_wait_csts(struct nvme_controller *ctrl,
         if (++spins > NVME_SPIN_MAX_ITER) return -ETIMEDOUT;
         asm volatile ("pause" ::: "memory");
     }
+}
+
+/*
+ * FIXED (v4.14.0): P1-6 — timeout fence.
+ *
+ * Clears CC.EN and waits (wall-clock bounded by nvme_wait_csts()) for
+ * CSTS.RDY to read 0.  Per the NVMe specification the controller is disabled
+ * once CSTS.RDY=0 and must no longer fetch SQEs/CQEs or access PRP/bounce
+ * memory.  Returns 1 when the controller acknowledged the disable, 0 when
+ * quiescence could not be established within the budget.  This is a
+ * best-effort stop for a late DMA; the timeout path keeps the controller
+ * dead and leaks the request buffers regardless of the outcome.
+ */
+static int nvme_controller_fence(struct nvme_controller *ctrl) {
+    if (!ctrl || !ctrl->bar_addr) return 0;
+    volatile uint32_t *bar = ctrl->bar_addr;
+    uint32_t cc = nvme_read32(&bar[NVME_REG_CC / 4]);
+    cc &= ~NVME_CC_ENABLE;
+    nvme_write32(&bar[NVME_REG_CC / 4], cc);
+    __sync_synchronize();
+    if (nvme_wait_csts(ctrl, NVME_CSTS_RDY, 0) != 0) return 0;
+    __sync_synchronize();
+    return 1;
 }
 
 static int nvme_controller_init(struct nvme_controller *ctrl) {
@@ -1081,6 +1114,13 @@ static int nvme_create_io_queues(struct nvme_controller *ctrl) {
  * I/O Command Submission (PRP chains)
  * ================================================================ */
 
+/*
+ * FIXED (v4.14.0): P1-6 — maximum bytes per data command.  Every data
+ * transfer is staged through a driver-owned bounce no larger than one page;
+ * nvme_read()/nvme_write() split larger requests into chunks of this size.
+ */
+#define NVME_IO_BOUNCE_MAX_BYTES 4096U
+
 static int nvme_io_submit(struct nvme_controller *ctrl,
                            uint8_t opcode, uint32_t nsid,
                            uint64_t lba, uint32_t num_blocks,
@@ -1135,29 +1175,26 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
     }
 
     /*
-     * FIXED (v4.11.0): P2-44 — the data buffer reaches this driver as a
-     * kernel virtual address and is programmed into PRP entries directly.
-     * That is only valid because every allocator hands out memory from the
-     * 1 GiB identity window; validate the invariant and fail closed rather
-     * than DMA to a bogus address if a high-half buffer ever arrives.
+     * FIXED (v4.14.0): P1-6 — the caller's buffer is no longer the DMA
+     * target.  Every data request is staged through a driver-owned,
+     * physically contiguous bounce block allocated with alloc_pages():
+     *   - writes are copied into the bounce before submission;
+     *   - reads are copied back to the caller only after the CID-matched
+     *     completion reported success;
+     *   - the bounce and the PRP chain are freed only after the completion
+     *     has been reaped; on a timeout they are deliberately leaked.
+     * The 4 KiB cap used by nvme_read()/nvme_write() (and the MDTS check
+     * above) keeps the allocation order 0 in practice; the order computation
+     * below still serves a larger direct caller.  Any caller address is now
+     * safe (kernel stack, kmalloc, high-half), and a late DMA can never land
+     * in a caller's stack frame.
      */
-    uint64_t buf_phys = 0;
-    if (nvme_dma_phys(buf, &buf_phys) != 0) {
+    uint32_t bounce_order = 0;
+    while (((uint64_t)PAGE_SIZE << bounce_order) < total_bytes) bounce_order++;
+    if (bounce_order > MAX_ORDER) {
         log_printf(LOG_LEVEL_ERR,
-                   "nvme: I/O buffer %p outside the identity-mapped DMA window\n",
-                   buf);
-        return -EIO;
-    }
-
-    /*
-     * FIXED (v4.1.8): Validate PRP1 alignment. NVMe spec requires PRP
-     * entries to be page-aligned (lower 2 bits must be 0 per spec,
-     * but for practical purposes, PRP1 should be at least 4-byte aligned
-     * and ideally page-aligned).  (C-13: PRP chain alignment)
-     */
-    if (buf_phys & 0x3ULL) {
-        log_printf(LOG_LEVEL_ERR, "nvme: PRP1 not aligned (0x%llx)\n",
-                   (unsigned long long)buf_phys);
+                   "nvme: I/O of %llu bytes cannot be bounced in one block\n",
+                   (unsigned long long)total_bytes);
         return -EINVAL;
     }
 
@@ -1190,15 +1227,35 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
 
     struct nvme_prp_chain prp;
     memset(&prp, 0, sizeof(prp));
+    void *bounce = NULL;
+    uint64_t bounce_phys = 0;
 
     if (ctrl->dead) { ret = -EIO; goto done; }
     if (!sq->sq || sq->num_entries == 0) { ret = -EIO; goto done; }
 
+    bounce = alloc_pages(bounce_order);
+    if (!bounce) { ret = -ENOMEM; goto done; }
+    memset(bounce, 0, (size_t)PAGE_SIZE << bounce_order);
+    if (opcode == NVME_NVM_WRITE) {
+        memcpy(bounce, buf, (size_t)total_bytes);
+    }
+    if (nvme_dma_phys(bounce, &bounce_phys) != 0 ||
+        (uint64_t)(uintptr_t)bounce + ((uint64_t)PAGE_SIZE << bounce_order) >
+            KERNEL_PHYS_MAX) {
+        log_printf(LOG_LEVEL_ERR,
+                   "nvme: bounce buffer %p outside the identity-mapped DMA window\n",
+                   bounce);
+        ret = -EIO;
+        goto done;
+    }
+
     /*
      * FIXED (v4.6.0): RPT-§4.18 — build a PRP chain that covers exactly
      * total_bytes (PRP1 + optional PRP2 + a correctly chained PRP list).
+     * FIXED (v4.14.0): P1-6 — the chain describes the driver-owned bounce,
+     * never the caller's buffer.
      */
-    ret = nvme_prp_chain_build(buf_phys, total_bytes, &prp);
+    ret = nvme_prp_chain_build(bounce_phys, total_bytes, &prp);
     if (ret < 0) {
         log_printf(LOG_LEVEL_ERR,
                    "nvme: cannot build PRP chain for %llu bytes (ret=%d)\n",
@@ -1234,6 +1291,11 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
                            (unsigned)sq->sq_head, (unsigned)sq->sq_tail);
                 /* The controller stopped consuming submissions. */
                 ctrl->dead = 1;
+                /* FIXED (v4.14.0): P1-6 — fence the wedged controller too.
+                 * This command was never copied into the SQ, so its bounce
+                 * and PRP chain are safe to free below regardless of the
+                 * fence outcome. */
+                (void)nvme_controller_fence(ctrl);
                 ret = -ETIMEDOUT;
                 goto done;   /* command was never submitted: chain is safe */
             }
@@ -1258,16 +1320,26 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
     ret = nvme_wait_completion(ctrl, &ctrl->io_cq, cid, &cqe);
     if (ret == -ETIMEDOUT) {
         /*
-         * FIXED (v4.6.0): RPT-§11.1 — the command is already in the
-         * controller's hands and may still DMA the PRP chain.  Never free
-         * it on this path: leak the chain, take the controller out of
-         * service, and report the timeout.  A UAF DMA into freed pages
-         * would corrupt unrelated kernel memory.
+         * FIXED (v4.6.0): RPT-§11.1 — the old driver freed the PRP chain
+         * unconditionally on timeout even though the command is already in
+         * the controller's hands and may still DMA it.  A UAF DMA into
+         * freed pages would corrupt unrelated kernel memory.
+         *
+         * FIXED (v4.14.0): P1-6 — first fence the controller: clear CC.EN
+         * and wait for CSTS.RDY=0 (best-effort stop for a late DMA).  The
+         * controller is then marked dead for good and the PRP list and the
+         * bounce are leaked unconditionally: even a device that ignores the
+         * disable can only write into memory that is never freed or reused.
+         * The call returns -ETIMEDOUT, never a fabricated success.
          */
         ctrl->dead = 1;
+        int fenced = nvme_controller_fence(ctrl);
         log_printf(LOG_LEVEL_ERR,
-                   "nvme: I/O timeout opcode=%u; PRP chain leaked, controller dead\n",
-                   (unsigned)opcode);
+                   "nvme: I/O timeout opcode=%u; controller dead, PRP chain and "
+                   "bounce leaked (%s)\n",
+                   (unsigned)opcode,
+                   fenced ? "fenced: CC.EN=0, CSTS.RDY=0"
+                          : "fence unconfirmed");
         nvme_cmd_gate_release(gate);   /* keep the leak + dead discipline */
         return -ETIMEDOUT;
     }
@@ -1279,10 +1351,23 @@ static int nvme_io_submit(struct nvme_controller *ctrl,
         ret = -EIO;
         goto done;
     }
+    /*
+     * FIXED (v4.14.0): P1-6 — the CID-matched completion for a successful
+     * read was posted after the controller finished writing the bounce.
+     * Order that observation before copying the data to the caller.  The
+     * driver is poll-only (no completion ISR), and the command gate is
+     * still held here, so no other context can reap or resubmit while the
+     * bounce is copied out and freed.
+     */
+    __sync_synchronize();
+    if (opcode == NVME_NVM_READ) {
+        memcpy(buf, bounce, (size_t)total_bytes);
+    }
     ret = 0;
 
 done:
     nvme_prp_chain_free(&prp);
+    if (bounce) free_pages(bounce, bounce_order);
     nvme_cmd_gate_release(gate);
     return ret;
 }
@@ -1295,18 +1380,53 @@ static int nvme_read(struct block_device *bdev, void *buf, uint64_t sector, int 
     struct nvme_controller *ctrl = (struct nvme_controller *)bdev->priv;
     if (!ctrl || !ctrl->namespaces || !buf || count <= 0) return -EINVAL;
 
-    uint32_t nsid = ctrl->namespaces->nsid;
-    return nvme_io_submit(ctrl, NVME_NVM_READ, nsid,
-                          sector, (uint32_t)count, buf);
+    struct nvme_namespace *ns = ctrl->namespaces;
+    if (ns->block_size == 0) return -EIO;
+
+    /*
+     * FIXED (v4.14.0): P1-6 — split the caller's transfer into chunks that
+     * fit the driver's 4 KiB bounce block (one command per chunk).  This
+     * keeps every DMA target small and driver-owned; it also stays inside
+     * any MDTS limit because a single block is at most 4 KiB.
+     */
+    uint32_t max_blocks = NVME_IO_BOUNCE_MAX_BYTES / ns->block_size;
+    if (max_blocks == 0) return -EINVAL;
+    uint32_t nsid = ns->nsid;
+    uint8_t *out = (uint8_t *)buf;
+    while (count > 0) {
+        uint32_t n = ((uint32_t)count > max_blocks) ? max_blocks
+                                                    : (uint32_t)count;
+        int rc = nvme_io_submit(ctrl, NVME_NVM_READ, nsid, sector, n, out);
+        if (rc != 0) return rc;
+        sector += n;
+        out    += (size_t)n * (size_t)ns->block_size;
+        count  -= (int)n;
+    }
+    return 0;
 }
 
 static int nvme_write(struct block_device *bdev, const void *buf, uint64_t sector, int count) {
     struct nvme_controller *ctrl = (struct nvme_controller *)bdev->priv;
     if (!ctrl || !ctrl->namespaces || !buf || count <= 0) return -EINVAL;
 
-    uint32_t nsid = ctrl->namespaces->nsid;
-    return nvme_io_submit(ctrl, NVME_NVM_WRITE, nsid,
-                          sector, (uint32_t)count, (void *)buf);
+    struct nvme_namespace *ns = ctrl->namespaces;
+    if (ns->block_size == 0) return -EIO;
+
+    uint32_t max_blocks = NVME_IO_BOUNCE_MAX_BYTES / ns->block_size;
+    if (max_blocks == 0) return -EINVAL;
+    uint32_t nsid = ns->nsid;
+    const uint8_t *in = (const uint8_t *)buf;
+    while (count > 0) {
+        uint32_t n = ((uint32_t)count > max_blocks) ? max_blocks
+                                                    : (uint32_t)count;
+        int rc = nvme_io_submit(ctrl, NVME_NVM_WRITE, nsid, sector, n,
+                                (void *)in);
+        if (rc != 0) return rc;
+        sector += n;
+        in     += (size_t)n * (size_t)ns->block_size;
+        count  -= (int)n;
+    }
+    return 0;
 }
 
 /* ================================================================

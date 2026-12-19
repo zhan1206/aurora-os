@@ -41,7 +41,14 @@ printf 'Hello from squashfs data/hello.txt\n' > "$STAGE/data/hello.txt"
 # -no-fragments      small files land in normal data blocks (no fragment table)
 # -no-xattrs         no extended attributes (the driver does not parse them)
 # -all-root          deterministic ownership
-# -noappend/-no-progress/-quiet   reproducible, quiet build
+# -noappend/-no-progress/-quiet   quiet build
+# -mkfs-time/-all-time P2-21: every timestamp in the archive is fixed, so two
+#                    runs over the same inputs produce byte-identical images.
+#                    These options need squashfs-tools >= 4.4; -all-time is
+#                    passed only when the local mksquashfs advertises it.
+#                    Do NOT also export SOURCE_DATE_EPOCH to mksquashfs:
+#                    squashfs-tools 4.6+ treats "env var AND command-line
+#                    timestamp options" as a fatal conflict.
 #
 # FIXED (v4.9.3): SQFS-DIAG — mksquashfs used to be run with its stdout *and*
 # stderr redirected to /dev/null, so a failure printed only "mksquashfs
@@ -50,8 +57,51 @@ printf 'Hello from squashfs data/hello.txt\n' > "$STAGE/data/hello.txt"
 # build stays quiet on success (-quiet already asks for that) but replays the
 # real mksquashfs diagnostics on failure.
 SQFS_LOG="$(dirname "$OUT")/mksquashfs.log"
-if ! mksquashfs "$STAGE" "$OUT" -noappend -no-progress -comp gzip \
-        -no-fragments -no-xattrs -all-root -quiet >"$SQFS_LOG" 2>&1; then
+
+# P2-21 (v4.14.0): the staging files used to get mtime=now and mksquashfs was
+# never told a filesystem creation time, so every `make iso` produced a
+# different build/aurora.sqfs.  Pin everything to the same fixed point as
+# scripts/mk_ext2_disk.sh (2026-01-01 01:01:01 UTC, overridable through
+# SOURCE_DATE_EPOCH) and ask mksquashfs to use it for the superblock and all
+# inode timestamps.  The epoch is passed ONLY through -mkfs-time/-all-time:
+# squashfs-tools 4.6.1 aborts with "SOURCE_DATE_EPOCH and command line options
+# can't be used at the same time to set timestamp(s)" when both are given, so
+# SOURCE_DATE_EPOCH is read here but deliberately NOT exported to mksquashfs.
+FIXED_EPOCH=${SOURCE_DATE_EPOCH:-1767229261}
+# The Makefile (and `SOURCE_DATE_EPOCH=... make iso`) exports the variable to
+# this script; mksquashfs must not see it together with -mkfs-time/-all-time.
+unset SOURCE_DATE_EPOCH
+umask 022
+find "$STAGE" -exec touch -h -d "@$FIXED_EPOCH" {} +
+
+# Probe the local mksquashfs instead of assuming a version: Ubuntu 22.04,
+# Debian 12 and newer ship squashfs-tools 4.5+.  -mkfs-time is required for
+# byte reproducibility (a build without it would silently embed "now" in the
+# superblock), so fail loudly rather than produce a drifting image.
+SQUASHFS_HELP=$(mksquashfs -help 2>&1 || true)
+case "$SQUASHFS_HELP" in
+    *-mkfs-time*) ;;
+    *)
+        echo "build_squashfs_image: this mksquashfs lacks -mkfs-time (need squashfs-tools >= 4.4; 4.5+ recommended)." >&2
+        echo "build_squashfs_image: refusing to build a non-reproducible squashfs image." >&2
+        exit 1
+        ;;
+esac
+SQFS_REPRO_ARGS="-mkfs-time $FIXED_EPOCH"
+case "$SQUASHFS_HELP" in
+    *-all-time*) SQFS_REPRO_ARGS="$SQFS_REPRO_ARGS -all-time $FIXED_EPOCH" ;;
+esac
+case "$SQUASHFS_HELP" in
+    *-processors*) SQFS_REPRO_ARGS="$SQFS_REPRO_ARGS -processors 1" ;;
+esac
+
+# shellcheck disable=SC2086  # SQFS_REPRO_ARGS is a deliberate word list
+# SOURCE_DATE_EPOCH was unset above, so only the explicit command-line
+# timestamps reach mksquashfs (avoids the 4.6.1 env+option conflict).
+if ! mksquashfs "$STAGE" "$OUT" \
+        -noappend -no-progress -comp gzip \
+        -no-fragments -no-xattrs -all-root -quiet $SQFS_REPRO_ARGS \
+        >"$SQFS_LOG" 2>&1; then
     echo "build_squashfs_image: mksquashfs failed for $OUT" >&2
     echo "--- mksquashfs output ($SQFS_LOG) ---" >&2
     cat "$SQFS_LOG" >&2

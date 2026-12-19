@@ -118,15 +118,23 @@ struct bot_csw {
 static int bot_transfer(struct usb_storage *st, const uint8_t *cb,
                         uint8_t cb_len, void *data, uint32_t data_len,
                         int dir_in) {
+    /*
+     * FIXED (v4.14.0): P2-24 — validate st (and the bounce page it owns)
+     * BEFORE dereferencing st->dma.  cbw_p/csw_p used to be computed at the
+     * top of the function, so the !st check below was dead code and a NULL
+     * st faulted before it could return.
+     */
+    if (!st || !cb || cb_len == 0 || cb_len > 16) return -1;
+    if (!st->dma || !st->hc) return -1;
+    if (data_len && !data) return -1;
+    if (data_len > USB_STORAGE_MAX_XFER) return -1;
+
     /* DMA targets must not be stack objects: the controller writes 13 bytes
      * of CSW straight into host memory, and a stack slot next to the return
      * address is exactly what a buggy/misbehaving device would corrupt. */
     struct bot_cbw *cbw_p = (struct bot_cbw *)st->dma;
     struct bot_csw *csw_p = (struct bot_csw *)(st->dma + 64);
     uint32_t transferred = 0;
-
-    if (!st || !cb || cb_len == 0 || cb_len > 16) return -1;
-    if (data_len > USB_STORAGE_MAX_XFER) return -1;
 
     memset(cbw_p, 0, sizeof(*cbw_p));
     cbw_p->signature    = BOT_CBW_SIGNATURE;
@@ -195,6 +203,7 @@ static int bot_transfer(struct usb_storage *st, const uint8_t *cb,
  * ================================================================ */
 
 static void scsi_request_sense(struct usb_storage *st) {
+    if (!st || !st->dma) return;
     uint8_t cb[6] = { SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0 };
     uint8_t *sense = (uint8_t *)(st->dma + 384);
     memset(sense, 0, 18);
@@ -206,6 +215,7 @@ static void scsi_request_sense(struct usb_storage *st) {
 }
 
 static int scsi_inquiry(struct usb_storage *st) {
+    if (!st || !st->dma) return -1;
     uint8_t cb[6] = { SCSI_INQUIRY, 0, 0, 0, 36, 0 };
     uint8_t *buf = (uint8_t *)(st->dma + 256);
     memset(buf, 0, 36);
@@ -230,6 +240,7 @@ static int scsi_test_unit_ready(struct usb_storage *st) {
 }
 
 static int scsi_read_capacity(struct usb_storage *st) {
+    if (!st || !st->dma) return -1;
     uint8_t cb[10] = { SCSI_READ_CAPACITY_10, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     uint8_t *buf = (uint8_t *)(st->dma + 320);
     memset(buf, 0, 8);
@@ -254,6 +265,11 @@ static int scsi_read_capacity(struct usb_storage *st) {
 
 static int scsi_read10(struct usb_storage *st, uint64_t lba, uint32_t count,
                        void *buf) {
+    /* FIXED (v4.14.0): P2-24 — same fail-closed guards as bot_transfer, so
+     * the data length computed below can never overflow or divide by zero. */
+    if (!st || !st->dma || !buf || count == 0) return -1;
+    if (st->block_size == 0) return -1;
+    if (count > USB_STORAGE_MAX_XFER / st->block_size) return -1;
     uint8_t cb[10];
     memset(cb, 0, sizeof(cb));
     cb[0] = SCSI_READ_10;
@@ -268,6 +284,9 @@ static int scsi_read10(struct usb_storage *st, uint64_t lba, uint32_t count,
 
 static int scsi_write10(struct usb_storage *st, uint64_t lba, uint32_t count,
                         const void *buf) {
+    if (!st || !st->dma || !buf || count == 0) return -1;
+    if (st->block_size == 0) return -1;
+    if (count > USB_STORAGE_MAX_XFER / st->block_size) return -1;
     uint8_t cb[10];
     memset(cb, 0, sizeof(cb));
     cb[0] = SCSI_WRITE_10;

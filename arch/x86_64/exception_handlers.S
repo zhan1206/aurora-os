@@ -331,11 +331,16 @@ kgdb_exc_common:
     /* Pass stack frame pointer in %rdi */
     mov %rsp, %rdi
 
-    /* Select the C handler by vector (R12/RAX are saved on the stack). */
-    movabs $kgdb_handle_debug, %r12
+    /* Select the C handler by vector (R12/RAX are saved on the stack).
+     * FIXED (v4.14.0): P2-19 (DT_TEXTREL) — these two `movabs $sym,%r12`
+     * put absolute R_X86_64_64 relocations in the read-only .text section
+     * (the last source of "creating DT_TEXTREL in a PIE").  RIP-relative
+     * lea is position independent, resolves at link time and is equivalent
+     * here: R12 is pushed before this block and restored after the call. */
+    lea kgdb_handle_debug(%rip), %r12
     cmpq $3, 15*8(%rsp)              /* vector == 3 (#BP/INT3)? */
     jne 1f
-    movabs $kgdb_handle_exception, %r12
+    lea kgdb_handle_exception(%rip), %r12
 1:
     /* Call the handler stored in %r12 */
     call *%r12

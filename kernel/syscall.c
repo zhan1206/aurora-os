@@ -882,6 +882,17 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     }
 
     /*
+     * FIXED (v4.14.0): P2-2 — mmap() must not wrap the signed file offset
+     * when adding the page index.  Reject before any mapping state exists.
+     */
+    if (backing && (uint64_t)num_pages >
+                   (0x7FFFFFFFFFFFFFFFULL - (uint64_t)offset) / PAGE_SIZE) {
+        vfs_close(backing);
+        current->t_errno = EINVAL;
+        return -1;
+    }
+
+    /*
      * FIXED (v4.2.7): BUG-MAP-FIXED
      * MAP_FIXED: unmap any existing mappings in the target range before
      * mapping new pages.  Without this, overlapping mappings can cause
@@ -916,7 +927,14 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
 
         for (size_t i = 0; i < num_pages; i++) {
             uint64_t va = target_va + i * PAGE_SIZE;
-            uint64_t old = mmap_peek_pte(current->cr3, va);
+            /*
+             * FIXED (v4.14.0): P1-1 — use the huge-aware leaf peek here.
+             * mmap_peek_pte()/pagetable_get_pte() returns 0 for a 2MB huge
+             * PDE, so the "huge-page leaf is not ours" check below could
+             * never fire and MAP_FIXED silently tore down a huge mapping
+             * while the release loop saw no PTE to page_ref_dec().
+             */
+            uint64_t old = pagetable_peek_leaf(current->cr3, va);
             if (!(old & PTE_PRESENT)) continue;
             /* A kernel-only page or a huge-page leaf inside the user range
              * is not ours to destroy. */
@@ -948,11 +966,14 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
             int rel_n = 0;
             for (size_t i = 0; i < num_pages; i++) {
                 uint64_t va = target_va + i * PAGE_SIZE;
-                uint64_t old = mmap_peek_pte(current->cr3, va);
-                if (!(old & PTE_PRESENT)) continue;
-                unmap_page(current->cr3, va);
-                if (old & PTE_ADDR_MASK) {
-                    rel_pa[rel_n++] = old & PTE_ADDR_MASK;
+                /*
+                 * FIXED (v4.14.0): P1-1 — release exactly what the helper
+                 * actually unmapped: a 4KB frame or (if a racing sibling
+                 * installed one after validation) one 2MB block base.
+                 */
+                uint64_t pa = pagetable_unmap_for_release(current->cr3, va);
+                if (pa) {
+                    rel_pa[rel_n++] = pa;
                     if (rel_n == TLB_RELEASE_BATCH) {
                         tlb_confirm_and_release(rel_pa, &rel_n);
                     }
@@ -1058,10 +1079,57 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
         /* FIXED (v4.5.1): P1-MMAP-FILE — load the file content into the
          * page (short read at EOF leaves the rest zero, POSIX). */
         if (backing) {
-            off_t saved_off = backing->offset;
-            backing->offset = offset + (off_t)(i * PAGE_SIZE);
-            vfs_read(backing, phys, PAGE_SIZE);
-            backing->offset = saved_off;
+            /*
+             * FIXED (v4.14.0): P2-2 — never modify the shared file
+             * description's offset while loading a mapping: a sibling that
+             * shares the fd (fork / CLONE_FILES) could observe the temporary
+             * position and its own seek would be rolled back by our restore.
+             * Read through a private stack copy exactly like pread64().
+             */
+            uint64_t read_off = (uint64_t)offset + (uint64_t)i * PAGE_SIZE;
+            /*
+             * Bytes the file's own size says must be readable here.  A
+             * short POSITIVE return before EOF is how ext2/squashfs report
+             * an I/O error after some data was already copied; treat it as
+             * a hard error too instead of zero-filling the rest of the
+             * page.  Pseudo-files whose inode->size is 0 keep the old
+             * "read whatever the file yields" behaviour (expect == 0).
+             */
+            size_t expect = 0;
+            if (backing->inode && read_off < (uint64_t)backing->inode->size) {
+                uint64_t remain = (uint64_t)backing->inode->size - read_off;
+                expect = remain > PAGE_SIZE ? PAGE_SIZE : (size_t)remain;
+            }
+            struct file pos_filp = *backing;
+            pos_filp.offset = (off_t)read_off;
+            ssize_t got = vfs_read(&pos_filp, phys, PAGE_SIZE);
+            if (got < 0 || (size_t)got > PAGE_SIZE || (size_t)got < expect) {
+                /*
+                 * FIXED (v4.14.0): P2-2 — a hard I/O error must fail the
+                 * mmap, not silently leave a zero-filled page mapped.  The
+                 * current page is not mapped yet: drop its allocation
+                 * reference and roll back every page mapped earlier.
+                 */
+                page_ref_dec((uint64_t)(uintptr_t)phys);
+                alloced_count--;
+                {
+                    uint64_t rel_pa[TLB_RELEASE_BATCH];
+                    int rel_n = 0;
+                    for (size_t j = 0; j < alloced_count; j++) {
+                        uint64_t va = map_va + j * PAGE_SIZE;
+                        unmap_page(current->cr3, va);
+                        rel_pa[rel_n++] = (uint64_t)(uintptr_t)phys_pages[j];
+                        if (rel_n == TLB_RELEASE_BATCH) {
+                            tlb_confirm_and_release(rel_pa, &rel_n);
+                        }
+                    }
+                    tlb_confirm_and_release(rel_pa, &rel_n);
+                }
+                kfree(phys_pages);
+                vfs_close(backing);
+                current->t_errno = EIO;
+                return -1;
+            }
         }
 
         if (map_page(current->cr3, map_va + i * PAGE_SIZE,
@@ -1102,8 +1170,20 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
         uint64_t vma_flags = VM_READ;
         if (prot & 2) vma_flags |= VM_WRITE;
         if (prot & 4) vma_flags |= VM_EXEC;
-        if (vma_register(current, map_va, map_va + num_pages * PAGE_SIZE,
-                         vma_flags) != 0) {
+        /*
+         * FIXED (v4.14.0): P2-3 — vma_register_node() returns the exact
+         * node it installed and attaches vm_file/vm_offset/vm_shared under
+         * vma_lock.  The old code registered a bare node and then guessed
+         * that current->vm_areas was its new head: a CLONE_VM sibling
+         * prepending another VMA in that window made the guess miss, so
+         * MAP_SHARED mappings ended up with vm_file == NULL (dirty pages
+         * never written back) and the caller's file reference leaked.
+         * On success the VMA owns @backing's reference.
+         */
+        if (vma_register_node(current, map_va,
+                              map_va + num_pages * PAGE_SIZE, vma_flags,
+                              is_anon ? NULL : backing,
+                              (uint64_t)offset, is_shared) == NULL) {
             /* VMA registration failed: undo the mapping
              * FIXED (v4.6.0): RPT-§4.5 — also release the page
              * references (the old path unmapped the PTEs but leaked the
@@ -1128,14 +1208,6 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
             if (backing) vfs_close(backing);
             current->t_errno = ENOMEM;
             return -1;
-        }
-        /* Fill in the file-backing fields of the freshly registered VMA */
-        struct vm_area *vma = current->vm_areas;
-        if (vma && vma->vm_start == map_va &&
-            vma->vm_end == map_va + num_pages * PAGE_SIZE) {
-            vma->vm_file   = backing;
-            vma->vm_offset = (uint64_t)offset;
-            vma->vm_shared = is_shared;
         }
     }
 
@@ -1230,10 +1302,28 @@ static void mmap_flush_page(struct vm_area *vma, uint64_t va) {
     if (!(pte & PTE_RW)) return;          /* read-only: nothing to write */
     if (!(pte & PTE_DIRTY)) return;       /* clean page */
     struct file *f = vma->vm_file;
-    off_t saved_off = f->offset;
-    f->offset = (off_t)(vma->vm_offset + (va - vma->vm_start));
-    vfs_write(f, (void *)(uintptr_t)(pte & PTE_ADDR_MASK), PAGE_SIZE);
-    f->offset = saved_off;
+    /*
+     * FIXED (v4.14.0): P2-2 — same protocol as sys_mmap's read side and
+     * pread64/pwrite64: write through a private copy of the file
+     * description so the shared filp->offset is never temporarily moved
+     * under a sibling's feet, and do not silently ignore a failed (or
+     * short) write-back.
+     */
+    struct file pos_filp = *f;
+    pos_filp.offset = (off_t)(vma->vm_offset + (va - vma->vm_start));
+    ssize_t wrote = vfs_write(&pos_filp,
+                              (void *)(uintptr_t)(pte & PTE_ADDR_MASK),
+                              PAGE_SIZE);
+    if (wrote != (ssize_t)PAGE_SIZE) {
+        static unsigned flush_warned;
+        if (flush_warned < 8 || (flush_warned & 63u) == 0) {
+            log_printf(LOG_LEVEL_WARN,
+                       "mmap: write-back at %p failed (ret=%lld, total failures=%u)\n",
+                       (void *)(uintptr_t)va, (long long)wrote,
+                       flush_warned + 1);
+        }
+        flush_warned++;
+    }
 }
 
 static long sys_munmap(void *addr, size_t length) {
@@ -1293,10 +1383,20 @@ static long sys_munmap(void *addr, size_t length) {
         uint64_t rel_pa[TLB_RELEASE_BATCH];
         int rel_n = 0;
         for (uint64_t p = va; p < va_end; p += PAGE_SIZE) {
-            uint64_t pte = mmap_peek_pte(current->cr3, p);
-            unmap_page(current->cr3, p);
-            if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
-                rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+            /*
+             * FIXED (v4.14.0): P1-1 — pagetable_unmap_for_release() returns
+             * the physical address actually removed: a 4KB frame, or the
+             * order-9 block base for the first address of a 2MB huge PDE.
+             * The old peek used pagetable_get_pte(), which contractually
+             * returns 0 for huge pages, so the whole 2MB block was leaked
+             * on every munmap.  Subsequent pages of the same huge mapping
+             * find the PDE already gone and return 0 (one dec, not 512).
+             * PTE_DONTCOPY (borrowed GUI framebuffer) leaves return 0 and
+             * are never handed to page_ref_dec().
+             */
+            uint64_t pa = pagetable_unmap_for_release(current->cr3, p);
+            if (pa) {
+                rel_pa[rel_n++] = pa;
                 if (rel_n == TLB_RELEASE_BATCH) {
                     tlb_confirm_and_release(rel_pa, &rel_n);
                 }
@@ -4600,10 +4700,12 @@ static long sys_brk(void *addr) {
         uint64_t rel_pa[TLB_RELEASE_BATCH];
         int rel_n = 0;
         for (uint64_t va = unmap_start; va < unmap_end; va += PAGE_SIZE) {
-            uint64_t pte = mmap_peek_pte(current->cr3, va);
-            unmap_page(current->cr3, va);
-            if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
-                rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+            /* FIXED (v4.14.0): P1-1 — same huge-aware release helper as
+             * munmap: a 2MB heap page (if one ever exists) releases its
+             * order-9 block once instead of leaking it. */
+            uint64_t pa = pagetable_unmap_for_release(current->cr3, va);
+            if (pa) {
+                rel_pa[rel_n++] = pa;
                 if (rel_n == TLB_RELEASE_BATCH) {
                     tlb_confirm_and_release(rel_pa, &rel_n);
                 }
@@ -4740,10 +4842,11 @@ static long sys_sbrk(intptr_t increment) {
         uint64_t rel_pa[TLB_RELEASE_BATCH];
         int rel_n = 0;
         for (uint64_t va = page_end; va < old_brk; va += PAGE_SIZE) {
-            uint64_t pte = pagetable_get_pte(current->cr3, va);
-            unmap_page(current->cr3, va);
-            if ((pte & PTE_PRESENT) && (pte & PTE_ADDR_MASK)) {
-                rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
+            /* FIXED (v4.14.0): P1-1 — see sys_brk: use the helper that
+             * also resolves a 2MB huge PDE. */
+            uint64_t pa = pagetable_unmap_for_release(current->cr3, va);
+            if (pa) {
+                rel_pa[rel_n++] = pa;
                 if (rel_n == TLB_RELEASE_BATCH) {
                     tlb_confirm_and_release(rel_pa, &rel_n);
                 }
@@ -4880,20 +4983,23 @@ static long sys_madvise(void *addr, size_t length, int advice) {
         int rel_n = 0;
         struct vm_area *vma = current->vm_areas;
         while (vma) {
-            if (!vma->vm_file) {
+            /*
+             * FIXED (v4.14.0): P1-1/P2-1 — discard through the huge-aware
+             * helper, and never touch a VM_DONTCOPY VMA: its leaves are
+             * borrowed kernel memory (GUI framebuffer) that owns no page
+             * reference, so MADV_DONTNEED must not page_ref_dec() it.
+             */
+            if (!vma->vm_file && !(vma->vm_flags & VM_DONTCOPY)) {
                 uint64_t lo = start > vma->vm_start ? start : vma->vm_start;
                 uint64_t hi = end < vma->vm_end ? end : vma->vm_end;
                 for (uint64_t p = lo; p < hi; p += PAGE_SIZE) {
-                    uint64_t pte = mmap_peek_pte(current->cr3, p);
-                    if (pte & PTE_PRESENT) {
-                        unmap_page(current->cr3, p);
-                        /* FIXED (v4.6.0): RPT-§4.5 — drop the reference
-                         * instead of freeing a possibly shared page. */
-                        if (pte & PTE_ADDR_MASK) {
-                            rel_pa[rel_n++] = pte & PTE_ADDR_MASK;
-                            if (rel_n == TLB_RELEASE_BATCH) {
-                                tlb_confirm_and_release(rel_pa, &rel_n);
-                            }
+                    uint64_t pa = pagetable_unmap_for_release(current->cr3, p);
+                    /* FIXED (v4.6.0): RPT-§4.5 — drop the reference
+                     * instead of freeing a possibly shared page. */
+                    if (pa) {
+                        rel_pa[rel_n++] = pa;
+                        if (rel_n == TLB_RELEASE_BATCH) {
+                            tlb_confirm_and_release(rel_pa, &rel_n);
                         }
                     }
                 }

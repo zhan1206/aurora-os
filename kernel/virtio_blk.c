@@ -840,6 +840,59 @@ static int virtio_device_init(struct virtio_blk_dev *dev) {
  * Block I/O Operations
  * ================================================================ */
 
+/*
+ * FIXED (v4.14.0): P1-6 — block data no longer reaches the device straight
+ * from the caller's buffer.  The data stage always targets a driver-owned,
+ * physically contiguous bounce block allocated from the buddy allocator:
+ *   - writes are copied into the bounce before submission;
+ *   - reads are copied back to the caller only after the used-ring entry for
+ *     this request has been observed and the device status byte is OK;
+ *   - the block layer serializes callers (sleep mutex) and this driver holds
+ *     the virtqueue ownership flag for the whole submit/wait cycle, so no
+ *     second request can touch the bounce while the device owns it.
+ * One request carries at most VIRTIO_BLK_BOUNCE_MAX_BYTES; the read/write
+ * callbacks split larger transfers into such chunks, so the bounce is a
+ * single page (order 0) regardless of what address the caller passed
+ * (kernel stack, kmalloc, user staging page, ...).
+ */
+#define VIRTIO_BLK_BOUNCE_MAX_BYTES 4096U
+
+/* Order needed to hold `bytes` in one physically contiguous allocation.
+ * Returns MAX_ORDER + 1 when alloc_pages() cannot serve the size. */
+static uint32_t virtio_blk_bounce_order(size_t bytes) {
+    uint32_t order = 0;
+    while (((size_t)PAGE_SIZE << order) < bytes) {
+        if (order >= MAX_ORDER) return MAX_ORDER + 1;
+        order++;
+    }
+    return order;
+}
+
+/*
+ * FIXED (v4.14.0): P1-6 — timeout fence.
+ *
+ * Writing 0 to device_status resets the device.  VirtIO 1.x §4.1.4.3.1
+ * requires that the device MUST NOT consume buffers or send used-buffer
+ * notifications after that write, and the reset is complete once
+ * device_status reads back 0.  Returns 1 when the reset was acknowledged
+ * within the wall-clock budget, 0 otherwise.  This is a best-effort stop
+ * for a late DMA; the timeout path leaks the request buffers regardless of
+ * the outcome and never re-initialises the device.
+ */
+static int virtio_blk_fence_reset(struct virtio_blk_dev *dev) {
+    virtio_pci_write_device_status(dev, 0);
+    (void)virtio_pci_read_device_status(dev);
+    uint64_t start_tsc = virtio_rdtsc();
+    for (;;) {
+        if (virtio_pci_read_device_status(dev) == 0) {
+            __sync_synchronize();
+            return 1;
+        }
+        if (virtio_deadline_expired(start_tsc, VIRTIO_TIMEOUT_MS)) return 0;
+        asm volatile ("pause" ::: "memory");
+    }
+}
+
 static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
                             uint64_t sector, void *data, uint32_t count) {
     if (!dev || !dev->vq_ready || dev->dead) return -EIO;
@@ -855,7 +908,8 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
 
     uint64_t proto_sector = sector << sector_shift;
     uint64_t data_len_u64 = (uint64_t)count * (uint64_t)dev->blk_size;
-    if (data_len_u64 > UINT32_MAX) return -EINVAL;
+    if (data_len_u64 == 0 || data_len_u64 > UINT32_MAX) return -EINVAL;
+    uint32_t data_len = (uint32_t)data_len_u64;
 
     /* Capacity is in 512-byte sectors. */
     if (dev->capacity != 0) {
@@ -869,18 +923,32 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
     }
 
     /*
-     * FIXED (v4.6.0): RPT-§10.7 — the request header and status byte are
-     * device-owned DMA buffers while the request is outstanding.  On a
-     * timeout they are leaked (the device may still write the status byte)
-     * and the device is marked dead so nothing reuses the virtqueue.
+     * FIXED (v4.14.0): P1-6 — the request header, the status byte and the
+     * data bounce are all driver-owned DMA buffers while the request is
+     * outstanding.  Nothing is freed until the device has either completed
+     * the request or acknowledged a reset (see the timeout branch below).
      */
+    uint32_t bounce_order = virtio_blk_bounce_order((size_t)data_len);
+    if (bounce_order > MAX_ORDER) {
+        log_printf(LOG_LEVEL_ERR,
+                   "virtio-blk: request of %u bytes cannot be bounced in one block\n",
+                   (unsigned)data_len);
+        return -EINVAL;
+    }
+
     struct virtio_blk_req_header *req =
         (struct virtio_blk_req_header *)kmalloc(sizeof(*req));
     uint8_t *status_byte = (uint8_t *)kmalloc(1);
-    if (!req || !status_byte) {
+    uint8_t *bounce = (uint8_t *)alloc_pages(bounce_order);
+    if (!req || !status_byte || !bounce) {
         if (req) kfree(req);
         if (status_byte) kfree(status_byte);
+        if (bounce) free_pages(bounce, bounce_order);
         return -ENOMEM;
+    }
+    memset(bounce, 0, (size_t)PAGE_SIZE << bounce_order);
+    if (type == VIRTIO_BLK_T_OUT) {
+        memcpy(bounce, data, (size_t)data_len);
     }
 
     req->type     = type;
@@ -896,13 +964,18 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
     /*
      * FIXED (v4.11.0): P2-44 — every descriptor address is a physical
      * address handed to the device; validate the identity-map invariant for
-     * all three request buffers before anything is published.
+     * all three request buffers before anything is published.  FIXED
+     * (v4.14.0): P1-6 — the data descriptor now names the driver's bounce
+     * block, never the caller's `data` pointer.
      */
     if (virtio_blk_dma_phys(req, &dma_pa) != 0 ||
-        virtio_blk_dma_phys(data, &dma_pa) != 0 ||
-        virtio_blk_dma_phys(status_byte, &dma_pa) != 0) {
+        virtio_blk_dma_phys(bounce, &dma_pa) != 0 ||
+        virtio_blk_dma_phys(status_byte, &dma_pa) != 0 ||
+        (uint64_t)(uintptr_t)bounce + ((uint64_t)PAGE_SIZE << bounce_order) >
+            KERNEL_PHYS_MAX) {
         log_printf(LOG_LEVEL_ERR,
                    "virtio-blk: request buffers outside the identity-mapped DMA window\n");
+        free_pages(bounce, bounce_order);
         kfree(req);
         kfree(status_byte);
         return -EIO;
@@ -912,9 +985,9 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
     addrs[0] = (uint64_t)(uintptr_t)req;
     lens[0]  = (uint32_t)sizeof(*req);
     flags_to_use[0] = 0;
-    /* Descriptor 1: data buffer */
-    addrs[1] = (uint64_t)(uintptr_t)data;
-    lens[1]  = (uint32_t)data_len_u64;
+    /* Descriptor 1: driver-owned bounce data buffer */
+    addrs[1] = (uint64_t)(uintptr_t)bounce;
+    lens[1]  = data_len;
     flags_to_use[1] = (type == VIRTIO_BLK_T_IN) ? VIRTQ_DESC_F_WRITE : 0;
     /* Descriptor 2: status byte (device writes) */
     addrs[2] = (uint64_t)(uintptr_t)status_byte;
@@ -930,6 +1003,7 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
      */
     int ret = virtio_blk_io_acquire(dev);
     if (ret < 0) {
+        free_pages(bounce, bounce_order);
         kfree(req);
         kfree(status_byte);
         return ret;
@@ -938,6 +1012,7 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
     int head = virtq_add_chain(&dev->vq, addrs, lens, flags_to_use, 3);
     if (head < 0) {
         virtio_blk_io_release(dev);
+        free_pages(bounce, bounce_order);
         kfree(req);
         kfree(status_byte);
         return -EIO;
@@ -974,25 +1049,48 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
 
     if (!completed) {
         /*
-         * FIXED (v4.6.0): RPT-§10.7 — the device may still DMA into these
-         * buffers: never free them, take the device out of service.
+         * FIXED (v4.14.0): P1-6 — the device may still DMA into req, status
+         * and bounce.  Take it out of service first (so no new submission
+         * can reach the queue), then fence it with a device reset
+         * (device_status=0) and wait for the acknowledgement.  The fence is
+         * a best-effort stop for a late DMA; the three buffers are leaked
+         * unconditionally afterwards and the device is never re-initialised,
+         * so even a device that ignores the reset can only write into memory
+         * that is never freed or reused.  A late DMA write can therefore
+         * never land in an allocator-recycled buffer or a caller's stack.
          */
         dev->dead = 1;
         dev->vq_ready = 0;
+        int fenced = virtio_blk_fence_reset(dev);
         virtio_blk_io_release(dev);
         log_printf(LOG_LEVEL_ERR,
-                   "virtio-blk: I/O timeout; device marked dead, buffers leaked\n");
+                   "virtio-blk: I/O timeout; device marked dead, request buffers "
+                   "leaked (%s)\n",
+                   fenced ? "reset acknowledged" : "reset not acknowledged");
         return -ETIMEDOUT;
     }
 
+    /*
+     * FIXED (v4.14.0): P1-6 — observing the used-ring entry hands the data
+     * buffer back to the driver.  Order that observation before inspecting
+     * the status byte or copying the bounce out.  There is no completion
+     * ISR in this driver: the owner context is the only reaper, and it
+     * still holds the virtqueue ownership flag here, so no other context
+     * can submit or reap while the bounce is copied back and freed.
+     */
+    __sync_synchronize();
     int result = (*status_byte == VIRTIO_BLK_S_OK) ? 0 : -EIO;
     if (result != 0) {
         log_printf(LOG_LEVEL_WARN, "virtio-blk: device status 0x%02x\n",
                    (unsigned)*status_byte);
+    } else if (type == VIRTIO_BLK_T_IN) {
+        /* Only now, with the request complete, does caller data change. */
+        memcpy(data, bounce, (size_t)data_len);
     }
 
     virtio_blk_io_release(dev);
 
+    free_pages(bounce, bounce_order);
     kfree(req);
     kfree(status_byte);
     return result;
@@ -1000,16 +1098,48 @@ static int virtio_blk_do_io(struct virtio_blk_dev *dev, uint32_t type,
 
 static int virtio_blk_read(struct block_device *bdev, void *buf, uint64_t sector, int count) {
     struct virtio_blk_dev *dev = (struct virtio_blk_dev *)bdev->priv;
-    if (!dev || count <= 0) return -EINVAL;
-    return virtio_blk_do_io(dev, VIRTIO_BLK_T_IN, sector, buf,
-                            (uint32_t)count);
+    if (!dev || !buf || count <= 0) return -EINVAL;
+    if (dev->blk_size == 0) return -EINVAL;
+
+    /*
+     * FIXED (v4.14.0): P1-6 — split the caller's transfer into chunks that
+     * fit the driver's bounce block (one command per chunk).  This keeps the
+     * DMA target small and driver-owned for every request size.
+     */
+    uint32_t max_blocks = VIRTIO_BLK_BOUNCE_MAX_BYTES / dev->blk_size;
+    if (max_blocks == 0) return -EINVAL;
+    uint8_t *out = (uint8_t *)buf;
+    while (count > 0) {
+        uint32_t n = ((uint32_t)count > max_blocks) ? max_blocks
+                                                    : (uint32_t)count;
+        int rc = virtio_blk_do_io(dev, VIRTIO_BLK_T_IN, sector, out, n);
+        if (rc != 0) return rc;
+        sector += n;
+        out    += (size_t)n * (size_t)dev->blk_size;
+        count  -= (int)n;
+    }
+    return 0;
 }
 
 static int virtio_blk_write(struct block_device *bdev, const void *buf, uint64_t sector, int count) {
     struct virtio_blk_dev *dev = (struct virtio_blk_dev *)bdev->priv;
-    if (!dev || count <= 0) return -EINVAL;
-    return virtio_blk_do_io(dev, VIRTIO_BLK_T_OUT, sector,
-                            (void *)buf, (uint32_t)count);
+    if (!dev || !buf || count <= 0) return -EINVAL;
+    if (dev->blk_size == 0) return -EINVAL;
+
+    uint32_t max_blocks = VIRTIO_BLK_BOUNCE_MAX_BYTES / dev->blk_size;
+    if (max_blocks == 0) return -EINVAL;
+    const uint8_t *in = (const uint8_t *)buf;
+    while (count > 0) {
+        uint32_t n = ((uint32_t)count > max_blocks) ? max_blocks
+                                                    : (uint32_t)count;
+        int rc = virtio_blk_do_io(dev, VIRTIO_BLK_T_OUT, sector,
+                                  (void *)in, n);
+        if (rc != 0) return rc;
+        sector += n;
+        in     += (size_t)n * (size_t)dev->blk_size;
+        count  -= (int)n;
+    }
+    return 0;
 }
 
 int virtio_blk_get_capacity(struct virtio_blk_dev *dev) {

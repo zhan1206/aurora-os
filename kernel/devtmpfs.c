@@ -502,7 +502,23 @@ static struct inode *devtmpfs_alloc_inode(const char *name, int type,
     inode->priv     = data;
     inode->is_dir   = is_dir;
     inode->ops      = is_dir ? &devtmpfs_dir_ops : &devtmpfs_file_ops;
-    inode->mode     = is_dir ? 0755 : 0666;
+    /*
+     * FIXED (v4.14.0): P0-3 follow-up — with a real guest/root credential
+     * boundary these nodes are no longer all world-writable.  A raw block
+     * device (/dev/sd0) lets whoever opens it read or overwrite every sector
+     * of the USB medium, and the USB input devices expose everything typed
+     * on the keyboard (including a root password).  Those are root-only
+     * (owner rw, group/other none); the harmless pseudo devices stay 0666
+     * so guest programs can still use stdin/stdout/null/random.
+     */
+    if (is_dir) {
+        inode->mode = 0755;
+    } else if (type == DEV_TYPE_BLK || type == DEV_TYPE_USB_KBD ||
+               type == DEV_TYPE_USB_MOUSE) {
+        inode->mode = 0600;
+    } else {
+        inode->mode = 0666;
+    }
     inode->nlink    = is_dir ? 2 : 1;
     inode->refcount = 1;                 /* creation reference */
     inode->dev      = DEVTMPFS_DEV_ID;

@@ -24,6 +24,9 @@
 
 # ---------- 工具链（WSL 内）：优先 x86_64-elf 交叉编译器 ----------
 CC      := $(or $(shell which x86_64-elf-gcc 2>/dev/null), gcc)
+# Host compiler for build-time helpers (scripts/fixed_time.c -> fixed_time.so).
+# Never used for AuroraOS code; x86_64-elf-gcc cannot build a host shared lib.
+HOST_CC := $(or $(shell which gcc 2>/dev/null), cc)
 LD      := $(or $(shell which x86_64-elf-ld  2>/dev/null), ld)
 OBJCOPY := $(or $(shell which x86_64-elf-objcopy 2>/dev/null), objcopy)
 
@@ -36,15 +39,19 @@ ARCH     ?= x86_64
 # CFLAGS block (FIXED v4.6.0: separate debug/release object trees).
 KERNEL = $(BUILDDIR)/kernel.elf
 
-# M10：内核构建必须串行。
+# M10：整个构建必须串行（P3 修正注释，v4.14.0）。
 #
 # 实测（2026-11-14）：同一份源码
 #   make clean && make -j1  -> 启动正常，300 项自检全过；
 #   make clean && make -j8  -> 启动停在 logo 之后，串口刷出 2 MiB 页表项
 #                              的十六进制 dump（可重复，非偶发）。
 # 说明并行构建存在竞态，产出的 kernel.elf 是坏的。在定位到具体目标之前，
-# 默认串行构建：正确性优先于构建速度（全量约 2-3 分钟）。
-# 只想要用户态程序时仍然可以 `make -j8 userspace`。
+# 这里用**无先决条件**的 `.NOTPARALLEL:` 让整个 make 实例串行——GNU make
+# 手册对此的语义是：没有先决条件时，该 make 的所有目标都串行执行。因此
+# 并不存在“只构建用户态程序时仍可并行”的例外：`make -j8 userspace`、
+# `make -j$(nproc)` 同样会被串行化（CI 的写法无害，但不会带来加速）。
+# 正确性优先于构建速度（全量约 2-3 分钟）；在竞态根因定位并修复之前，
+# 不要放开并行，也不要删除下面这条规则。
 .NOTPARALLEL:
 
 # ---------- 编译标志（freestanding 裸机） ----------
@@ -275,14 +282,13 @@ $(USER_BINS): $(BUILDDIR)/userspace.sha
 # The stamp is a build-order prerequisite, not a link input.
 USER_BIN_SRCS = $(filter-out $(BUILDDIR)/userspace.sha,$^)
 
-# FIXED (1.0 backlog S10): the hash-stamp recipe above may delete stale user
-# programs (`rm -f $(USER_BINS)`) when a user-space source changed.  With
-# `make -j` the dependent $(EMBED_SRC) rule could then start before the
-# deleted programs had been rebuilt, and embed_binary.py failed with
-# "FileNotFoundError: userspace/hello" on an incremental build.  This
-# subtree is built once per source change, so serialising it costs nothing
-# measurable and makes the -j build deterministic.
-.NOTPARALLEL: $(USER_BINS) $(EMBED_SRC)
+# P3 (v4.14.0): this used to carry a second
+# `.NOTPARALLEL: $(USER_BINS) $(EMBED_SRC)` rule.  The unconditional
+# `.NOTPARALLEL:` at the top of this file already serialises the whole make
+# instance, so that per-target rule never had any additional effect and is
+# removed.  The build still needs to be serial; before relaxing the global
+# rule, re-verify the ordering guarantees for the user programs, the hash
+# stamp and $(EMBED_SRC) (embed_binary.py reads every binary in $(USER_BINS)).
 
 userspace: $(USER_BINS)
 
@@ -472,7 +478,9 @@ sqfs: $(SQFS_IMG)
 
 $(SQFS_IMG): scripts/build_squashfs_image.sh
 	@mkdir -p $(BUILDDIR)
-	@sh scripts/build_squashfs_image.sh $(SQFS_IMG)
+	@# P2-21: the script pins every staged timestamp and passes -mkfs-time/
+	@# -all-time to mksquashfs; hand it the same fixed epoch the ISO uses.
+	@SOURCE_DATE_EPOCH=$(ISO_EPOCH) sh scripts/build_squashfs_image.sh $(SQFS_IMG)
 
 # ---------- 构建规则 ----------
 all: $(KERNEL)
@@ -633,7 +641,8 @@ normalize-eol:
 # Derives the numbers documented in README.md / LIMITATIONS.md from the real
 # build artifacts (QEMU boots of build/kernel.elf, the live shell command
 # tables, the generated kernel/embedded_files.c) and fails on drift.
-# Requires a built image:  make -j8 && make uefi && make iso.
+# Requires a built image:  make && make uefi && make iso.
+# (The build is serial by design; see the `.NOTPARALLEL:` note at the top.)
 #   make doc-check       full run: four QEMU boots (BIOS/UEFI x smp1/smp4)
 #   make doc-check-fast  reuse the fingerprinted boot results in build/doc_check
 .PHONY: doc-check doc-check-fast
@@ -657,7 +666,28 @@ ISO    := os.iso
 # to get the ext2 root disk mounted from the virtio-blk disk.img.
 KCMDLINE ?=
 
-iso: $(KERNEL) $(SQFS_IMG)
+# P2-21: fixed timestamp for the ISO metadata and the squashfs staging tree
+# (2026-01-01 01:01:01 UTC, the same fixed point as scripts/mk_ext2_disk.sh).
+# A user-supplied SOURCE_DATE_EPOCH (which also pins the kernel's BUILD_DATE)
+# overrides it, so `SOURCE_DATE_EPOCH=0 make iso` stays consistent end to end;
+# otherwise the kernel build date is still the current UTC day (as before).
+ISO_EPOCH ?= $(if $(strip $(SOURCE_DATE_EPOCH)),$(SOURCE_DATE_EPOCH),1767229261)
+
+# P2-21: upstream grub-mkrescue (GRUB 2.12) ignores SOURCE_DATE_EPOCH and
+# stamps time(NULL) into the ISO volume date AND into a time-derived UUID
+# embedded in the GRUB core images / a .disk/<uuid>.uuid filename.  The
+# Debian/Ubuntu 2.12 packages used here do not carry the reproducible-rescue
+# patch, so exporting the environment alone is not enough.  fixed_time.so is
+# a build-time-only LD_PRELOAD shim (never linked into AuroraOS) that makes
+# time() return SOURCE_DATE_EPOCH for grub-mkrescue and its mtools/xorriso
+# children.  TZ=UTC keeps mtools' FAT timestamps locale-independent.
+FIXED_TIME_SO := $(BUILDDIR)/fixed_time.so
+
+$(FIXED_TIME_SO): scripts/fixed_time.c
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -shared -fPIC -O2 -Wall -Wextra -o $@ $<
+
+iso: $(KERNEL) $(SQFS_IMG) $(FIXED_TIME_SO)
 	@echo "  ISO   $(ISO)  (kernel cmdline='$(KCMDLINE)')"
 	@mkdir -p $(ISODIR)/boot/grub
 	cp $(KERNEL) $(ISODIR)/boot/kernel.elf
@@ -680,6 +710,36 @@ iso: $(KERNEL) $(SQFS_IMG)
 	      printf 'set gfxpayload=$(GFXPAYLOAD)\n'; } \
 	      >> $(ISODIR)/boot/grub/grub.cfg; \
 	fi
+	@# P2-17 (v4.14.0): GRUB's UEFI build has no VGA text console, and the
+	@# old grub.cfg never loaded a video driver.  OVMF then printed
+	@# "no suitable video mode found", drew no menu, and multiboot2 got no
+	@# framebuffer tag: the kernel had no GOP framebuffer and the GUI fell
+	@# back to serial-only.  The EFI branch below first enables the serial
+	@# console (the diagnostic channel that survives any video failure),
+	@# then loads all available video drivers (all_video pulls in efi_gop
+	@# on UEFI), asks for the first supported mode (gfxmode is a fallback
+	@# list ending in auto), and only sets gfxpayload=keep when gfxterm
+	@# actually initialised.  `terminal_output --append gfxterm` is
+	@# deliberate: on init failure GRUB returns before touching the active
+	@# terminal list, so console+serial stay usable.  The default BIOS path
+	@# is unchanged (VGA text console, no framebuffer); GFXPAYLOAD still
+	@# forces a VBE mode on BIOS exactly as before.
+	@printf 'if [ "x$$grub_platform" = "xefi" ]; then\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '    insmod serial\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '    serial --unit=0 --speed=115200\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '    terminal_input console serial\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '    terminal_output console serial\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '    insmod all_video\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '    insmod gfxterm\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@if [ -n "$(GFXPAYLOAD)" ]; then \
+	    printf '    set gfxmode=$(GFXPAYLOAD)\n' >> $(ISODIR)/boot/grub/grub.cfg; \
+	 else \
+	    printf '    set gfxmode=1024x768x32,800x600x32,640x480x32,auto\n' >> $(ISODIR)/boot/grub/grub.cfg; \
+	 fi
+	@printf '    if terminal_output --append gfxterm; then\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '        set gfxpayload=keep\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf '    fi\n' >> $(ISODIR)/boot/grub/grub.cfg
+	@printf 'fi\n' >> $(ISODIR)/boot/grub/grub.cfg
 	printf '\nmenuentry "AuroraOS" {\n    multiboot2 /boot/kernel.elf $(KCMDLINE)\n    module2 /boot/aurora.sqfs aurora.sqfs\n    boot\n}\n' >> $(ISODIR)/boot/grub/grub.cfg
 	# FIXED (v4.6.0): RPT-§4.22 — the release pipeline expected the UEFI app
 	# inside the ISO tree, but the iso target never copied it.  Copy it when
@@ -687,7 +747,23 @@ iso: $(KERNEL) $(SQFS_IMG)
 	@mkdir -p $(ISODIR)/EFI/BOOT
 	@if [ -f $(EFI_APP) ]; then cp $(EFI_APP) $(ISODIR)/EFI/BOOT/BOOTX64.EFI; \
 	  echo "  UEFI  $(ISODIR)/EFI/BOOT/BOOTX64.EFI"; fi
-	grub-mkrescue -o $(ISO) $(ISODIR)
+	@# P2-21: pin the mtimes of the staging tree (kernel, squashfs, grub.cfg,
+	@# optional BOOTX64.EFI) and ask grub-mkrescue/xorriso/mtools to stamp
+	@# the ISO and its generated files with the same fixed epoch.  Byte
+	@# equality across two `make iso` runs also needs an unchanged kernel
+	@# (same day or same SOURCE_DATE_EPOCH, same commit, same toolchain)
+	@# and tool versions that honour SOURCE_DATE_EPOCH; see README
+	@# "可复现构建" for the exact scope.
+	@find $(ISODIR) -exec touch -h -d @$(ISO_EPOCH) {} +
+	TZ=UTC SOURCE_DATE_EPOCH=$(ISO_EPOCH) \
+	    LD_PRELOAD=$(abspath $(FIXED_TIME_SO)) \
+	    grub-mkrescue -o $(ISO) $(ISODIR)
+	@# P2-21 follow-up: grub-mkrescue creates its UEFI El Torito FAT image
+	@# (efi.img) with mformat/mcopy, which leave allocator residue in the
+	@# unallocated clusters at the end of that image.  Zero ONLY clusters
+	@# whose FAT entry is 0 (free); allocated files/metadata are untouched.
+	@# See scripts/normalize_iso.py.  This is what makes two runs byte-equal.
+	@python3 scripts/normalize_iso.py $(ISO) $(ISO_EPOCH)
 	@# FIXED (v4.7.2): grub-mkrescue exits 0 even when no platform modules
 	@# are installed (rootless prefix / minimal CI image), producing an ISO
 	@# with a protective MBR and no El Torito catalog.  Verify before use.
@@ -741,4 +817,3 @@ distclean: clean
 	rm -f kernel/embedded_files.c
 	rm -f qemu_serial.log qemu_test.log ovmf_vars.fd nvme.img esp.img
 	rm -f build/BOOTX64.EFI
-

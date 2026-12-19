@@ -2,19 +2,18 @@
 
 [![CI Build](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml/badge.svg)](https://github.com/zhan1206/aurora-os/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-<!-- FIXED (v4.8.0): RPT-§16.4 — line/test/version badges were stale.  The
-     line count is the handwritten C/H/S total excluding the generated
-     kernel/embedded_files.c and kernel/ext2_image.c (103,872 lines at
-     v4.8.0); the test badge is the UEFI single-core baseline assertion
-     count at v4.9.0 (BIOS single-core is 291, BIOS smp4 is 293, UEFI smp4 is
-     294; the exact numbers are printed by the boot banner and re-derived from
-     the build artifacts by `make doc-check`),
-     and the boot banner's executed/recorded numbers are authoritative.
-     These claims are cross-checked from the build artifacts by
-     `make doc-check` (S8), which fails on drift. -->
-[![Lines of Code](https://img.shields.io/badge/code-~123,000%20lines-blue)](kernel/)
-[![Self Tests](https://img.shields.io/badge/tests-320%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.13.0-blue)](CHANGELOG.md)
+<!-- FIXED (v4.14.0): RPT-§16.4 — badges re-counted for this release.  The
+     line count is the handwritten C/H/S total over kernel/arch/boot/
+     userspace/modules/user excluding the generated kernel/embedded_files.c
+     and kernel/ext2_image.c (~128,400 lines at v4.14.0; measured 128,426).  The test badge is
+     the BIOS single-core baseline assertion count (same value as bios_smp1
+     in the DOC-NUMBERS block below); the other configurations differ by the
+     SMP-only cases, and the boot banner's executed/recorded numbers are
+     authoritative.  `make doc-check` re-derives the test badge and the
+     version from the build artifacts and fails on drift. -->
+[![Lines of Code](https://img.shields.io/badge/code-~128,400%20lines-blue)](kernel/)
+[![Self Tests](https://img.shields.io/badge/tests-324%20baseline-brightgreen)](kernel/selftest.c)
+[![Version](https://img.shields.io/badge/version-v4.14.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -29,7 +28,7 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md；`scripts/check_syscall_abi.py` 由两个头文件交叉校验），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（BIOS 单核 320 / UEFI 321 是两条单核基线；v4.12.0 实测：BIOS 单核 320 项、BIOS 2/4 核 322 项、UEFI 单核 321 项、UEFI 四核 323 项——UEFI 走**自研 loader + FAT ESP**（`make uefi`）；同一 ISO 走 OVMF+GRUB 时实测为 316/318，差别来自按启动路径条件执行的用例数；**最终以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准**）+ 用户态 syscall_test（50 项断言，含 seccomp ABI/fork 继承回归）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md；`scripts/check_syscall_abi.py` 由两个头文件交叉校验），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（BIOS 单核 324 / UEFI 325 是两条单核基线；v4.14.0 实测：BIOS 单核 324 项、BIOS 2/4 核 326 项、UEFI 单核 325 项、UEFI 四核 327 项——UEFI 走**自研 loader + FAT ESP**（`make uefi`）；同一 ISO 走 OVMF+GRUB 的用例集与 BIOS/GRUB 路径相同（以该次启动横幅为准）；**最终以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准**）+ 用户态 syscall_test（50 项断言，含 seccomp ABI/fork 继承回归）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
 - [ ] 待完善：GUI 上层应用生态（窗口/鼠标输入/合成器已真实接线，尚无应用）；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
 - [x] 自研 EFI loader 启动链（v4.7.1，v4.7.9 增强）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载内核（多 ESP/多路径回退，实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [x] UEFI 运行期服务（v4.7.9）：loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 `EFI_RUNTIME_SERVICES`，内核 `kernel/efi_runtime.c` 用 ms_abi 调用层接管——`GetTime` 作 RTC 时间源、`GetVariable` 读固件变量、`ResetSystem` 接关机/重启；OVMF 实测虚拟模式生效（`set-virtual status 0x0`）
@@ -41,7 +40,7 @@
 - 根文件系统默认为 RamFS（内存文件系统，重启后数据不持久）；v4.8.0 起支持 ext2 磁盘根：`make disk` 生成 `build/disk.img`，`make iso KCMDLINE="root=ext2"` 后带 `-drive if=virtio` 启动即以 ext2 挂 `/`（日志 `fs: ext2 mounted from vda`）；squashfs 只读镜像作为 Multiboot2 module 挂到 `/squashfs`
 - TCP 栈为动态连接池、固定缓冲的简化实现；DHCP 与 TCP/UDP echo 已在 QEMU virtio-net 下用宿主客户端端到端实测（KVM 与 TCG 均通过），真实物理网卡未验证
 - SMP：多核可启动、所有 CPU 上线并响应中断、自检全量执行；v4.7.5 起为真实 per-CPU 调度——每个在线 CPU 独立运行队列与调度循环，任务跨核放置、IPI 唤醒、空闲时 pull 式窃取，`sched_setaffinity` 对就绪任务真实迁移（运行中任务推迟到下次唤醒）；v4.10.1 修掉 **exec 首帧竞态**（新任务在帧/cr3/VMA 改写完成前就被发布到目标 CPU，多核下约 1/4 的 `-smp 4` 启动会永久损失一颗 CPU——日志表现为 TLB `never acknowledged` 刷屏），QEMU monitor 现场取证与修复见 `docs/evidence/ACCEPTANCE-v4.10.1.md`
-- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.8.0：UEFI 301/301 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 已在 GRUB/VBE 的真实 24bpp 扫描输出上验证（800x600、pitch=2400，截图 `docs/evidence/M8-24bpp-console.png`）；16bpp 端到端已达成（v4.9.2）：GRUB 请求 16bpp 仍会回落 24bpp，因此改由内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项），`scripts/verify_m8_fb16.sh` 用 QMP 截图证明真实的 5-6-5 量化（`0xAAAAAA → #adaaad`、`0xAA5500 → #ad5500`）与 16 像素字形网格；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
+- UEFI：ISO 在 OVMF/GRUB（multiboot2）下实测可启动；自研 EFI loader（`make uefi`）已在 OVMF + FAT ESP 下实测启动到内核登录界面（v4.8.0：UEFI 301/301 项自检，含运行期服务、签名校验与多 ESP 路径）；24bpp 已在 GRUB/VBE 的真实 24bpp 扫描输出上验证（800x600、pitch=2400，截图 `docs/evidence/M8-24bpp-console.png`）；16bpp 端到端已达成（v4.9.2）：GRUB 请求 16bpp 仍会回落 24bpp，因此改由内核经 Bochs VBE DISPI 寄存器自行编程 1024x768 RGB565（`vbe16` 命令行选项），`scripts/verify_m8_fb16.sh` 用 QMP 截图证明真实的 5-6-5 量化（`0xAAAAAA → #adaaad`、`0xAA5500 → #ad5500`）与 16 像素字形网格；**ISO 的 UEFI/GRUB 显示路径 v4.14.0 修复**：grub.cfg 的 EFI 分支先启用串口、加载 `all_video`（UEFI 上即 efi_gop）并按 `1024x768x32,800x600x32,640x480x32,auto` 选择模式，gfxterm 初始化成功才以 `gfxpayload=keep` 把 framebuffer 交给内核；OVMF 实测选中 800×600 24bpp，`drm: GOP framebuffer 800x600 24bpp initialized` / `drm: compositor initialized`，324/324 PASS（详见下文 UEFI 小节）；实体主板固件未验证，若固件在 32 MiB 处保留内存需换链接基址重建
 - 用户态程序支持静态 ELF 与 PIE/动态链接（自研 ld.so）
 - swap 为内核保留内存后备的简化实现（匿名页换出/换入，非磁盘交换分区）
 
@@ -86,6 +85,20 @@ make run
 
 > **登录**：`root` 需要密码（默认 `aurora`，见 `kernel/shell.c` 中的
 > SHA-256 常量，替换该哈希即可改密）；`guest` 无密码，供自动化冒烟使用。
+>
+> **账号与权限边界（v4.14.0 起真实降权）**：`root` 的口令只是编译进内核的
+> 单个 SHA-256 摘要——没有口令数据库、没有失败次数限制、没有多用户隔离，
+> 它只用于演示登录流程，**不是安全边界**（能修改内核镜像的人可以直接改掉
+> 该常量）。`guest` 登录后固定 uid/euid/suid/fsuid=1000、gid/egid/sgid/fsgid=1000、
+> **零 capabilities**；内核 shell 的 `sh_spawn`（动态/静态两路）在会话凭据下创建
+> 子任务，所有内置命令（含重定向、Tab 枚举、/tmp pipeline 临时文件）同样按会话
+> 凭据执行并真实经过 VFS 的 DAC 检查：guest 无法删除/改写 root 拥有的文件或根
+> 目录。`/tmp` 是 01777，其中新建文件的属主为当前 fsuid/fsgid；`lock` 与
+> `mod`/`blktest`/`blkverify`/`fsck`/`kill`/`poweroff`/`reboot` 为 root-only；
+> `/dev/sd0`、`/dev/usb/kbd0`、`/dev/usb/mouse0` 为 0600，其余伪设备 0666，
+> `/proc/kmsg` 拒绝 guest 读取。`root` 会话保持 uid 0。这仍不是安全沙箱（无用户
+> 命名空间、无权限提升审计；/tmp 的 sticky 位尚未在 VFS unlink 中强制），详见
+> [LIMITATIONS.md](LIMITATIONS.md) 的 v4.14.0 小节。
 
 ---
 
@@ -230,6 +243,49 @@ docker build -t aurora-os .
 docker run --rm -v "$(pwd)":/output aurora-os
 ```
 
+### 可复现构建范围（v4.14.0）
+
+字节可复现是**有范围条件的承诺**，不是对任意环境成立：
+
+- `build/aurora.sqfs`：打包脚本把 staging 文件/目录的 mtime 固定为
+  2026-01-01 01:01:01 UTC（可用 `SOURCE_DATE_EPOCH` 覆盖），并以 `umask 022`、
+  `-all-root` 归一化元数据；给 mksquashfs 传 `-mkfs-time`（必需，缺少该选项的
+  旧版会构建失败而不是静默产出漂移镜像）、`-all-time` 与 `-processors 1`
+  （本机 `mksquashfs -help` 列出时才传）；**不向 mksquashfs 导出
+  `SOURCE_DATE_EPOCH`**——squashfs-tools 4.6+ 把环境变量与命令行时间选项同时
+  出现视为致命冲突，脚本读取该值后即 `unset`，只用命令行选项。同一
+  squashfs-tools 版本、同一输入树下的两次构建字节一致。
+- `build/disk.img`：`scripts/mk_ext2_disk.sh` 固定 UUID、hash seed 与全部
+  superblock/inode 时间戳（同为 2026-01-01 01:01:01 UTC）。
+- `os.iso`：iso 目标把 `iso/` 暂存树的 mtime 固定到同一时间点，把
+  `SOURCE_DATE_EPOCH` 传给 `grub-mkrescue`，并以 `TZ=UTC` 和仅构建期使用的
+  `build/fixed_time.so`（`scripts/fixed_time.c`，经 LD_PRELOAD 加载，不链接进
+  内核）让 grub-mkrescue 的 `time()` 返回固定 epoch。**为什么需要这个垫片**：
+  上游 GRUB 2.12 的 grub-mkrescue 不读 `SOURCE_DATE_EPOCH`，会把 `time(NULL)`
+  写进 ISO 卷日期和“时间戳 UUID”（该 UUID 嵌在 EFI core 镜像里，也是
+  `.disk/<uuid>.uuid` 的文件名），只设环境变量时两次 ISO 仍然不同；xorriso 与
+  mtools 自身的 `SOURCE_DATE_EPOCH` 支持照常生效。在 glibc 构建机（本项目支持的
+  Ubuntu/Debian/WSL 环境）上，且内核二进制未变（同一提交、同一工具链、同一 UTC
+  日期或显式 `SOURCE_DATE_EPOCH`）时，两次 `make iso` 的 `os.iso` 字节一致。
+  grub-mkrescue 结束后，Makefile 还会运行自写的 `scripts/normalize_iso.py`：
+  grub-mkrescue 内部创建的 `/.disk`、`/System` 等目录带有构建时刻的
+  mtime（进入 ISO9660/Rock Ridge 日期记录），其 `efi.img` 的空闲 FAT 簇与
+  ISO 中紧邻 `efi.img` 的未引用填充扇区还会残留进程内存；该脚本仅把目录
+  记录/TF 时间戳钉到同一 epoch，并只清零 FAT 中标记为空闲的簇和目录树/
+  引导目录/CE 都未引用的填充区，然后重写镜像。**本机实测**：连续两次重建
+  的 `build/aurora.sqfs` 与 `os.iso` 的 sha256 各自逐字节一致，归一化后的
+  ISO 仍在 OVMF+GRUB 下启动到 324/324 并取得 800x600 24bpp GOP 帧缓冲。
+  是否生效可直接用两次构建的 `sha256sum build/aurora.sqfs os.iso` 核对。
+- 内核（`build/kernel.elf`）：`BUILD_DATE` / `BUILD_TIME` / `GIT_HASH` 会被编译
+  进镜像。`SOURCE_DATE_EPOCH=<epoch>` 固定 `BUILD_DATE`/`BUILD_TIME`；不设置时
+  `BUILD_DATE` 是构建当天的 UTC 日期，**跨日构建不再字节一致**（同一天内一致）。
+  `git` 不可用时 `GIT_HASH` 退化为 `unknown`。
+- **不保证**：不同编译器/链接器/binutils 版本、不同 squashfs-tools 版本（低于
+  4.4 没有 `-mkfs-time`，脚本会以 `squashfs-tools >= 4.4` 的提示报错退出）、
+  不同 grub-mkrescue/xorriso/mtools 版本、不同源码路径或 locale、以及不支持
+  LD_PRELOAD 的构建环境下的产物一致。构建目前整体串行（顶部无先决条件的
+  `.NOTPARALLEL:`，见 Makefile），`make -j` 不会带来加速。
+
 ---
 
 ## 运行
@@ -325,6 +381,27 @@ qemu-system-x86_64 -m 256M -cpu max -cdrom os.iso \
 >    空间只共享 0–1 GiB 内核恒等子树，直接写 1 GiB 以上的物理 framebuffer 会在用户任务
 >    第一次输出时缺页（v4.7.9 修复的既有 P0）。**v4.7.9 实测：UEFI 240/240 项自检全 PASS
 >    到登录提示，GOP 控制台以 QMP 截图验证（1280x800，像素/版式 12/12 PASS）。**
+>
+> **ISO 的 UEFI 显示（v4.14.0，P2-17）**：ISO 的 UEFI 启动仍走
+> GRUB→multiboot2→kernel（不是本节的自研 loader）。v4.13.0 及更早的
+> grub.cfg 没有任何视频/串口配置，OVMF 实测报 `no suitable video mode
+> found`，菜单不可见，multiboot2 也没有 framebuffer tag——内核自检照常
+> 通过，但 GUI 只能走串口。v4.14.0 的 grub.cfg 增加 `grub_platform = efi`
+> 分支：先启用 COM1 串口并把 console+serial 设为输出终端（视频失败时的
+> 回退），再 `insmod all_video`（在 UEFI 上即加载 efi_gop）、按
+> `1024x768x32,800x600x32,640x480x32,auto` 选择第一个固件支持的模式；
+> 仅当 `terminal_output --append gfxterm` 成功时 `set gfxpayload=keep`，
+> 把当前 GOP 模式作为 framebuffer tag 交给内核。gfxterm 初始化失败时
+> `--append` 不改动已启用的 console/serial。BIOS 默认路径保持 VGA 文本
+> 控制台（不设 framebuffer）；`make iso GFXPAYLOAD=...` 的显式 VBE 路径
+> 行为不变。
+>
+> **OVMF + GRUB ISO 实测（v4.14.0）**：不再出现 `no suitable video mode
+> found`；固件从候选列表选中 800×600、24bpp 的 GOP 模式，内核日志为
+> `drm: GOP framebuffer 800x600 24bpp initialized` 与
+> `drm: compositor initialized`，自检 **324/324 PASS**（与 BIOS 单核同数）。
+> 该路径的 framebuffer 由固件 GOP 提供，不是 BIOS 的 VBE；没有 GOP 的固件
+> 仍回退到串口/console，GUI 不可用但自检可继续。
 
 构建：
 
@@ -520,12 +597,12 @@ AuroraOS
 - **默认动作**: 终止/忽略
 
 ### 安全机制
-- **ASLR（用户态）**: 栈顶 + mmap 基址 + PIE 装载基址随机化（ChaCha20 CSPRNG，已接入 sys_exec/sys_mmap/PIE 路径）。**KASLR（内核）已实现**：PIE 链接 + `entry.S` 自重定位（`.rela.dyn`，随机 2 MiB 对齐 slide），启动日志打印真实 slide / runtime base / 重定位条数，`kaslr_selftest` 复核（v4.8.0 L1）
+- **ASLR（用户态）**: 栈顶 + mmap 基址 + PIE 装载基址随机化（ChaCha20 CSPRNG，已接入 sys_exec/sys_mmap/PIE 路径）。**KASLR（内核）已实现**：PIE 链接 + `entry.S` 自重定位（`.rela.dyn`，随机 2 MiB 对齐 slide），启动日志打印真实 slide / runtime base / 重定位条数，`kaslr_selftest` 复核（v4.8.0 L1）。**熵有限，如实声明**：slide 候选最多 64 个 2 MiB slot（即 ≤6 bit，`entry.S` 的 slots 上限；RDRAND 只采一次、失败不重试），它只抬高定位内核的门槛，不构成针对本地信息泄露或侧信道的防护
 - **Stack Protector**: 栈溢出保护（canary 检查）
 - **SMAP/SMEP**: 按 CPUID 能力启用（CR4.SMEP/SMAP，STAC/CLAC 经 user_access.h 集中管理）；QEMU 需 `-cpu max` 才能暴露这些特性，否则按能力降级（不会假装启用）
 - **seccomp**: 经典 BPF 解释器 + `prctl(PR_SET_SECCOMP)` 安装路径；位图 384 位 + BPF 两级强制，边界比较已改为 64 位（v4.6.0，修复 32 位回绕）；仅对已安装过滤器的任务生效，无 TSYNC/多线程继承模型
 - **Capability**: 满能力仅 init 进程持有；其余进程从 0 能力起步，fork/exec 不继承。`kill/setuid/setgid/chown` 按 uid 与能力位强制；fd 表用六类标签（FILE/CAP/CONSOLE/UNIX/UDP/TCP）区分，禁止把标签当指针解引用（v4.6.0）
-- **内核模块签名**: ECDSA P-256 (secp256r1) 验证路径真实（自研大数/椭圆曲线 + RFC 6979 向量），`-DMODULE_SIGN_CHECK` 默认编译进内核。v4.8.0 起不再使用开发公钥 `0xDEADBEEF...`：`tools/keys/module_signing_key.hex` 是用自研 `tools/module_sign.py` 生成的**发布测试密钥**（私钥在仓库里、没有安全性，仅用于演示完整链路），内核嵌入其公钥头 `tools/keys/module_pubkey.h`；默认构建会把签名后的 `/mod_hello.ko` 嵌进镜像，`mod load /mod_hello.ko` 实测成功，未签名/篡改模块仍然 fail-closed。生产部署应替换该密钥对（`tools/module_sign.py --gen-key` + `--emit-header`）。
+- **内核模块签名**: ECDSA P-256 (secp256r1) 验证路径真实（自研大数/椭圆曲线 + RFC 6979 向量），`-DMODULE_SIGN_CHECK` 默认编译进内核。v4.8.0 起不再使用开发公钥 `0xDEADBEEF...`：`tools/keys/module_signing_key.hex` 是用自研 `tools/module_sign.py` 生成的**发布测试密钥**（私钥在仓库里、没有安全性，仅用于演示完整链路），内核嵌入其公钥头 `tools/keys/module_pubkey.h`；默认构建会把签名后的 `/mod_hello.ko` 嵌进镜像，`mod load /mod_hello.ko` 实测成功，未签名/篡改模块仍然 fail-closed。**演示性质（v4.14.0 复核）**：仓库内的私钥是公开测试材料，任何拿到仓库的人都能签出被内核接受的模块——因此这里的 fail-closed 只验证链路完整性，**不构成对恶意模块的信任边界**。生产部署必须换入不在仓库中的密钥对（`tools/module_sign.py gen-key` + `emit-header` 两个子命令，或 `make module-rotate`）并重新构建镜像；发布说明也应显著标注“模块签名链路为演示，非信任链”。
 - **整数溢出保护**: 关键内存分配路径溢出检查
 - **NULL 指针保护**: 系统调用关键路径 NULL 检查
 
@@ -617,7 +694,8 @@ gdb transcript** 证据（`docs/evidence/S*.md`），不是只改文档声称：
 批量复跑（在 WSL 构建环境内，`AURORA_ACCEL=kvm` 可加速；默认 TCG）：
 
 ```bash
-make -j8 WERROR=1 && make uefi && make sqfs && make disk && make iso
+make WERROR=1 && make uefi && make sqfs && make disk && make iso
+# 注意：构建整体串行（Makefile 顶部无先决条件的 .NOTPARALLEL:），-j8 不会加速
 for s in scripts/verify_s*.sh; do bash "$s" || echo "FAILED: $s"; done
 python3 scripts/verify_p01_latency.py   # P0-1 延迟门禁（-smp 1/2/4/8，需 KVM）
 make doc-check
@@ -627,13 +705,13 @@ README 中会被 `make doc-check` 反查的机器可读数字（**改代码/加�
 否则门禁失败；这是 S8 的目的）：
 
 <!-- DOC-NUMBERS: checked by `make doc-check`; each value must equal the build artifact -->
-bios_smp1=320
-bios_smp4=322
-uefi_smp1=321
-uefi_smp4=323
+bios_smp1=324
+bios_smp4=326
+uefi_smp1=325
+uefi_smp4=327
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.13.0
+kernel_version=v4.14.0
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes
@@ -724,6 +802,9 @@ sudo dd if=os.iso of=/dev/sdX bs=4M status=progress
 ```
 **注意**: `os.iso` 支持传统 BIOS 和 UEFI 固件启动，两种方式都由 GRUB 加载
 multiboot2 内核；UEFI 路径已在 OVMF 下实测通过（内核自检通过并进入 Shell）。
+v4.14.0 起 grub.cfg 的 EFI 分支会加载 `all_video` 并按 GOP 支持的模式设置
+`gfxmode`/`gfxpayload=keep`，同时先启用 COM1 串口；固件没有可用视频模式时
+gfxterm 初始化失败但 console/serial 仍保留，内核自检可继续在串口完成。
 项目另有一个自研 UEFI loader（`boot/efi_main.c`，产物 `build/BOOTX64.EFI`，
 `make uefi` 构建）：v4.7.1 起已在 OVMF + FAT ESP 下真实启动到内核登录界面，
 2026-10-30 的第三方验证（beifen11）再次独立复现（自检 206/206，为当时的数字；

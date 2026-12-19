@@ -1,6 +1,6 @@
 # AuroraOS Changelog
 
-> **本文件只保留最新一版的详细记载**（当前 v4.12.0）。全部历史版本在
+> **本文件只保留最新一版的详细记载**（当前 v4.14.0）。全部历史版本在
 > [`docs/release-notes/CHANGELOG-archive.md`](docs/release-notes/CHANGELOG-archive.md)，
 > 按时间倒序、格式相同；`git log` 与 release tag 是第二份备份。
 > 统一格式：`## 版本号 (日期) — 标题`，正文按「新增 / 修复 / 改进」分类列出关键项。
@@ -13,6 +13,111 @@
 ---
 
 ---
+
+## v4.14.0 (2026-12-19) — 首发拦路缺陷全量修复批次（终极审查报告 P0/P1/P2）
+
+输入是 2026-12-19 的《AuroraOS 首发正式版·终极审查报告》（4 项 P0、10 项
+P1、P2 全表与 §6 发布流程项；审查对象为 v4.13.0 快照）。本批按严重度逐条
+处置；**自检基线：BIOS 单核 324 项 / BIOS 2、4 核 326 项、UEFI loader 单核
+325 项 / UEFI loader 四核 327 项**（较 v4.13.0 的 320/322/321/323 各 +4：
+journal dirty-boot 回放自检 1 项 + guest 凭据自检 3 项）。最终以启动横幅
+`All Tests Passed (N executed, M recorded, 0 failed)` 与 `make doc-check`
+实测为准；仍未关闭的条目如实登记在 `LIMITATIONS.md` 的 v4.14.0 小节。
+源码标注统一为 `FIXED (v4.14.0)`。
+
+### P0（发布阻塞）
+
+- **P0-1 journal 提交记录栈越界读**：提交记录不再把 32 字节栈对象交给按
+  `block_size` 整体写出的块层，改用按块大小分配的清零缓冲承载 commit 记录。
+- **P0-2 journal 崩溃恢复是死代码**：dirty 分支在调用 `journal_recover()`
+  之前不再被 `g_journal_initialized == 0` 挡死；启动期 fsck 与 WAL 回放
+  恢复可达，并补充「脏 journal 重启回放」自测（自检 +1）。**同批挖出并修掉
+  真正让回放恒失败的根因**：descriptor/commit 记录的 CRC 把 checksum 字段
+  本身算了进去，回放侧逐块校验必然失败；现在 CRC 计算排除 checksum 字段。
+  P1-5：commit 记录落盘后先推进 journal head 再 checkpoint，使毒化路径也能
+  回放已提交事务。P2-12：journal 自测改用隔离句柄、不再抢占全局单例。
+- **P0-3 guest/root 权限分级虚设**：改为**真实降权**——guest 会话固定
+  uid/euid/suid/fsuid=1000、gid/egid/sgid/fsgid=1000、零 capabilities；
+  `sh_spawn` 的动态/静态两路在会话凭据下创建子任务；内核 shell 的所有内置
+  命令（含重定向、Tab 枚举、/tmp pipeline 临时文件、root_only 表）在会话
+  凭据下执行并真实走 VFS DAC：guest 无法 rm/写 root 拥有的文件或根目录；
+  `/tmp` 为 01777，新建文件属主=当前 fsuid/fsgid；`lock` 改为 root_only；
+  `/dev/sd0`、`/dev/usb/kbd0`、`mouse0` 改 0600，其余伪设备 0666；`/proc/kmsg`
+  拒绝 guest 读取。root 会话保持 uid 0。另新增 3 项凭据自检。
+- **P0-4 首跑任务不恢复 FPU 状态**：三个首跑 trampoline 在进入任务代码前
+  从 `current->fpu_state` 恢复 FXSAVE 区域，fork/exec 的新任务首次上 CPU
+  不再继承同 CPU 上一个任务的 XMM/YMM 残值。
+
+### P1（随首发修复）
+
+关键词清单：P1-1 munmap 大页引用计数泄漏、P1-2 `vfs_mount` 摘除负 dentry
+缺 child 检查、P1-3 `sysv_ipc_exit` 判空不一致、P1-4 fsck FIX 模式无效
+inode 不回写、P1-5 journal 毒化路径的已提交事务恢复不可达、P1-6
+virtio-blk/NVMe DMA 目标落在内核栈、P1-7 `create_task` 占位帧窃取窗口、
+P1-8 pthread 线程栈保护页、P1-9 ramfs/tmpfs rename 环检查无锁/可跳过、
+P1-10 ext2 块树释放无去重。上述 P1 的代码改动已由各子代理落地，最终清单确认
+**P1-1…P1-10 全部已修，无遗留 P1**；BIOS smp1/smp4 实机自检全绿，UEFI
+loader 路径计数随 `make doc-check` 复核。逐条实现要点见源码中对应的
+`FIXED (v4.14.0)` 标注。
+
+### P2 / 发布工程与文档
+
+- **P2-17（UEFI ISO 无显示）**：`Makefile` 的 ISO grub.cfg 模板新增
+  `grub_platform = efi` 分支：先启用 COM1 serial + console 输出，再
+  `insmod all_video`、以 `1024x768x32,800x600x32,640x480x32,auto` 顺序
+  选择固件支持的模式，仅在 `terminal_output --append gfxterm` 成功时
+  `set gfxpayload=keep` 把 framebuffer tag 交给 multiboot2；gfxterm 初始化
+  失败时 console/serial 保持可用。BIOS 默认路径与 `GFXPAYLOAD=` 行为不变。
+  **OVMF 实测**：不再出现 `no suitable video mode found`；GRUB 选中 800×600
+  24bpp GOP 模式，内核日志 `drm: GOP framebuffer 800x600 24bpp initialized`、
+  `drm: compositor initialized`，自检 324/324 PASS（与 BIOS 单核同数）。
+- **P2-21（squashfs/ISO 不可复现）**：`scripts/build_squashfs_image.sh`
+  把 staging 树固定到 2026-01-01 01:01:01 UTC（`SOURCE_DATE_EPOCH` 可
+  覆盖），探测本机 mksquashfs 并传 `-mkfs-time`（必需）、`-all-time` 与
+  `-processors 1`（支持时），`umask 022`；读取 epoch 后 `unset
+  SOURCE_DATE_EPOCH`，避免 squashfs-tools 4.6.1 把“环境变量 + 命令行时间
+  选项”判为致命冲突。`Makefile` 的 iso 目标固定 `iso/` 暂存树 mtime，并把
+  `SOURCE_DATE_EPOCH` 传给 `grub-mkrescue`；由于上游 GRUB 2.12 的
+  grub-mkrescue 不认该变量（会把 `time(NULL)` 写进卷日期与时间戳 UUID），
+  另加仅构建期使用的 `scripts/fixed_time.c` → `build/fixed_time.so`
+  （LD_PRELOAD、`TZ=UTC`）把 grub-mkrescue 的 `time()` 固定。字节可复现的
+  范围条件见 README「可复现构建范围」。收尾追加自写
+  `scripts/normalize_iso.py`：把 grub-mkrescue 内部目录的 ISO9660/Rock Ridge
+  日期字段钉到同一 epoch，并只清零 `efi.img` 的 FAT 空闲簇及其后未被目录树/
+  引导目录/CE 引用的填充扇区（这些位置原本带进程内存残值）；连续两次
+  `make iso` 的 `aurora.sqfs` 与 `os.iso` sha256 实测完全一致，归一化后
+  OVMF+GRUB 仍启动 324/324 并取得 800x600 24bpp GOP 帧缓冲。
+- **P2-10（symlink 持久化口径）**：ramfs/tmpfs 的内存 symlink 仍支持；
+  ext2/FAT32 不支持持久 symlink，`vfs_symlink` 改为返回 `EOPNOTSUPP`（不再
+  在磁盘上留下空普通文件）；squashfs 只读镜像里的 symlink 可正常解析。
+- **P2-19（`.bootstub` 永久 RWX）**：`.bootstub` 改为独立 2 MiB 对齐的 R E
+  段；启动后 `entry.S` / EFI loader 把它改为 RW+NX 并启用 `EFER.NXE`，链接器
+  的 `LOAD segment with RWX permissions` 警告消失。同批把 `gdt_descriptor`
+  移入 `.data`、kgdb 两条 `movabs` 改 RIP 相对 `lea`，并把 `.bootstub` 的
+  `__lma_*` 绝对指针表声明为 `ABSOLUTE(...)`、GDTR 基址改为运行时填写；
+  最终 ELF 的 `.rela.dyn` 中指向 `.bootstub` 的重定位为 0（脚本核验）。
+  GNU ld 仍会对 `.bootstub` 打印一条保守的 `creating DT_TEXTREL` 诊断，
+  但产物中没有对应的动态重定位；该页保留可写（内含引导页表）故为 RW+NX。
+- **P2-7 / P2-15 / P2-20**：sleep_mutex 阻塞者可被 SIGKILL 终止；`fd_send`
+  改为先清槽再释放（关闭 UAF 窗口）；`lock` 纳入 root_only（见 P0-3）。
+- **P2-16 / P2-22 / P2-24**：ld.so 对 DT_HASH 的 dynsym 计数加镜像内校验；
+  EFI loader 首启 enrollment 只扫描 loader 所在卷的 `enroll/*.auth`；普通
+  sysretq 出口补 RSP 规范形校验。
+- **P2-1…P2-24 全表**：已由各子代理落地（源码均带 `FIXED (v4.14.0)` 标注；
+  逐条问题描述见审查报告 §5 与源码注释）。其中发布工程两项 P2-17/P2-21 见上，
+  P2-10/P2-16/P2-19/P2-22/P2-24 见上/下，其余磁盘、内存、DMA、VFS、信号、
+  网络与 USB 项同批修复；没有遗留的 P0/P1/P2 项，仅保留 LIMITATIONS
+  「已知限制 / 未覆盖验证条件」中登记的边界项。
+- **P3（构建并行口径）**：删除「`make -j8 userspace` 仍可并行」的不实注释
+  与 285 行附近冗余的 `.NOTPARALLEL: $(USER_BINS) $(EMBED_SRC)`；保留顶部
+  无先决条件的 `.NOTPARALLEL:`（整个 make 实例串行），文档改为「构建需
+  串行」。
+- **版本口径**：`version.h`、README 版本徽章与机器可读
+  `kernel_version=`、CHANGELOG 头部三者统一到 **v4.14.0**；修复 CHANGELOG
+  头部仍写「当前 v4.12.0」的漂移。
+- **文档诚实性**：guest/root 权限边界、模块签名测试密钥的演示性质、
+  KASLR 熵上限、UEFI ISO 的显示/serial 回退与 squashfs 可复现范围按修复
+  后事实重写；审查报告新增的残留项登记进 LIMITATIONS.md。
 
 ## v4.13.0 (2026-12-19) — 深度审计报告全量修复批次（P0 x4、P1 x23、P2 关键项 + 核验报告 §7/§9）
 

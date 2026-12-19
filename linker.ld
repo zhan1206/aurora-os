@@ -79,20 +79,36 @@ SECTIONS
     }
 
     /*
-     * .data must be page-aligned because entry.S places page tables
-     * (pml4/pdpt/pd) in .data with .align 4096.
-     * Without ALIGN here, the alignment directive in entry.S
-     * cannot guarantee 4KiB alignment.
+     * FIXED (v4.14.0): P2-19 — the 32-bit relocation stub and its bootstrap
+     * page tables used to be the first input section of the writable .data
+     * output section.  That merged them with .data into one RWX PT_LOAD and
+     * left the stub's code permanently executable+writable after boot.
+     *
+     * .bootstub is now its own 2 MiB-aligned output section (and therefore
+     * its own R E PT_LOAD), so it never shares a huge page with .text or
+     * .data.  kernel/entry.S sets NX on that 2 MiB PDE as soon as the stub
+     * has jumped into the kernel's .text (the bootstrap page tables inside
+     * the page must stay writable, so the page is RW+NX -> W^X); the UEFI
+     * loader applies the same NX to the page it loads.  Everything the
+     * 32-bit stub touches still lives in ONE input section, so all of its
+     * assembler-time offsets keep working unchanged.
      */
+    . = ALIGN(0x200000);
+    .bootstub : {
+        __bootstub_start = .;
+        KEEP(*(.bootstub))
+        . = ALIGN(4096);
+        __bootstub_end = .;
+    }
+    ASSERT(__bootstub_end - __bootstub_start <= 0x200000,
+           "boot stub exceeds its 2 MiB W^X page")
+
+    /* Keep .data on a fresh page boundary after the boot stub's page.  The
+     * bootstrap page tables themselves now live in .bootstub above (aligned
+     * to 2 MiB); .data holds .data.rel.ro/.got/.dynamic and the ordinary
+     * writable globals. */
     . = ALIGN(4096);
     .data : {
-        /* L1: the 32-bit relocation stub and its bootstrap page tables live
-         * in one input section so every address inside it is an
-         * assembler-time constant.  It is placed here (writable) because the
-         * page tables it builds stay writable for the lifetime of the
-         * kernel (PD entries are split/patched later).  The section is
-         * executed only once, before paging is enabled. */
-        KEEP(*(.bootstub))
         *(.data .data.*)
         /* L1: PIE emits relocated read-only data (.data.rel.ro) and a GOT;
          * both must be writable while .rela.dyn is applied. */
@@ -161,15 +177,25 @@ SECTIONS
      * immediate.  Referring to the section symbols directly would emit
      * R_X86_64_32 dynamic relocations, which a PIE link refuses.  Assigning
      * them to ABS symbols makes the linker resolve the value statically.
+     *
+     * FIXED (v4.14.0): P2-19 (DT_TEXTREL) — a plain `__lma_x = __x` where
+     * __x is defined inside an output section keeps that section as the
+     * symbol's shndx (not SHN_ABS), so every `.quad __lma_x` in entry.S's
+     * ptr_table still got a dynamic R_X86_64_RELATIVE relocation.  Once
+     * .bootstub became a read-only PT_LOAD, those relocations produced
+     * "relocation in read-only section .bootstub" + DT_TEXTREL.  ABSOLUTE()
+     * forces SHN_ABS so the ptr_table quads are plain link-time constants.
      * ================================================================ */
-    __lma_start        = __kernel_start;
-    __lma_end          = __kernel_end;
-    __lma_size         = __kernel_size;
-    __lma_stack_top    = __stack_top;
-    __lma_stack_bottom = __stack_bottom;
-    __lma_bss_start    = __bss_start;
-    __lma_bss_end      = __bss_end;
-    __rela_end         = __rela_start + SIZEOF(.rela.dyn);
-    __lma_rela_start   = __rela_start;
-    __lma_rela_end     = __rela_end;
+    __lma_start        = ABSOLUTE(__kernel_start);
+    __lma_end          = ABSOLUTE(__kernel_end);
+    __lma_size         = ABSOLUTE(__kernel_size);
+    __lma_stack_top    = ABSOLUTE(__stack_top);
+    __lma_stack_bottom = ABSOLUTE(__stack_bottom);
+    __lma_bss_start    = ABSOLUTE(__bss_start);
+    __lma_bss_end      = ABSOLUTE(__bss_end);
+    __rela_end         = ABSOLUTE(__rela_start + SIZEOF(.rela.dyn));
+    __lma_rela_start   = ABSOLUTE(__rela_start);
+    __lma_rela_end     = ABSOLUTE(__rela_end);
+    __lma_bootstub_start = ABSOLUTE(__bootstub_start);
+    __lma_bootstub_end   = ABSOLUTE(__bootstub_end);
 }

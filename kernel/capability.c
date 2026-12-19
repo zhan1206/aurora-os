@@ -23,9 +23,14 @@
  *  2. fd_send() freed the sender's cap_entry and then cleared the
  *     fd_table slot - a dangling window in which the slot pointed at
  *     freed memory.  The receiver's entry is now allocated and
- *     installed first; only when that succeeds is the sender's slot
- *     cleared and its wrapper freed.  On failure the sender keeps its
- *     descriptor.
+ *     installed first; on success the sender's slot is cleared (under
+ *     fd_create_lock, via fd_entry_clear) BEFORE the wrapper is freed.
+ *     On failure the sender keeps its descriptor.
+ *
+ * FIXED (v4.14.0): P2-15 - the v4.6.0 fix still left the two statements in
+ * the wrong order (kfree(entry) first, then fd_entry_clear()); a CLONE_FILES
+ * sibling looking the slot up in between hit freed memory.  The slot is now
+ * cleared first so no lookup can observe the freed wrapper.
  *
  * Descriptor storage now uses the typed fd encoding from syscall.h
  * (FD_ENTRY_CAP), so capability fds are never confused with raw file
@@ -313,9 +318,15 @@ int fd_send(int fd, int target_pid) {
     }
 
     /* Transfer complete: drop the sender's descriptor and wrapper.  The
-     * file reference now belongs to the receiver's entry. */
-    kfree(entry);
+     * file reference now belongs to the receiver's entry.
+     *
+     * FIXED (v4.14.0): P2-15 - clear the fd_table slot (fd_entry_clear takes
+     * fd_create_lock and writes FD_ENTRY_FREE) BEFORE freeing the wrapper.
+     * The old order freed the cap_entry first, so a sibling thread sharing
+     * this fd table (CLONE_FILES) could still observe the slot and
+     * dereference freed memory.  After the clear no lookup can reach it. */
     fd_entry_clear(current, fd);
+    kfree(entry);
 
     log_printf(LOG_LEVEL_DEBUG, "cap: sent fd %d -> pid %d as fd %d (caps=0x%x)\n",
                fd, target_pid, new_fd, recv_entry->caps);

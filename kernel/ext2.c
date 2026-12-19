@@ -29,6 +29,8 @@
  * Internal structures
  * ================================================================ */
 
+struct ext2_inode_info;
+
 /* Filesystem-private data attached to super_block */
 struct ext2_sb_info {
     struct block_device *bdev;          /* backing block device */
@@ -42,6 +44,17 @@ struct ext2_sb_info {
     struct ext2_group_desc *gd;         /* cached group descriptor table */
     uint32_t gd_blocks;                 /* number of blocks for the GD table */
     uint32_t gd_start;                  /* FIXED (v4.1.4): starting block of GD table (BUG 4.11) */
+    /*
+     * FIXED (v4.14.0): P2-9 — truthful identity for VFS diagnostics plus a
+     * registry of live VFS inode instances.  This driver has no inode cache
+     * and deliberately cannot share one struct inode between two dentries
+     * (the VFS protocol has a 1:1 inode<->dentry binding), so the registry
+     * is used to REFUSE a second live instance of the same (device, inode)
+     * instead of letting two cached copies overwrite each other's inode.
+     */
+    uint32_t dev_id;
+    spinlock_t live_lock;               /* guards live_inodes (short critical section) */
+    struct ext2_inode_info *live_inodes;/* heap inode instances not yet released */
 };
 
 /* Inode-private data attached to inode->priv */
@@ -49,7 +62,84 @@ struct ext2_inode_info {
     struct ext2_inode raw;              /* cached on-disk inode */
     uint32_t inode_num;                 /* inode number */
     struct ext2_sb_info *sbi;           /* pointer to fs-private data */
+    struct ext2_inode_info *live_next;  /* FIXED (v4.14.0): P2-9 registry link */
 };
+
+/*
+ * FIXED (v4.14.0): P2-9 — (dev,ino) uniqueness for live ext2 inode objects.
+ *
+ * A crafted image can give two directory entries the same inode number (a
+ * fake hard link).  A lookup of the second name used to allocate a second
+ * struct inode + ext2_inode_info for the same (device, inode); both cached
+ * raw copies then wrote the shared on-disk inode back independently, so a
+ * write through one path silently reverted the other's updates.  There is
+ * no inode cache to reuse here and the VFS's single inode->dentry binding
+ * makes aliasing one struct inode to two dentries unsafe, so the safe policy
+ * is to reject the duplicate instance: the first name stays usable, the
+ * second lookup fails (the caller sees ENOENT).  Normal repeated lookups hit
+ * the VFS dentry cache and never reach this path.
+ */
+static int ext2_live_register(struct ext2_inode_info *info) {
+    if (!info || !info->sbi) return -1;
+    struct ext2_sb_info *sbi = info->sbi;
+    spin_lock(&sbi->live_lock);
+    for (struct ext2_inode_info *p = sbi->live_inodes; p; p = p->live_next) {
+        if (p != info && p->inode_num == info->inode_num) {
+            spin_unlock(&sbi->live_lock);
+            log_printf(LOG_LEVEL_ERR,
+                       "ext2: refusing second live inode instance for inode %u on device 0x%x (hard links / duplicate directory entries unsupported)\n",
+                       info->inode_num, sbi->dev_id);
+            return -1;
+        }
+    }
+    info->live_next = sbi->live_inodes;
+    sbi->live_inodes = info;
+    spin_unlock(&sbi->live_lock);
+    return 0;
+}
+
+static void ext2_live_unregister(struct ext2_inode_info *info) {
+    if (!info || !info->sbi) return;
+    struct ext2_sb_info *sbi = info->sbi;
+    spin_lock(&sbi->live_lock);
+    struct ext2_inode_info **pp = &sbi->live_inodes;
+    while (*pp) {
+        if (*pp == info) {
+            *pp = info->live_next;
+            info->live_next = NULL;
+            break;
+        }
+        pp = &(*pp)->live_next;
+    }
+    spin_unlock(&sbi->live_lock);
+}
+
+/*
+ * Drop any live instance for @ino.  Called when unlink()/rmdir() returns
+ * the on-disk inode to the free pool: an open file may still keep the old
+ * VFS inode object alive, and the next ext2_alloc_inode() can legitimately
+ * hand the same number to a new file.  Without dropping the old registry
+ * entry that new inode would be refused as a "duplicate" although the old
+ * one is no longer linked into the namespace.
+ */
+static void ext2_live_unregister_ino(struct ext2_sb_info *sbi, uint32_t ino) {
+    if (!sbi) return;
+    spin_lock(&sbi->live_lock);
+    struct ext2_inode_info **pp = &sbi->live_inodes;
+    while (*pp) {
+        struct ext2_inode_info *cur = *pp;
+        if (cur->inode_num == ino) {
+            *pp = cur->live_next;
+            cur->live_next = NULL;
+        } else {
+            pp = &cur->live_next;
+        }
+    }
+    spin_unlock(&sbi->live_lock);
+}
+
+/* FIXED (v4.14.0): P2-9 — unique device id per ext2 mount instance. */
+static uint32_t ext2_next_dev_id = 0x00000600u;
 
 /* ================================================================
  * FIXED (v4.11.0): P1-20 + P2-26 — ext2 mutation serialization moved from
@@ -354,6 +444,24 @@ static void ext2_txn_end(struct ext2_sb_info *sbi, int active) {
     if (!active) return;
     if (journal_end_compound() != 0)
         log_printf(LOG_LEVEL_ERR, "ext2: journal commit failed\n");
+}
+
+/*
+ * FIXED (v4.14.0): P2-13 — abort the transaction opened by ext2_txn_begin()
+ * after a metadata write failed.  For the outermost compound transaction
+ * journal_rollback() discards every block queued since the begin (so e.g.
+ * the directory entry removed before the failed inode write is restored on
+ * a journaled volume); the caller must restore its own in-memory changes.
+ * If journaling is unavailable ext2_txn_begin() returned 0, the earlier
+ * writes were direct, and the caller must simply NOT release the inode or
+ * its blocks (leaking is safe; freeing a still-referenced inode is not).
+ */
+static void ext2_txn_abort(struct ext2_sb_info *sbi, int active) {
+    (void)sbi;
+    if (!active) return;
+    if (journal_rollback() != 0)
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: journal rollback failed after metadata write error\n");
 }
 
 /*
@@ -1046,36 +1154,59 @@ static uint32_t ext2_alloc_inode(struct ext2_sb_info *sbi) {
 
 /*
  * Free an allocated block (used for cleanup on error paths).
+ *
+ * FIXED (v4.14.0): P1-10 — returns 1 only when this call actually cleared an
+ * allocated bit and accounted for the free.  A block whose bitmap bit is
+ * already clear is left alone and reported as 0: re-freeing it used to bump
+ * bg_free_blocks_count / s_free_blocks_count a second time, which is how a
+ * duplicated or cyclic pointer in the block tree inflated the free counts.
+ * The caller (free traversal) uses the result to stop on a failed free so a
+ * cycle can never be re-walked when the bitmap update did not stick.
  */
-static void ext2_free_block(struct ext2_sb_info *sbi, uint32_t blk) {
-    if (blk == 0) return;
+static int ext2_free_block(struct ext2_sb_info *sbi, uint32_t blk) {
+    if (blk == 0) return 0;
     /* FIXED (v4.6.0): RPT-§10.4 — a block number below the first data block
      * (or past the end of the fs) made the group/index subtraction wrap and
      * freed a bit in an unrelated bitmap group. */
     if (blk < sbi->first_data_block || blk >= sbi->sb_raw->s_blocks_count)
-        return;
+        return 0;
     uint32_t group = (blk - sbi->first_data_block) / sbi->blocks_per_group;
     uint32_t index = (blk - sbi->first_data_block) % sbi->blocks_per_group;
-    if (group >= sbi->num_groups) return;
-    if (index >= sbi->block_size * 8) return;
+    if (group >= sbi->num_groups) return 0;
+    if (index >= sbi->block_size * 8) return 0;
 
     uint32_t bitmap_block = sbi->gd[group].bg_block_bitmap;
-    if (!ext2_block_in_fs(sbi, bitmap_block)) return;
+    if (!ext2_block_in_fs(sbi, bitmap_block)) return 0;
     uint8_t *bitmap = (uint8_t *)kmalloc(sbi->block_size);
-    if (!bitmap) return;
+    if (!bitmap) return 0;
 
     if (read_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
         kfree(bitmap);
-        return;
+        return 0;
     }
 
     uint32_t byte_idx = index / 8;
     uint32_t bit_idx  = index % 8;
+    /*
+     * While a compound transaction is open the on-disk bitmap does not yet
+     * contain the transaction's own pending allocations (write_block()
+     * queues them in the journal), so the "already free" test would be
+     * stale for a rollback of a block allocated in the same transaction.
+     * In that case always apply the free (the queued clear becomes the
+     * latest version of the bitmap).  Outside a transaction the on-disk
+     * bitmap is authoritative and the idempotency check is exact.
+     */
+    if (!journal_compound_active() &&
+        !(bitmap[byte_idx] & (1u << bit_idx))) {
+        /* Already free: do not count it again. */
+        kfree(bitmap);
+        return 0;
+    }
     bitmap[byte_idx] &= (uint8_t)~(1u << bit_idx);
     if (write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) < 0) {
         log_printf(LOG_LEVEL_ERR, "ext2: block bitmap write failed (free, group %u)\n", group);
         kfree(bitmap);
-        return;
+        return 0;
     }
     sbi->gd[group].bg_free_blocks_count++;
     if (ext2_write_gd(sbi, group) < 0) {
@@ -1084,12 +1215,13 @@ static void ext2_free_block(struct ext2_sb_info *sbi, uint32_t blk) {
         bitmap[byte_idx] |= (uint8_t)(1u << bit_idx);
         (void)write_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap);
         kfree(bitmap);
-        return;
+        return 0;
     }
     sbi->sb_raw->s_free_blocks_count++;
     if (ext2_write_sb(sbi) < 0)
         log_printf(LOG_LEVEL_WARN, "ext2: superblock counter write failed (free block)\n");
     kfree(bitmap);
+    return 1;
 }
 
 /*
@@ -1143,35 +1275,130 @@ static void ext2_free_inode(struct ext2_sb_info *sbi, uint32_t ino) {
  * (direct, single, double and triple indirect).  unlink used to clear only
  * the directory entry: the data blocks and the inode's bitmap bit leaked
  * forever, and a deleted-then-reused inode number inherited stale blocks.
+ *
+ * FIXED (v4.14.0): P1-10 — a malicious image may make the same physical
+ * block appear several times (or make an indirect block point back at an
+ * ancestor).  Walking that graph without bookkeeping costs up to
+ * ptrs^(level+1) reads on a 4 KiB-block image (~10^9) and frees the same
+ * bitmap bit over and over, inflating the free counters.  One release now
+ * owns a visited set shared by ALL roots of the inode:
+ *   - preferred: one bit per filesystem block (at most 4 MiB).  A block
+ *     already marked is skipped before any read, recursion or counter
+ *     update, so cycles and duplicate pointers cost O(1) and are freed (and
+ *     counted) exactly once.  The bitmap is always freed on return.
+ *   - if the bitmap cannot be allocated: fall back to the on-disk block
+ *     bitmap.  Every block is checked there first and the block itself is
+ *     freed BEFORE descending into its children, so a link back to an
+ *     ancestor observes "already free" and stops.  A failed free also stops
+ *     the descent.  Unreadable bitmap answers "free" (skip): leaking an
+ *     allocation is safe, re-walking a cycle is not.
  * @level: 0 = @blk is a data block; n > 0 = @blk is an indirect block whose
  * entries are (n-1)-level trees.
  */
-static void ext2_free_block_tree(struct ext2_sb_info *sbi, uint32_t blk,
-                                 int level) {
+#define EXT2_FREE_VISIT_MAX_BYTES (4u << 20)
+
+struct ext2_free_ctx {
+    struct ext2_sb_info *sbi;
+    uint8_t *visited;      /* NULL => on-disk block-bitmap fallback */
+    uint32_t nblocks;
+};
+
+/* Mark @blk visited for this release; 1 if it already was. */
+static int ext2_free_visit_seen(struct ext2_free_ctx *ctx, uint32_t blk) {
+    if (blk >= ctx->nblocks) return 1;
+    uint8_t mask = (uint8_t)(1u << (blk & 7u));
+    if (ctx->visited[blk >> 3] & mask) return 1;
+    ctx->visited[blk >> 3] |= mask;
+    return 0;
+}
+
+/* Fallback for ext2_free_visit_seen when no visited bitmap is available:
+ * consult the on-disk block bitmap.  Any error answers "free" so the caller
+ * skips the block rather than risk an unbounded walk. */
+static int ext2_block_bitmap_says_free(struct ext2_sb_info *sbi, uint32_t blk) {
+    if (blk < sbi->first_data_block ||
+        blk >= sbi->sb_raw->s_blocks_count) return 1;
+    uint64_t delta = (uint64_t)blk - sbi->first_data_block;
+    uint32_t group = (uint32_t)(delta / sbi->blocks_per_group);
+    uint32_t index = (uint32_t)(delta % sbi->blocks_per_group);
+    if (group >= sbi->num_groups) return 1;
+    if (index >= sbi->block_size * 8) return 1;
+    uint32_t bitmap_block = sbi->gd[group].bg_block_bitmap;
+    if (!ext2_block_in_fs(sbi, bitmap_block)) return 1;
+    uint8_t *bitmap = (uint8_t *)kmalloc(sbi->block_size);
+    if (!bitmap) return 1;
+    int is_free = 1;
+    if (read_block(sbi->bdev, sbi->block_size, bitmap_block, bitmap) == 0)
+        is_free = !(bitmap[index / 8] & (1u << (index % 8)));
+    kfree(bitmap);
+    return is_free;
+}
+
+static void ext2_free_block_tree_ctx(struct ext2_free_ctx *ctx, uint32_t blk,
+                                     int level) {
+    struct ext2_sb_info *sbi = ctx->sbi;
     if (blk == 0) return;
-    if (blk >= sbi->sb_raw->s_blocks_count) return;
+    if (blk < sbi->first_data_block ||
+        blk >= sbi->sb_raw->s_blocks_count) return;
+
+    if (ctx->visited) {
+        if (ext2_free_visit_seen(ctx, blk)) return;
+    } else if (ext2_block_bitmap_says_free(sbi, blk)) {
+        return;
+    }
+
     if (level > 0) {
         uint32_t *ind = (uint32_t *)kmalloc(sbi->block_size);
-        if (!ind) return;   /* keep the block allocated rather than leak bits */
+        if (!ind) return;   /* keep the subtree allocated rather than leak bits */
         if (read_block(sbi->bdev, sbi->block_size, blk, ind) < 0) {
             kfree(ind);
             return;
         }
         uint32_t n = sbi->block_size / 4;
-        for (uint32_t i = 0; i < n; i++)
-            ext2_free_block_tree(sbi, ind[i], level - 1);
-        kfree(ind);
+        if (ctx->visited) {
+            for (uint32_t i = 0; i < n; i++)
+                ext2_free_block_tree_ctx(ctx, ind[i], level - 1);
+            kfree(ind);
+            ext2_free_block(sbi, blk);
+        } else {
+            /* Fallback: pre-order free.  If the bitmap could not be updated
+             * the bit is still set, so children (possibly pointing back
+             * here) would be re-walked: stop instead. */
+            int freed = ext2_free_block(sbi, blk);
+            if (freed) {
+                for (uint32_t i = 0; i < n; i++)
+                    ext2_free_block_tree_ctx(ctx, ind[i], level - 1);
+            }
+            kfree(ind);
+        }
+        return;
     }
     ext2_free_block(sbi, blk);
 }
 
 static void ext2_free_inode_blocks(struct ext2_sb_info *sbi,
                                    const struct ext2_inode *raw) {
+    if (!sbi || !raw || !sbi->sb_raw) return;
+    struct ext2_free_ctx ctx;
+    ctx.sbi = sbi;
+    ctx.nblocks = sbi->sb_raw->s_blocks_count;
+    ctx.visited = NULL;
+    uint64_t bytes = ((uint64_t)ctx.nblocks + 7u) / 8u;
+    if (bytes > 0 && bytes <= EXT2_FREE_VISIT_MAX_BYTES) {
+        ctx.visited = (uint8_t *)kmalloc((size_t)bytes);
+        if (ctx.visited) memset(ctx.visited, 0, (size_t)bytes);
+    }
+    if (!ctx.visited) {
+        log_printf(LOG_LEVEL_WARN,
+                   "ext2: block-tree release using block bitmap (visited map unavailable, %u blocks)\n",
+                   ctx.nblocks);
+    }
     for (int i = 0; i < EXT2_NDIR_BLOCKS; i++)
-        ext2_free_block_tree(sbi, raw->i_block[i], 0);
-    ext2_free_block_tree(sbi, raw->i_block[EXT2_IND_BLOCK], 1);
-    ext2_free_block_tree(sbi, raw->i_block[EXT2_DIND_BLOCK], 2);
-    ext2_free_block_tree(sbi, raw->i_block[EXT2_TIND_BLOCK], 3);
+        ext2_free_block_tree_ctx(&ctx, raw->i_block[i], 0);
+    ext2_free_block_tree_ctx(&ctx, raw->i_block[EXT2_IND_BLOCK], 1);
+    ext2_free_block_tree_ctx(&ctx, raw->i_block[EXT2_DIND_BLOCK], 2);
+    ext2_free_block_tree_ctx(&ctx, raw->i_block[EXT2_TIND_BLOCK], 3);
+    if (ctx.visited) kfree(ctx.visited);
 }
 
 /*
@@ -1180,15 +1407,74 @@ static void ext2_free_inode_blocks(struct ext2_sb_info *sbi,
  * (single, double, triple) as needed.  The newly allocated data block
  * is zero-filled on disk.
  *
+ * FIXED (v4.14.0): P2-14 — every data-block zero-fill and every newly
+ * initialised indirect block write now has its return value checked.  A
+ * failed write used to be discarded and the block handed back as if it held
+ * zeroes; a later hole read then disclosed whatever stale bytes were on the
+ * reused medium.  The function now builds a missing subtree completely
+ * (allocating, zeroing/filling and writing each block), checks every step,
+ * and rolls ALL blocks of that traversal back through ext2_free_block() on
+ * failure before returning 0 (which the callers already treat as an error
+ * and never write into the block).  Only when the whole subtree is ready is
+ * the single link from its parent published with a checked write_block();
+ * if that publish fails, the fresh subtree is freed again.  The normal
+ * (already allocated) path performs the same reads as before, and a
+ * successful allocation uses one scratch buffer for all levels instead of
+ * one kmalloc per level.
+ *
  * Returns the physical block number on success, 0 on failure.
  */
+#define EXT2_ALLOC_FRESH_MAX 4
+
+/*
+ * Allocate and initialise one fresh block of a missing subtree.
+ * @level 0 = data block (zero-filled); level > 0 = indirect block whose
+ * idx[0] slot points at the freshly built child.  @idx points at the
+ * indices for this level and below.  @fresh records every block allocated
+ * by this build so the caller can roll the whole subtree back if any later
+ * step fails.  Returns the new block number, or 0 (caller releases @fresh).
+ */
+static uint32_t ext2_alloc_zero_subtree(struct ext2_sb_info *sbi,
+                                        const uint32_t *idx, int level,
+                                        uint8_t *scratch,
+                                        uint32_t *fresh, int *nfresh) {
+    uint32_t block_size = sbi->block_size;
+    if (*nfresh >= EXT2_ALLOC_FRESH_MAX) return 0;
+    uint32_t blk = ext2_alloc_block(sbi);
+    if (blk == 0) return 0;
+    fresh[(*nfresh)++] = blk;
+
+    uint32_t child = 0;
+    if (level > 0) {
+        child = ext2_alloc_zero_subtree(sbi, idx + 1, level - 1,
+                                        scratch, fresh, nfresh);
+        if (child == 0) return 0;
+    }
+
+    memset(scratch, 0, block_size);
+    if (level > 0) ((uint32_t *)scratch)[idx[0]] = child;
+    if (write_block(sbi->bdev, block_size, blk, scratch) < 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: write of new %s block %u failed — allocation rolled back\n",
+                   level > 0 ? "indirect" : "data", blk);
+        return 0;
+    }
+    return blk;
+}
+
+static void ext2_release_fresh_blocks(struct ext2_sb_info *sbi,
+                                      const uint32_t *fresh, int nfresh) {
+    for (int i = 0; i < nfresh; i++) ext2_free_block(sbi, fresh[i]);
+}
+
 static uint32_t ext2_alloc_block_indirect(struct ext2_sb_info *sbi,
                                           struct ext2_inode *raw,
                                           uint32_t logical_block) {
     uint32_t block_size = sbi->block_size;
     uint32_t ptrs_per_block = block_size / 4;
-    uint32_t *buf;
-    uint32_t blk;
+    uint32_t fresh[EXT2_ALLOC_FRESH_MAX];
+    int nfresh = 0;
+    uint8_t *scratch = NULL;
 
     /* FIXED (v4.6.0): RPT-§10.4 — bound the logical block before walking /
      * extending the address chain (same limit as the read/write helpers). */
@@ -1201,196 +1487,146 @@ static uint32_t ext2_alloc_block_indirect(struct ext2_sb_info *sbi,
 
     /* --- Direct blocks --- */
     if (logical_block < EXT2_NDIR_BLOCKS) {
-        if (raw->i_block[logical_block] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) return 0;
-            raw->i_block[logical_block] = blk;
-            raw->i_blocks += (block_size / 512);
-            /* Zero the new block */
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) {
-                memset(zb, 0, block_size);
-                write_block(sbi->bdev, block_size, blk, zb);
-                kfree(zb);
-            }
+        if (raw->i_block[logical_block] != 0)
+            return raw->i_block[logical_block];
+        scratch = (uint8_t *)kmalloc(block_size);
+        if (!scratch) return 0;
+        uint32_t blk = ext2_alloc_zero_subtree(sbi, NULL, 0, scratch,
+                                               fresh, &nfresh);
+        kfree(scratch);
+        if (blk == 0) {
+            ext2_release_fresh_blocks(sbi, fresh, nfresh);
+            return 0;
         }
-        return raw->i_block[logical_block];
+        raw->i_block[logical_block] = blk;
+        raw->i_blocks += (block_size / 512);
+        return blk;
     }
     logical_block -= EXT2_NDIR_BLOCKS;
 
-    /* --- Single indirect --- */
+    /* Work out the indirect depth and the index at every level. */
+    int level;
+    uint32_t idx[3] = {0, 0, 0};
     if (logical_block < ptrs_per_block) {
-        if (raw->i_block[EXT2_IND_BLOCK] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) return 0;
-            raw->i_block[EXT2_IND_BLOCK] = blk;
-            raw->i_blocks += (block_size / 512);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) {
-                memset(zb, 0, block_size);
-                write_block(sbi->bdev, block_size, blk, zb);
-                kfree(zb);
-            }
+        level = 1;
+        idx[0] = logical_block;
+    } else {
+        logical_block -= ptrs_per_block;
+        if ((uint64_t)logical_block < (uint64_t)ptrs_per_block * ptrs_per_block) {
+            level = 2;
+            idx[0] = logical_block / ptrs_per_block;
+            idx[1] = logical_block % ptrs_per_block;
+        } else {
+            logical_block -= ptrs_per_block * ptrs_per_block;
+            if ((uint64_t)logical_block >=
+                (uint64_t)ptrs_per_block * ptrs_per_block * ptrs_per_block)
+                return 0;
+            level = 3;
+            idx[0] = logical_block / (ptrs_per_block * ptrs_per_block);
+            idx[1] = (logical_block / ptrs_per_block) % ptrs_per_block;
+            idx[2] = logical_block % ptrs_per_block;
         }
-        buf = (uint32_t *)kmalloc(block_size);
-        if (!buf) return 0;
-        if (read_block(sbi->bdev, block_size, raw->i_block[EXT2_IND_BLOCK], buf) < 0) {
+    }
+
+    uint32_t root_slot = (uint32_t)(EXT2_NDIR_BLOCKS + level - 1);
+    uint32_t root = raw->i_block[root_slot];
+    uint8_t *buf = (uint8_t *)kmalloc(block_size);
+    if (!buf) return 0;
+
+    if (root == 0) {
+        /* The whole indirect subtree is missing: build it completely and
+         * link it only through the in-memory inode (the caller writes the
+         * inode on success). */
+        scratch = (uint8_t *)kmalloc(block_size);
+        if (!scratch) { kfree(buf); return 0; }
+        uint32_t newroot = ext2_alloc_zero_subtree(sbi, idx, level, scratch,
+                                                   fresh, &nfresh);
+        kfree(scratch);
+        if (newroot == 0) {
+            ext2_release_fresh_blocks(sbi, fresh, nfresh);
             kfree(buf);
             return 0;
         }
-        if (buf[logical_block] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) { kfree(buf); return 0; }
-            buf[logical_block] = blk;
-            raw->i_blocks += (block_size / 512);
-            write_block(sbi->bdev, block_size, raw->i_block[EXT2_IND_BLOCK], buf);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) {
-                memset(zb, 0, block_size);
-                write_block(sbi->bdev, block_size, blk, zb);
-                kfree(zb);
+        raw->i_block[root_slot] = newroot;
+        raw->i_blocks += (uint32_t)nfresh * (block_size / 512);
+        uint32_t data = fresh[nfresh - 1];
+        kfree(buf);
+        return data;
+    }
+
+    if (root >= sbi->sb_raw->s_blocks_count) { kfree(buf); return 0; }
+    uint32_t cur = root;
+    for (int pos = 0; pos < level; pos++) {
+        if (read_block(sbi->bdev, block_size, cur, buf) < 0) {
+            kfree(buf);
+            return 0;
+        }
+        uint32_t next = ((uint32_t *)buf)[idx[pos]];
+        if (pos == level - 1) {
+            if (next != 0) {          /* data block already present */
+                kfree(buf);
+                return next;
             }
-        }
-        blk = buf[logical_block];
-        kfree(buf);
-        return blk;
-    }
-    logical_block -= ptrs_per_block;
-
-    /* --- Double indirect --- */
-    if (logical_block < ptrs_per_block * ptrs_per_block) {
-        uint32_t dind_idx = logical_block / ptrs_per_block;
-        uint32_t ind_idx  = logical_block % ptrs_per_block;
-
-        /* Allocate double-indirect block if needed */
-        if (raw->i_block[EXT2_DIND_BLOCK] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) return 0;
-            raw->i_block[EXT2_DIND_BLOCK] = blk;
-            raw->i_blocks += (block_size / 512);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) { memset(zb, 0, block_size); write_block(sbi->bdev, block_size, blk, zb); kfree(zb); }
-        }
-
-        buf = (uint32_t *)kmalloc(block_size);
-        if (!buf) return 0;
-        if (read_block(sbi->bdev, block_size, raw->i_block[EXT2_DIND_BLOCK], buf) < 0) {
-            kfree(buf); return 0;
+            scratch = (uint8_t *)kmalloc(block_size);
+            if (!scratch) { kfree(buf); return 0; }
+            uint32_t data = ext2_alloc_zero_subtree(sbi, NULL, 0, scratch,
+                                                    fresh, &nfresh);
+            kfree(scratch);
+            if (data == 0) {
+                ext2_release_fresh_blocks(sbi, fresh, nfresh);
+                kfree(buf);
+                return 0;
+            }
+            ((uint32_t *)buf)[idx[pos]] = data;
+            if (write_block(sbi->bdev, block_size, cur, buf) < 0) {
+                log_printf(LOG_LEVEL_ERR,
+                           "ext2: failed to link new data block %u into indirect block %u — rolled back\n",
+                           data, cur);
+                ext2_release_fresh_blocks(sbi, fresh, nfresh);
+                kfree(buf);
+                return 0;
+            }
+            raw->i_blocks += (uint32_t)nfresh * (block_size / 512);
+            kfree(buf);
+            return data;
         }
 
-        /* Allocate single-indirect block if needed */
-        if (buf[dind_idx] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) { kfree(buf); return 0; }
-            buf[dind_idx] = blk;
-            raw->i_blocks += (block_size / 512);
-            write_block(sbi->bdev, block_size, raw->i_block[EXT2_DIND_BLOCK], buf);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) { memset(zb, 0, block_size); write_block(sbi->bdev, block_size, blk, zb); kfree(zb); }
-        }
-        uint32_t ind_blk = buf[dind_idx];
-        kfree(buf);
-
-        buf = (uint32_t *)kmalloc(block_size);
-        if (!buf) return 0;
-        if (read_block(sbi->bdev, block_size, ind_blk, buf) < 0) {
-            kfree(buf); return 0;
-        }
-
-        /* Allocate data block if needed */
-        if (buf[ind_idx] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) { kfree(buf); return 0; }
-            buf[ind_idx] = blk;
-            raw->i_blocks += (block_size / 512);
-            write_block(sbi->bdev, block_size, ind_blk, buf);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) { memset(zb, 0, block_size); write_block(sbi->bdev, block_size, blk, zb); kfree(zb); }
-        }
-        blk = buf[ind_idx];
-        kfree(buf);
-        return blk;
-    }
-    logical_block -= ptrs_per_block * ptrs_per_block;
-
-    /* FIXED (v4.3.4): EXT2-001 — Triple indirect */
-    {
-        uint32_t tind_idx = logical_block / (ptrs_per_block * ptrs_per_block);
-        uint32_t dind_idx = (logical_block / ptrs_per_block) % ptrs_per_block;
-        uint32_t ind_idx  = logical_block % ptrs_per_block;
-
-        /* Level 1: Allocate triple-indirect block if needed */
-        if (raw->i_block[EXT2_TIND_BLOCK] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) return 0;
-            raw->i_block[EXT2_TIND_BLOCK] = blk;
-            raw->i_blocks += (block_size / 512);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) { memset(zb, 0, block_size); write_block(sbi->bdev, block_size, blk, zb); kfree(zb); }
+        if (next == 0) {
+            /* Missing subtree rooted below this slot; build it, then publish
+             * the single pointer to it in the (existing) parent block. */
+            int build_level = level - 1 - pos;
+            scratch = (uint8_t *)kmalloc(block_size);
+            if (!scratch) { kfree(buf); return 0; }
+            uint32_t child = ext2_alloc_zero_subtree(
+                sbi, build_level > 0 ? idx + pos + 1 : NULL,
+                build_level, scratch, fresh, &nfresh);
+            kfree(scratch);
+            if (child == 0) {
+                ext2_release_fresh_blocks(sbi, fresh, nfresh);
+                kfree(buf);
+                return 0;
+            }
+            ((uint32_t *)buf)[idx[pos]] = child;
+            if (write_block(sbi->bdev, block_size, cur, buf) < 0) {
+                log_printf(LOG_LEVEL_ERR,
+                           "ext2: failed to link new subtree root %u into indirect block %u — rolled back\n",
+                           child, cur);
+                ext2_release_fresh_blocks(sbi, fresh, nfresh);
+                kfree(buf);
+                return 0;
+            }
+            raw->i_blocks += (uint32_t)nfresh * (block_size / 512);
+            uint32_t data = fresh[nfresh - 1];
+            kfree(buf);
+            return data;
         }
 
-        buf = (uint32_t *)kmalloc(block_size);
-        if (!buf) return 0;
-        if (read_block(sbi->bdev, block_size, raw->i_block[EXT2_TIND_BLOCK], buf) < 0) {
-            kfree(buf); return 0;
-        }
-
-        /* Level 2: Allocate double-indirect block if needed */
-        if (buf[tind_idx] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) { kfree(buf); return 0; }
-            buf[tind_idx] = blk;
-            raw->i_blocks += (block_size / 512);
-            write_block(sbi->bdev, block_size, raw->i_block[EXT2_TIND_BLOCK], buf);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) { memset(zb, 0, block_size); write_block(sbi->bdev, block_size, blk, zb); kfree(zb); }
-        }
-        uint32_t dind_blk = buf[tind_idx];
-        kfree(buf);
-
-        buf = (uint32_t *)kmalloc(block_size);
-        if (!buf) return 0;
-        if (read_block(sbi->bdev, block_size, dind_blk, buf) < 0) {
-            kfree(buf); return 0;
-        }
-
-        /* Level 3: Allocate single-indirect block if needed */
-        if (buf[dind_idx] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) { kfree(buf); return 0; }
-            buf[dind_idx] = blk;
-            raw->i_blocks += (block_size / 512);
-            write_block(sbi->bdev, block_size, dind_blk, buf);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) { memset(zb, 0, block_size); write_block(sbi->bdev, block_size, blk, zb); kfree(zb); }
-        }
-        uint32_t ind_blk = buf[dind_idx];
-        kfree(buf);
-
-        buf = (uint32_t *)kmalloc(block_size);
-        if (!buf) return 0;
-        if (read_block(sbi->bdev, block_size, ind_blk, buf) < 0) {
-            kfree(buf); return 0;
-        }
-
-        /* Level 4: Allocate data block if needed */
-        if (buf[ind_idx] == 0) {
-            blk = ext2_alloc_block(sbi);
-            if (blk == 0) { kfree(buf); return 0; }
-            buf[ind_idx] = blk;
-            raw->i_blocks += (block_size / 512);
-            write_block(sbi->bdev, block_size, ind_blk, buf);
-            uint8_t *zb = (uint8_t *)kmalloc(block_size);
-            if (zb) { memset(zb, 0, block_size); write_block(sbi->bdev, block_size, blk, zb); kfree(zb); }
-        }
-        blk = buf[ind_idx];
-        kfree(buf);
-        return blk;
+        if (next >= sbi->sb_raw->s_blocks_count) { kfree(buf); return 0; }
+        cur = next;
     }
 
-    /* FIXED (v4.6.0): RPT-§10.4 — the "beyond triple indirect" trailing
-     * return was unreachable dead code; logical_block is bounded at the
-     * entry of the allocator helper. */
+    kfree(buf);
+    return 0;
 }
 
 /* ================================================================
@@ -1590,6 +1826,12 @@ static int ext2_file_close(struct inode *inode, struct file *filp) {
  */
 static void ext2_release_inode(struct inode *inode) {
     if (!inode) return;
+    /*
+     * FIXED (v4.14.0): P2-9 — the live-inode registry entry disappears
+     * before the ext2_inode_info itself is freed, so the next lookup may
+     * create a fresh instance for this (dev,ino) again.
+     */
+    if (inode->priv) ext2_live_unregister((struct ext2_inode_info *)inode->priv);
     if (inode->symlink_target) kfree(inode->symlink_target);
     if (inode->priv) kfree(inode->priv);
     if (inode->name) kfree((void *)inode->name);
@@ -1737,6 +1979,31 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
                     child_inode->size |= ((uint64_t)child_info->raw.i_dir_acl << 32);
                 }
                 child_inode->mode = (int)(child_info->raw.i_mode & 0x0FFF);
+                /*
+                 * FIXED (v4.14.0): P0-3 — propagate the on-disk owner to the
+                 * VFS inode.  The DAC checks in vfs_access_bits() read
+                 * inode->uid/gid; leaving them 0 made every file on the
+                 * volume look root-owned.
+                 */
+                child_inode->uid = (int)child_info->raw.i_uid;
+                child_inode->gid = (int)child_info->raw.i_gid;
+                child_inode->dev = sbi->dev_id;
+                child_inode->ino = de->inode;
+                /*
+                 * FIXED (v4.14.0): P2-9 — register this live instance before
+                 * binding it to the dentry.  If the image already has a live
+                 * inode with this number (two entries pointing at one inode),
+                 * refuse to create a second copy: two raw inode caches would
+                 * otherwise overwrite each other on disk.  The first path
+                 * keeps working; the alias fails closed.
+                 */
+                if (ext2_live_register(child_info) != 0) {
+                    kfree(name_copy);
+                    kfree(child_inode);
+                    kfree(child_info);
+                    kfree(block_buf);
+                    return -EIO;
+                }
                 dentry->inode = child_inode;
 
                 kfree(block_buf);
@@ -1920,6 +2187,21 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
     /* Permission bits: keep the low 12 bits (rwx + setuid/setgid/sticky)
      * and the file-type-independent mode. */
     inode->mode = (uint32_t)(info->raw.i_mode & 0x0FFF);
+    /* FIXED (v4.14.0): P0-3 — expose the on-disk owner to the VFS. */
+    inode->uid = (int)info->raw.i_uid;
+    inode->gid = (int)info->raw.i_gid;
+    inode->dev = sbi->dev_id;   /* FIXED (v4.14.0): P2-9 identity */
+    inode->ino = inum;
+
+    /* FIXED (v4.14.0): P2-9 — publish this live instance or refuse the
+     * duplicate (same reasoning as ext2_dir_lookup).  A fresh inode number
+     * from ext2_create cannot collide; a mount/inode read of an already-live
+     * inode is refused instead of producing two cached copies. */
+    if (ext2_live_register(info) != 0) {
+        kfree(inode);
+        kfree(info);
+        return NULL;
+    }
 
     return inode;
 }
@@ -2109,8 +2391,17 @@ static struct inode *ext2_create(struct inode *dir,
     struct ext2_inode new_raw;
     memset(&new_raw, 0, sizeof(new_raw));
     new_raw.i_mode  = mode | EXT2_S_IRUSR | EXT2_S_IWUSR | EXT2_S_IRGRP | EXT2_S_IROTH;
-    new_raw.i_uid   = 0;
-    new_raw.i_gid   = 0;
+    /*
+     * FIXED (v4.14.0): P0-3 — POSIX ownership: a newly created ext2 inode
+     * belongs to the creating task's filesystem ids (root when there is no
+     * task, e.g. boot-time construction).  Previously both fields were
+     * hard-coded 0, so a guest's own files appeared root-owned and the
+     * caller could not even chmod the result of its O_CREAT/mkdir.
+     * ext2 i_uid/i_gid are 16-bit on disk; ids are truncated accordingly
+     * (this filesystem has no 32-bit uid feature).
+     */
+    new_raw.i_uid   = (uint16_t)(current ? current->fsuid : 0);
+    new_raw.i_gid   = (uint16_t)(current ? current->fsgid : 0);
     new_raw.i_size  = 0;
     new_raw.i_blocks = 0;
     /*
@@ -2648,6 +2939,10 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
     ext2_txn_end(sbi, txn);
 
     if (release) {
+        /* FIXED (v4.14.0): P2-9 — the number is reusable now; an open file
+         * may still keep the old inode object alive, so drop its registry
+         * entry or the next allocation of this number would be refused. */
+        ext2_live_unregister_ino(sbi, ino);
         ext2_free_inode_blocks(sbi, &released);
         ext2_free_inode(sbi, ino);
     }
@@ -2714,14 +3009,42 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
      * block and any other block it owns are released after the commit). */
     memset(&raw, 0, sizeof(raw));
     raw.i_links_count = 0;
-    (void)ext2_write_inode_raw(sbi, ino, &raw);
+    /*
+     * FIXED (v4.14.0): P2-13 — the clear write used to be ignored.  If it
+     * failed, the code went on to free the inode bitmap and the block tree:
+     * the disk then had a FREE inode that still pointed at its blocks, and
+     * the next allocation inherited those stale pointers.  Abort the whole
+     * operation (rollback the transaction, release nothing) and report EIO.
+     */
+    if (ext2_write_inode_raw(sbi, ino, &raw) < 0) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: rmdir: clearing inode %u failed — nothing released\n",
+                   ino);
+        ext2_txn_abort(sbi, txn);
+        ext2_unlock();
+        return -EIO;
+    }
 
-    /* Decrement the parent's subdirectory link count (the ".." backref). */
-    if (di->raw.i_links_count > 1) di->raw.i_links_count--;
-    ext2_write_inode_raw(sbi, di->inode_num, &di->raw);
+    /* Decrement the parent's subdirectory link count (the ".." backref).
+     * FIXED (v4.14.0): P2-13 — a failed parent-inode write must also abort
+     * before any bitmap/block release; restore the in-memory count so the
+     * cached inode still matches what is on disk. */
+    uint16_t parent_nlink = di->raw.i_links_count;
+    if (parent_nlink > 1) di->raw.i_links_count--;
+    if (ext2_write_inode_raw(sbi, di->inode_num, &di->raw) < 0) {
+        di->raw.i_links_count = parent_nlink;
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: rmdir: parent inode %u link-count update failed — nothing released\n",
+                   di->inode_num);
+        ext2_txn_abort(sbi, txn);
+        ext2_unlock();
+        return -EIO;
+    }
 
     ext2_txn_end(sbi, txn);
 
+    /* FIXED (v4.14.0): P2-9 — see ext2_live_unregister_ino(). */
+    ext2_live_unregister_ino(sbi, ino);
     ext2_free_inode_blocks(sbi, &released);
     ext2_free_inode(sbi, ino);
 
@@ -2751,6 +3074,10 @@ struct super_block *ext2_mount(struct block_device *bdev) {
     if (!sbi) return NULL;
     memset(sbi, 0, sizeof(*sbi));
     sbi->bdev = bdev;
+    /* FIXED (v4.14.0): P2-9 — per-mount identity + live-inode registry. */
+    sbi->dev_id = __sync_fetch_and_add(&ext2_next_dev_id, 1u);
+    spin_init(&sbi->live_lock);
+    sbi->live_inodes = NULL;
 
     /* Read the superblock (offset 1024 bytes from start of filesystem).
      * FIXED (v4.6.0): RPT-§10.7 — do not guess sector numbers: derive them

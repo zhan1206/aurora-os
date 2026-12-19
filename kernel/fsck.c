@@ -100,10 +100,23 @@ static uint32_t fsck_inode_size(const struct ext2_superblock *sb) {
  */
 static int fsck_read_primary_sb(struct block_device *bdev, void *sb_out) {
     if (!bdev || !sb_out) return -1;
+    /*
+     * FIXED (v4.14.0): P1-6 — the block-layer read is a DMA target on the
+     * virtio-blk / NVMe paths.  Never hand it the caller's buffer (every
+     * caller here passes a stack array): bounce through a heap block for
+     * both sector sizes and copy only after the device transfer completed.
+     */
     if (bdev->block_size <= 1024) {
+        if (bdev->block_size == 0 || (1024u % bdev->block_size) != 0)
+            return -1;
+        uint8_t *tmp = (uint8_t *)kmalloc(1024);
+        if (!tmp) return -1;
         uint64_t sector = 1024u / bdev->block_size;
         int count = (int)(1024u / bdev->block_size);
-        return block_dev_read(bdev, sb_out, sector, count, 1024);
+        int rc = block_dev_read(bdev, tmp, sector, count, 1024);
+        if (rc == 0) memcpy(sb_out, tmp, 1024);
+        kfree(tmp);
+        return rc;
     }
     uint8_t *tmp = (uint8_t *)kmalloc(bdev->block_size);
     if (!tmp) return -1;
@@ -148,7 +161,10 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
                             struct fsck_stats *stats) {
     int verbose = (flags & FSCK_FLAG_VERBOSE) != 0;
     int fix = (flags & FSCK_FLAG_FIX) != 0;
-    uint8_t raw_sb[1024];
+    /* FIXED (v4.14.0): P1-6 — heap bounce buffer, not a kernel-stack DMA
+     * target for the superblock read below. */
+    uint8_t *raw_sb = (uint8_t *)kmalloc(1024);
+    if (!raw_sb) return -1;
 
     if (stats) stats->superblock_checked++;
 
@@ -158,9 +174,9 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
         if (stats) stats->superblock_errors++;
         if (fix && fsck_restore_superblock(bdev) == 0) {
             if (stats) stats->superblock_fixed++;
-            if (fsck_read_primary_sb(bdev, raw_sb) < 0) return -1;
+            if (fsck_read_primary_sb(bdev, raw_sb) < 0) goto fail;
         } else {
-            return -1;
+            goto fail;
         }
     }
 
@@ -171,10 +187,10 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
         if (stats) stats->superblock_errors++;
         if (fix && fsck_restore_superblock(bdev) == 0) {
             if (stats) stats->superblock_fixed++;
-            if (fsck_read_primary_sb(bdev, raw_sb) < 0) return -1;
-            if (sb->s_magic != EXT2_SUPER_MAGIC) return -1;
+            if (fsck_read_primary_sb(bdev, raw_sb) < 0) goto fail;
+            if (sb->s_magic != EXT2_SUPER_MAGIC) goto fail;
         } else {
-            return -1;
+            goto fail;
         }
     }
 
@@ -184,13 +200,13 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
         log_printf(LOG_LEVEL_ERR, "fsck: invalid s_log_block_size %u\n",
                    sb->s_log_block_size);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
     uint32_t block_size = 1024u << sb->s_log_block_size;
     if (block_size < EXT2_MIN_BLOCK_SIZE || block_size > EXT2_MAX_BLOCK_SIZE) {
         log_printf(LOG_LEVEL_ERR, "fsck: invalid block size %u\n", block_size);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
 
     /* FIXED (v4.6.0): RPT-§4.11 — validate the geometry against the real
@@ -200,7 +216,7 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
         log_printf(LOG_LEVEL_ERR, "fsck: block size %u incompatible with device sector %u\n",
                    block_size, bdev->block_size);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
     uint64_t sectors_per_block = block_size / bdev->block_size;
     uint64_t dev_blocks = bdev->total_sectors / sectors_per_block;
@@ -211,13 +227,13 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
                    "fsck: s_blocks_count=%u beyond device capacity (%llu blocks)\n",
                    sb->s_blocks_count, (unsigned long long)dev_blocks);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
     if (sb->s_inodes_count < 2) {
         log_printf(LOG_LEVEL_ERR, "fsck: implausible s_inodes_count %u\n",
                    sb->s_inodes_count);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
 
     if (sb->s_blocks_per_group == 0 ||
@@ -225,28 +241,28 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
         log_printf(LOG_LEVEL_ERR, "fsck: bad blocks_per_group %u\n",
                    sb->s_blocks_per_group);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
     if (sb->s_inodes_per_group == 0 ||
         (uint64_t)sb->s_inodes_per_group > (uint64_t)block_size * 8) {
         log_printf(LOG_LEVEL_ERR, "fsck: bad inodes_per_group %u\n",
                    sb->s_inodes_per_group);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
     uint32_t expected_fdb = (block_size == 1024) ? 1 : 0;
     if (sb->s_first_data_block != expected_fdb) {
         log_printf(LOG_LEVEL_ERR, "fsck: bad first_data_block %u (expected %u)\n",
                    sb->s_first_data_block, expected_fdb);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
     uint32_t inode_size = fsck_inode_size(sb);
     if (inode_size < 128 || inode_size > block_size ||
         (inode_size & (inode_size - 1)) != 0) {
         log_printf(LOG_LEVEL_ERR, "fsck: bad inode size %u\n", inode_size);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
 
     /* Number of groups (64-bit) and a GD table that really fits the volume. */
@@ -254,7 +270,7 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
     if (num_groups == 0) {
         log_printf(LOG_LEVEL_ERR, "fsck: invalid group count\n");
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
     uint64_t gd_bytes = (uint64_t)num_groups * sizeof(struct ext2_group_desc);
     uint64_t gd_blocks64 = (gd_bytes + block_size - 1) / block_size;
@@ -266,7 +282,7 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
                    (unsigned long long)gd_blocks64,
                    (unsigned long long)gd_start64, sb->s_blocks_count);
         if (stats) stats->superblock_errors++;
-        return -1;
+        goto fail;
     }
 
     /* Check state consistency.  Repairs write a real block-sized buffer. */
@@ -298,7 +314,12 @@ static int check_superblock(struct block_device *bdev, uint32_t flags,
     if (sb_out) memcpy(sb_out, raw_sb, sizeof(struct ext2_superblock));
     if (block_size_out) *block_size_out = block_size;
 
+    kfree(raw_sb);
     return 0;
+
+fail:
+    kfree(raw_sb);
+    return -1;
 }
 
 /* ================================================================
@@ -706,14 +727,39 @@ static int check_directory(struct block_device *bdev,
                 (uint32_t)sizeof(struct ext2_dir_entry) + de->name_len >
                     (uint32_t)de->rec_len) {
                 if (stats) stats->dirs_errors++;
-                if (fix && de->rec_len >= sizeof(struct ext2_dir_entry)) {
-                    /* Clamp the last entry to the block tail to make the
-                     * directory traversable again. */
+                /*
+                 * FIXED (v4.14.0): P2-8 — e2fsck only grows the LAST entry
+                 * of a directory block to the block boundary.  The old code
+                 * applied that clamp to any corrupt entry, so a damaged
+                 * entry in the middle of a block absorbed every valid entry
+                 * that followed it (turning a repairable directory into a
+                 * truncated one).  The entry is the last one only when its
+                 * own rec_len claims the rest of the block (or overruns it):
+                 * with rec_len < block_size - block_off there are still
+                 * bytes after its recorded extent, and growing it would
+                 * swallow them.  For such a non-last entry report the
+                 * damage conservatively and leave the block untouched.
+                 */
+                int last_in_block =
+                    ((uint64_t)block_off + (uint64_t)de->rec_len >=
+                     (uint64_t)block_size);
+                if (fix && last_in_block &&
+                    de->rec_len >= sizeof(struct ext2_dir_entry) &&
+                    (uint32_t)sizeof(struct ext2_dir_entry) + de->name_len <=
+                        block_size - block_off) {
                     de->rec_len = (uint16_t)(block_size - block_off);
                     if (write_fs_block(bdev, block_size, phys_block,
                                        dir_buf) == 0) {
                         if (stats) stats->dirs_fixed++;
+                    } else {
+                        log_printf(LOG_LEVEL_ERR,
+                                   "fsck: failed to write back rec_len repair (block %u)\n",
+                                   phys_block);
                     }
+                } else if (fix) {
+                    log_printf(LOG_LEVEL_WARN,
+                               "fsck: corrupt non-final dir entry (block %u off %u rec_len %u) left as-is\n",
+                               phys_block, block_off, de->rec_len);
                 }
                 break;
             }
@@ -726,8 +772,23 @@ static int check_directory(struct block_device *bdev,
                            de->inode);
                 if (stats) stats->dirs_errors++;
                 if (fix) {
+                    /*
+                     * FIXED (v4.14.0): P1-4 — the cleared entry used to
+                     * exist only in dir_buf; the disk still held the bad
+                     * inode number and the next boot "fixed" it again.  Write
+                     * the repaired block back and only count the repair when
+                     * the write really succeeded; a failed write keeps
+                     * dirs_errors (and therefore FSCK_ERROR) truthful.
+                     */
                     de->inode = 0;
-                    if (stats) stats->dirs_fixed++;
+                    if (write_fs_block(bdev, block_size, phys_block,
+                                       dir_buf) == 0) {
+                        if (stats) stats->dirs_fixed++;
+                    } else {
+                        log_printf(LOG_LEVEL_ERR,
+                                   "fsck: failed to write back cleared dir entry (block %u)\n",
+                                   phys_block);
+                    }
                 }
             }
 
@@ -744,6 +805,23 @@ static int check_directory(struct block_device *bdev,
 
             block_off += de->rec_len;
             off += de->rec_len;
+        }
+        /*
+         * FIXED (v4.14.0): P2-8 companion — progress guarantee.  A valid
+         * directory block is covered end-to-end by its entries.  When the
+         * inner walk stops short (zero/invalid rec_len that is reported but
+         * deliberately not clamped, or a tail too small to hold an entry
+         * header), @off used to remain inside this block and the outer loop
+         * re-read the very same entry forever.  Skip the rest of the block
+         * and continue with the next one; only a trailing gap that was not
+         * already reported counts as an additional error.
+         */
+        if (block_off < block_size) {
+            if (block_off + sizeof(struct ext2_dir_entry) > block_size &&
+                stats) {
+                stats->dirs_errors++;
+            }
+            off += block_size - block_off;
         }
     }
 
@@ -873,39 +951,42 @@ int fsck_read_superblock(struct block_device *bdev, uint32_t group_num,
                          void *sb_out) {
     if (!bdev || !sb_out) return -1;
 
-    /* Read 1024-byte primary superblock from the block device */
-    uint8_t raw_sb[1024];
-    if (fsck_read_primary_sb(bdev, raw_sb) < 0) return -1;
+    /* Read 1024-byte primary superblock from the block device.
+     * FIXED (v4.14.0): P1-6 — heap buffer (also the read destination for a
+     * 1 KiB-block backup superblock); no kernel-stack DMA target. */
+    uint8_t *raw_sb = (uint8_t *)kmalloc(1024);
+    if (!raw_sb) return -1;
+    if (fsck_read_primary_sb(bdev, raw_sb) < 0) goto fail;
 
     struct ext2_superblock *primary = (struct ext2_superblock *)raw_sb;
-    if (primary->s_magic != EXT2_SUPER_MAGIC) return -1;
+    if (primary->s_magic != EXT2_SUPER_MAGIC) goto fail;
 
     if (group_num != 0) {
         /* FIXED (v4.6.0): RPT-§10.4 — backup superblock of group N is at the
          * first block of that group (group*bpg + first_data_block) with the
          * usual 1024-byte offset; validate every derived value first. */
-        if (primary->s_log_block_size > 2) return -1;
+        if (primary->s_log_block_size > 2) goto fail;
         uint32_t block_size = 1024u << primary->s_log_block_size;
         if (block_size < bdev->block_size ||
-            (block_size % bdev->block_size) != 0) return -1;
+            (block_size % bdev->block_size) != 0) goto fail;
         uint32_t bpg = primary->s_blocks_per_group;
         uint32_t num_groups = fsck_num_groups(primary);
-        if (bpg == 0 || num_groups == 0 || group_num >= num_groups) return -1;
+        if (bpg == 0 || num_groups == 0 || group_num >= num_groups) goto fail;
         uint64_t sb_block = (uint64_t)group_num * bpg +
                             primary->s_first_data_block;
         if (sb_block >= primary->s_blocks_count ||
             sb_block >= bdev->total_sectors / (block_size / bdev->block_size))
-            return -1;
+            goto fail;
 
         if (block_size == 1024) {
             if (read_fs_block(bdev, block_size, (uint32_t)sb_block,
-                              raw_sb) < 0) return -1;
+                              raw_sb) < 0) goto fail;
         } else {
             uint8_t *tmp = (uint8_t *)kmalloc(block_size);
-            if (!tmp) return -1;
+            if (!tmp) goto fail;
             if (read_fs_block(bdev, block_size, (uint32_t)sb_block, tmp) < 0) {
                 kfree(tmp);
-                return -1;
+                goto fail;
             }
             memcpy(raw_sb, tmp + 1024, 1024);
             kfree(tmp);
@@ -913,10 +994,15 @@ int fsck_read_superblock(struct block_device *bdev, uint32_t group_num,
     }
 
     struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
-    if (sb->s_magic != EXT2_SUPER_MAGIC) return -1;
+    if (sb->s_magic != EXT2_SUPER_MAGIC) goto fail;
 
     memcpy(sb_out, raw_sb, 1024);
+    kfree(raw_sb);
     return 0;
+
+fail:
+    kfree(raw_sb);
+    return -1;
 }
 
 int fsck_restore_superblock(struct block_device *bdev) {
@@ -927,7 +1013,9 @@ int fsck_restore_superblock(struct block_device *bdev) {
      * helper.  The old code wrote sector 2 (always "the superblock" only for
      * 512-byte sectors) and only ever restored backups of groups 1/3/5/7
      * even when the filesystem had fewer groups. */
-    uint8_t backup_sb[1024];
+    /* FIXED (v4.14.0): P1-6 — heap-backed; no stack buffer on the read path. */
+    uint8_t *backup_sb = (uint8_t *)kmalloc(1024);
+    if (!backup_sb) return -1;
 
     /* Try backup superblocks at groups 1, 3, 5, 7 (whichever exist). */
     uint32_t backup_groups[] = {1, 3, 5, 7};
@@ -942,20 +1030,29 @@ int fsck_restore_superblock(struct block_device *bdev) {
             if (fsck_write_superblock(bdev, bs, sb) == 0) {
                 log_printf(LOG_LEVEL_INFO, "fsck: restored superblock from group %u backup\n",
                            backup_groups[i]);
+                kfree(backup_sb);
                 return 0;
             }
         }
     }
     log_printf(LOG_LEVEL_ERR, "fsck: no valid backup superblock found\n");
+    kfree(backup_sb);
     return -1;
 }
 
 int fsck_quick_check(struct block_device *bdev) {
     if (!bdev) return -1;
-    uint8_t raw_sb[1024];
-    if (fsck_read_primary_sb(bdev, raw_sb) < 0) return -1;
+    /* FIXED (v4.14.0): P1-6 — the superblock read is a DMA target. */
+    uint8_t *raw_sb = (uint8_t *)kmalloc(1024);
+    if (!raw_sb) return -1;
+    if (fsck_read_primary_sb(bdev, raw_sb) < 0) {
+        kfree(raw_sb);
+        return -1;
+    }
     struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
-    return (sb->s_magic == EXT2_SUPER_MAGIC) ? 0 : -1;
+    int rc = (sb->s_magic == EXT2_SUPER_MAGIC) ? 0 : -1;
+    kfree(raw_sb);
+    return rc;
 }
 
 /* ================================================================
@@ -971,32 +1068,42 @@ int fsck_quick_check(struct block_device *bdev) {
  * from backup superblock.
  */
 static int fsck_fault_injection_superblock(struct block_device *bdev) {
-    uint8_t raw_sb[1024];
-    uint8_t backup_sb[1024];
+    /* FIXED (v4.14.0): P1-6 — both buffers are heap-backed; the primary
+     * superblock read goes straight to a DMA-capable device buffer. */
+    uint8_t *raw_sb = (uint8_t *)kmalloc(1024);
+    uint8_t *backup_sb = (uint8_t *)kmalloc(1024);
+    int ret = -1;
+    if (!raw_sb || !backup_sb) {
+        kfree(raw_sb);
+        kfree(backup_sb);
+        return -1;
+    }
 
     /* Read primary superblock */
     if (fsck_read_primary_sb(bdev, raw_sb) < 0) {
         log_printf(LOG_LEVEL_ERR, "fsck fault: cannot read primary superblock\n");
-        return -1;
+        goto out;
     }
 
     struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
     if (sb->s_magic != EXT2_SUPER_MAGIC) {
         log_printf(LOG_LEVEL_INFO, "fsck fault: not an ext2 filesystem, skip test\n");
-        return 0;
+        ret = 0;
+        goto out;
     }
 
     /* FIXED (v4.6.0): RPT-§10.4 — only inject the fault when this filesystem
      * actually has a backup superblock to recover from; with a single group
      * there is none, and the old test just logged a hard failure. */
-    if (sb->s_log_block_size > 2) return 0;
+    if (sb->s_log_block_size > 2) { ret = 0; goto out; }
     uint32_t block_size = 1024u << sb->s_log_block_size;
     if (block_size < bdev->block_size ||
-        (block_size % bdev->block_size) != 0) return 0;
+        (block_size % bdev->block_size) != 0) { ret = 0; goto out; }
     if (fsck_num_groups(sb) < 2) {
         log_printf(LOG_LEVEL_INFO,
                    "fsck fault: single-group filesystem has no backup superblock, skip test\n");
-        return 0;
+        ret = 0;
+        goto out;
     }
 
     /* Save backup */
@@ -1007,7 +1114,7 @@ static int fsck_fault_injection_superblock(struct block_device *bdev) {
     sb->s_magic = 0xDEAD;
     if (fsck_write_superblock(bdev, block_size, sb) < 0) {
         log_printf(LOG_LEVEL_ERR, "fsck fault: cannot write corrupted superblock\n");
-        return -1;
+        goto out;
     }
 
     log_printf(LOG_LEVEL_INFO, "  [INFO] fsck fault: injected corrupted superblock magic\n");
@@ -1019,7 +1126,7 @@ static int fsck_fault_injection_superblock(struct block_device *bdev) {
         /* Restore and return error */
         sb->s_magic = saved_magic;
         fsck_write_superblock(bdev, block_size, sb);
-        return -1;
+        goto out;
     }
 
     /* Try recovery from backup */
@@ -1029,18 +1136,23 @@ static int fsck_fault_injection_superblock(struct block_device *bdev) {
         /* Manual restore */
         sb->s_magic = saved_magic;
         fsck_write_superblock(bdev, block_size, (struct ext2_superblock *)backup_sb);
-        return -1;
+        goto out;
     }
 
     /* Verify recovery succeeded */
     qc = fsck_quick_check(bdev);
     if (qc != 0) {
         log_printf(LOG_LEVEL_ERR, "fsck fault: superblock still corrupted after recovery!\n");
-        return -1;
+        goto out;
     }
 
     fsck_fault_pass("fsck fault: superblock corruption detected and recovered");
-    return 0;
+    ret = 0;
+
+out:
+    kfree(raw_sb);
+    kfree(backup_sb);
+    return ret;
 }
 
 /*
@@ -1049,42 +1161,48 @@ static int fsck_fault_injection_superblock(struct block_device *bdev) {
  * fsck detects it.
  */
 static int fsck_fault_injection_inode(struct block_device *bdev) {
-    uint8_t raw_sb[1024];
+    /* FIXED (v4.14.0): P1-6 — heap superblock buffer; gd/inode buffers are
+     * already heap and are released on every exit path below. */
+    uint8_t *raw_sb = (uint8_t *)kmalloc(1024);
+    uint8_t *gd_buf = NULL;
+    uint8_t *inode_buf = NULL;
+    int ret = -1;
+    if (!raw_sb) return -1;
 
     if (fsck_read_primary_sb(bdev, raw_sb) < 0) {
         log_printf(LOG_LEVEL_ERR, "fsck fault: cannot read superblock\n");
-        return -1;
+        goto out;
     }
 
     struct ext2_superblock *sb = (struct ext2_superblock *)raw_sb;
     if (sb->s_magic != EXT2_SUPER_MAGIC) {
         log_printf(LOG_LEVEL_INFO, "fsck fault: not an ext2 filesystem, skip test\n");
-        return 0;
+        ret = 0;
+        goto out;
     }
 
     /* FIXED (v4.6.0): RPT-§10.4 — validate the block size before shifting
      * and skip on a geometry this fault injector cannot address. */
-    if (sb->s_log_block_size > 2) return 0;
+    if (sb->s_log_block_size > 2) { ret = 0; goto out; }
     uint32_t block_size = 1024u << sb->s_log_block_size;
     if (block_size < bdev->block_size ||
-        (block_size % bdev->block_size) != 0) return 0;
+        (block_size % bdev->block_size) != 0) { ret = 0; goto out; }
 
     /* Locate root inode (inode 2, in group 0) */
     uint32_t inodes_per_group = sb->s_inodes_per_group;
-    if (inodes_per_group == 0) return 0;
+    if (inodes_per_group == 0) { ret = 0; goto out; }
     uint32_t group = (2 - 1) / inodes_per_group;   /* group 0 */
     uint32_t index = (2 - 1) % inodes_per_group;   /* index 1 */
 
     /* Read group descriptor */
     uint32_t gd_per_block = block_size / (uint32_t)sizeof(struct ext2_group_desc);
     uint32_t gd_start = sb->s_first_data_block + 1;  /* FIXED: was +2 */
-    uint8_t *gd_buf = (uint8_t *)kmalloc(block_size);
-    if (!gd_buf) return -1;
+    gd_buf = (uint8_t *)kmalloc(block_size);
+    if (!gd_buf) goto out;
 
     uint32_t gd_block = gd_start + group / gd_per_block;
     if (read_fs_block(bdev, block_size, gd_block, gd_buf) < 0) {
-        kfree(gd_buf);
-        return -1;
+        goto out;
     }
     struct ext2_group_desc *gd = (struct ext2_group_desc *)
         (gd_buf + (group % gd_per_block) * sizeof(struct ext2_group_desc));
@@ -1093,24 +1211,22 @@ static int fsck_fault_injection_inode(struct block_device *bdev) {
     uint32_t inode_size = fsck_inode_size(sb);
     if (inode_size < 128 || inode_size > block_size ||
         (inode_size & (inode_size - 1)) != 0) {
-        kfree(gd_buf);
-        return 0;
+        ret = 0;
+        goto out;
     }
     uint32_t inode_table_block = gd->bg_inode_table +
         (index * inode_size) / block_size;
     uint32_t inode_offset = (index * inode_size) % block_size;
     if (inode_table_block >= sb->s_blocks_count) {
-        kfree(gd_buf);
-        return 0;
+        ret = 0;
+        goto out;
     }
 
-    uint8_t *inode_buf = (uint8_t *)kmalloc(block_size);
-    if (!inode_buf) { kfree(gd_buf); return -1; }
+    inode_buf = (uint8_t *)kmalloc(block_size);
+    if (!inode_buf) goto out;
 
     if (read_fs_block(bdev, block_size, inode_table_block, inode_buf) < 0) {
-        kfree(inode_buf);
-        kfree(gd_buf);
-        return -1;
+        goto out;
     }
 
     struct ext2_inode *inode = (struct ext2_inode *)(inode_buf + inode_offset);
@@ -1121,9 +1237,7 @@ static int fsck_fault_injection_inode(struct block_device *bdev) {
     /* Corrupt the inode mode: set it to an invalid value */
     inode->i_mode = 0x0000;  /* invalid mode */
     if (write_fs_block(bdev, block_size, inode_table_block, inode_buf) < 0) {
-        kfree(inode_buf);
-        kfree(gd_buf);
-        return -1;
+        goto out;
     }
 
     log_printf(LOG_LEVEL_INFO, "  [INFO] fsck fault: injected corrupted inode table\n");
@@ -1137,12 +1251,9 @@ static int fsck_fault_injection_inode(struct block_device *bdev) {
     inode->i_mode = saved_mode;
     write_fs_block(bdev, block_size, inode_table_block, inode_buf);
 
-    kfree(inode_buf);
-    kfree(gd_buf);
-
     if (result == FSCK_FATAL) {
         log_printf(LOG_LEVEL_ERR, "fsck fault: inode corruption caused FATAL error\n");
-        return -1;
+        goto out;
     }
 
     /* FIXED (v4.5.2): R-01 — record this result (was printed only). */
@@ -1150,7 +1261,13 @@ static int fsck_fault_injection_inode(struct block_device *bdev) {
     snprintf(msg, sizeof(msg),
              "fsck fault: inode corruption detected (result=%d)", result);
     fsck_fault_pass(msg);
-    return 0;
+    ret = 0;
+
+out:
+    kfree(inode_buf);
+    kfree(gd_buf);
+    kfree(raw_sb);
+    return ret;
 }
 
 /*

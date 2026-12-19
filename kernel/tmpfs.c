@@ -109,18 +109,26 @@ static struct file_ops tmpfs_dir_ops;
  * Inode initialization / release (v4.6.0 inode reference protocol)
  * ================================================================ */
 
+/*
+ * FIXED (v4.14.0): P0-3 — @uid/@gid are explicit and stored in BOTH the
+ * private node and the embedded VFS inode (the VFS DAC checks read
+ * inode.uid/gid).  Callers: create/mkdir pass the creating task's
+ * fsuid/fsgid; the tmpfs root is owned by root (0/0).
+ */
 static void tmpfs_inode_init(struct tmpfs_inode *n, const char *name,
-                             int is_dir) {
+                             int is_dir, uint32_t uid, uint32_t gid) {
     n->ino            = tmpfs_next_ino++;
     n->mode           = is_dir ? 0755 : 0644;
-    n->uid            = 0;
-    n->gid            = 0;
+    n->uid            = uid;
+    n->gid            = gid;
     n->nlink          = is_dir ? 2 : 1;
     n->inode.name     = name;
     n->inode.priv     = n;
     n->inode.ops      = is_dir ? &tmpfs_dir_ops : &tmpfs_file_ops;
     n->inode.is_dir   = is_dir;
     n->inode.mode     = (int)n->mode;
+    n->inode.uid      = (int)uid;
+    n->inode.gid      = (int)gid;
     n->inode.nlink    = n->nlink;
     n->inode.size     = 0;
     n->inode.refcount = 1;               /* creation / directory-tree ref */
@@ -418,6 +426,9 @@ static int tmpfs_create_file(struct inode *dir, const char *name, int flags) {
     (void)flags;
     struct tmpfs_inode *head = (struct tmpfs_inode *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+    /* FIXED (v4.14.0): P0-3 — new file is owned by the creating task. */
+    uint32_t owner_uid = current ? current->fsuid : 0;
+    uint32_t owner_gid = current ? current->fsgid : 0;
 
     spin_lock(&tmpfs_lock);
 
@@ -438,7 +449,7 @@ static int tmpfs_create_file(struct inode *dir, const char *name, int flags) {
     if (!name_copy) { kfree(n); spin_unlock(&tmpfs_lock); return -1; }
     strcpy(name_copy, name);
 
-    tmpfs_inode_init(n, name_copy, 0);
+    tmpfs_inode_init(n, name_copy, 0, owner_uid, owner_gid);
 
     n->next = head->children;
     head->children = n;
@@ -450,6 +461,9 @@ static int tmpfs_create_file(struct inode *dir, const char *name, int flags) {
 static int tmpfs_mkdir(struct inode *dir, const char *name) {
     struct tmpfs_inode *head = (struct tmpfs_inode *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+    /* FIXED (v4.14.0): P0-3 — new directory is owned by the creating task. */
+    uint32_t owner_uid = current ? current->fsuid : 0;
+    uint32_t owner_gid = current ? current->fsgid : 0;
 
     spin_lock(&tmpfs_lock);
 
@@ -470,7 +484,7 @@ static int tmpfs_mkdir(struct inode *dir, const char *name) {
     if (!name_copy) { kfree(n); spin_unlock(&tmpfs_lock); return -1; }
     strcpy(name_copy, name);
 
-    tmpfs_inode_init(n, name_copy, 1);
+    tmpfs_inode_init(n, name_copy, 1, owner_uid, owner_gid);
     n->children = NULL;
 
     /* FIXED (v4.3.3): TMPFS-001 — increment parent nlink for ".." */
@@ -566,6 +580,31 @@ static int tmpfs_rmdir(struct inode *dir, const char *name) {
     return 0;
 }
 
+/*
+ * FIXED (v4.14.0): P1-9 — subtree containment on the tmpfs children tree,
+ * evaluated with tmpfs_lock held (the same lock that serializes every
+ * mutation of the tree and this rename).  The old dentry parent-chain walk
+ * was lockless (eviction could free a link -> UAF read) and was silently
+ * skipped when newdir->dentry == NULL (fail-open).  Walking the real
+ * children lists avoids the dentry lifetime problem entirely; vfs_lock is
+ * private to vfs.c, so no external locking helper is needed.  Depth is
+ * bounded by the VFS path-component limit and overflow fails closed.
+ */
+#define TMPFS_MAX_DIR_DEPTH 64
+static int tmpfs_subtree_contains(struct tmpfs_inode *root,
+                                  struct tmpfs_inode *target, int depth) {
+    if (!root || !target) return 1;                 /* no proven absence */
+    if (root == target) return 1;
+    if (depth >= TMPFS_MAX_DIR_DEPTH) return 1;     /* fail closed */
+    for (struct tmpfs_inode *c = root->children; c; c = c->next) {
+        if (c == target) return 1;
+        if (c->inode.is_dir &&
+            tmpfs_subtree_contains(c, target, depth + 1))
+            return 1;
+    }
+    return 0;
+}
+
 /* ================================================================
  * tmpfs_rename: rename/move an entry within one tmpfs instance
  *
@@ -615,18 +654,17 @@ static int tmpfs_rename(struct inode *olddir, const char *oldname,
         return -1;
     }
 
-    /* Moving a directory into its own subtree would detach it from the
-     * namespace: newdir is inside moved iff its dentry ancestor chain
-     * reaches moved's inode. */
+    /*
+     * Moving a directory into its own subtree would detach it from the
+     * namespace.  FIXED (v4.14.0): P1-9 — authoritative children-tree check
+     * under tmpfs_lock; a NULL dentry now refuses the rename (fail-closed).
+     */
     if (moved->inode.is_dir) {
-        struct dentry *d = newdir->dentry;
-        while (d) {
-            if (d->inode == &moved->inode) {
-                spin_unlock(&tmpfs_lock);
-                kfree(name_copy);
-                return -1;
-            }
-            d = d->parent;
+        if (newdir->dentry == NULL ||
+            tmpfs_subtree_contains(moved, newh, 0)) {
+            spin_unlock(&tmpfs_lock);
+            kfree(name_copy);
+            return -1;
         }
     }
 
@@ -853,7 +891,17 @@ struct super_block *tmpfs_create(void) {
     if (!head) return NULL;
     memset(head, 0, sizeof(*head));
 
-    tmpfs_inode_init(head, "", 1);   /* root: static name, tree reference */
+    /* Root of tmpfs: kernel-owned (uid/gid 0). */
+    tmpfs_inode_init(head, "", 1, 0, 0);   /* root: static name, tree reference */
+    /*
+     * FIXED (v4.14.0): P0-3 — /tmp is the shared temporary directory:
+     * world-writable with the sticky bit (01777), root-owned.  Guest login
+     * must be able to create entries here (mkdir /tmp/d, cp, mv, rm); the
+     * sticky bit is recorded in both mode copies even though the VFS does
+     * not enforce deletion restrictions yet.
+     */
+    head->mode = 01777;
+    head->inode.mode = 01777;
     head->inode.nlink = 2;
     head->nlink = 2;
     head->next = NULL;
@@ -877,6 +925,11 @@ struct super_block *tmpfs_create(void) {
  * tmpfs_init: Create tmpfs and mount it at /tmp
  * ================================================================ */
 void tmpfs_init(void) {
+    /*
+     * FIXED (v4.14.0): P0-3 — tmpfs_create() gives the root inode
+     * (this is the /tmp directory mounted below) uid/gid 0 and mode 01777,
+     * so a logged-in guest can create/remove its own entries there.
+     */
     struct super_block *tmpfs_sb = tmpfs_create();
     if (!tmpfs_sb) {
         log_printf(LOG_LEVEL_ERR, "tmpfs: failed to create super block\n");

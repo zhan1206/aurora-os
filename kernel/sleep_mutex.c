@@ -139,6 +139,22 @@ void sleep_mutex_lock(sleep_mutex_t *m) {
         }
         /* Spurious wake (signal delivery): drop from the queue and retry. */
         sm_unlink_locked(m, &w);
+
+        /*
+         * FIXED (v4.14.0): P2-7 — SIGKILL must actually terminate a task
+         * waiting on this mutex.  The signal wakes the blocked task, but
+         * ownership is not transferred; the old loop dropped it from the
+         * queue and immediately blocked again, so a task waiting behind a
+         * holder stuck in long I/O was unkillable.  A pending SIGKILL is
+         * fatal and cannot be caught or blocked: leave the wait queue and
+         * terminate instead of parking again.
+         */
+        if (current->sig && (current->sig->pending & (1ULL << SIGKILL))) {
+            spin_unlock(&m->guard);
+            mcs_irq_restore(flags);
+            do_exit_current(128 + SIGKILL);
+            return;  /* do_exit_current() does not return */
+        }
     }
     m->held = 1;
     spin_unlock(&m->guard);

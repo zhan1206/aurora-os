@@ -728,19 +728,55 @@ struct ld_library *ld_map_library(const char *path) {
             goto fail_unmap;
         }
 
+        /* FIXED (v4.14.0): P2-16 — a DT_STRTAB without DT_STRSZ has no
+         * known length.  ld_str_ok() used to fall back to a fixed
+         * LD_STRSZ_MAX window in that case, which can extend past the end
+         * of the image.  Fail closed: the standard linker always emits
+         * DT_STRSZ alongside DT_STRTAB (verified for dynhello, libdyn.so
+         * and ld.so). */
+        if (lib->strtab && lib->strsz == 0) {
+            ld_error("DT_STRSZ missing or zero in ");
+            ld_error(lib->name);
+            goto fail_unmap;
+        }
+
         if (hash_nchain != 0) {
             lib->sym_count = hash_nchain;
         } else if (lib->symtab && lib->strtab) {
             /* Fallback for GNU-hash-only images: dynsym and dynstr are
              * adjacent in every image the AuroraOS toolchain emits. */
+            /* FIXED (v4.14.0): P2-16 — reject dynstr before dynsym: the
+             * unsigned subtraction used to wrap and produce a huge count. */
+            if ((uint64_t)(uintptr_t)lib->strtab <=
+                (uint64_t)(uintptr_t)lib->symtab) {
+                ld_error("invalid dynsym/dynstr order in ");
+                ld_error(path);
+                goto fail_unmap;
+            }
             uint64_t diff = (uint64_t)(uintptr_t)lib->strtab -
                             (uint64_t)(uintptr_t)lib->symtab;
             lib->sym_count = diff / sizeof(Elf64_Sym);
         }
-        if (lib->strtab && lib->strsz &&
-            lib->sym_count > LD_SYMTAB_MAX) {
+        /* FIXED (v4.14.0): P2-16 — the LD_SYMTAB_MAX cap was skipped when
+         * DT_STRSZ was absent ("lib->strtab && lib->strsz && ..."), which
+         * let the wrapped fallback count through unchecked.  Apply it
+         * unconditionally. */
+        if (lib->sym_count > LD_SYMTAB_MAX) {
             ld_error("symbol table too large in ");
             ld_error(path);
+            goto fail_unmap;
+        }
+        /* FIXED (v4.14.0): P2-16 — reading dynsym[i] is only safe when the
+         * WHOLE symbol table lies inside one PT_LOAD.  nchain is supplied
+         * by the image and was previously bounded only by LD_SYMTAB_MAX, so
+         * a forged DT_HASH let symbol lookups walk up to ~1.5 MiB past the
+         * mapped image.  Guard the size multiplication as well. */
+        if (lib->symtab &&
+            (lib->sym_count > UINT64_MAX / sizeof(Elf64_Sym) ||
+             !ld_lib_contains(lib, (uint64_t)(uintptr_t)lib->symtab,
+                              lib->sym_count * sizeof(Elf64_Sym)))) {
+            ld_error("DT_SYMTAB table outside image in ");
+            ld_error(lib->name);
             goto fail_unmap;
         }
         if (lib->symtab && lib->strtab && lib->sym_count == 0) {
@@ -801,8 +837,11 @@ void ld_parse_auxv(Elf64_auxv_t *auxv, struct ld_auxv *parsed) {
  * go through these helpers.
  */
 static int ld_str_ok(const char *strtab, uint64_t strsz, uint64_t off) {
-    if (!strtab) return 0;
-    uint64_t limit = strsz ? strsz : LD_STRSZ_MAX;
+    /* FIXED (v4.14.0): P2-16 — fail closed when DT_STRSZ is missing.  The
+     * old LD_STRSZ_MAX fallback below scanned a fixed 1 MiB window whether
+     * or not the image was that large. */
+    if (!strtab || strsz == 0) return 0;
+    uint64_t limit = strsz;
     if (off >= limit) return 0;
     for (uint64_t i = off; i < limit; i++)
         if (strtab[i] == '\0') return 1;
@@ -826,9 +865,12 @@ static int ld_lib_contains(struct ld_library *lib, uint64_t addr, uint64_t len) 
     if (!lib || !lib->phdr) return 0;
     for (int i = 0; i < lib->phnum; ++i) {
         if (lib->phdr[i].p_type != PT_LOAD) continue;
+        /* FIXED (v4.14.0): P2-16 — reject a PT_LOAD whose base or end would
+         * wrap instead of trusting the wrapped arithmetic. */
+        if (lib->phdr[i].p_vaddr > UINT64_MAX - lib->base) continue;
         uint64_t s = lib->base + lib->phdr[i].p_vaddr;
+        if (lib->phdr[i].p_memsz > UINT64_MAX - s) continue;
         uint64_t e = s + lib->phdr[i].p_memsz;
-        if (e < s) continue;
         if (addr >= s && addr <= e && len <= e - addr) return 1;
     }
     return 0;
@@ -1420,9 +1462,13 @@ __attribute__((used)) static void ld_start(uint64_t *sp) {
         if (main_lib->symtab && !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->symtab, sizeof(Elf64_Sym))) {
             ld_error("main DT_SYMTAB outside image\n"); ld_exit(127);
         }
-        if (main_lib->strtab && (!ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->strtab, 1) ||
-            (main_lib->strsz > LD_STRSZ_MAX) ||
-            (main_lib->strsz > 0 && !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->strtab, main_lib->strsz)))) {
+        /* FIXED (v4.14.0): P2-16 — DT_STRSZ is mandatory once DT_STRTAB is
+         * present; without it ld_str_ok()'s old fallback scanned a fixed
+         * LD_STRSZ_MAX window that might run past the image. */
+        if (main_lib->strtab && (main_lib->strsz == 0 ||
+            main_lib->strsz > LD_STRSZ_MAX ||
+            !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->strtab, 1) ||
+            !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->strtab, main_lib->strsz))) {
             ld_error("main DT_STRTAB outside image\n"); ld_exit(127);
         }
         if (main_lib->rela && main_lib->relasz > 0 &&
@@ -1447,6 +1493,12 @@ __attribute__((used)) static void ld_start(uint64_t *sp) {
         if (main_hash_nchain != 0) {
             main_lib->sym_count = main_hash_nchain;
         } else if (main_lib->symtab && main_lib->strtab) {
+            /* FIXED (v4.14.0): P2-16 — same dynsym/dynstr order check as the
+             * shared-library path; the old unsigned subtraction wrapped. */
+            if ((uint64_t)(uintptr_t)main_lib->strtab <=
+                (uint64_t)(uintptr_t)main_lib->symtab) {
+                ld_error("main dynsym/dynstr order invalid\n"); ld_exit(127);
+            }
             uint64_t diff = (uint64_t)(uintptr_t)main_lib->strtab -
                             (uint64_t)(uintptr_t)main_lib->symtab;
             main_lib->sym_count = diff / sizeof(Elf64_Sym);
@@ -1454,6 +1506,15 @@ __attribute__((used)) static void ld_start(uint64_t *sp) {
         if (main_lib->sym_count > LD_SYMTAB_MAX) {
             ld_error("main binary symbol table too large\n");
             ld_exit(127);
+        }
+        /* FIXED (v4.14.0): P2-16 — the main executable's whole dynsym array
+         * must fit in one PT_LOAD too (previously only the first entry was
+         * validated, while symbol lookups walked nchain entries). */
+        if (main_lib->symtab &&
+            (main_lib->sym_count > UINT64_MAX / sizeof(Elf64_Sym) ||
+             !ld_lib_contains(main_lib, (uint64_t)(uintptr_t)main_lib->symtab,
+                              main_lib->sym_count * sizeof(Elf64_Sym)))) {
+            ld_error("main DT_SYMTAB table outside image\n"); ld_exit(127);
         }
     }
 

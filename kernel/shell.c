@@ -42,6 +42,7 @@
 #include "syscall.h"
 #include "elf.h"
 #include "user.h"
+#include "shell.h"
 #include <string.h>
 #include <stddef.h>
 
@@ -61,6 +62,157 @@ extern void *elf_load_pie(const char *path, char *const argv[],
  * (audit D-8/S-D11).  The login name is stored here instead.
  */
 static char sh_session_user[32] = PROMPT_USER;
+
+/* ================================================================
+ * FIXED (v4.14.0): P0-3 — guest/root is a real DAC boundary.
+ *
+ * create_task() zero-fills a fresh task_struct, so every task it creates
+ * starts with euid == 0.  The kernel shell task is one of those tasks
+ * (main.c: create_task(shell_main)) and its built-ins call the VFS as
+ * `current`; the login name used to change only the prompt.  A guest could
+ * therefore rm/cp/touch/mkdir/rmdir/bigwrite root-owned files and
+ * `exec /shell` produced a full-root user task.
+ *
+ * The session identity now lives in sh_session_user and is applied to
+ * `current` for every shell action, then restored:
+ *
+ *   root : uid/euid/suid = 0, gid/egid/sgid = 0, fsuid/fsgid = 0
+ *   guest: uid/euid/suid = SHELL_UID_GUEST (1000),
+ *          gid/egid/sgid = SHELL_GID_GUEST (1000),
+ *          fsuid/fsgid = 1000, cap_effective = cap_permitted = 0
+ *
+ * All of uid/euid/suid (and gid/egid/sgid, fsuid/fsgid) are set so a guest
+ * cannot use the saved ids to seteuid(0) back, and the capability sets are
+ * emptied so the guest task carries no authority after the switch.  Nothing
+ * is persistent: sh_cred_restore_session() puts the shell's own (root,
+ * empty-cap) credentials back before it blocks in waitpid().
+ *
+ * This is what makes the existing VFS DAC checks (vfs_open/vfs_create/
+ * vfs_unlink/vfs_mkdir/vfs_rmdir/vfs_rename/vfs_dir_writable) bind the
+ * shell's rm/cp/touch/mkdir/rmdir/bigwrite, redirections, cat and friends:
+ * they all derive the caller's class from current->euid/egid.  Every task
+ * spawned by sh_spawn() is created while the session identity is applied
+ * and inherits it via create_user_task_from_entry() — there is no window in
+ * which it runs as euid 0.
+ *
+ * do_login() additionally calls sh_prepare_tmp_dir() in the root context
+ * (before any command): /tmp becomes 01777 so a guest has a scratch
+ * directory, while root-owned system files/directories stay 0755/0644 and
+ * remain off-limits to the guest through the same DAC checks.
+ * ================================================================ */
+struct sh_cred_saved {
+    uint32_t uid, euid, suid;
+    uint32_t gid, egid, sgid;
+    uint32_t fsuid, fsgid;
+    uint32_t groups[16];
+    int      ngroups;
+    uint32_t umask_value;
+    uint64_t cap_effective;
+    uint64_t cap_permitted;
+};
+
+static int sh_session_is_root(void) {
+    return strcmp(sh_session_user, "root") == 0;
+}
+
+/* Apply the logged-in session's identity to `current`, saving the previous
+ * credentials in @s.  Every call must be paired with
+ * sh_cred_restore_session(@s), on every return path.  The window may yield
+ * or block (e.g. a built-in handler waiting for console input); `current`
+ * is per-task, so tasks scheduled in the meantime keep their own
+ * credentials. */
+static void sh_cred_enter_session(struct sh_cred_saved *s) {
+    if (!s || !current) return;
+
+    s->uid  = current->uid;   s->euid = current->euid; s->suid = current->suid;
+    s->gid  = current->gid;   s->egid = current->egid; s->sgid = current->sgid;
+    s->fsuid = current->fsuid; s->fsgid = current->fsgid;
+    memcpy(s->groups, current->groups, sizeof(s->groups));
+    s->ngroups       = current->ngroups;
+    s->umask_value   = current->umask_value;
+    s->cap_effective = current->cap_effective;
+    s->cap_permitted = current->cap_permitted;
+
+    if (sh_session_is_root()) {
+        /* Root session: uid/gid 0 throughout.  The capability sets stay as
+         * the shell task was created (create_task() grants none). */
+        current->uid = current->euid = current->suid = (uint32_t)SHELL_UID_ROOT;
+        current->gid = current->egid = current->sgid = (uint32_t)SHELL_GID_ROOT;
+        current->fsuid = (uint32_t)SHELL_UID_ROOT;
+        current->fsgid = (uint32_t)SHELL_GID_ROOT;
+    } else {
+        current->uid = current->euid = current->suid = (uint32_t)SHELL_UID_GUEST;
+        current->gid = current->egid = current->sgid = (uint32_t)SHELL_GID_GUEST;
+        current->fsuid = (uint32_t)SHELL_UID_GUEST;
+        current->fsgid = (uint32_t)SHELL_GID_GUEST;
+        current->cap_effective = 0;
+        current->cap_permitted = 0;
+        current->umask_value   = 022;
+        current->ngroups       = 0;
+        memset(current->groups, 0, sizeof(current->groups));
+    }
+}
+
+static void sh_cred_restore_session(const struct sh_cred_saved *s) {
+    if (!s || !current) return;
+    current->uid  = s->uid;   current->euid = s->euid; current->suid = s->suid;
+    current->gid  = s->gid;   current->egid = s->egid; current->sgid = s->sgid;
+    current->fsuid = s->fsuid; current->fsgid = s->fsgid;
+    memcpy(current->groups, s->groups, sizeof(s->groups));
+    current->ngroups       = s->ngroups;
+    current->umask_value   = s->umask_value;
+    current->cap_effective = s->cap_effective;
+    current->cap_permitted = s->cap_permitted;
+}
+
+unsigned int shell_session_uid(void) {
+    return sh_session_is_root() ? SHELL_UID_ROOT : SHELL_UID_GUEST;
+}
+
+unsigned int shell_session_gid(void) {
+    return sh_session_is_root() ? SHELL_GID_ROOT : SHELL_GID_GUEST;
+}
+
+/* Did the last VFS call fail because the caller lacks authority?  The VFS
+ * stores EACCES/EPERM in current->t_errno; show that to the user instead
+ * of a generic "cannot ..." message. */
+static int sh_perm_denied(void) {
+    return current && (current->t_errno == EACCES || current->t_errno == EPERM);
+}
+
+/* Remove a shell-internal pipeline scratch file with the session's
+ * authority (never with the kernel shell's own root euid). */
+static void sh_session_unlink(const char *path) {
+    struct sh_cred_saved saved;
+    sh_cred_enter_session(&saved);
+    (void)vfs_unlink(path);
+    sh_cred_restore_session(&saved);
+}
+
+/*
+ * FIXED (v4.14.0): P0-3 — make /tmp a session scratch directory.
+ *
+ * Called from do_login() once the login has been accepted, while `current`
+ * is still the kernel shell's root context and before either session
+ * credential switch.  The VFS decides directory authority from
+ * inode->mode (vfs_access_bits()): 01777 gives the guest W|X on /tmp so
+ * userland programs can create their own files there, while root-owned
+ * system files elsewhere stay 0755/0644 and remain off-limits.
+ *
+ * vfs_chmod() stores only mode & 0777 (its mask drops 01000), so the sticky
+ * bit is applied to the in-memory inode after the chmod.  (The current VFS
+ * does not enforce the sticky bit itself; 01777 is stored conventionally.)
+ * Best-effort: a missing /tmp or a failed chmod never blocks login.
+ */
+static void sh_prepare_tmp_dir(void) {
+    if (!current || current->euid != 0) return;
+    (void)vfs_chmod("/tmp", 01777);
+    struct inode *ino = vfs_lookup_ref("/tmp");
+    if (!ino) return;
+    if (ino->is_dir)
+        ino->mode = (ino->mode & ~07777) | 01777;
+    vfs_iput(ino);
+}
 
 /*
  * FIXED (v4.7.2): constant-time comparison for the login hash and a wipe of
@@ -284,7 +436,11 @@ static const struct cmd_entry cmd_table[] = {
     { "kill",    do_kill,       "Send a signal to a process", 1 },
     { "la",      do_ls_cmd,     "Alias for ls -a" , 0 },
     { "ll",      do_ls_cmd,     "Alias for ls -l" , 0 },
-    { "lock",    do_lock_cmd,   "Lock the screen (lock [passphrase])" , 0 },
+    /* FIXED (v4.14.0): P2-20 — lock is root-only.  A guest could otherwise
+     * lock the console with a passphrase of its choosing and leave the next
+     * root user locked out (the passphrase is not an authentication
+     * boundary; root alone may start the lock screen). */
+    { "lock",    do_lock_cmd,   "Lock the screen (lock [passphrase])" , 1 },
     { "ls",      do_ls_cmd,     "List directory contents" , 0 },
     { "mem",     do_mem_cmd,    "Show memory usage" , 0 },
     { "mkdir",   do_mkdir_cmd,  "Create a directory" , 0 },
@@ -407,6 +563,16 @@ static struct file *sh_open_output(const char *path, int append) {
         struct inode *dir = vfs_lookup_ref(parent);
         if (!dir) return NULL;
         int ok = dir->is_dir && dir->ops && dir->ops->create;
+        /* FIXED (v4.14.0): P0-3 — creating a child entry requires W|X on
+         * the parent directory.  This helper used to call ops->create()
+         * directly and thereby bypassed the vfs_dir_writable() check that
+         * sys_open(O_CREAT) performs; the shell's `>`/`>>` redirection could
+         * therefore create files in a root-owned 0755 directory from a
+         * guest session.  Same check as vfs_mkdir()/sys_open(). */
+        if (ok && !vfs_dir_writable(dir)) {
+            if (current) current->t_errno = EACCES;
+            ok = 0;
+        }
         if (ok)
             ok = (dir->ops->create(dir, name, O_WRONLY | O_CREAT) >= 0);
         vfs_iput(dir);
@@ -422,6 +588,11 @@ static struct file *sh_open_output(const char *path, int append) {
         if (append) {
             f->offset = (off_t)f->inode->size;
         } else {
+            /* The vfs_open(path, O_WRONLY) above already enforced the
+             * inode's write permission for the current session, so the
+             * direct truncate op here is authorised (POSIX: O_TRUNC with
+             * O_WRONLY/O_RDWR requires write permission).  Do not call this
+             * helper without that open. */
             if (f->inode->ops && f->inode->ops->truncate)
                 (void)f->inode->ops->truncate(f->inode);
             f->offset = 0;
@@ -441,6 +612,13 @@ static int sh_touch_path(const char *abs) {
     struct inode *dir = vfs_lookup_ref(parent);
     if (!dir) return -1;
     int ok = dir->is_dir && dir->ops && dir->ops->create;
+    /* FIXED (v4.14.0): P0-3 — same directory-authority check as
+     * sh_open_output(): `touch`/`bigwrite` must not create an entry in a
+     * directory the caller is not allowed to write. */
+    if (ok && !vfs_dir_writable(dir)) {
+        if (current) current->t_errno = EACCES;
+        ok = 0;
+    }
     if (ok) ok = (dir->ops->create(dir, name, O_WRONLY | O_CREAT) >= 0);
     vfs_iput(dir);
     return ok ? 0 : -1;
@@ -606,16 +784,26 @@ static const char *sh_basename(const char *path) {
     return (*base) ? base : "user";
 }
 
-static int sh_spawn(const char *path, char *const argv[],
-                    const char *in_path, const char *out_path, int append,
-                    int background, int *pid_out) {
+/*
+ * Load the ELF and publish its task.  This runs in the caller's credential
+ * context; sh_spawn() below calls it with the logged-in session identity
+ * applied, so the redirection opens, the ELF/interpreter reads and the
+ * credential snapshot made by create_user_task_from_entry() are all those
+ * of the session (guest: uid 1000 / no capabilities), never the kernel
+ * shell task's euid 0.
+ */
+static int sh_spawn_load(const char *path, char *const argv[],
+                         const char *in_path, const char *out_path, int append) {
     struct file *fin = NULL;
     struct file *fout = NULL;
 
     if (in_path) {
         fin = vfs_open(in_path, 0);
         if (!fin) {
-            console_error_with_hint("cannot open input file", in_path);
+            if (sh_perm_denied())
+                console_error_with_hint("cannot open input file (permission denied)", in_path);
+            else
+                console_error_with_hint("cannot open input file", in_path);
             return -1;
         }
     }
@@ -623,7 +811,10 @@ static int sh_spawn(const char *path, char *const argv[],
         fout = sh_open_output(out_path, append);
         if (!fout) {
             if (fin) vfs_close(fin);
-            console_error_with_hint("cannot create output file", out_path);
+            if (sh_perm_denied())
+                console_error_with_hint("cannot create output file (permission denied)", out_path);
+            else
+                console_error_with_hint("cannot create output file", out_path);
             return -1;
         }
     }
@@ -681,6 +872,38 @@ static int sh_spawn(const char *path, char *const argv[],
         console_error_with_hint("exec failed", path);
         return -1;
     }
+    return pid;
+}
+
+static int sh_spawn(const char *path, char *const argv[],
+                    const char *in_path, const char *out_path, int append,
+                    int background, int *pid_out) {
+    struct sh_cred_saved saved;
+    int pid;
+
+    /*
+     * FIXED (v4.14.0): P0-3 — run the whole load under the session's
+     * credentials.  This covers the vfs_open() of the redirection files,
+     * sh_has_interp(), exec_elf_argv() and elf_load_pie() (including the
+     * ld.so interpreter reads) and, crucially,
+     * create_user_task_from_entry()'s credential snapshot.
+     *
+     * The child is created (and published by sched_start_task() inside
+     * create_user_task_from_entry()) BEFORE the credentials are restored:
+     * it inherits the guest identity from `current` and can never be
+     * scheduled as euid 0.  The restore happens as soon as sh_spawn_load()
+     * returns; the waitpid() below then runs with the credentials that were
+     * current on entry (root for a bare `/program` command, or the session
+     * identity when called from the `exec` built-in whose handler window is
+     * still open).  Every path out of sh_spawn_load() (success or failure)
+     * reaches the restore below; sh_spawn_load() neither blocks nor changes
+     * credentials itself.
+     */
+    sh_cred_enter_session(&saved);
+    pid = sh_spawn_load(path, argv, in_path, out_path, append);
+    sh_cred_restore_session(&saved);
+    if (pid < 0)
+        return -1;
 
     if (pid_out) *pid_out = pid;
     if (background) {
@@ -878,7 +1101,13 @@ static void tab_complete(void) {
          * open file (reference-safe) instead of walking a borrowed dentry
          * chain that another CPU may evict while we print. */
         static struct sh_dir_entry dent_buf[129];
+        /* FIXED (v4.14.0): P0-3 — tab completion is a VFS directory read on
+         * the shell task; do it with the session's credentials so it cannot
+         * list a directory the guest has no read permission for. */
+        struct sh_cred_saved saved;
+        sh_cred_enter_session(&saved);
         int total = sh_dir_entries(absdir, dent_buf, 129);
+        sh_cred_restore_session(&saved);
         if (total < 0) return;
         int truncated = (total > 128);
         if (truncated) total = 128;
@@ -1084,7 +1313,7 @@ static void do_help(void) {
     console_write("    free    - Display memory usage\n");
     console_write("    df      - Display disk space usage\n");
     console_write("    clear   - Clear screen\n");
-    console_write("    lock    - Lock screen\n");
+    console_write("    lock    - Lock screen (root only)\n");
     console_write("    theme   - Switch theme (dark|light|hc)\n");
     console_write("    a11y    - Accessibility (hc|motion)\n");
     console_write("    welcome - Show welcome message\n");
@@ -1346,6 +1575,15 @@ static void do_cat(const char *path) {
 
     /* Handle /proc/kmsg (CoolPotOS-inspired) */
     if (strcmp(path, "/proc/kmsg") == 0) {
+        /* FIXED (v4.14.0): P0-3 — /proc/kmsg is mode 0400 in procfs (audit
+         * P2-20).  This built-in shortcut reads the log ring directly,
+         * bypassing vfs_open()'s DAC check, so a guest could still read the
+         * kernel log.  The command runs with the session identity on
+         * current: only euid 0 (root session) may use the shortcut. */
+        if (!current || current->euid != 0) {
+            console_error_with_hint("cat: /proc/kmsg: permission denied", "root only");
+            return;
+        }
         extern int log_ring_read(char *buf, size_t size);
         char buf[512];
         int len = log_ring_read(buf, sizeof(buf));
@@ -1472,8 +1710,11 @@ static int shell_run_program(const char *what) {
     console_putc('\n');
 
     if (!shell_program_exists(path)) {
-        console_error_with_hint("exec: no such program",
-            "Type 'ls /' to list the embedded programs (hello, shell, ...)");
+        if (sh_perm_denied())
+            console_error_with_hint("exec: permission denied", path);
+        else
+            console_error_with_hint("exec: no such program",
+                "Type 'ls /' to list the embedded programs (hello, shell, ...)");
         return -1;
     }
 
@@ -1864,6 +2105,10 @@ static void do_a11y(const char *args) {
  * logged-in user, there is no password database to check against, and a reboot
  * clears it.  LIMITATIONS.md records that explicitly rather than implying
  * more.
+ *
+ * FIXED (v4.14.0): P2-20 — the dispatch entry for `lock` is root_only, so a
+ * guest session is refused with "permission denied (root only)" and cannot
+ * leave the next root user locked behind a passphrase of its choosing.
  * ================================================================ */
 static void do_lock(const char *secret) {
     char time_str[16];
@@ -2167,6 +2412,10 @@ static void do_login(void) {
         }
         sh_session_user[n] = '\0';
     }
+    /* FIXED (v4.14.0): P0-3 — both sessions get a usable /tmp scratch
+     * directory.  Runs as root before any session credential switch;
+     * best-effort, never blocks the login. */
+    sh_prepare_tmp_dir();
     console_write_ansi(LOGIN_SUCCESS_FG);
     console_write("  Welcome, ");
     console_write(line);
@@ -2231,7 +2480,10 @@ static void do_touch_cmd(const char *args) {
     char abs[256];
     if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
         sh_touch_path(abs) != 0) {
-        console_error_with_hint("touch: cannot create", args);
+        if (sh_perm_denied())
+            console_error_with_hint("touch: permission denied", abs);
+        else
+            console_error_with_hint("touch: cannot create", args);
         return;
     }
     console_write_ansi(SHELL_CMD_OK);
@@ -2251,7 +2503,10 @@ static void do_rm_cmd(const char *args) {
     char abs[256];
     if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
         vfs_unlink(abs) != 0) {
-        console_error_with_hint("rm: cannot remove", args);
+        if (sh_perm_denied())
+            console_error_with_hint("rm: permission denied", abs);
+        else
+            console_error_with_hint("rm: cannot remove", args);
         return;
     }
     console_write_ansi(SHELL_CMD_OK);
@@ -2293,7 +2548,10 @@ static void do_cp_cmd(const char *args) {
 
     struct file *fsrc = vfs_open(asrc, 0);
     if (!fsrc) {
-        console_error_with_hint("cp: source not found", asrc);
+        if (sh_perm_denied())
+            console_error_with_hint("cp: permission denied", asrc);
+        else
+            console_error_with_hint("cp: source not found", asrc);
         return;
     }
     /* FIXED (v4.6.0): RPT-S14.4 - the old code opened the destination
@@ -2302,7 +2560,10 @@ static void do_cp_cmd(const char *args) {
     struct file *fdst = sh_open_output(adst, 0);
     if (!fdst) {
         vfs_close(fsrc);
-        console_error_with_hint("cp: cannot create destination", adst);
+        if (sh_perm_denied())
+            console_error_with_hint("cp: permission denied", adst);
+        else
+            console_error_with_hint("cp: cannot create destination", adst);
         return;
     }
 
@@ -2677,7 +2938,10 @@ static void do_mkdir(const char *args) {
     char abs[256];
     if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
         vfs_mkdir(abs) != 0) {
-        console_error_with_hint("mkdir: cannot create", args);
+        if (sh_perm_denied())
+            console_error_with_hint("mkdir: permission denied", abs);
+        else
+            console_error_with_hint("mkdir: cannot create", args);
         return;
     }
     console_write_ansi(SHELL_CMD_OK);
@@ -2949,8 +3213,11 @@ static void do_rmdir_cmd(const char *args) {
     char abs[256];
     if (sh_abs_path(args, abs, sizeof(abs)) != 0 ||
         vfs_rmdir(abs) != 0) {
-        console_error_with_hint("rmdir: failed",
-                                "directory not empty, missing, or relative path escaped");
+        if (sh_perm_denied())
+            console_error_with_hint("rmdir: permission denied", abs);
+        else
+            console_error_with_hint("rmdir: failed",
+                                    "directory not empty, missing, or relative path escaped");
         return;
     }
     console_write_ansi(SHELL_CMD_OK);
@@ -3532,10 +3799,19 @@ static void big_cmd(const char *args, int writing) {
     for (const char *q = mib_s; *q >= '0' && *q <= '9'; q++) mib = mib * 10 + (*q - '0');
     if (mib <= 0 || mib > 4096) { console_write("big: bad size\n"); return; }
 
-    if (writing) (void)sh_touch_path(path);
+    if (writing) {
+        if (sh_touch_path(path) != 0 && sh_perm_denied()) {
+            console_write("bigwrite: permission denied\n");
+            return;
+        }
+    }
 
     struct file *f = vfs_open(path, writing ? 2 /* O_RDWR */ : 0);
-    if (!f) { console_write("big: open failed\n"); return; }
+    if (!f) {
+        if (sh_perm_denied()) console_write("big: permission denied\n");
+        else console_write("big: open failed\n");
+        return;
+    }
     f->offset = 0;
 
     uint8_t *buf = (uint8_t *)kmalloc(BIG_BLOCK);
@@ -3796,7 +4072,10 @@ static int sh_run_builtin_seg(const struct cmd_entry *ce, struct sh_seg *sg,
     if (in_path) {
         struct file *fi = vfs_open(in_path, 0);
         if (!fi || sh_redirect_current(0, fi) != 0) {
-            console_error_with_hint("cannot open input", in_path);
+            if (sh_perm_denied())
+                console_error_with_hint("cannot open input (permission denied)", in_path);
+            else
+                console_error_with_hint("cannot open input", in_path);
             if (saved_in >= 0) sh_restore_fd(0, saved_in);
             if (saved_out >= 0) sh_restore_fd(1, saved_out);
             return -1;
@@ -3806,7 +4085,10 @@ static int sh_run_builtin_seg(const struct cmd_entry *ce, struct sh_seg *sg,
     if (redirected_out) {
         struct file *fo = sh_open_output(out_path, append);
         if (!fo || sh_redirect_current(1, fo) != 0) {
-            console_error_with_hint("cannot create output", out_path);
+            if (sh_perm_denied())
+                console_error_with_hint("cannot create output (permission denied)", out_path);
+            else
+                console_error_with_hint("cannot create output", out_path);
             if (saved_in >= 0) sh_restore_fd(0, saved_in);
             if (saved_out >= 0) sh_restore_fd(1, saved_out);
             return -1;
@@ -3847,7 +4129,7 @@ static int sh_exec_segment(struct sh_seg *sg, const char *in_path,
     if (ce) {
         /* FIXED (v4.13.0): AUDIT-P1-4 — capability boundary between the
          * password-less guest account and root. */
-        if (ce->root_only && strcmp(sh_session_user, "root") != 0) {
+        if (ce->root_only && !sh_session_is_root()) {
             console_error_with_hint(sg->argv[0], "permission denied (root only)");
             return -1;
         }
@@ -3856,7 +4138,20 @@ static int sh_exec_segment(struct sh_seg *sg, const char *in_path,
             console_write("  (built-in: running in the foreground)\n");
             console_write_ansi(SGR_RESET);
         }
-        return sh_run_builtin_seg(ce, sg, in_path, out_path, append);
+        /*
+         * FIXED (v4.14.0): P0-3 — execute the built-in (including its
+         * redirection vfs_open()/sh_open_output() calls inside
+         * sh_run_builtin_seg()) with the logged-in session's credentials on
+         * `current`.  This is what makes the VFS DAC checks actually bind
+         * every built-in: rm/cp/touch/mkdir/rmdir/bigwrite, cat/head/tail/
+         * wc reads, `>`/`>>`/`<` redirection, ls, etc.  Restored on the
+         * single exit path below, success or failure.
+         */
+        struct sh_cred_saved saved;
+        sh_cred_enter_session(&saved);
+        int rc = sh_run_builtin_seg(ce, sg, in_path, out_path, append);
+        sh_cred_restore_session(&saved);
+        return rc;
     }
 
     char path[256];
@@ -3864,10 +4159,21 @@ static int sh_exec_segment(struct sh_seg *sg, const char *in_path,
         console_error_with_hint("exec: path too long", sg->argv[0]);
         return -1;
     }
-    if (!shell_program_exists(path)) {
-        console_error_with_hint("Command not found", sg->argv[0]);
-        console_write("  Type 'help' for available commands\n");
-        return -1;
+    {
+        /* The existence probe opens the file, so it must be a guest DAC
+         * check for a guest session too. */
+        struct sh_cred_saved saved;
+        sh_cred_enter_session(&saved);
+        int exists = shell_program_exists(path);
+        sh_cred_restore_session(&saved);
+        if (!exists) {
+            if (sh_perm_denied())
+                console_error_with_hint("exec: permission denied", path);
+            else
+                console_error_with_hint("Command not found", sg->argv[0]);
+            console_write("  Type 'help' for available commands\n");
+            return -1;
+        }
     }
 
     int pid = -1;
@@ -3933,7 +4239,18 @@ static int run_pipeline(const char *line) {
             outp = sg->outfile;
             append = sg->append;
         } else if (i < nseg - 1) {
-            int n = snprintf(tmp, sizeof(tmp), "/.shpipe%d_%d",
+            /* FIXED (v4.14.0): P0-3 — a guest pipeline's scratch file goes
+             * to /tmp (mode 01777, set at login by sh_prepare_tmp_dir()).
+             * The old "/.shpipe..." path is in the root-owned 0755 root
+             * directory, so with real guest credentials a guest pipeline
+             * could never create its intermediate file.  The root session
+             * keeps the historical "/.shpipe..." location (root's scratch
+             * must not land in a guest-writable directory).  Creation,
+             * reads and unlinks still go through the ordinary VFS DAC
+             * checks as the session (sh_open_output/sh_session_unlink),
+             * never as root. */
+            const char *tmpdir = sh_session_is_root() ? "/" : "/tmp/";
+            int n = snprintf(tmp, sizeof(tmp), "%s.shpipe%d_%d", tmpdir,
                              current ? current->pid : 0, i);
             if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
             outp = tmp;
@@ -3942,8 +4259,11 @@ static int run_pipeline(const char *line) {
         int bg = sg->background;
         int pid = -1;
         if (sh_exec_segment(sg, inp, outp, append, bg, &pid) != 0) {
-            if (prev[0]) vfs_unlink(prev);
-            if (tmp[0]) vfs_unlink(tmp);
+            /* FIXED (v4.14.0): P0-3 — scratch-file cleanup is a VFS
+             * mutation; run it with the session's authority, never with the
+             * kernel shell's own root euid. */
+            if (prev[0]) sh_session_unlink(prev);
+            if (tmp[0]) sh_session_unlink(tmp);
             return -1;
         }
         if (pid >= 0 && !bg) {
@@ -3953,7 +4273,7 @@ static int run_pipeline(const char *line) {
 
         /* The previous stage's temporary file is fully consumed. */
         if (prev[0]) {
-            vfs_unlink(prev);
+            sh_session_unlink(prev);
             prev[0] = '\0';
         }
         if (tmp[0]) {
@@ -3962,7 +4282,71 @@ static int run_pipeline(const char *line) {
             memcpy(prev, tmp, n + 1);
         }
     }
-    if (prev[0]) vfs_unlink(prev);
+    if (prev[0]) sh_session_unlink(prev);
+    return 0;
+}
+
+/* Set sh_session_user from a validated login name (kernel-internal test
+ * hooks only; the interactive path writes the name in do_login()). */
+static int sh_session_set_user(const char *user) {
+    if (!user) return -1;
+    if (strcmp(user, "root") != 0 && strcmp(user, "guest") != 0) return -1;
+    size_t n = 0;
+    while (user[n] && n < sizeof(sh_session_user) - 1) {
+        sh_session_user[n] = user[n];
+        n++;
+    }
+    sh_session_user[n] = '\0';
+    return 0;
+}
+
+/*
+ * FIXED (v4.14.0): P0-3 — kernel-internal selftest hooks.
+ *
+ * shell_exec_as(): run one kernel-shell command line under a chosen login
+ * session ("root" or "guest") through the real pipeline engine: the same
+ * root_only table, the same credential switch in sh_exec_segment()/
+ * sh_spawn(), the same VFS DAC path.  Used by kernel_selftest() to prove
+ * e.g. that a guest `rm /hello` is refused while the file survives and that
+ * the root session can still remove a file.  Returns run_pipeline()'s
+ * result (0 = command accepted, -1 = refused/failed).
+ *
+ * shell_spawn_as(): spawn @path as the named session WITHOUT waiting and
+ * return the child's pid.  Lets the selftest inspect the child's
+ * uid/euid/suid/fsuid/capability fields (they are inherited from current in
+ * create_user_task_from_entry() before the child is published) and then
+ * waitpid() it; `exec /hello` is a harmless child to use.
+ *
+ * Neither function is reachable from user space: they are not in any
+ * syscall table.  The previous session name is restored on every return
+ * path.
+ */
+int shell_exec_as(const char *user, const char *line) {
+    if (!line) return -1;
+    char saved[sizeof(sh_session_user)];
+    memcpy(saved, sh_session_user, sizeof(saved));
+    if (sh_session_set_user(user) != 0) return -1;
+
+    int rc = run_pipeline(line);
+    memcpy(sh_session_user, saved, sizeof(saved));
+    return rc;
+}
+
+int shell_spawn_as(const char *user, const char *path, int *pid_out) {
+    if (!path || !pid_out) return -1;
+    char saved[sizeof(sh_session_user)];
+    memcpy(saved, sh_session_user, sizeof(saved));
+    if (sh_session_set_user(user) != 0) return -1;
+
+    char *argv1[2] = { (char *)path, NULL };
+    struct sh_cred_saved cred;
+    sh_cred_enter_session(&cred);
+    int pid = sh_spawn_load(path, argv1, NULL, NULL, 0);
+    sh_cred_restore_session(&cred);
+
+    memcpy(sh_session_user, saved, sizeof(saved));
+    if (pid < 0) return -1;
+    *pid_out = pid;
     return 0;
 }
 

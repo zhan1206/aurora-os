@@ -266,6 +266,15 @@ void journal_fault_injection_test(void);
  */
 void journal_crash_test(void);
 
+/*
+ * FIXED (v4.14.0): P2-12 — park/restore the live journal singleton around
+ * self-tests so they cannot hijack the root filesystem's WAL.
+ * P0-2/P1-5 — regression test for the real journal_init() dirty-boot path.
+ */
+void journal_test_isolate(void);
+void journal_test_restore(void);
+int  journal_boot_recovery_test(void);
+
 #endif /* JOURNAL_H */
 
 /* FIXED (v4.13.0): AUDIT-P2-26 — journal state queries used by ext2's

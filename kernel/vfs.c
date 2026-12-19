@@ -397,12 +397,19 @@ int vfs_list_mounts(char *buf, size_t size) {
         struct super_block *sb = g_mounts[i].sb;
         const char *fs = (sb && sb->fs_name) ? sb->fs_name : "unknown";
         const char *dev = strcmp(g_mounts[i].path, "/") == 0 ? "rootfs" : fs;
-        int n = 0;
         char line[160];
-        n += snprintf(line + n, sizeof(line) - (size_t)n, "%s %s %s rw 0 0\n",
-                      dev, g_mounts[i].path, fs);
+        /* FIXED (v4.14.0): P2-11 — snprintf() returns the length the whole
+         * line WOULD have needed, not the number of bytes stored.  The old
+         * code fed that value straight into the copy loop below, so a line
+         * longer than 159 bytes made it read past the end of this stack
+         * buffer.  Clamp the usable length to what was actually written. */
+        int n = snprintf(line, sizeof(line), "%s %s %s rw 0 0\n",
+                         dev, g_mounts[i].path, fs);
         if (n <= 0) continue;
-        for (int k = 0; k < n && len + 1 < size; k++) buf[len++] = line[k];
+        size_t line_len = (size_t)n;
+        if (line_len >= sizeof(line)) line_len = sizeof(line) - 1;
+        for (size_t k = 0; k < line_len && len + 1 < size; k++)
+            buf[len++] = line[k];
     }
     buf[len] = '\0';
     return (int)len;
@@ -496,6 +503,20 @@ int vfs_mount(const char *path, struct super_block *sb) {
     }
     struct dentry *parent_dentry = parent_inode->dentry;
 
+    /* FIXED (v4.14.0): P1-2 / hardening — vfs_lookup_ref() pins the parent
+     * INODE, not its dentry.  dentry_alloc() below runs the LRU evictor
+     * while this function still needs parent_dentry as the new dentry's
+     * parent and child-list anchor; without a dentry reference the evictor
+     * could free it (positive, no children yet, refcount == 1) and the
+     * mount would link the new dentry under freed memory.  Pin the parent
+     * dentry across the mount; after dentry_add_child() the child link
+     * keeps it non-evictable on its own. */
+    int parent_dentry_pinned = 0;
+    if (parent_dentry->refcount < 0x7FFFFFFF) {
+        parent_dentry->refcount++;
+        parent_dentry_pinned = 1;
+    }
+
     /* Check if already mounted.  A stale NEGATIVE dentry (a cached lookup
      * miss from before the filesystem was mounted) must not block the
      * mount forever: drop it and create the real mount point.  Anything
@@ -507,23 +528,44 @@ int vfs_mount(const char *path, struct super_block *sb) {
                          existing->refcount <= 1 &&
                          !(existing->flags & DENTRY_FLAG_MOUNT));
         if (!evictable) {
+            if (parent_dentry_pinned && parent_dentry->refcount > 0)
+                parent_dentry->refcount--;
             vfs_unlock();
             vfs_iput(parent_inode);
             log_printf(LOG_LEVEL_WARN, "VFS: mount point '%s' already exists\n", path);
             return -1;
         }
-        /* FIXED (v4.6.0): RPT-§10.1 — negative dentry no longer blocks mount */
-        lru_del(existing);
+        /* FIXED (v4.14.0): P1-2 — a negative dentry may still own cached
+         * children (lookup("/a/b") cached "b" under "a", then unlink +
+         * rmdir invalidated "a" without trimming its subtree).  Freeing
+         * such a dentry here left every child's ->parent pointing at freed
+         * heap (UAF when the child is later evicted or ".." is walked).
+         * Use the same policy as vfs_dentry_evict_locked(): never free a
+         * node that still has children.  Unlink it from the parent's child
+         * list so the new mount dentry can take the name, but keep the
+         * retired node in the LRU; the evictor reclaims the leaves first
+         * and then this node once it has no children left.  Its children's
+         * ->parent therefore keeps pointing at a live dentry throughout. */
         dentry_remove_child(existing);
-        if (existing->name) kfree((void *)existing->name);
-        kfree(existing);
-        dentry_total--;
-        dentry_evicted++;
+        if (existing->child != NULL) {
+            log_printf(LOG_LEVEL_WARN,
+                       "VFS: mount point '%s': retired stale negative dentry "
+                       "with cached children\n", path);
+        } else {
+            /* FIXED (v4.6.0): RPT-§10.1 — negative dentry no longer blocks mount */
+            lru_del(existing);
+            if (existing->name) kfree((void *)existing->name);
+            kfree(existing);
+            dentry_total--;
+            dentry_evicted++;
+        }
     }
 
     /* Create dentry for the mount point */
     struct dentry *mount_dentry = dentry_alloc(mount_name, parent_dentry);
     if (!mount_dentry) {
+        if (parent_dentry_pinned && parent_dentry->refcount > 0)
+            parent_dentry->refcount--;
         vfs_unlock();
         vfs_iput(parent_inode);
         return -1;
@@ -543,6 +585,8 @@ int vfs_mount(const char *path, struct super_block *sb) {
 
     /* Add to parent's children */
     dentry_add_child(parent_dentry, mount_dentry);
+    if (parent_dentry_pinned && parent_dentry->refcount > 0)
+        parent_dentry->refcount--;
     vfs_unlock();
 
     vfs_iput(parent_inode);
@@ -1411,6 +1455,31 @@ int vfs_mkdir(const char *path) {
     return ret;
 }
 
+/*
+ * FIXED (v4.14.0): P2-10 — persistent-symlink capability.
+ *
+ * A symlink in this VFS is an inode carrying ->symlink_target; lookup and
+ * readlink consume that field, nothing on disk does.  Only ramfs/tmpfs
+ * keep the inode inside a filesystem-owned node ("embedded" inode,
+ * heap_allocated == 0) and hand the SAME object back from every lookup,
+ * so the target survives dentry eviction and re-lookup.  The ext2 and
+ * FAT32 drivers rebuild a fresh heap inode from on-disk metadata on every
+ * lookup and never store or read symlink_target (neither has a
+ * symlink-create operation): tagging their transient inode used to leave
+ * an empty regular file on disk, which silently became the "link" once
+ * the dentry was evicted or the system rebooted.  The frozen file_ops
+ * table has no capability bit, so the inode lifetime flag is the
+ * discriminator here: embedded inodes belong to the filesystem and are
+ * returned again after eviction; heap-allocated inodes are per-lookup
+ * copies.
+ *
+ * Disk filesystems therefore fail vfs_symlink() with -EOPNOTSUPP until
+ * their own inode operations can really write and read back the target.
+ */
+static int vfs_fs_supports_symlink(const struct inode *dir) {
+    return dir && dir->ops && !dir->heap_allocated;
+}
+
 /* ================================================================
  * vfs_symlink — create a symbolic link.
  *
@@ -1424,10 +1493,16 @@ int vfs_mkdir(const char *path) {
  * created through the parent directory's create op exactly like a regular
  * file and then tagged.
  *
+ * FIXED (v4.14.0): P2-10 — only filesystems whose lookup returns the same
+ * inode (and therefore the persisted ->symlink_target) after a dentry
+ * eviction may create links; the others report EOPNOTSUPP instead of
+ * silently producing an empty regular file.  See
+ * vfs_fs_supports_symlink() above.
+ *
  * @target/@tlen: target path in KERNEL memory (callers copy from user
  * space first); @tlen excludes the NUL.
  * Returns 0 on success, -1 with errno set (EEXIST/ENOENT/ENOTDIR/EROFS/
- * ENOSPC/ENAMETOOLONG).
+ * ENOSPC/ENAMETOOLONG/EOPNOTSUPP).
  * ================================================================ */
 int vfs_symlink(const char *target, int tlen, const char *linkpath) {
     if (!target || tlen < 0 || !linkpath || linkpath[0] != '/') {
@@ -1471,6 +1546,11 @@ int vfs_symlink(const char *target, int tlen, const char *linkpath) {
     if (!parent->ops || !parent->ops->create) {
         vfs_iput(parent);
         vfs_set_errno(EROFS);
+        return -1;
+    }
+    if (!vfs_fs_supports_symlink(parent)) {
+        vfs_iput(parent);
+        vfs_set_errno(EOPNOTSUPP);
         return -1;
     }
     int ret = parent->ops->create(parent, name, O_WRONLY | O_CREAT);

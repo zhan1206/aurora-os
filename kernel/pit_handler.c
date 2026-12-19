@@ -167,6 +167,13 @@ void pit_irq_c_handler(void *rsp) {
                          * wakeup entry (idempotent, takes rq->lock itself). */
                         if (wake_count < PIT_WAKE_BATCH) {
                             t->sleep_until = 0;
+                            /* FIXED (v4.14.0): audit P2-23 — pin the task
+                             * with a reference taken while rq->lock is held.
+                             * The wake itself still happens outside the lock
+                             * (task_wakeup() takes rq->lock), and the bare
+                             * pointer could otherwise be woken, exited and
+                             * reaped by another CPU before we reach it. */
+                            task_get(t);
                             wake_list[wake_count++] = t;
                         } else {
                             /* Batch full: retry next tick, count stays. */
@@ -185,6 +192,7 @@ void pit_irq_c_handler(void *rsp) {
             log_printf(LOG_LEVEL_ERR, "pit: rq scan hit bad task pointer, stopping\n");
         }
         for (int i = 0; i < wake_count; i++) {
+            struct task_struct *t = wake_list[i];
             /* Another CPU (signal delivery / pipe wakeup) may have woken
              * the task between our unlock and this loop.  In that case
              * task_wakeup() is a no-op AND the sleepers count must stay
@@ -192,10 +200,17 @@ void pit_irq_c_handler(void *rsp) {
              * performed the wake.  A stale positive count is harmless (the
              * scan just runs), while an underflow would disable the sleep
              * scan entirely. */
-            if (wake_list[i]->state != TASK_BLOCKED) continue;
-            task_wakeup(wake_list[i]);
-            sleepers_dec();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
-            sched_mark_resched();
+            if (t->state == TASK_BLOCKED) {
+                task_wakeup(t);
+                sleepers_dec();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
+                sched_mark_resched();
+            }
+            /* FIXED (v4.14.0): audit P2-23 — drop the pin taken under
+             * rq->lock.  sched_task_put_irq() decrements synchronously and
+             * defers task_free() to task context if this was the last
+             * reference; a plain task_put() here could run the whole
+             * VFS/page-table teardown inside the timer IRQ. */
+            sched_task_put_irq(t);
         }
     }
 

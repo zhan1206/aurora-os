@@ -11,7 +11,7 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      13
+#define AURORAOS_MINOR      14
 #define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
@@ -136,8 +136,20 @@
  * for (fs lookup dual-write, the fs.h/fat32.h reshape, the seven emit_dirent
  * copies, the ECDSA/ASN.1/RFC-6979 hardening) remain registered as open work
  * in LIMITATIONS.md rather than being claimed as done.
- * Source annotations for this batch read "FIXED (v4.12.0)". */
-#define AURORAOS_VERSION    "AuroraOS v4.13.0"
+ * Source annotations for this batch read "FIXED (v4.12.0)".
+ * v4.14.0 is the first-release repair batch driven by the 2026-12-19
+ * "首发正式版·终极审查报告" (4 P0 blockers, 10 P1 items and the key P2
+ * findings, plus the release-process hygiene items).  The four P0 fixes
+ * are the journal commit-record stack over-read, the dead journal dirty
+ * recovery path, the guest/root privilege boundary (guest sessions now
+ * really run as uid 1000 with no capabilities) and the missing FPU restore
+ * on a task's first run.  The per-item list lives in CHANGELOG.md; what is
+ * still open is registered in LIMITATIONS.md.  The same batch corrects the
+ * UEFI/ISO GRUB video path, pins squashfs/ISO timestamps, fixes the stale
+ * serial-build comment and brings version.h / README / CHANGELOG back into
+ * agreement on v4.14.0.
+ * Source annotations for this batch read "FIXED (v4.14.0)". */
+#define AURORAOS_VERSION    "AuroraOS v4.14.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

@@ -403,8 +403,17 @@ long sys_shmat(int shmid, const void *shmaddr, int shmflg) {
     return (long)map_va;
 }
 
-/* Unmap an attach and free its accounting.  Caller holds shm_lock. */
-static void shm_detach(struct shm_attach *att, struct shm_attach *prev) {
+/* Unmap an attach and free its accounting.  Caller holds shm_lock.
+ * Returns 1 when this call dropped the segment's last attach reference
+ * (nattch went 1 -> 0), 0 otherwise.
+ *
+ * FIXED (v4.14.0): P1-3 (same pattern as sysv_ipc_exit) — att->seg is
+ * expected to be non-NULL, but the old code mixed `att->seg &&` guards
+ * with an unconditional att->seg->nattch--.  Guard every segment access
+ * consistently and only report a real 1 -> 0 transition; a count that is
+ * already zero is not proof that this record was the last owner. */
+static int shm_detach(struct shm_attach *att, struct shm_attach *prev) {
+    struct shm_segment *seg = att->seg;
     for (uint32_t i = 0; i < att->num_pages; i++) {
         unmap_page(att->task->cr3, att->va + (uint64_t)i * PAGE_SIZE);
     }
@@ -413,8 +422,8 @@ static void shm_detach(struct shm_attach *att, struct shm_attach *prev) {
      * FIXED (v4.11.0): P0-5 closure — only after the unmaps above have been
      * confirmed on every CPU; otherwise the references are leaked on purpose
      * (a leak can never be a UAF). */
-    if (att->seg && att->seg->pages)
-        shm_tlb_confirmed_putrefs(att->seg->pages, att->num_pages, "shmdt");
+    if (seg && seg->pages)
+        shm_tlb_confirmed_putrefs(seg->pages, att->num_pages, "shmdt");
 
     /* Unlink the exact VMA for this attach. */
     spin_lock(&att->task->vma_lock);
@@ -426,11 +435,25 @@ static void shm_detach(struct shm_attach *att, struct shm_attach *prev) {
     }
     spin_unlock(&att->task->vma_lock);
 
-    att->seg->nattch--;
-    att->seg->dtime = perf.uptime_ticks;
+    int last = 0;
+    if (seg) {
+        if (seg->nattch > 0) {
+            seg->nattch--;
+            last = (seg->nattch == 0);
+        } else {
+            log_printf(LOG_LEVEL_WARN,
+                       "shmdt: segment %d nattch already zero (attach %p)\n",
+                       seg->id, (void *)att);
+        }
+        seg->dtime = perf.uptime_ticks;
+    } else {
+        log_printf(LOG_LEVEL_WARN, "shmdt: attach %p has no segment\n",
+                   (void *)att);
+    }
 
     if (prev) prev->next = att->next; else shm_attach_list = att->next;
     kfree(att);
+    return last;
 }
 
 long sys_shmdt(const void *shmaddr) {
@@ -445,8 +468,8 @@ long sys_shmdt(const void *shmaddr) {
     if (!att) { spin_unlock(&shm_lock); current->t_errno = EINVAL; return -1; }
 
     struct shm_segment *seg = att->seg;
-    shm_detach(att, prev);
-    if (seg->nattch == 0 && seg->deleted)
+    int last = shm_detach(att, prev);
+    if (seg && last && seg->deleted)
         shm_release_segment(seg);
 
     spin_unlock(&shm_lock);
@@ -530,6 +553,7 @@ void sysv_ipc_exit(struct task_struct *t) {
         struct shm_attach *next = att->next;
         if (att->task == t) {
             struct shm_segment *seg = att->seg;
+            int last = 0;
             /* Clear the caller's PTEs only; the physical pages belong to
              * the segment and are freed at shm_release_segment().
              * FIXED (v4.6.0): RPT-§4.5 — release the mapping reference of
@@ -539,14 +563,36 @@ void sysv_ipc_exit(struct task_struct *t) {
                 unmap_page(t->cr3, att->va + (uint64_t)i * PAGE_SIZE);
             }
             /* FIXED (v4.11.0): P0-5 closure — same policy as shm_detach(). */
-            if (seg && seg->pages)
-                shm_tlb_confirmed_putrefs(seg->pages, att->num_pages,
-                                          "exit");
-            seg->nattch--;
-            seg->dtime = perf.uptime_ticks;
+            /* FIXED (v4.14.0): P1-3 — seg used to be NULL-checked only for
+             * the page-reference drop and then dereferenced unconditionally
+             * by seg->nattch--.  Keep ALL segment access under one null
+             * check: a NULL/corrupt attach still has its PTEs unmapped and
+             * its record unlinked and freed, but it cannot write nattch or
+             * trigger a segment release. */
+            if (seg) {
+                if (seg->pages)
+                    shm_tlb_confirmed_putrefs(seg->pages, att->num_pages,
+                                              "exit");
+                if (seg->nattch > 0) {
+                    seg->nattch--;
+                    last = (seg->nattch == 0);
+                } else {
+                    log_printf(LOG_LEVEL_WARN,
+                               "sysv_ipc_exit: segment %d nattch already zero "
+                               "(attach %p)\n", seg->id, (void *)att);
+                }
+                seg->dtime = perf.uptime_ticks;
+            } else {
+                log_printf(LOG_LEVEL_WARN,
+                           "sysv_ipc_exit: attach %p has no segment\n",
+                           (void *)att);
+            }
             if (prev) prev->next = next; else shm_attach_list = next;
             kfree(att);
-            if (seg->nattch == 0 && seg->deleted)
+            /* Only release on a real 1 -> 0 transition: if nattch was
+             * already zero, other attach records may still reference the
+             * segment and freeing it here would be a UAF. */
+            if (seg && last && seg->deleted)
                 shm_release_segment(seg);
         } else {
             prev = att;

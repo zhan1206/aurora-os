@@ -102,14 +102,25 @@ static struct file_ops ramfs_dir_ops;
  * Inode initialization / release (v4.6.0 inode reference protocol)
  * ================================================================ */
 
-/* Fill a fresh node's inode.  The caller owns the creation reference. */
+/*
+ * Fill a fresh node's inode.  The caller owns the creation reference.
+ *
+ * FIXED (v4.14.0): P0-3 — @uid/@gid are explicit.  New namespace objects
+ * created by a process take the caller's filesystem ids (fsuid/fsgid), while
+ * the root directory and kernel-embedded files stay root-owned (0/0).  The
+ * VFS DAC checks (vfs_access_bits) compare against these fields, so leaving
+ * them zero made every guest-created file/directory root-owned and denied
+ * the guest access to its own /tmp entries.
+ */
 static void ramfs_inode_init(struct ramfs_node *n, const char *name,
-                             int is_dir) {
+                             int is_dir, uint32_t uid, uint32_t gid) {
     n->inode.name     = name;
     n->inode.priv     = n;
     n->inode.ops      = is_dir ? &ramfs_dir_ops : &ramfs_file_ops;
     n->inode.is_dir   = is_dir;
     n->inode.mode     = is_dir ? 0755 : 0644;
+    n->inode.uid      = (int)uid;
+    n->inode.gid      = (int)gid;
     n->inode.nlink    = is_dir ? 2 : 1;
     n->inode.refcount = 1;               /* creation / directory-tree ref */
     n->inode.dev      = RAMFS_DEV_ID;
@@ -226,6 +237,9 @@ static int ramfs_create_file(struct inode *dir, const char *name, int flags) {
     (void)flags;
     struct ramfs_node *head = (struct ramfs_node *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+    /* FIXED (v4.14.0): P0-3 — the new file belongs to the creating task. */
+    uint32_t owner_uid = current ? current->fsuid : 0;
+    uint32_t owner_gid = current ? current->fsgid : 0;
 
     spin_lock(&ramfs_lock);
 
@@ -247,7 +261,7 @@ static int ramfs_create_file(struct inode *dir, const char *name, int flags) {
     if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
     strcpy(name_copy, name);
 
-    ramfs_inode_init(n, name_copy, 0);
+    ramfs_inode_init(n, name_copy, 0, owner_uid, owner_gid);
     n->data         = NULL;
 
     /* Insert at head of directory children list */
@@ -343,6 +357,9 @@ static ssize_t ramfs_write(struct file *filp, const void *buf, size_t count,
 static int ramfs_mkdir(struct inode *dir, const char *name) {
     struct ramfs_node *head = (struct ramfs_node *)dir->priv;
     if (!head || !head->inode.is_dir || !name) return -1;
+    /* FIXED (v4.14.0): P0-3 — the new directory belongs to the creator. */
+    uint32_t owner_uid = current ? current->fsuid : 0;
+    uint32_t owner_gid = current ? current->fsgid : 0;
 
     spin_lock(&ramfs_lock);
 
@@ -364,7 +381,7 @@ static int ramfs_mkdir(struct inode *dir, const char *name) {
     if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
     strcpy(name_copy, name);
 
-    ramfs_inode_init(n, name_copy, 1);
+    ramfs_inode_init(n, name_copy, 1, owner_uid, owner_gid);
     n->children     = NULL;
 
     /* Insert at head of directory children list */
@@ -471,6 +488,39 @@ static int ramfs_rmdir(struct inode *dir, const char *name) {
     return 0;
 }
 
+/*
+ * FIXED (v4.14.0): P1-9 — is @target a directory inside @root's subtree?
+ *
+ * The old rename cycle check walked the caller-visible dentry parent chain
+ * without any lock: dentry eviction could free the next link while it was
+ * being followed (UAF read), and a newdir whose dentry had already been
+ * detached (newdir->dentry == NULL) silently skipped the check and allowed
+ * a directory to be moved into its own subtree (fail-open).
+ *
+ * ramfs_lock already serializes every mutation of the children lists (this
+ * is the lock the rename itself runs under), so the filesystem's own tree is
+ * the authoritative, race-free structure to inspect.  Walking children
+ * downward needs no dentry and no vfs_lock (which is private to vfs.c and
+ * not exported).  The depth bound is the VFS path component limit: anything
+ * deeper cannot be named by a path, and hitting the bound is treated as
+ * "contains" so the caller refuses the rename (fail-closed) rather than
+ * recursing without bound.  Caller must hold ramfs_lock.
+ */
+#define RAMFS_MAX_DIR_DEPTH 64
+static int ramfs_subtree_contains(struct ramfs_node *root,
+                                  struct ramfs_node *target, int depth) {
+    if (!root || !target) return 1;             /* no proven absence */
+    if (root == target) return 1;
+    if (depth >= RAMFS_MAX_DIR_DEPTH) return 1;  /* fail closed */
+    for (struct ramfs_node *c = root->children; c; c = c->next) {
+        if (c == target) return 1;
+        if (c->inode.is_dir &&
+            ramfs_subtree_contains(c, target, depth + 1))
+            return 1;
+    }
+    return 0;
+}
+
 /* ================================================================
  * ramfs_rename: rename/move an entry within one ramfs instance
  *
@@ -529,19 +579,20 @@ static int ramfs_rename(struct inode *olddir, const char *oldname,
         return -1;
     }
 
-    /* Refuse moving a directory into its own subtree (would detach the
-     * subtree from the namespace and make the walk loop).  The parent
-     * chain lives on the dentries: newdir is inside moved iff walking
-     * newdir's dentry ancestors reaches moved's inode. */
+    /*
+     * Refuse moving a directory into its own subtree (would detach the
+     * subtree from the namespace and make the walk loop).
+     * FIXED (v4.14.0): P1-9 — check the authoritative children tree under
+     * ramfs_lock (see ramfs_subtree_contains) instead of following dentry
+     * parent pointers without a lock.  A missing dentry is refused
+     * explicitly (fail-closed) rather than letting the check be skipped.
+     */
     if (moved->inode.is_dir) {
-        struct dentry *d = newdir->dentry;
-        while (d) {
-            if (d->inode == &moved->inode) {
-                spin_unlock(&ramfs_lock);
-                kfree(name_copy);
-                return -1;
-            }
-            d = d->parent;
+        if (newdir->dentry == NULL ||
+            ramfs_subtree_contains(moved, newh, 0)) {
+            spin_unlock(&ramfs_lock);
+            kfree(name_copy);
+            return -1;
         }
     }
 
@@ -789,7 +840,8 @@ struct super_block *ramfs_create(void) {
     struct ramfs_node *head = (struct ramfs_node *)kmalloc(sizeof(*head));
     if (!head) return NULL;
     memset(head, 0, sizeof(*head));
-    ramfs_inode_init(head, "", 1);   /* root: static name, tree reference */
+    /* Root of the filesystem: kernel-owned (uid/gid 0), never the caller. */
+    ramfs_inode_init(head, "", 1, 0, 0);   /* root: static name, tree reference */
     head->inode.nlink = 2;  /* P1-NLINK: "." self-link (+ ".." counted on parent) */
     head->next = NULL;
 
@@ -866,7 +918,8 @@ int ramfs_add_file(const char *name, const char *content) {
     if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
     strcpy(name_copy, basename);
 
-    ramfs_inode_init(n, name_copy, 0);
+    /* Kernel-embedded / boot-injected image files remain root-owned. */
+    ramfs_inode_init(n, name_copy, 0, 0, 0);
     n->inode.size = content_len;
     n->data = (char *)kmalloc(want);
     if (!n->data) {
@@ -934,7 +987,8 @@ int ramfs_add_file_data(const char *name, const void *data, size_t size) {
     if (!name_copy) { kfree(n); spin_unlock(&ramfs_lock); return -1; }
     strcpy(name_copy, basename);
 
-    ramfs_inode_init(n, name_copy, 0);
+    /* Kernel-embedded / boot-injected image files remain root-owned. */
+    ramfs_inode_init(n, name_copy, 0, 0, 0);
     n->inode.size = size;
     n->data = (char *)kmalloc(size);
     if (!n->data) {
