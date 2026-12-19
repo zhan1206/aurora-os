@@ -1,7 +1,9 @@
 /*
  * rbtree.h - Red-Black Tree for scheduler vruntime ordering
  *
- * Implements a standard left-leaning red-black tree keyed by uint64_t
+ * Implements a standard (CLRS) red-black tree keyed by uint64_t.  It is NOT a
+ * left-leaning red-black tree (FIXED (v4.13.0): P3 #9 — the old header claimed
+ * LLRB, but the rotations/colours follow plain CLRS rules)
  * (vruntime). Used by the scheduler to find the task with the smallest
  * virtual runtime in O(log n) time.
  *

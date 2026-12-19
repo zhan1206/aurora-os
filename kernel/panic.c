@@ -710,7 +710,7 @@ void crash_dump_write_to_disk(const char *reason) {
     /* Try to write to /tmp/crash.dmp.  Best effort: if the VFS is the
      * thing that panicked this may block, but the serial dump above has
      * already been emitted. */
-    struct file *fd = vfs_open("/tmp/crash.dmp", O_CREAT | O_WRONLY);
+    struct file *fd = vfs_open("/tmp/crash.dmp", O_CREAT | O_WRONLY | O_TRUNC);  /* FIXED (v4.13.0): P3 #3 — no trailing stale bytes */
     if (fd) {
         vfs_write(fd, g_crash_dump_buf, g_crash_dump_len);
         vfs_close(fd);

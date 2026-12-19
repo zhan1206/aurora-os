@@ -378,7 +378,7 @@ static int exception_signal_for_vector(uint64_t vector) {
         case 16: return SIGFPE;   /* #MF x87 floating point      */
         case 19: return SIGFPE;   /* #XM SIMD floating point     */
         case 6:  return SIGILL;   /* #UD invalid opcode          */
-        case 4:  return SIGSEGV;  /* #OF overflow (INT0)         */
+        case 4:  return SIGFPE;   /* FIXED (v4.13.0): P3 #2 — #OF overflow must raise SIGFPE (POSIX) */
         case 5:  return SIGSEGV;  /* #BR bound range exceeded    */
         case 11: return SIGSEGV;  /* #NP segment not present     */
         case 12: return SIGSEGV;  /* #SS stack-segment fault     */

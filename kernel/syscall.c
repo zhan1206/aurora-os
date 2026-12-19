@@ -247,11 +247,10 @@ long sys_read(int fd, void *buf, size_t count) {
 
         struct file *filp = fd_get_file(current, fd);
         if (!filp) { current->t_errno = EBADF; return -1; }
-        /* FIXED (v4.5.0): P0-25 — SMAP: wrap the raw user pointer handed
-         * to the file backends with stac()/clac(). */
-        stac();
+        /* FIXED (v4.13.0): AUDIT-P2-15 — no wide STAC window here anymore:
+         * vfs_read() stages user buffers through its page-safe iobuf path
+         * (vfs_copy_*_safe -> ucopy_*, which brackets only the actual copy). */
         long r = (long)vfs_read(filp, buf, count);
-        clac();
         /* FIXED (v4.13.0): AUDIT-P0-1 — drop the reference taken by
          * fd_get_file() (pairs with the slot lookup under fd_create_lock). */
         fd_put_file(filp);
@@ -400,10 +399,8 @@ long sys_write(int fd, const void *buf, size_t count) {
         if ((filp->flags & O_APPEND) && filp->inode) {
             filp->offset = (off_t)filp->inode->size;
         }
-        /* FIXED (v4.5.0): P0-25 — SMAP wrap (same rationale as sys_read) */
-        stac();
+        /* FIXED (v4.13.0): AUDIT-P2-15 — see sys_read (no wide STAC). */
         long wr = (long)vfs_write(filp, buf, count);
-        clac();
         /* FIXED (v4.13.0): AUDIT-P0-1 — drop the pinned reference. */
         fd_put_file(filp);
         return wr;
@@ -666,9 +663,7 @@ static long sys_getdents(int fd, void *dirp, size_t count) {
      * FIXED (v4.5.0): P0-25 — SMAP wrap: `dirp` is a raw user pointer
      * handed to the directory backend (same rationale as sys_read).
      */
-    stac();
-    long d = (long)vfs_read(filp, dirp, count);
-    clac();
+    long d = (long)vfs_read(filp, dirp, count);   /* FIXED (v4.13.0): P2-15 */
     fd_put_file(filp);
     return d;
 }
@@ -3033,17 +3028,20 @@ static long sys_nanosleep(const struct timespec *req, struct timespec *rem) {
      * set to EINTR and reports the remaining sleep time in rem.
      * (BUG 4.6)
      */
-    /* Set sleep_until and block
-     * FIXED (v4.6.0): RPT-§6.1 — atomic block protocol; the PIT wake path
-     * re-queues the task with task_wakeup() when the deadline passes. */
-    current->sleep_until = start_ticks + target_ticks;
-    sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
-    task_block_current();
-    schedule();
-    /* FIXED (v4.11.0): P2-14 — if the wake was NOT the timer (signal), the
-     * absolute deadline is still armed; cancel it so a later unrelated block
-     * is not woken early by the tick scan. */
-    sleep_deadline_cancel();
+    /* FIXED (v4.13.0): P3 #13 — loop until the deadline is actually reached:
+     * a single task_block_current()+schedule() returned early on a spurious
+     * wakeup (or signal) and reported success with the time unelapsed. */
+    for (;;) {
+        if ((int64_t)(perf.uptime_ticks - start_ticks) >= (int64_t)target_ticks) break;
+        if (current->sig && signal_would_deliver(current)) break;
+        current->sleep_until = start_ticks + target_ticks;
+        sleepers_inc();  /* FIXED (v4.5.1): PERF-SLEEP-GUARD */
+        task_block_current();
+        schedule();
+        /* FIXED (v4.11.0): P2-14 — cancel a still-armed deadline so a later
+         * unrelated block is not woken early by the tick scan. */
+        sleep_deadline_cancel();
+    }
 
     /* Check if we were woken by a signal */
     int interrupted = 0;
@@ -3203,7 +3201,6 @@ static int sys_resolve_dirfd_path(int dirfd, const char *upath,
  * "copy from user, then call the core".
  * ================================================================ */
 static long k_mkdir(const char *kpath, int mode) {
-    (void)mode;
     int ret = vfs_mkdir(kpath);
     if (ret < 0) {
         /* FIXED (v4.7.0): vfs_mkdir() already sets the precise error
@@ -3219,8 +3216,11 @@ static long k_mkdir(const char *kpath, int mode) {
      * applied, so mkdir() always produced the filesystem default.  Tighten
      * the directory with the caller's mask (0777 base, as POSIX says).
      */
-    if (ret == 0 && current->umask_value != 0) {
-        (void)vfs_chmod(kpath, 0777 & ~(int)current->umask_value);
+    /* FIXED (v4.13.0): P3 #18 — the syscall's mode argument was discarded;
+     * apply (mode & 0777) & ~umask. */
+    if (ret == 0) {
+        int perm = ((mode & 0777) ? (mode & 0777) : 0777) & ~(int)current->umask_value;
+        (void)vfs_chmod(kpath, perm);
     }
     return 0;
 }
@@ -5754,6 +5754,7 @@ long sys_getsockopt(int sockfd, int level, int optname,
  * ================================================================ */
 long sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
                            unsigned int count) {
+    if (fd >= MAX_FDS) { current->t_errno = EBADF; return -1; }  /* FIXED (v4.13.0): P3 #14 */
     if (!dirp || count == 0) { current->t_errno = EINVAL; return -1; }
     if (!user_addr_range_ok(dirp, count)) {
         current->t_errno = EFAULT; return -1;
@@ -7272,9 +7273,7 @@ static long sys_pread64(int fd, void *buf, size_t count, uint64_t offset) {
      */
     struct file pos_filp = *filp;
     pos_filp.offset = (off_t)offset;
-    stac();
-    long r = (long)vfs_read(&pos_filp, buf, count);
-    clac();
+    long r = (long)vfs_read(&pos_filp, buf, count);   /* FIXED (v4.13.0): P2-15 */
     fd_put_file(filp);
     return r;
 }
@@ -7297,9 +7296,7 @@ static long sys_pwrite64(int fd, const void *buf, size_t count, uint64_t offset)
      * copy of the file description; the shared offset is never touched. */
     struct file pos_filp = *filp;
     pos_filp.offset = (off_t)offset;
-    stac();
-    long r = (long)vfs_write(&pos_filp, buf, count);
-    clac();
+    long r = (long)vfs_write(&pos_filp, buf, count);   /* FIXED (v4.13.0): P2-15 */
     fd_put_file(filp);
     return r;
 }

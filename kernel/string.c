@@ -147,22 +147,8 @@ int strcmp(const char *a, const char *b) {
      * 偶发误判。内核里 strcmp 的调用点（127 处）大多在启动/配置路径，
      * 性能不重要，正确性最重要。
      */
-    /*
-     * 诊断：只在"用户页那一侧"打点，看这个实现到底有没有被调用。
-     * （之前 `strcmp(用户页, 字面量)` 返回 1，而手写循环判定相等，
-     *  需要排除"调用点被编译器换掉"的可能。）
-     */
-    if ((uintptr_t)a >= 0x70000000000ULL && (uintptr_t)a < 0x70010000000ULL) {
-        extern void log_printf(int, const char *, ...);
-        static volatile int deep = 0;
-        if (!deep) {
-            deep = 1;
-            log_printf(1, "strcmp:userpage called a=%p b=%p a0=%02x b0=%02x\n",
-                       (void *)a, (void *)b,
-                       (unsigned)(unsigned char)*a, (unsigned)(unsigned char)*b);
-            deep = 0;
-        }
-    }
+    /* FIXED (v4.13.0): P3 #4 — removed the hard-coded printk diagnostic for
+     * 0x70000000000 (shipped in production strcmp). */
     while (*a && *a == *b) { ++a; ++b; }
     return (unsigned char)*a - (unsigned char)*b;
 }

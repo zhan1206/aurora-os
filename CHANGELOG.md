@@ -110,6 +110,22 @@
   先锁后 CLI；#4 CHANGELOG 50 passed；#5 mem.h 注释如实；#7 FIONREAD 只计
   已提交行（并修 `console_has_input` 重复 unlock）。
 
+### 第三批（非重构类剩余项）
+
+- **P2-3** `cow_try_resolve_4k` 校验叶 PTE_USER（非法返回 -1 → SIGSEGV，不再
+  可能进入写回 RW 的缺页风暴）。
+- **P2-5** `user_page_present` 页表遍历持 `pt_lock`（并发 munmap 下不再读已回收表页）。
+- **P2-15** 移除 sys_read/sys_write/getdents/pread/pwrite 外层宽 STAC 窗口（VFS
+  iobuf + ucopy 已做细粒度保护）。
+- **P2-30** xHCI `CSZ=1`（64 字节上下文）不再带错位布局驱动，明确拒绝并登记限制。
+- **P2-32** xHCI Interval 按 USB 速度换算（HS `2^(bInterval-1)`、FS/LS ×8、SS 原值）。
+- **P3 #2** #OF 映射 SIGFPE；**#3** panic crash.dmp 加 O_TRUNC；**#4** 删除 strcmp
+  调试打印；**#6** slab_get_stats `total_alloc` 真实计数；**#9** rbtree.h 注释
+  纠正（非 LLRB）；**#13** nanosleep 循环直到到期（虚假唤醒不提前成功）；
+  **#14** getdents64 显式 fd 范围检查；**#16** dup2 清 FD_CLOEXEC；**#18**
+  mkdir 应用 mode&~umask；**#42** elf_apply_jmprel 失败返回 -1；**#44** root
+  失败重试延时；**#47** fopen 全串识别 '+'（"rb+" 等）。
+
 ### 核验报告 §7 / §9
 
 - 组杀截断与 EPERM 语义（§7 #1）、FIONREAD/console/CHANGELOG 等文档项随本批处理

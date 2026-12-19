@@ -928,13 +928,17 @@ FILE *stderr = &_stderr;
 FILE *fopen(const char *path, const char *mode) {
     /* Real POSIX mode mapping (the old code collapsed every mode to
      * O_RDONLY, so fopen("x","w") never created or truncated anything). */
+    /* FIXED (v4.13.0): P3 #47 — only mode[1] was inspected, so "rb+" /
+     * "wb+" downgraded to read/write-only.  Scan the whole mode string
+     * for '+' (and reject an empty/null mode). */
+    if (!path || !mode || !mode[0]) return NULL;
+    int plus = 0;
+    for (const char *q = mode; *q; q++) if (*q == '+') plus = 1;
     int flags;
     switch (mode[0]) {
-    case 'r': flags = (mode[1] == '+') ? O_RDWR : O_RDONLY; break;
-    case 'w': flags = O_CREAT | O_TRUNC |
-                      ((mode[1] == '+') ? O_RDWR : O_WRONLY); break;
-    case 'a': flags = O_CREAT | O_APPEND |
-                      ((mode[1] == '+') ? O_RDWR : O_WRONLY); break;
+    case 'r': flags = plus ? O_RDWR : O_RDONLY; break;
+    case 'w': flags = O_CREAT | O_TRUNC | (plus ? O_RDWR : O_WRONLY); break;
+    case 'a': flags = O_CREAT | O_APPEND | (plus ? O_RDWR : O_WRONLY); break;
     default: return NULL;
     }
 

@@ -1051,7 +1051,26 @@ int xhci_configure_endpoint(struct xhci_controller *hc, uint8_t slot_id,
      *   - MaxBurst is DW1[23:16]; it is now set explicitly for the
      *     interrupt/bulk endpoints this driver uses.
      */
-    ep->ctx_0 = ((uint32_t)interval & 0xFFU) << 16;
+    /* FIXED (v4.13.0): AUDIT-P2-32 — bInterval is speed-dependent in USB:
+     * High-Speed interrupt endpoints encode 2^(bInterval-1) microframes and
+     * full/low-speed ones 2^(bInterval-1) frames (= 8 * that in 125us units);
+     * SuperSpeed uses bInterval directly.  The raw bInterval was written to
+     * the xHCI Interval field, making real devices poll far too slowly. */
+    uint32_t xinterval = (uint32_t)interval;
+    if (ep_type == XHCI_EP_TYPE_INTERRUPT_IN || ep_type == XHCI_EP_TYPE_INTERRUPT_OUT) {
+        uint8_t b = (uint8_t)interval;
+        if (b < 1) b = 1;
+        if (slot->speed == 3) {                 /* High Speed */
+            uint32_t v = (b > 1) ? (1u << (uint32_t)(b - 1)) : 1u;
+            xinterval = (v > 16u) ? 16u : v;
+        } else if (slot->speed >= 4) {          /* SuperSpeed / SuperSpeedPlus */
+            xinterval = (uint32_t)b;
+        } else {                                /* Full / Low Speed */
+            uint32_t v = (b > 1) ? (8u << (uint32_t)(b - 1)) : 8u;
+            xinterval = (v > 255u) ? 255u : v;
+        }
+    }
+    ep->ctx_0 = (xinterval & 0xFFU) << 16;
     /* EP DW1: MPS[31:16], MaxBurst[15:8], EP Type[5:3], CErr[2:1]. */
     ep->ctx_1 = ((uint32_t)(max_packet_size & 0xFFFFU) << 16)
               | ((uint32_t)(max_burst & 0xFFU) << 8)
@@ -1864,6 +1883,18 @@ static int xhci_init_controller(struct pci_device *pci_dev) {
     hc->max_interrupters = (hcsparams1 & XHCI_HCSPARAMS1_MAX_INTR_MASK) >> XHCI_HCSPARAMS1_MAX_INTR_SHIFT;
     hc->csz        = (hccparams1 & XHCI_HCCPARAMS1_CSZ) ? 1 : 0;
     hc->ac64       = (hccparams1 & XHCI_HCCPARAMS1_AC64) ? 1 : 0;
+
+    /* FIXED (v4.13.0): AUDIT-P2-30 — this driver's context structs are the
+     * 32-byte (CSZ=0) layout.  With CSZ=1 (64-byte contexts) every offset
+     * would be wrong; refuse the controller instead of driving it with
+     * misaligned contexts.  (64-byte context support is recorded as a known
+     * limitation.) */
+    if (hc->csz) {
+        log_printf(LOG_LEVEL_ERR,
+                   "xHCI: CSZ=1 (64-byte contexts) unsupported by this driver; refusing controller\n");
+        xhci_controller_cleanup(hc);
+        return -1;
+    }
 
     if (hc->max_slots > XHCI_MAX_SLOTS) hc->max_slots = XHCI_MAX_SLOTS;
     if (hc->max_ports > XHCI_MAX_PORTS) hc->max_ports = XHCI_MAX_PORTS;

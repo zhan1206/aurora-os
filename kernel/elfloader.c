@@ -444,7 +444,9 @@ static int elf_apply_jmprel(uint64_t pml4, uint64_t base,
     kfree(rela);
     log_printf(LOG_LEVEL_INFO, "elf_apply_jmprel: %zu JUMP_SLOT applied\n",
                num - (size_t)errors);
-    return 0;
+    /* FIXED (v4.13.0): P3 #42 — a failed patch used to be counted and then
+     * reported as success (return 0). */
+    return errors ? -1 : 0;
 }
 
 /*

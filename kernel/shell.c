@@ -2123,6 +2123,8 @@ static void do_login(void) {
                 sh_wipe(pw, sizeof(pw));
             }
             if (ok) break;
+            /* FIXED (v4.13.0): P3 #44 — slow down repeated failed root logins. */
+            for (int _d = 0; _d < 200; _d++) yield();
             console_write("  Username: ");
             continue;
         }

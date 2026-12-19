@@ -1330,6 +1330,9 @@ int page_ref_dec(uint64_t phys) {
  * ================================================================ */
 
 static struct slab_cache slab_caches[SLAB_NUM_CACHES];
+/* FIXED (v4.13.0): P3 #6 — slab_get_stats reported total_alloc as a constant
+ * 0; track live slab bytes on allocation/free. */
+static volatile size_t slab_live_bytes = 0;
 
 /*
  * FIXED (v4.11.0): P2-8 — the slab path identifies an object's owning page
@@ -1540,6 +1543,7 @@ void *kmalloc(size_t size) {
                  * cleared even when the object is larger than the request
                  * (NL3 fix).  FIXED (v4.3.0): NEW-16 SLAB-INFO-LEAK. */
                 memset(obj, 0, cache->obj_size);
+                __sync_fetch_and_add(&slab_live_bytes, slab_object_size(cache));
                 return obj;
             }
 
@@ -1643,6 +1647,8 @@ void kfree(void *ptr) {
             }
             slab_bit_clear(pg, oi);
 
+            if (slab_live_bytes >= obj_size)
+                __sync_fetch_and_sub(&slab_live_bytes, obj_size);
             /* Zero memory before returning to free list (prevent info leak) */
             memset(ptr, 0, cache->obj_size);
 
@@ -1725,7 +1731,7 @@ void mem_get_stats(uint64_t *total, uint64_t *free, uint64_t *used) {
 }
 
 void slab_get_stats(size_t *total_alloc, size_t *total_free) {
-    *total_alloc = 0;
+    *total_alloc = slab_live_bytes;
     *total_free  = 0;
     /* Simplified: count objects in free lists across all caches */
     slab_lock();

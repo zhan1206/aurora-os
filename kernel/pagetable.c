@@ -2222,31 +2222,28 @@ int user_page_present(uint64_t vaddr) {
     uint64_t pd_idx   = (vaddr >> 21) & 0x1FF;
     uint64_t pt_idx   = (vaddr >> 12) & 0x1FF;
 
+    /* FIXED (v4.13.0): AUDIT-P2-5 — the walk ran with no pt_lock, so a
+     * concurrent munmap() could free a page-table page the walk was still
+     * reading (use-after-free read of a recycled table). */
+    spin_lock(&pt_lock);
+    int ok = 0;
     uint64_t cr3 = read_cr3();
     uint64_t *pml4 = phys_to_virt(cr3);
-    if (!(pml4[pml4_idx] & PTE_PRESENT)) return 0;
-    if (!(pml4[pml4_idx] & PTE_USER)) return 0;
-
+    if (!(pml4[pml4_idx] & PTE_PRESENT) || !(pml4[pml4_idx] & PTE_USER)) goto out;
     uint64_t *pdpt = phys_to_virt(pml4[pml4_idx] & PTE_ADDR_MASK);
-    if (!(pdpt[pdpt_idx] & PTE_PRESENT)) return 0;
-    if (!(pdpt[pdpt_idx] & PTE_USER)) return 0;
-
+    if (!(pdpt[pdpt_idx] & PTE_PRESENT) || !(pdpt[pdpt_idx] & PTE_USER)) goto out;
     uint64_t *pd = phys_to_virt(pdpt[pdpt_idx] & PTE_ADDR_MASK);
-    if (!(pd[pd_idx] & PTE_PRESENT)) return 0;
-    if (!(pd[pd_idx] & PTE_USER)) return 0;
-
-    /* 2MB huge page: the PDE itself is the leaf and must be user-accessible.
-     * A writable huge page is never installed for user space below 1GiB,
-     * and above it user huge segments are mapped with PTE_USER. */
+    if (!(pd[pd_idx] & PTE_PRESENT) || !(pd[pd_idx] & PTE_USER)) goto out;
     if (pd[pd_idx] & PTE_PS) {
-        return (pd[pd_idx] & PTE_USER) ? 1 : 0;
+        ok = (pd[pd_idx] & PTE_USER) ? 1 : 0;
+        goto out;
     }
-
     uint64_t *pt = phys_to_virt(pd[pd_idx] & PTE_ADDR_MASK);
     uint64_t pte = pt[pt_idx];
-    if (!(pte & PTE_PRESENT)) return 0;
-    if (!(pte & PTE_USER)) return 0;
-    return 1;
+    if ((pte & PTE_PRESENT) && (pte & PTE_USER)) ok = 1;
+out:
+    spin_unlock(&pt_lock);
+    return ok;
 }
 
 /*
@@ -2770,6 +2767,12 @@ static int cow_try_resolve_4k(uint64_t cr3, uint64_t vaddr,
     uint64_t pte = *slot;
 
     if (!(pte & PTE_PRESENT)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return 0; }
+    /* FIXED (v4.13.0): AUDIT-P2-3 — a present leaf WITHOUT PTE_USER (kernel /
+     * supervisor mapping, or a PROT_NONE-mapped page) is not a COW page: the
+     * old fast path restored RW on it (for rc=1) or copied it, turning a
+     * permission violation into a retry-forever fault storm.  Report a
+     * violation to the caller (-1) so it delivers SIGSEGV. */
+    if (!(pte & PTE_USER)) { irq_restore(irq_flags); spin_unlock(&pt_lock); return -1; }
     if (new_page && expected_pte && pte != expected_pte) {
         irq_restore(irq_flags); spin_unlock(&pt_lock); return 0;
     }
@@ -3319,6 +3322,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
 
         if (pte0 & PTE_PRESENT) {
             int rc = cow_try_resolve_4k(cr3, cr2, 0, NULL);
+            if (rc < 0) { do_sys_kill(current->pid, SIGSEGV); return; }
             if (rc == 1) {
                 log_printf(LOG_LEVEL_DEBUG, "COW: single-ref page at %p, made writable\n",
                            (void *)cr2);
@@ -3337,7 +3341,13 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 do_sys_kill(current->pid, SIGKILL);
                 return;
             }
-            if (cow_try_resolve_4k(cr3, cr2, pte0, new_page) == 1) {
+            int rc3 = cow_try_resolve_4k(cr3, cr2, pte0, new_page);
+            if (rc3 < 0) {
+                free_page(new_page);
+                do_sys_kill(current->pid, SIGSEGV);
+                return;
+            }
+            if (rc3 == 1) {
                 /*
                  * FIXED (v4.7.2): the page may have become sole-mapped in
                  * the window, in which case the helper just restores PTE_RW

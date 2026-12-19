@@ -921,7 +921,8 @@ int fd_dup2(struct task_struct *t, int oldfd, int newfd) {
     spin_lock(&fd_create_lock);
     replaced = t->fd_table[newfd];
     t->fd_table[newfd] = t->fd_table[dupfd];
-    t->fd_flags[newfd] = t->fd_flags[dupfd];
+    /* FIXED (v4.13.0): P3 #16 — POSIX dup2() clears FD_CLOEXEC on the new fd. */
+    t->fd_flags[newfd] = t->fd_flags[dupfd] & ~(uint32_t)FD_CLOEXEC;
     t->fd_table[dupfd] = FD_ENTRY_FREE;
     t->fd_flags[dupfd] = 0;
     spin_unlock(&fd_create_lock);
