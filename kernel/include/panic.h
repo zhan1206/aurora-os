@@ -64,14 +64,12 @@ void panic_clear_frame(void);
 /*
  * pf_register_panic_frame: helper called by arch/x86_64/pf_handler.S
  * before pf_handler_c().  Interprets the raw register save area pushed by
- * the #PF entry stub, fills a struct panic_frame and publishes it.
+ * the #PF entry stub (FIXED (v4.15.0): the full 15-GPR frame in
+ * exc_common's layout), fills a struct panic_frame and publishes it.
  *
- * @raw_rsp: pointer to the saved r11 slot (see pf_handler.S layout)
- * @rbx/@r12..@r15: callee-saved registers at the fault (the stub does not
- *                  spill them; they are passed in registers instead)
+ * @raw_rsp: pointer to the saved rax slot (see pf_handler.S layout)
  */
-void pf_register_panic_frame(uint64_t raw_rsp, uint64_t rbx, uint64_t r12,
-                             uint64_t r13, uint64_t r14, uint64_t r15);
+void pf_register_panic_frame(uint64_t raw_rsp);
 
 /*
  * panic: print the fault context through the lock-free serial trace path,

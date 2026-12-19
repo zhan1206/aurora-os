@@ -288,7 +288,8 @@ static int write_block(struct block_device *bdev, uint32_t block_size,
             log_printf(LOG_LEVEL_ERR,
                        "ext2: journal transaction full at block %u "
                        "(capacity %u) — write refused\n",
-                       block_num, 64u);
+                       block_num, (unsigned)journal_active_capacity());
+            /* FIXED (v4.15.0): P3-2 — was a hard-coded 64u. */
             return -EIO;
         }
         if (journal_begin(1) == 0) {
@@ -369,6 +370,40 @@ static int ext2_write_sb(struct ext2_sb_info *sbi) {
     uint32_t dev_bs = sbi->bdev->block_size;
     if (dev_bs == 0) return -EINVAL;
     const uint8_t *sb = (const uint8_t *)sbi->sb_raw;
+
+    /*
+     * FIXED (v4.15.0): P2-6 — route the superblock update through the WAL
+     * when a journal is active.  This function used to write the 1024-byte
+     * superblock straight to the device (it is not fs-block aligned for
+     * block sizes > 1 KiB), even in the middle of a compound transaction:
+     * a power loss after the bitmaps/GD were journaled but before/after the
+     * direct sb write left the superblock's free counters permanently out
+     * of step with the bitmaps (fsck cannot tell which side is right).
+     * Re-express it as a read-modify-write of the fs block that contains
+     * byte 1024 (block 1 on a 1 KiB fs, block 0 on 2/4 KiB) so the block
+     * layer journals it like any other metadata block.
+     */
+    if (journal_check_bdev(sbi->bdev, sbi->block_size)) {
+        uint32_t bs = sbi->block_size;
+        if (bs >= 1024 && (bs % 1024) == 0) {
+            uint32_t sb_block = 1024u / bs;
+            uint32_t sb_off   = 1024u % bs;
+            uint8_t *blk = (uint8_t *)kmalloc(bs);
+            if (!blk) return -ENOMEM;
+            if (sb_off != 0) {
+                if (read_block(sbi->bdev, bs, sb_block, blk) < 0) {
+                    kfree(blk);
+                    return -EIO;
+                }
+            } else {
+                memset(blk, 0, bs);
+            }
+            memcpy(blk + sb_off, sb, 1024);
+            int rc = write_block(sbi->bdev, bs, sb_block, blk);
+            kfree(blk);
+            return rc;
+        }
+    }
 
     if (dev_bs <= 1024) {
         uint32_t per_sector = 1024u / dev_bs;      /* 2 @512B, 1 @1 KiB */
@@ -1707,6 +1742,14 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
     ext2_lock();
 
     /*
+     * FIXED (v4.15.0): P1-B — O_APPEND: resolve the append offset under the
+     * same filesystem lock that serializes the write.  The syscall layer
+     * used to sample inode->size before vfs_write() took ext2_lock(), so a
+     * concurrent appender's data could be silently overwritten.
+     */
+    if (filp->flags & O_APPEND) *offset = (off_t)info->raw.i_size;
+
+    /*
      * FIXED (v4.3.4): EXT2-001 — Support writing beyond direct blocks
      * through the full indirect chain (single, double, triple indirect).
      * Previously limited to the first 12 direct blocks.
@@ -2616,17 +2659,30 @@ static struct inode *ext2_create(struct inode *dir,
 out_free_block:
     ext2_free_block(sbi, new_blk);
 out_free_inode:
-    /* FIXED (v4.13.0): AUDIT-P2-24 — withdraw a directory entry that was
-     * already written before rolling the inode back. */
-    if (de_committed && block_buf) {
-        if (ext2_read_data_block(sbi, &dir_info->raw, de_blk_idx, block_buf) == 0 &&
-            de_blk_off + sizeof(struct ext2_dir_entry) <= block_size) {
-            struct ext2_dir_entry *de =
-                (struct ext2_dir_entry *)(block_buf + de_blk_off);
-            if (de->inode == new_ino) {
-                de->inode = 0;
-                (void)ext2_write_data_block(sbi, &dir_info->raw, de_blk_idx, block_buf);
-            }
+    /*
+     * FIXED (v4.13.0): AUDIT-P2-24 — withdraw a directory entry that was
+     * already written before rolling the inode back.
+     *
+     * FIXED (v4.15.0): P0-3 — the withdrawal must act on the copy that was
+     * written, not on the disk.  On a journaled volume write_block() only
+     * QUEUES the modified directory block; the old code called
+     * ext2_read_data_block() (a direct disk read) and therefore got the
+     * pre-create block back: de->inode == new_ino was never true, nothing
+     * was withdrawn, and ext2_txn_end() then committed a directory entry
+     * pointing at the freed inode (on-disk metadata corruption on exactly
+     * the WAL path this rollback was meant to protect).  de_committed is
+     * only set on the two paths where block_buf still holds that modified
+     * block, so withdraw the entry in place and queue the corrected block
+     * (a later journal entry for the same fs block wins at checkpoint and
+     * replay).
+     */
+    if (de_committed && block_buf &&
+        de_blk_off + sizeof(struct ext2_dir_entry) <= block_size) {
+        struct ext2_dir_entry *de =
+            (struct ext2_dir_entry *)(block_buf + de_blk_off);
+        if (de->inode == new_ino) {
+            de->inode = 0;
+            (void)ext2_write_data_block(sbi, &dir_info->raw, de_blk_idx, block_buf);
         }
     }
     /* FIXED (v4.2.7): BUG-EXT2-CREATE-PUT — ensure the newly allocated
@@ -2754,6 +2810,21 @@ static uint32_t ext2_find_dir_entry(struct ext2_sb_info *sbi,
             block_offset += de->rec_len;
             off += de->rec_len;
         }
+        /*
+         * FIXED (v4.15.0): P0-2 — progress guarantee.  When the inner walk
+         * stops early (invalid/forged directory entry at block_offset; the
+         * entry is rejected but not clamped), @off was left inside this
+         * block and the outer loop re-read and re-parsed the very same entry
+         * forever.  Callers of these helpers (unlink/rmdir/mkdir) hold
+         * ext2_lock, so the spin wedged the whole filesystem with disk I/O.
+         * Skip the remainder of the corrupt block; dir_size still bounds the
+         * total work.  (Same fix fsck.c got in v4.14.0 P2-8.)
+         */
+        if (block_offset < block_size) {
+            uint64_t next = (uint64_t)(logical_block + 1) * block_size;
+            if (next <= (uint64_t)off) next = (uint64_t)off + block_size;
+            off = (next > UINT32_MAX) ? UINT32_MAX : (uint32_t)next;
+        }
     }
 done:
     kfree(block_buf);
@@ -2805,6 +2876,21 @@ static uint32_t ext2_remove_dir_entry(struct ext2_sb_info *sbi,
             block_offset += de->rec_len;
             off += de->rec_len;
         }
+        /*
+         * FIXED (v4.15.0): P0-2 — progress guarantee.  When the inner walk
+         * stops early (invalid/forged directory entry at block_offset; the
+         * entry is rejected but not clamped), @off was left inside this
+         * block and the outer loop re-read and re-parsed the very same entry
+         * forever.  Callers of these helpers (unlink/rmdir/mkdir) hold
+         * ext2_lock, so the spin wedged the whole filesystem with disk I/O.
+         * Skip the remainder of the corrupt block; dir_size still bounds the
+         * total work.  (Same fix fsck.c got in v4.14.0 P2-8.)
+         */
+        if (block_offset < block_size) {
+            uint64_t next = (uint64_t)(logical_block + 1) * block_size;
+            if (next <= (uint64_t)off) next = (uint64_t)off + block_size;
+            off = (next > UINT32_MAX) ? UINT32_MAX : (uint32_t)next;
+        }
     }
 done:
     kfree(block_buf);
@@ -2844,6 +2930,21 @@ static int ext2_dir_is_empty(struct ext2_sb_info *sbi,
             }
             block_offset += de->rec_len;
             off += de->rec_len;
+        }
+        /*
+         * FIXED (v4.15.0): P0-2 — progress guarantee.  When the inner walk
+         * stops early (invalid/forged directory entry at block_offset; the
+         * entry is rejected but not clamped), @off was left inside this
+         * block and the outer loop re-read and re-parsed the very same entry
+         * forever.  Callers of these helpers (unlink/rmdir/mkdir) hold
+         * ext2_lock, so the spin wedged the whole filesystem with disk I/O.
+         * Skip the remainder of the corrupt block; dir_size still bounds the
+         * total work.  (Same fix fsck.c got in v4.14.0 P2-8.)
+         */
+        if (block_offset < block_size) {
+            uint64_t next = (uint64_t)(logical_block + 1) * block_size;
+            if (next <= (uint64_t)off) next = (uint64_t)off + block_size;
+            off = (next > UINT32_MAX) ? UINT32_MAX : (uint32_t)next;
         }
     }
 done:

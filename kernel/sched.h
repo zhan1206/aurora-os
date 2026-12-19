@@ -462,6 +462,15 @@ void task_block_current(void);
 int task_block_current_unless(int *flag);
 
 /*
+ * FIXED (v4.15.0): P2-4 — block like task_block_current(), but the Dekker
+ * re-test only honours SIGKILL.  Used by kernel-mutex waiters (sleep_mutex):
+ * ordinary signals must not keep the waiter busy-spinning in the kernel; they
+ * wake it once and are delivered when the wait finishes.  SIGKILL still
+ * prevents the sleep so the task dies promptly.
+ */
+void task_block_current_killable(void);
+
+/*
  * schedule_tick: Called from the timer interrupt (PIT/APIC) on each tick.
  * Decrements the current task's time_slice and sets need_resched when
  * the time slice is exhausted. This implements preemptive scheduling.

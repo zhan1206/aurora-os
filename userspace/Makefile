@@ -44,7 +44,12 @@ LDSO_CFLAGS := -fPIC -ffreestanding -nostdlib -fno-stack-protector \
                -mno-sse -mno-mmx -mno-80387 -mgeneral-regs-only \
                -mno-red-zone -O2 -std=gnu17 -Wall -Wextra
 
-PROGS := hello shell syscall_test cat echo ls edit
+# FIXED (v4.15.0): P3-10 — edit was missing from check/clean, and the four
+# programs built only by the root Makefile (fault_test, stub_test, mstress,
+# pthread_test) had no rule here at all, so `make -C userspace` produced an
+# incomplete set and `make -C userspace clean` left binaries behind.
+PROGS := hello shell syscall_test cat echo ls edit \
+         fault_test stub_test mstress pthread_test
 
 .PHONY: all clean check libs ldso
 
@@ -63,6 +68,18 @@ edit: edit.c libc.c libc.h
 
 syscall_test: syscall_test.c libc.c libc.h
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ syscall_test.c libc.c
+
+fault_test: fault_test.c libc.c libc.h
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ fault_test.c libc.c
+
+stub_test: stub_test.c libc.c libc.h
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ stub_test.c libc.c
+
+mstress: mstress.c libc.c libc.h
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ mstress.c libc.c
+
+pthread_test: pthread_test.c pthread.c libc.c libc.h
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ pthread_test.c pthread.c libc.c
 
 cat: ../user/cat.c libc.c libc.h
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ ../user/cat.c libc.c
@@ -91,10 +108,11 @@ ld-so/ld.so: ld-so/ld-so.c ld-so/ld-so.h
 # Host-side compile check (the authoritative build runs in WSL).
 check:
 	$(CC) $(USER_CFLAGS) -fsyntax-only libc.c hello.c shell.c syscall_test.c \
+		edit.c fault_test.c stub_test.c mstress.c pthread.c pthread_test.c \
 		../user/cat.c ../user/echo.c ../user/ls.c
 	$(CC) $(LDSO_CFLAGS) -fsyntax-only -Ild-so ld-so/ld-so.c
 	$(CC) $(PIC_CFLAGS) -fsyntax-only libdyn.c dynhello.c
 
 clean:
-	rm -f hello shell syscall_test libdyn.so dynhello cat echo ls \
-	      ld-so/ld.so ld-so/ld-so.o
+	rm -f hello shell syscall_test fault_test stub_test mstress pthread_test \
+	      libdyn.so dynhello cat echo ls ld-so/ld.so ld-so/ld-so.o

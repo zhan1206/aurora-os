@@ -129,5 +129,6 @@ void signal_reset_on_exec(struct task_struct *task);
  * blocked mask).  Blocking syscalls (console read, poll, futex WAIT)
  * should EINTR only for these. */
 int signal_would_deliver(const struct task_struct *task);
+int signal_kill_pending(const struct task_struct *task);
 
 #endif /* SIGNAL_H */

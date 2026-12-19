@@ -960,7 +960,9 @@ restart_path:
             if (resolved_inode && resolved_inode->symlink_target &&
                 !(is_final && !follow_final)) {
                 if (++symlinks > VFS_MAX_SYMLINKS) {
-                    vfs_set_errno(ENAMETOOLONG);   /* ELOOP equivalent */
+                    /* FIXED (v4.15.0): P3-4 — symbol-loop exhaustion is ELOOP,
+                     * not ENAMETOOLONG (which is about component length). */
+                    vfs_set_errno(ELOOP);
                     goto fail;
                 }
                 const char *target = resolved_inode->symlink_target;
@@ -1074,9 +1076,17 @@ struct inode *vfs_lookup_nofollow(const char *path) {
 static int vfs_access_bits(const struct inode *inode) {
     struct task_struct *t = current;
     if (!t) return 7;
-    if (t->euid == 0) return 7;             /* root: DAC bypass (POSIX) */
-    if ((int)t->euid == inode->uid) return (inode->mode >> 6) & 7;
-    if ((int)t->egid == inode->gid) return (inode->mode >> 3) & 7;
+    /*
+     * FIXED (v4.15.0): P2-9 — DAC must use the filesystem identity
+     * (fsuid/fsgid), not the effective identity: inode ownership is
+     * recorded from fsuid/fsgid at creation, and setfsuid()/setfsgid()
+     * exist precisely to switch the identity used for filesystem access.
+     * The old check let a root task after setfsuid(1000) keep the root DAC
+     * bypass and made "filesystem identity switch" a misnomer.
+     */
+    if (t->fsuid == 0) return 7;             /* fsuid 0: DAC bypass (POSIX) */
+    if ((int)t->fsuid == inode->uid) return (inode->mode >> 6) & 7;
+    if ((int)t->fsgid == inode->gid) return (inode->mode >> 3) & 7;
     return inode->mode & 7;
 }
 

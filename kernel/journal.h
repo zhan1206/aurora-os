@@ -280,4 +280,6 @@ int  journal_boot_recovery_test(void);
 /* FIXED (v4.13.0): AUDIT-P2-26 — journal state queries used by ext2's
  * direct-write fallback to tell "occupied/poisoned" from "not present". */
 int journal_transaction_open(void);
+/* FIXED (v4.15.0): P3-2 — active transaction block capacity (0 = none). */
+uint32_t journal_active_capacity(void);
 int journal_poisoned(void);

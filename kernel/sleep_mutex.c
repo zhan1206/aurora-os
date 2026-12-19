@@ -123,8 +123,12 @@ void sleep_mutex_lock(sleep_mutex_t *m) {
         m->tail = &w;
 
         /* Publish TASK_BLOCKED while the list is locked: the unlocker cannot
-         * both miss us on the list and find us runnable. */
-        task_block_current();
+         * both miss us on the list and find us runnable.
+         * FIXED (v4.15.0): P2-4 — uninterruptible-except-SIGKILL block: a
+         * pending catchable / default-fatal non-SIGKILL signal must not make
+         * task_block_current() refuse to sleep (that turned every such
+         * signal into a 100% kernel spin until the holder released). */
+        task_block_current_killable();
         spin_unlock(&m->guard);
         mcs_irq_restore(flags);        /* sleep with interrupts enabled */
         schedule();

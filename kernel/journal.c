@@ -232,16 +232,28 @@ static void free_transaction(void) {
 static void advance_head(uint64_t n) {
     uint64_t usable = journal_usable_blocks();
     if (usable == 0) return;
-    if (n > usable) {
+    /*
+     * FIXED (v4.15.0): P1-A — one slot of the ring is always left free.
+     * With `used + n <= usable` a transaction could fill the ring exactly,
+     * leaving head == tail; ring_distance(tail, head) is then 0, i.e. "empty",
+     * and the recovery scan `while (pos != head)` replayed NOTHING for a
+     * committed transaction (and journal_get_stats reported used=0).  The
+     * commit point had already advanced head before checkpointing (P1-5), so
+     * a crash in that window lost the very transaction it was meant to
+     * replay.  Keeping distance < usable makes head == tail mean empty
+     * unambiguously.  journal_begin() clamps a transaction to usable - 3
+     * blocks (descriptor + data + commit) to match.
+     */
+    if (n >= usable) {
         /* A transaction larger than the whole data area can never fit; chain
-         * it over the entire ring rather than corrupting the area before it. */
-        n = usable;
+         * it over the ring without filling it rather than corrupting it. */
+        n = usable > 1 ? usable - 1 : 1;
     }
 
     uint64_t guard = usable + 1;
     while (guard-- > 0) {
         uint64_t used = journal_ring_distance(g_journal.tail, g_journal.head);
-        if (used + n <= usable) break;
+        if (used + n < usable) break;
 
         /* Skip the oldest transaction at tail. */
         uint64_t txn_blocks = 1;
@@ -469,10 +481,12 @@ int journal_begin(uint32_t max_blocks) {
     if (max_blocks > desc_capacity) max_blocks = desc_capacity;
 
     /* FIXED (v4.6.0): RPT-§10.4 — the whole transaction (descriptor + data +
-     * commit) must also fit inside the circular data area. */
+     * commit) must also fit inside the circular data area.
+     * FIXED (v4.15.0): P1-A — and leave one free slot so head != tail
+     * (see advance_head): usable >= 4 and max_blocks + 2 <= usable - 1. */
     uint64_t usable = journal_usable_blocks();
-    if (usable < 3 || (uint64_t)max_blocks + 2 > usable) {
-        if (usable >= 3) max_blocks = (uint32_t)(usable - 2);
+    if (usable < 4 || (uint64_t)max_blocks + 2 >= usable) {
+        if (usable >= 4) max_blocks = (uint32_t)(usable - 3);
         else {
             spin_lock(&journal_lock);
             g_journal.in_transaction = 0;
@@ -1045,7 +1059,8 @@ int journal_validate_transaction(struct journal_block_header *txn_hdr,
                    sizeof(struct journal_data_block));
     uint64_t usable = journal_usable_blocks();
     if (num_blocks == 0 || num_blocks > MAX_JOURNAL_BLOCKS ||
-        num_blocks > desc_capacity || (uint64_t)num_blocks + 2 > usable) {
+        num_blocks > desc_capacity ||
+        (uint64_t)num_blocks + 2 >= usable) {  /* P1-A: one slot stays free */
         log_printf(LOG_LEVEL_ERR,
                    "journal: invalid block count %u in transaction %llu\n",
                    num_blocks,
@@ -1214,6 +1229,10 @@ int journal_transaction_open(void) {
 
 int journal_poisoned(void) {
     return g_journal_poisoned;
+}
+
+uint32_t journal_active_capacity(void) {
+    return g_journal_initialized ? g_journal.txn_capacity : 0;
 }
 
 /*

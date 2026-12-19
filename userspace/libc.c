@@ -433,7 +433,7 @@ static int fmt_emit_repeat(fmt_emit_fn emit, void *ctx, char c, int count) {
 static int fmt_number(fmt_emit_fn emit, void *ctx,
                       unsigned long long v, int negative,
                       int base, int upper, int prefix,
-                      int pad_zero, int width, int left) {
+                      int pad_zero, int width, int left, int precision) {
     char digits[24];
     int nd = 0;
     do {
@@ -443,7 +443,21 @@ static int fmt_number(fmt_emit_fn emit, void *ctx,
         v /= (unsigned)base;
     } while (v > 0 && nd < (int)sizeof(digits) - 1);
     /* digits[] is reversed: least-significant first */
-    int total = (negative ? 1 : 0) + (prefix ? 2 : 0) + nd;
+    /*
+     * FIXED (v4.15.0): P3-13 — the precision was parsed but ignored for
+     * integer conversions: "%.5d" printed "42" instead of "00042", and
+     * "%.0d" with value 0 printed "0" instead of nothing.  C rules:
+     * precision is the minimum number of digits; a precision makes the '0'
+     * flag ineffective; zero with precision 0 yields no digits.
+     */
+    int zeros = 0;
+    if (precision == 0 && v == 0 && nd == 1 && digits[0] == '0') {
+        nd = 0;
+    } else if (precision > nd) {
+        zeros = precision - nd;
+    }
+    if (precision >= 0) pad_zero = 0;
+    int total = (negative ? 1 : 0) + (prefix ? 2 : 0) + nd + zeros;
     int n = 0;
     /* FIXED (v4.9.3): FMT-PREC — '-' (left align) was parsed but ignored; it
      * now pads the right-hand side and takes precedence over '0' padding, as
@@ -452,6 +466,7 @@ static int fmt_number(fmt_emit_fn emit, void *ctx,
     if (negative) { emit(ctx, '-'); ++n; }
     if (prefix) { emit(ctx, '0'); emit(ctx, 'x'); n += 2; }
     if (!left && pad_zero) n += fmt_emit_repeat(emit, ctx, '0', width - total);
+    if (zeros > 0) n += fmt_emit_repeat(emit, ctx, '0', zeros);
     for (int i = nd - 1; i >= 0; i--) { emit(ctx, digits[i]); ++n; }
     if (left) n += fmt_emit_repeat(emit, ctx, ' ', width - total);
     return n;
@@ -485,6 +500,15 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
         }
         /* FIXED (v4.13.0): P3 #47 (printf half) — saturate instead of
          * signed-int overflow on absurd width/precision digits (UB). */
+        /* FIXED (v4.15.0): P3-13 — '*' takes the width/precision from the
+         * argument list (a negative width means left alignment, a negative
+         * precision is treated as absent, as C requires). */
+        if (*p == '*') {
+            width = __builtin_va_arg(ap, int);
+            if (width < 0) { left = 1; width = -width; }
+            if (width > 1000000) width = 1000000;
+            p++;
+        }
         while (*p >= '0' && *p <= '9') {
             if (width < 1000000) width = width * 10 + (*p - '0');
             p++;
@@ -492,9 +516,17 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
         if (*p == '.') {
             p++;
             precision = 0;
-            while (*p >= '0' && *p <= '9') {
-                if (precision < 1000000) precision = precision * 10 + (*p - '0');
+            if (*p == '*') {
+                precision = __builtin_va_arg(ap, int);
+                if (precision < 0) precision = -1;
+                else if (precision > 1000000) precision = 1000000;
                 p++;
+            } else {
+                while (*p >= '0' && *p <= '9') {
+                    if (precision < 1000000)
+                        precision = precision * 10 + (*p - '0');
+                    p++;
+                }
             }
         }
         if (*p == 'l') { is_long = 1; p++; if (*p == 'l') { is_llong = 1; p++; } }
@@ -534,7 +566,8 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                 int neg = sv < 0;
                 if (neg) uv = 0ULL - uv;
                 total += (unsigned long)fmt_number(emit, ctx, uv, neg, 10, 0,
-                                                  0, pad_zero, width, left);
+                                                  0, pad_zero, width, left,
+                                                  precision);
             } else {
                 int sv = __builtin_va_arg(ap, int);
                 /*
@@ -550,7 +583,8 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                     : (unsigned long long)(unsigned int)sv;
                 int neg = sv < 0;
                 total += (unsigned long)fmt_number(emit, ctx, uv, neg, 10, 0,
-                                                  0, pad_zero, width, left);
+                                                  0, pad_zero, width, left,
+                                                  precision);
             }
             break;
         }
@@ -559,7 +593,7 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
                 ? __builtin_va_arg(ap, unsigned long long)
                 : (unsigned long long)__builtin_va_arg(ap, unsigned int);
             total += (unsigned long)fmt_number(emit, ctx, uv, 0, 10, 0, 0,
-                                               pad_zero, width, left);
+                                               pad_zero, width, left, precision);
             break;
         }
         case 'x':
@@ -570,14 +604,14 @@ static unsigned long vformat(fmt_emit_fn emit, void *ctx, const char *fmt,
             prefix = alt_form;
             total += (unsigned long)fmt_number(emit, ctx, uv, 0, 16,
                                                (*p == 'X'), prefix,
-                                               pad_zero, width, left);
+                                               pad_zero, width, left, precision);
             break;
         }
         case 'p': {
             unsigned long long uv = (unsigned long long)
                 __builtin_va_arg(ap, void *);
             total += (unsigned long)fmt_number(emit, ctx, uv, 0, 16, 0, 1,
-                                               pad_zero, width, left);
+                                               pad_zero, width, left, -1);
             break;
         }
         default:

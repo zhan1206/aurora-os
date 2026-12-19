@@ -11,7 +11,7 @@
 #define VERSION_H
 
 #define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      14
+#define AURORAOS_MINOR      15
 #define AURORAOS_PATCH      0
 
 /* Version is the single source of truth for the boot banner, uname and
@@ -148,8 +148,21 @@
  * UEFI/ISO GRUB video path, pins squashfs/ISO timestamps, fixes the stale
  * serial-build comment and brings version.h / README / CHANGELOG back into
  * agreement on v4.14.0.
- * Source annotations for this batch read "FIXED (v4.14.0)". */
-#define AURORAOS_VERSION    "AuroraOS v4.14.0"
+ * Source annotations for this batch read "FIXED (v4.14.0)".
+ * v4.15.0 is the release-blocker repair batch driven by the 2026-12-19
+ * "AuroraOS v4.14.0 首发正式版 · 终极发布审查报告" (3 P0, 11 P1, 19 P2,
+ * 24 P3 + release-artifact remediation): kernel-mode COW faults on user
+ * pages (fork + read() back-fill), ext2 directory-walk infinite loops,
+ * journaled ext2_create rollback, journal ring-full ambiguity, O_APPEND
+ * atomicity, mknod DAC, syslog privilege, kernel-mode demand paging for
+ * user copies, journal-before-mount ordering, pthread cond cancellation,
+ * AF_UNIX DAC, xHCI event copy under lock, GUI framebuffer page leak,
+ * NVMe teardown fence, and the release pipeline itself (signed module
+ * asset, SHA256SUMS, QA gates on tags, reproducible-build wording).
+ * The per-item list lives in CHANGELOG.md; residual limits are registered
+ * in LIMITATIONS.md.  Source annotations for this batch read
+ * "FIXED (v4.15.0)". */
+#define AURORAOS_VERSION    "AuroraOS v4.15.0"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

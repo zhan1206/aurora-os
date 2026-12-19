@@ -65,11 +65,24 @@ done
 
 # ---- 构建 ISO ----
 echo "==> 构建 ISO ($BOOT 引导, KCMDLINE='$KCMDLINE')..."
-make iso KCMDLINE="$KCMDLINE" >/dev/null 2>&1 || { echo "make iso 失败"; exit 1; }
+# FIXED (v4.15.0): P3-22 — failures used to print only "make iso 失败" because
+# the whole output went to /dev/null; keep a log and show its tail on error.
+RUN_LOG=$(mktemp "${TMPDIR:-/tmp}/aurora_run.XXXXXX")
+if ! make iso KCMDLINE="$KCMDLINE" >"$RUN_LOG" 2>&1; then
+  echo "make iso 失败，日志尾部："
+  tail -n 30 "$RUN_LOG"
+  echo "（完整日志: $RUN_LOG）"
+  exit 1
+fi
 
 # S5: ext2 根磁盘镜像（确定性生成）
 if [[ $DISK -eq 1 ]]; then
-  make disk >/dev/null 2>&1 || { echo "make disk 失败"; exit 1; }
+  if ! make disk >>"$RUN_LOG" 2>&1; then
+    echo "make disk 失败，日志尾部："
+    tail -n 30 "$RUN_LOG"
+    echo "（完整日志: $RUN_LOG）"
+    exit 1
+  fi
   echo "==> ext2 根磁盘: $DISK_IMG ${EXT2_ROOT:+（内核参数 root=ext2）}"
 fi
 

@@ -1,25 +1,32 @@
 /*
  * pf_handler.S - Page fault (#PF, vector 14) entry/exit wrapper
  *
- * Fixes:
+ * FIXED (v4.15.0): P0-1 / P1-G / P2-5 — the #PF stub now builds the exact
+ * same raw frame as exc_common (15 GPRs + vector + error + CPU frame), so
+ * the generic user-exception dispatcher can deliver a user-installed
+ * SIGSEGV handler straight from this frame, and pf_handler_c() receives
+ * pointers to the saved RAX/RIP slots for the user-copy EFAULT fixup.
+ *
+ * Raw frame layout (byte offsets from RSP, identical to exc_common):
+ *      0 rax     8 rcx    16 rdx    24 rsi    32 rdi
+ *     40 r8     48 r9     56 r10    64 r11    72 r12
+ *     80 r13    88 r14    96 r15   104 rbx   112 rbp
+ *    120 vector 128 error 136 rip  144 cs    152 rflags
+ *    160 rsp   168 ss        (CPU-pushed only when CS.RPL changed to 0)
+ *
+ * Fixes carried in this file over time:
  *   - Conditional swapgs: only swap if fault was in user mode
  *     (error code bit 2 = U/S). Kernel-mode faults skip swapgs.
- *   - pf_handler_c now handles COW faults (in pagetable.c).
- *     If it returns (COW resolved), we restore and iretq normally.
- *     If it panics, we never reach iretq.
- *   - FIXED (v4.5.3) audit V-07: freeze the complete #PF context
- *     (CS/RIP/RSP/RFLAGS/SS + all GPRs + CR2/CR3) into a struct
- *     panic_frame via pf_register_panic_frame() before pf_handler_c()
- *     runs, so a panic from the page-fault path prints the faulting
- *     context instead of the panic handler's own registers.  The stub
- *     does not spill rbx/r12-r15, so they are passed in registers while
- *     they still hold the fault-time values.
- *   - FIXED (v4.5.3) audit V-02: after pf_handler_c() returns, call
- *     pf_handler_tail().  pf_handler_c() converts unresolvable faults
- *     (SMAP violations, faults outside every VMA, OOM) into a SIGSEGV
- *     and returns; iretq'ing back to the faulting instruction retried it
- *     forever because signal delivery only runs on the syscall return
- *     path.  The tail hook terminates the faulting task instead.
+ *   - pf_handler_c handles COW/lazy/swap faults (in pagetable.c).  When it
+ *     returns 1 the fault was resolved (or the copy primitive was resumed at
+ *     its fixup label) and the wrapper iretq's normally; when it returns 0
+ *     the tail hook delivers a user signal / terminates the task instead of
+ *     retrying the faulting instruction forever (V-02, FIXED v4.5.3).
+ *   - V-07 (FIXED v4.5.3): the complete #PF context is frozen into a struct
+ *     panic_frame via pf_register_panic_frame() before pf_handler_c() runs,
+ *     so a panic from the page-fault path prints the faulting context.
+ *   - FIXED (v4.13.0): AUDIT-P1-2 — clear DF on entry (a user task that ran
+ *     `std` would otherwise reverse every kernel string primitive here).
  */
     .text
     .global pf_handler
@@ -28,7 +35,30 @@
     .extern pf_handler_c
     .extern pf_handler_tail
     .extern pf_register_panic_frame
-    .extern user_copy_fault_fixup
+
+/* Raw-frame offsets (must match EXC_RAW_* in kernel/exception.c). */
+    .set PF_RAX,      0
+    .set PF_RCX,      8
+    .set PF_RDX,     16
+    .set PF_RSI,     24
+    .set PF_RDI,     32
+    .set PF_R8,      40
+    .set PF_R9,      48
+    .set PF_R10,     56
+    .set PF_R11,     64
+    .set PF_R12,     72
+    .set PF_R13,     80
+    .set PF_R14,     88
+    .set PF_R15,     96
+    .set PF_RBX,    104
+    .set PF_RBP,    112
+    .set PF_VECTOR, 120
+    .set PF_ERROR,  128
+    .set PF_RIP,    136
+    .set PF_CS,     144
+    .set PF_RFLAGS, 152
+    .set PF_RSP,    160
+    .set PF_SS,     168
 
 pf_handler:
     /* FIXED (v4.13.0): AUDIT-P1-2 — kernel entries must clear DF: a
@@ -41,154 +71,97 @@ pf_handler:
      * If kernel-mode fault, skip swapgs to avoid corrupting GS base.
      */
     testb $4, (%rsp)            /* test bit 2 (U/S) of error code */
-    jz 1f                       /* kernel mode → skip swapgs */
-    swapgs                      /* user mode → switch to kernel GS base */
+    jz 1f                       /* kernel mode -> skip swapgs */
+    swapgs                      /* user mode -> switch to kernel GS base */
 1:
+    pushq $14                   /* vector slot, keeps the exc_common layout */
     push %rbp
-    mov %rsp, %rbp
-
-    /* Save caller-saved registers */
-    push %rax
-    push %rcx
-    push %rdx
-    push %rsi
-    push %rdi
-    push %r8
-    push %r9
-    push %r10
+    push %rbx
+    push %r15
+    push %r14
+    push %r13
+    push %r12
     push %r11
-
-    /*
-     * FIXED (v4.11.0): P2-15 — user-copy exception-table fixup.
-     *
-     * A kernel-mode NOT-PRESENT fault (error code bit 2 == 0, bit 0 == 0)
-     * whose RIP is one of the protected user-copy instructions is a user
-     * mapping that disappeared between userspace.h's validation and the
-     * copy; it is not a kernel bug.  Ask user_copy_fault_fixup() for the
-     * resume address BEFORE pf_handler_c() runs (pf_handler_c panics on
-     * kernel-mode not-present faults at CR2, and pf_handler_tail would kill
-     * the faulting task), rewrite the saved RIP to the fixup label, leave
-     * RAX = -1 and iretq straight to the common restore path, so the copy
-     * primitive returns -EFAULT instead of taking the machine down.
-     *
-     * Only the not-present kernel-mode class is intercepted:
-     *   - user-mode faults (bit 2 == 1) keep the original path;
-     *   - present-page faults (bit 0 == 1: COW, SMAP) keep the original
-     *     path, so COW resolution and SMAP enforcement are untouched;
-     *   - kernel not-present faults outside the table still panic exactly
-     *     as before.
-     *
-     * Frame offsets are the layout documented above the V-07 block:
-     * [64]=saved rax, [80]=error_code, [88]=saved RIP.  The 16-byte
-     * temporary keeps the stack 16-byte aligned at the call.
-     */
-    testb $4, 80(%rsp)          /* U/S: user-mode fault -> original path */
-    jnz .Lpf_normal
-    testb $1, 80(%rsp)          /* P: present (COW/SMAP) -> original path */
-    jnz .Lpf_normal
-
-    mov 88(%rsp), %rdi          /* faulting RIP */
-    sub $16, %rsp               /* [rsp+8] = fixup output, 16-byte aligned */
-    lea 8(%rsp), %rsi
-    call user_copy_fault_fixup
-    testl %eax, %eax
-    jz .Lpf_fixup_miss
-
-    mov 8(%rsp), %rax           /* fixup address from the exception table */
-    mov %rax, 104(%rsp)         /* saved RIP      = 88 + 16 */
-    movq $-1, 80(%rsp)          /* saved RAX      = 64 + 16 (EFAULT) */
-    add $16, %rsp
-    jmp .Lpf_fault_return       /* skip pf_handler_c and pf_handler_tail */
-
-.Lpf_fixup_miss:
-    add $16, %rsp
-.Lpf_normal:
+    push %r10
+    push %r9
+    push %r8
+    push %rdi
+    push %rsi
+    push %rdx
+    push %rcx
+    push %rax
 
     /*
      * V-07: publish the fault context for the panic dumper.
-     * rdi = &saved-r11 slot; rbx/r12-r15 arrive in registers because the
-     * compiler prologue of pf_handler_c() would preserve (not expose)
-     * them.  Layout expected by pf_register_panic_frame():
-     *   [rsp+0]=r11 [8]=r10 [16]=r9 [24]=r8 [32]=rdi [40]=rsi [48]=rdx
-     *   [56]=rcx [64]=rax [72]=saved rbp
-     *   [80]=error_code [88]=RIP [96]=CS [104]=RFLAGS [112]=RSP [120]=SS
+     * rdi = pointer to the raw frame (PF_RAX slot).
      */
     mov %rsp, %rdi
-    mov %rbx, %rsi
-    mov %r12, %rdx
-    mov %r13, %rcx
-    mov %r14, %r8
-    mov %r15, %r9
     call pf_register_panic_frame
 
     /*
-     * Push error_code as first argument to pf_handler_c.
-     * After 10 pushes (rbp + 9 regs = 80 bytes), error_code is at RSP+80.
-     * FIXED (v4.5.0): P1-PF-RIP — also pass the faulting RIP (RSP+88) and
-     * the faulting RSP (RSP+112, CPU frame: err/RIP/CS/RFLAGS/RSP) so the
-     * C handler can log the exact faulting instruction and its caller.
+     * pf_handler_c(error_code, fault_rip, fault_rsp, &saved_rax, &saved_rip)
      *
-     * FIXED (v4.6.0): RPT-§8.2 (Medium) — for a SAME-PRIVILEGE fault the
-     * CPU does not push RSP/SS, so the word at RSP+112 is the value that
-     * happened to sit just above the interrupted stack pointer, not a
-     * stack pointer.  Passing it made every kernel-mode #PF log a bogus
-     * "fault_rsp".  For CS.RPL == 0 the fault-time RSP is exactly
-     * RSP+112 (the address one word above the pushed RFLAGS after the
-     * 80-byte save area), which is what the LEA below passes instead.
-     * The panic frame published by pf_register_panic_frame() already
-     * performs the same RPL split in kernel/panic.c, so we only fix the
-     * C-handler argument here. 
+     * FIXED (v4.6.0): RPT-§8.2 — for a SAME-PRIVILEGE fault the CPU does not
+     * push RSP/SS, so the PF_RSP slot does not exist (it would read whatever
+     * happens to sit above RFLAGS).  For CS.RPL == 0 the fault-time RSP is
+     * exactly the address one word above the pushed RFLAGS.
+     *
+     * FIXED (v4.15.0): return value 1 = resolved (retry the instruction, or
+     * a copy primitive resumes at its fixup label with RAX = -1); 0 =
+     * unresolved, pf_handler_tail delivers a user signal or kills the task.
      */
-    mov 80(%rsp), %rdi
-    mov 88(%rsp), %rsi
-    mov 112(%rsp), %rdx
-    testb $3, 96(%rsp)          /* CS.RPL: 0 = kernel-mode fault */
+    mov PF_ERROR(%rsp), %rdi
+    mov PF_RIP(%rsp), %rsi
+    mov PF_RSP(%rsp), %rdx
+    testb $3, PF_CS(%rsp)       /* CS.RPL: 0 = kernel-mode fault */
     jnz 1f
-    lea 112(%rsp), %rdx         /* same-privilege: computed fault RSP */
+    lea (PF_RFLAGS + 8)(%rsp), %rdx
 1:
-    /* Call C handler (may return for COW faults, or panic) */
+    lea PF_RAX(%rsp), %rcx      /* saved-RAX slot (user-copy fixup) */
+    lea PF_RIP(%rsp), %r8       /* saved-RIP slot (user-copy fixup) */
     call pf_handler_c
+    testl %eax, %eax
+    jnz .Lpf_fault_return
 
     /*
-     * V-02: if pf_handler_c() could not resolve the fault it has already
-     * raised SIGSEGV for the current task; terminate it here instead of
-     * returning to the faulting instruction (which would retry the fault
-     * forever).  This never returns when it kills.  The V-07 frame is
-     * owned by this hook from now on: it clears it on every path that
-     * returns, but keeps it published for the panic paths that dump it.
+     * V-02: pf_handler_c() could not resolve the fault.  The tail hook
+     * either delivers a user-installed signal handler (updating the raw
+     * frame in place so the iretq below enters it) or terminates the task.
+     * This never returns when it kills; the V-07 frame is cleared on every
+     * path that returns, and kept published for the panic paths that dump.
      */
-    mov 80(%rsp), %rdi
+    mov %rsp, %rdi
     call pf_handler_tail
 
 .Lpf_fault_return:
-    /* Restore registers */
-    pop %r11
-    pop %r10
-    pop %r9
-    pop %r8
-    pop %rdi
-    pop %rsi
-    pop %rdx
-    pop %rcx
     pop %rax
-
-    leave
+    pop %rcx
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %r8
+    pop %r9
+    pop %r10
+    pop %r11
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    pop %rbx
+    pop %rbp
+    add $8, %rsp                /* skip the vector slot */
 
     /*
      * Conditional swapgs on exit: only swap back if fault was in user mode.
-     * Re-check error code (still on stack under the pushed frame).
-     * After leave (pop %rbp), RSP points to the CPU-pushed error code.
+     * The error code is now at (%rsp); RSP then points at RIP for iretq.
      */
     testb $4, (%rsp)            /* test bit 2 (U/S) of error code */
-    jz 2f                       /* kernel mode → skip swapgs */
-    swapgs                      /* user mode → restore user GS base */
+    jz 2f                       /* kernel mode -> skip swapgs */
+    swapgs                      /* user mode -> restore user GS base */
 2:
     /*
-     * FIXED (v4.5.1): P0-PF-IRETQ — skip the CPU-pushed error code
-     * before iretq.  Previously the epilogue left RSP at the error-code
-     * word, so iretq popped the error code as RIP and the RIP word as
-     * CS: the first ring-3 page fault to ever return (fork + stack COW)
-     * faulted out of iretq with #GP(selector = RIP & 0xFFFF).
+     * FIXED (v4.5.1): P0-PF-IRETQ — skip the CPU-pushed error code before
+     * iretq so RIP/CS/RFLAGS/RSP/SS line up for the return.
      */
     add $8, %rsp
     iretq

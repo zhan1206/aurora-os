@@ -232,21 +232,26 @@ static ssize_t tmpfs_write(struct file *filp, const void *buf, size_t count,
                            off_t *offset) {
     struct tmpfs_inode *n = (struct tmpfs_inode *)filp->inode->priv;
     if (!n || !buf || !offset) return -1;
-    if (*offset < 0) return -1;
     if (count == 0) return 0;
 
-    if ((size_t)(*offset) > SIZE_MAX - count) return -1;
+    /*
+     * FIXED (v4.15.0): P1-B — O_APPEND offset fix-up is atomic with the
+     * write: sampled under tmpfs_lock right before the size checks.
+     */
+    spin_lock(&tmpfs_lock);
+    if (filp->flags & O_APPEND) *offset = (off_t)n->inode.size;
+    if (*offset < 0) { spin_unlock(&tmpfs_lock); return -1; }
+
+    if ((size_t)(*offset) > SIZE_MAX - count) { spin_unlock(&tmpfs_lock); return -1; }
     size_t new_size = (size_t)(*offset) + count;
 
     /*
-     * FIXED (v4.11.0): P1-22 — reject an impossible file size before the
-     * lock and before any allocation.  Without this a sparse write at a huge
-     * offset grew the page-pointer array to huge_offset/PAGE_SIZE entries
-     * (lseek(100 GiB) => 200 MiB kmalloc) just to store one data page.
+     * FIXED (v4.11.0): P1-22 — reject an impossible file size before any
+     * allocation.  Without this a sparse write at a huge offset grew the
+     * page-pointer array to huge_offset/PAGE_SIZE entries (lseek(100 GiB)
+     * => 200 MiB kmalloc) just to store one data page.
      */
-    if (new_size > TMPFS_MAX_FILE_BYTES) return -EFBIG;
-
-    spin_lock(&tmpfs_lock);
+    if (new_size > TMPFS_MAX_FILE_BYTES) { spin_unlock(&tmpfs_lock); return -EFBIG; }
 
     /* FIXED (v4.3.8): TMPFS-002 — Use alloc_page for page cache.
      * Allocate pages as needed for the write range.  Each page is

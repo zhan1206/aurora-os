@@ -874,7 +874,14 @@ int main(void) {
     for (;;) {
         printf("user$ ");
         ssize_t n = read(0, line, sizeof(line) - 1);
-        if (n <= 0) { sched_yield(); continue; }
+        /*
+         * FIXED (v4.15.0): P3-12 — stdin EOF (read() == 0) is terminal: the
+         * old code sched_yield()+continue spun at 100% CPU (and re-printed
+         * the prompt) forever once the input pipe closed.  Exit cleanly on
+         * EOF; back off on transient errors instead of yield-spinning.
+         */
+        if (n == 0) break;
+        if (n < 0) { usleep(10000); continue; }
         line[n] = '\0';
         trim_newline(line);
 

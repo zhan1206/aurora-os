@@ -250,7 +250,7 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Add this badge to your README:" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "[![Daily Build](https://img.shields.io/badge/daily_build-${STATUS_BADGE}-${STATUS_BADGE})](https://github.com/\${{ github.repository }}/actions/workflows/daily-build.yml)" >> "$GITHUB_STEP_SUMMARY"
+          echo "[![Daily Build](https://img.shields.io/badge/daily_build-${STATUS_BADGE}-${STATUS_BADGE})](https://github.com/${{ github.repository }}/actions/workflows/daily-build.yml)" >> "$GITHUB_STEP_SUMMARY"
           echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
 

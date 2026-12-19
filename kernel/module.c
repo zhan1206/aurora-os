@@ -25,9 +25,11 @@
 
 /* FIXED (v4.5.0): SEC-MODULE-DEV — MODULE_DEV_MODE was hardcoded to 1,
  * which compiled out the entire ECDSA signature verification block
- * (audit finding: every build accepted unsigned modules).  Set to 0 so
- * -DMODULE_SIGN_CHECK actually gates module loading.  Development builds
- * can still opt out by compiling with -DMODULE_DEV_MODE=1. */
+ * (audit finding: every build accepted unsigned modules).  Set to 0.
+ * FIXED (v4.15.0): P3-6 — verification is unconditional since v4.9.3
+ * (module_sign_is_enabled()), independent of any macro; development builds
+ * can still opt out explicitly with -DMODULE_DEV_MODE=1 or
+ * -DMODULE_SIGN_SKIP. */
 #ifndef MODULE_DEV_MODE
 #define MODULE_DEV_MODE 0  /* 1 = skip signature verification (dev only) */
 #endif

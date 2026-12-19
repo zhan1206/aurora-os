@@ -342,91 +342,94 @@ void fs_init(void) {
             /* A damaged superblock on a populated ramdisk is handled inside
              * fsck_run() below (it retries from the backup). */
 
+            /*
+             * FIXED (v4.15.0): P1-H — journal recovery must run BEFORE the
+             * filesystem is mounted.  ext2_mount() caches the superblock,
+             * group descriptors and root inode in memory; journal_init()
+             * (dirty branch) replays committed blocks from the log and
+             * overwrites on-disk metadata.  Mount-first left every cached
+             * value stale after a crash-recovery boot: replayed directory
+             * entries were invisible to lookup (stale i_size) and a create
+             * could rewrite stale block maps (orphan blocks, lost entries).
+             * Geometry comes from a raw superblock read (fs_read_ext2_sb),
+             * then WAL replay + fsck, and only then the real mount.
+             *
+             * The journal is placed after the ext2 filesystem area:
+             *   journal_start = s_blocks_count (in fs blocks)
+             *   journal_size  = remaining blocks, capped at JOURNAL_BLOCKS
+             * FIXED (v4.11.0): P1-16 — the block size is read from the
+             * volume's superblock, not hardcoded to 1024.
+             */
+            struct ext2_superblock ext2_sb_hdr;
+            uint32_t block_size = 1024;   /* ext2 minimum block size */
+            uint64_t ext2_blocks = 0;
+            int have_ext2_sb = (fs_read_ext2_sb(ramdisk, &ext2_sb_hdr) == 0 &&
+                                ext2_sb_hdr.s_magic == EXT2_SUPER_MAGIC);
+            if (have_ext2_sb) {
+                ext2_blocks = ext2_sb_hdr.s_blocks_count;
+                if (ext2_sb_hdr.s_log_block_size <= 2)
+                    block_size = 1024u << ext2_sb_hdr.s_log_block_size;
+            }
+
+            uint64_t total_device_blocks = 0;
+            if (ramdisk->block_size != 0 &&
+                block_size >= ramdisk->block_size &&
+                (block_size % ramdisk->block_size) == 0) {
+                uint32_t spb = block_size / ramdisk->block_size;
+                total_device_blocks = ramdisk->total_sectors / spb;
+            } else {
+                log_printf(LOG_LEVEL_WARN,
+                           "fs: ext2 block size %u incompatible with device "
+                           "sector %u, journal disabled\n",
+                           block_size, ramdisk->block_size);
+                ext2_blocks = 0;
+            }
+
+            if (ext2_blocks > 0 && total_device_blocks > ext2_blocks + 8) {
+                uint64_t journal_blocks = total_device_blocks - ext2_blocks;
+                if (journal_blocks > JOURNAL_BLOCKS) journal_blocks = JOURNAL_BLOCKS;
+
+                log_printf(LOG_LEVEL_INFO, "fs: initializing journal at block %llu (%llu blocks)\n",
+                           (unsigned long long)ext2_blocks,
+                           (unsigned long long)journal_blocks);
+
+                if (journal_init(ramdisk, ext2_blocks, journal_blocks, block_size, ext2_blocks) == 0) {
+                    if (!journal_is_clean()) {
+                        log_printf(LOG_LEVEL_WARN, "fs: journal was dirty — recovery performed\n");
+                    } else {
+                        log_printf(LOG_LEVEL_INFO, "fs: journal initialized (clean)\n");
+                    }
+
+                    /* Run fsck to verify filesystem consistency */
+                    struct fsck_stats fsck_st;
+                    int fsck_result = fsck_run(ramdisk, FSCK_FLAG_FIX, &fsck_st);
+                    if (fsck_result == FSCK_OK) {
+                        log_printf(LOG_LEVEL_INFO, "fs: fsck passed — filesystem is clean\n");
+                    } else if (fsck_result == FSCK_WARN) {
+                        log_printf(LOG_LEVEL_WARN, "fs: fsck fixed %u errors\n",
+                                   fsck_st.superblock_fixed + fsck_st.groups_fixed +
+                                   fsck_st.blocks_fixed + fsck_st.inodes_fixed +
+                                   fsck_st.dirs_fixed);
+                    } else {
+                        log_printf(LOG_LEVEL_ERR, "fs: fsck found %u unfixed errors\n",
+                                   fsck_st.superblock_errors + fsck_st.groups_errors +
+                                   fsck_st.blocks_errors + fsck_st.inodes_errors +
+                                   fsck_st.dirs_errors);
+                    }
+                } else {
+                    log_printf(LOG_LEVEL_WARN, "fs: journal initialization failed — continuing without journal\n");
+                }
+            } else {
+                log_printf(LOG_LEVEL_WARN, "fs: not enough space for journal (ext2=%llu, total=%llu)\n",
+                           (unsigned long long)ext2_blocks,
+                           (unsigned long long)total_device_blocks);
+            }
+
+            /* Now mount: every cache is populated from post-recovery data. */
             struct super_block *ext2_sb = ext2_mount(ramdisk);
             if (ext2_sb) {
                 vfs_mount_root(ext2_sb);
                 log_printf(LOG_LEVEL_INFO, "fs: ext2 mounted from ramdisk0\n");
-
-                /*
-                 * Initialize journal for crash recovery.
-                 * The journal is placed after the ext2 filesystem area.
-                 * total_device_blocks = total_sectors / sectors_per_ext2_block
-                 * journal_start = ext2_s_blocks_count
-                 * journal_size = remaining blocks (or JOURNAL_BLOCKS, whichever is smaller)
-                 *
-                 * FIXED (v4.11.0): P1-16 — the filesystem block size is taken
-                 * from the *mounted* volume's superblock instead of being
-                 * hardcoded to 1024.  journal_init() places/addresses every
-                 * journal block in filesystem-block units, so a wrong value
-                 * both corrupts the placement (journal inside the fs) and
-                 * makes journal_check_bdev() fail for every 2K/4K-block
-                 * volume, silently disabling the WAL.
-                 */
-                struct ext2_superblock ext2_sb_hdr;
-                uint32_t block_size = 1024;   /* ext2 minimum block size */
-                uint64_t ext2_blocks = 0;
-                int have_ext2_sb = (fs_read_ext2_sb(ramdisk, &ext2_sb_hdr) == 0 &&
-                                    ext2_sb_hdr.s_magic == EXT2_SUPER_MAGIC);
-                if (have_ext2_sb) {
-                    ext2_blocks = ext2_sb_hdr.s_blocks_count;
-                    if (ext2_sb_hdr.s_log_block_size <= 2)
-                        block_size = 1024u << ext2_sb_hdr.s_log_block_size;
-                }
-
-                uint64_t total_device_blocks = 0;
-                if (ramdisk->block_size != 0 &&
-                    block_size >= ramdisk->block_size &&
-                    (block_size % ramdisk->block_size) == 0) {
-                    uint32_t spb = block_size / ramdisk->block_size;
-                    total_device_blocks = ramdisk->total_sectors / spb;
-                } else {
-                    log_printf(LOG_LEVEL_WARN,
-                               "fs: ext2 block size %u incompatible with device "
-                               "sector %u, journal disabled\n",
-                               block_size, ramdisk->block_size);
-                    ext2_blocks = 0;
-                }
-
-                if (ext2_blocks > 0 && total_device_blocks > ext2_blocks + 8) {
-                    uint64_t journal_blocks = total_device_blocks - ext2_blocks;
-                    if (journal_blocks > JOURNAL_BLOCKS) journal_blocks = JOURNAL_BLOCKS;
-
-                    log_printf(LOG_LEVEL_INFO, "fs: initializing journal at block %llu (%llu blocks)\n",
-                               (unsigned long long)ext2_blocks,
-                               (unsigned long long)journal_blocks);
-
-                    if (journal_init(ramdisk, ext2_blocks, journal_blocks, block_size, ext2_blocks) == 0) {
-                        if (!journal_is_clean()) {
-                            log_printf(LOG_LEVEL_WARN, "fs: journal was dirty — recovery performed\n");
-                        } else {
-                            log_printf(LOG_LEVEL_INFO, "fs: journal initialized (clean)\n");
-                        }
-
-                        /* Run fsck to verify filesystem consistency */
-                        struct fsck_stats fsck_st;
-                        int fsck_result = fsck_run(ramdisk, FSCK_FLAG_FIX, &fsck_st);
-                        if (fsck_result == FSCK_OK) {
-                            log_printf(LOG_LEVEL_INFO, "fs: fsck passed — filesystem is clean\n");
-                        } else if (fsck_result == FSCK_WARN) {
-                            log_printf(LOG_LEVEL_WARN, "fs: fsck fixed %u errors\n",
-                                       fsck_st.superblock_fixed + fsck_st.groups_fixed +
-                                       fsck_st.blocks_fixed + fsck_st.inodes_fixed +
-                                       fsck_st.dirs_fixed);
-                        } else {
-                            log_printf(LOG_LEVEL_ERR, "fs: fsck found %u unfixed errors\n",
-                                       fsck_st.superblock_errors + fsck_st.groups_errors +
-                                       fsck_st.blocks_errors + fsck_st.inodes_errors +
-                                       fsck_st.dirs_errors);
-                        }
-                    } else {
-                        log_printf(LOG_LEVEL_WARN, "fs: journal initialization failed — continuing without journal\n");
-                    }
-                } else {
-                    log_printf(LOG_LEVEL_WARN, "fs: not enough space for journal (ext2=%llu, total=%llu)\n",
-                               (unsigned long long)ext2_blocks,
-                               (unsigned long long)total_device_blocks);
-                }
-
                 fs_mount_pseudo_fs("ext2");
                 return;
             }

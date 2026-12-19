@@ -62,19 +62,28 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f) {
  */
 
 void pthread_testcancel(void);
-static long futex_wait(int *uaddr, int val, long timeout_ms) {
+
+/*
+ * FIXED (v4.15.0): P1-I — raw waits without the built-in cancellation check.
+ * pthread_cond_wait/timedwait must reacquire the mutex BEFORE cancellation
+ * runs cleanup handlers (POSIX), so they use the raw variants and perform
+ * the cancellation check themselves after re-locking; every other caller
+ * keeps the slicing wrapper (a bounded wait that checks cancellation after
+ * each 50 ms slice, because futex_wake(&s->cancel) wakes nobody waiting on
+ * another futex).
+ */
+static long futex_wait_raw(int *uaddr, int val, long timeout_ms) {
     struct { long sec; long nsec; } ts;
     long tptr = 0;
-    /* FIXED (v4.13.0): AUDIT-P2-39 — an unbounded wait never returned when
-     * another thread called pthread_cancel(): futex_wake(&s->cancel) wakes
-     * nobody waiting on a condvar/mutex/barrier futex.  Wait in bounded
-     * slices and check cancellation after each return; callers' loops
-     * re-test their condition on a timeout, so slicing is transparent. */
     if (timeout_ms < 0) timeout_ms = 50;
     ts.sec  = timeout_ms / 1000;
     ts.nsec = (timeout_ms % 1000) * 1000000L;
     tptr = (long)&ts;
-    long r = sys6(SYS_futex, (long)uaddr, FUTEX_WAIT, (long)val, tptr, 0, 0);
+    return sys6(SYS_futex, (long)uaddr, FUTEX_WAIT, (long)val, tptr, 0, 0);
+}
+
+static long futex_wait(int *uaddr, int val, long timeout_ms) {
+    long r = futex_wait_raw(uaddr, val, timeout_ms);
     pthread_testcancel();
     return r;
 }
@@ -83,14 +92,23 @@ static long futex_wake(int *uaddr, int n) {
     return sys6(SYS_futex, (long)uaddr, FUTEX_WAKE, (long)n, 0, 0, 0);
 }
 
+static long futex_wait_abs_raw(int *uaddr, int val,
+                               const struct timespec *abs) {
+    return sys6(SYS_futex, (long)uaddr,
+                FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME,
+                (long)val, (long)abs, 0, ~0);
+}
+
 /* 绝对实时时钟上的等待（FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME）。 */
 static long futex_wait_abs(int *uaddr, int val, const struct timespec *abs) {
-    long r = sys6(SYS_futex, (long)uaddr,
-                  FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME,
-                  (long)val, (long)abs, 0, ~0);
+    long r = futex_wait_abs_raw(uaddr, val, abs);
     pthread_testcancel();
     return r;
 }
+
+/* True when the calling thread has a pending, enabled cancellation.
+ * Defined after the slot helpers below. */
+static int pth_cancel_pending_self(void);
 
 /* struct pth_cleanup 与两个 impl 原型现在在 pthread.h 里声明（宏需要完整的
  * 类型，才能把清理节点放在调用者的栈帧上）。 */
@@ -244,17 +262,44 @@ static struct pth_slot *slot_by_tid(int tid) {
  * 要求主线程同样是一个（隐式的）线程。为它分配的槽位不参与 waitpid 回收
  * （reapable = 0），也永远不会被 join。
  */
+/*
+ * FIXED (v4.15.0): P3-8 — the implicit main-thread slot lives OUTSIDE the
+ * PTHREAD_MAX pool.  It used to be allocated lazily from g_slots[] on the
+ * first pthread_getspecific/testcancel call, so a process could create at
+ * most PTHREAD_MAX-1 (7) threads even though the header documents 8.
+ */
+static struct pth_slot g_main_slot;
+
 static struct pth_slot *self_slot(void) {
     int me = (int)sys6(SYS_getpid, 0, 0, 0, 0, 0, 0);
     struct pth_slot *s = slot_by_tid(me);
     if (s) return s;
 
-    s = slot_alloc();
+    if (__atomic_exchange_n(&g_main_slot.used, 1, __ATOMIC_ACQ_REL) == 0) {
+        g_main_slot.tid = 0;
+        g_main_slot.detached = 1;
+        g_main_slot.cancel = 0;
+        g_main_slot.reapable = 0;
+        g_main_slot.reap_tid = 0;
+        g_main_slot.cancel_state = PTHREAD_CANCEL_ENABLE;
+        g_main_slot.cancel_type = PTHREAD_CANCEL_DEFERRED;
+        g_main_slot.cleanup = 0;
+        g_main_slot.start = 0;
+        g_main_slot.arg = 0;
+        g_main_slot.retval = 0;
+        g_main_slot.stack_map = 0;
+        g_main_slot.stack_map_len = 0;
+    }
+    g_main_slot.self_tid = me;
+    return &g_main_slot;
+}
+
+/* True when the calling thread has a pending, enabled cancellation. */
+static int pth_cancel_pending_self(void) {
+    struct pth_slot *s = self_slot();
     if (!s) return 0;
-    s->self_tid = me;
-    s->detached = 1;
-    s->reapable = 0;
-    return s;
+    if (s->cancel_state != PTHREAD_CANCEL_ENABLE) return 0;
+    return __atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* ---- 线程入口 ---------------------------------------------------------- */
@@ -436,8 +481,15 @@ int pthread_create(pthread_t *tid, const pthread_attr_t *attr,
      * pthread_create 失败（返回 PTHREAD_EAGAIN），不做无保护的降级。
      */
     size_t want = (attr && attr->stack_size) ? attr->stack_size : PTHREAD_STACK_SIZE;
-    if (want < 16 * 1024) want = 16 * 1024;
-    if (want > PTHREAD_STACK_SIZE) want = PTHREAD_STACK_SIZE;
+    /*
+     * FIXED (v4.15.0): P3-7 — pthread.h documents that an out-of-range
+     * stack size returns EINVAL, but pthread_create silently clamped it to
+     * 16 KiB..64 KiB.  Honour the documented contract.
+     */
+    if (want < 16 * 1024 || want > PTHREAD_STACK_SIZE) {
+        slot_free(s);
+        return PTHREAD_EINVAL;
+    }
     want = (want + 0xFFFUL) & ~(size_t)0xFFFUL;   /* whole pages, 16-byte aligned */
     if (pth_stack_alloc(s, want) != 0) {
         slot_free(s);
@@ -497,10 +549,16 @@ int pthread_join(pthread_t tid, void **retval) {
     }
     if (retval) *retval = s->retval;
     /* 线程已经是 ZOMBIE：用 waitpid 回收它的 task_struct 与内核栈
-     * （join 者就是创建者，也就是它的父任务）。 */
+     * （join 者就是创建者，也就是它的父任务）。
+     * FIXED (v4.15.0): P3-9 — only free the slot when waitpid really reaped
+     * THIS task.  A join from a non-creator task gets ECHILD (or another
+     * error); the old code ignored the return value, reported success and
+     * freed/unmapped the stack of a task that was still an unreaped zombie
+     * (slot reuse handed that stack to a new thread). */
     {
         int st = 0;
-        (void)waitpid((int)tid, &st, 0);
+        int wr = (int)waitpid((int)tid, &st, 0);
+        if (wr != (int)tid) return PTHREAD_ESRCH;
     }
     slot_free(s);
     return 0;
@@ -626,6 +684,27 @@ int pthread_cond_init(pthread_cond_t *c, const void *attr) {
 }
 int pthread_cond_destroy(pthread_cond_t *c) { (void)c; return 0; }
 
+/*
+ * FIXED (v4.15.0): P1-I — cancellation during pthread_cond_wait/timedwait.
+ *
+ * The old code called futex_wait()/futex_wait_abs(), which ran
+ * pthread_testcancel() internally: when the thread was cancelled while
+ * blocked on the condition variable, the cleanup stack was popped and the
+ * thread exited with the MUTEX STILL UNLOCKED.  POSIX requires the mutex to
+ * be reacquired before cancellation takes effect; the classic
+ * pthread_cleanup_push(unlock, &m) pattern then unlocked a lock it no longer
+ * held (or the next unlock released a lock owned by another thread).
+ * Use the raw waits, and on a pending cancellation re-lock first, then run
+ * pthread_testcancel() (which never returns when it really cancels; if
+ * cancellation was disabled in the meantime, unlock and keep waiting).
+ */
+static void pth_cond_cancel_check(pthread_mutex_t *m) {
+    if (!pth_cancel_pending_self()) return;
+    pthread_mutex_lock(m);
+    pthread_testcancel();
+    pthread_mutex_unlock(m);
+}
+
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
     if (!c || !m) return PTHREAD_EINVAL;
     int seq = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
@@ -633,7 +712,8 @@ int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
      * 它已经改变了 seq，下面的循环条件直接不成立。 */
     pthread_mutex_unlock(m);
     while (__atomic_load_n(&c->seq, __ATOMIC_ACQUIRE) == seq) {
-        futex_wait((int *)&c->seq, seq, -1);
+        futex_wait_raw((int *)&c->seq, seq, -1);
+        pth_cond_cancel_check(m);
     }
     pthread_mutex_lock(m);
     return 0;
@@ -648,7 +728,8 @@ int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
     pthread_mutex_unlock(m);
     int timed_out = 0;
     while (__atomic_load_n(&c->seq, __ATOMIC_ACQUIRE) == seq) {
-        long r = futex_wait_abs((int *)&c->seq, seq, abstime);
+        long r = futex_wait_abs_raw((int *)&c->seq, seq, abstime);
+        pth_cond_cancel_check(m);
         if (r < 0 && __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE) == seq) {
             timed_out = 1;      /* 内核只有在被唤醒或超时时才返回 */
             break;

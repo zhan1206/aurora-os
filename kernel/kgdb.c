@@ -297,8 +297,22 @@ static void kgdb_print_regs(struct kgdb_exc_frame *frame) {
 /* ================================================================
  * KGDB (v4.2.6) - Code dump at RIP
  * ================================================================ */
+/*
+ * FIXED (v4.15.0): P3-15 — the text commands (m/hexdump, print_code,
+ * backtrace) dereference addresses typed at the KGDB console without any
+ * validation; a typo or a stale symbol address faulted inside ring 0 and
+ * killed the debugger session (same missing check the RSP m/M handler
+ * already had via kgdb_rsp_addr_ok).  Text commands are limited to the
+ * identity-mapped kernel window [0x1000, KERNEL_PHYS_MAX).
+ */
+static int kgdb_rsp_addr_ok(uint64_t addr, uint64_t len);
+
 static void kgdb_print_code(uint64_t rip) {
     console_write("\n--- Code at RIP ---\n  ");
+    if (!kgdb_rsp_addr_ok(rip, 16)) {
+        console_write("(address outside the mapped kernel window)\n");
+        return;
+    }
     char buf[16];
     for (int i = 0; i < 16; i++) {
         uint8_t byte = *((volatile uint8_t *)(rip + i));
@@ -322,6 +336,10 @@ static void kgdb_print_code(uint64_t rip) {
  * ================================================================ */
 static void kgdb_hexdump(uint64_t addr, int count) {
     if (count <= 0 || count > 256) count = 256;
+    if (!kgdb_rsp_addr_ok(addr, (uint64_t)count)) {
+        console_write("  (address outside the mapped kernel window)\n");
+        return;
+    }
 
     char buf[32];
     const char *hex;
@@ -371,8 +389,11 @@ static void kgdb_backtrace(struct kgdb_exc_frame *frame) {
     const char *hex;
 
     while (rbp != 0 && depth < max_depth) {
-        /* Check if RBP is within stack bounds */
-        if (rbp < g_stack_bottom || rbp >= g_stack_top) {
+        /* Check if RBP is within stack bounds.  FIXED (v4.15.0): P3-15 —
+         * the frame reads [RBP] and [RBP+8], so require both words to be
+         * inside the stack window (rbp < top alone let rbp+8 touch the
+         * guard page above it). */
+        if (rbp < g_stack_bottom || rbp + 16 > g_stack_top || (rbp & 7) != 0) {
             console_write("  (RBP out of stack range)\n");
             break;
         }
@@ -807,9 +828,18 @@ static volatile unsigned int g_rx_tail = 0;
 static volatile unsigned char g_rx_ring[KGDB_RX_RING_SIZE];
 static volatile uint64_t g_rx_irq_bytes = 0;
 
+/*
+ * FIXED (v4.15.0): P3-14 — both indices are free-running counters; every
+ * comparison must be modulo KGDB_RX_RING_SIZE.  g_rx_head was stored in
+ * modulo form while g_rx_tail only grew: after 512 consumed bytes the
+ * "tail == head" empty test and the "next == tail" full test compared
+ * unrelated numbers, so the full check could never match again and the
+ * producer overran the consumer's slot (and early on, a wrap could report
+ * a non-empty ring as empty).
+ */
 static int kgdb_rx_ring_pop(unsigned char *out) {
     unsigned int tail = g_rx_tail;
-    if (tail == g_rx_head) return 0;
+    if ((tail % KGDB_RX_RING_SIZE) == g_rx_head) return 0;
     *out = g_rx_ring[tail % KGDB_RX_RING_SIZE];
     g_rx_tail = tail + 1;
     return 1;
@@ -818,7 +848,8 @@ static int kgdb_rx_ring_pop(unsigned char *out) {
 static void kgdb_rx_ring_push(unsigned char c) {
     unsigned int head = g_rx_head;
     unsigned int next = (head + 1) % KGDB_RX_RING_SIZE;
-    if (next == g_rx_tail) return;          /* full: drop (gdb retransmits) */
+    if (next == (g_rx_tail % KGDB_RX_RING_SIZE))
+        return;                            /* full: drop (gdb retransmits) */
     g_rx_ring[head] = c;
     g_rx_head = next;
     g_rx_irq_bytes++;

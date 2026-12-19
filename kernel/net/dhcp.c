@@ -818,14 +818,30 @@ void dhcp_start(void) {
  * found, stores the offered IP and server IP, returns 0.
  * Returns -1 if no OFFER is available yet.
  * ================================================================ */
+/*
+ * FIXED (v4.15.0): P3-20 — DHCP replies are BOOTP messages with an
+ * options field that real servers routinely fill beyond the 576-byte
+ * BOOTP minimum (576..~800 bytes, up to the 1500-byte Ethernet payload).
+ * A 600-byte receive buffer silently truncated such replies, so options
+ * beyond byte 600 (lease time, server id, ...) "did not exist" and the
+ * lease quietly fell back to the 86400 s default.  Size the receive
+ * buffers for a full MTU-sized UDP payload and flag truncation if it ever
+ * happens.
+ */
+#define DHCP_RX_BUF_SIZE   1500
+
 static int dhcp_try_receive_offer(void) {
-    uint8_t buf[600];
+    uint8_t buf[DHCP_RX_BUF_SIZE];
     uint8_t src_ip[4];
     uint16_t src_port;
 
     int len = udp_recvfrom(DHCP_CLIENT_PORT, buf, (int)sizeof(buf),
                             src_ip, &src_port);
     if (len <= 0) return -1;
+    if (len >= (int)sizeof(buf))
+        log_printf(LOG_LEVEL_WARN,
+                   "dhcp: OFFER fills the %u-byte receive buffer, options may be truncated\n",
+                   (unsigned)sizeof(buf));
     /* FIXED (v4.5.0): P1-DHCP-BYTEORDER — udp_recvfrom() returns
      * src_port in HOST byte order (net.c already applied ntohs before
      * enqueueing).  The old ntohs() here double-converted the port,
@@ -877,6 +893,10 @@ static int dhcp_try_receive_ack(uint8_t *buf_out, int buf_size, int *len_out) {
     int len = udp_recvfrom(DHCP_CLIENT_PORT, buf_out, buf_size,
                             src_ip, &src_port);
     if (len <= 0) return -1;
+    if (len >= buf_size)
+        log_printf(LOG_LEVEL_WARN,
+                   "dhcp: ACK fills the %d-byte receive buffer, options may be truncated\n",
+                   buf_size);
     /* FIXED (v4.5.0): P1-DHCP-BYTEORDER — same double-conversion fix as
      * dhcp_try_receive_offer(); udp_recvfrom() already returns host order. */
     if (src_port != DHCP_SERVER_PORT) return -1;
@@ -1118,7 +1138,7 @@ void dhcp_poll(void) {
      */
     case DHCP_WAIT_ACK: {
         int timeout = dhcp_get_timeout();
-        uint8_t buf[600];
+        uint8_t buf[DHCP_RX_BUF_SIZE];
         int ack_len = 0;
 
         int result = dhcp_try_receive_ack(buf, (int)sizeof(buf), &ack_len);
@@ -1187,7 +1207,7 @@ void dhcp_poll(void) {
      */
     case DHCP_WAIT_RENEW: {
         int timeout = dhcp_get_timeout();
-        uint8_t buf[600];
+        uint8_t buf[DHCP_RX_BUF_SIZE];
         int ack_len = 0;
 
         int result = dhcp_try_receive_ack(buf, (int)sizeof(buf), &ack_len);
@@ -1269,7 +1289,7 @@ void dhcp_poll(void) {
      */
     case DHCP_WAIT_REBIND: {
         int timeout = dhcp_get_timeout();
-        uint8_t buf[600];
+        uint8_t buf[DHCP_RX_BUF_SIZE];
         int ack_len = 0;
 
         int result = dhcp_try_receive_ack(buf, (int)sizeof(buf), &ack_len);

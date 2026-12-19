@@ -57,8 +57,10 @@ KERNEL = $(BUILDDIR)/kernel.elf
 # ---------- 编译标志（freestanding 裸机） ----------
 # 关键：-mno-red-zone（长模式红区禁）、-mno-sse/-mgeneral-regs-only（内核态禁 SSE）、
 #       -fpie（L1：位置无关内核，配合 entry.S 的自重定位 + .rela.dyn）
-# 注意：保留 -fstack-protector-strong（main.c:stack_protect_init 依赖它插入 canary），
-#       保留 -DMODULE_SIGN_CHECK（模块签名 fail-closed，与原 Makefile 行为一致）
+# 注意：保留 -fstack-protector-strong（main.c:stack_protect_init 依赖它插入 canary）。
+#       FIXED (v4.15.0): P3-6 — -DMODULE_SIGN_CHECK 已删除：模块签名校验自
+#       v4.9.3 起默认开启（module_sign_is_enabled() 恒为 1，除非显式
+#       -DMODULE_SIGN_SKIP），这个宏是死旗，留着会让人误以为"删掉就关了校验"。
 # M（2026-11-14）：**必须** -fno-builtin。
 #
 # -ffreestanding 并不阻止 GCC 用内建替换 strcmp/memcpy 这类调用。实测：
@@ -71,8 +73,7 @@ CFLAGS_BASE := -ffreestanding -fno-builtin -fpie -fstack-protector-strong \
                -mstack-protector-guard=global \
                -mstack-protector-guard-symbol=__stack_chk_guard \
                -m64 -mno-red-zone -mno-sse -mgeneral-regs-only \
-               -std=gnu17 -Wall -Wextra -Ikernel/include \
-               -DMODULE_SIGN_CHECK
+               -std=gnu17 -Wall -Wextra -Ikernel/include
 
 # FIXED (v4.6.0): RPT-§13.1 — pass the architecture explicitly instead of
 # relying on the compiler target macros alone (arch.h validates the match).

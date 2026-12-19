@@ -101,48 +101,48 @@ void panic_clear_frame(void) {
 
 /*
  * pf_register_panic_frame: called by arch/x86_64/pf_handler.S on #PF entry,
- * before pf_handler_c().  The raw save area layout is documented by that
- * file's prologue (10 pushes, then the CPU frame).
+ * before pf_handler_c().  FIXED (v4.15.0): the #PF stub now saves the full
+ * 15-GPR frame in exc_common's layout (so the user-signal dispatcher can
+ * consume it), so the decoder simply mirrors EXC_RAW_*:
+ *   0 rax  1 rcx  2 rdx  3 rsi  4 rdi  5 r8  6 r9  7 r10  8 r11
+ *   9 r12 10 r13 11 r14 12 r15 13 rbx 14 rbp
+ *  15 vector 16 error 17 rip 18 cs 19 rflags 20 rsp 21 ss
  */
-void pf_register_panic_frame(uint64_t raw_rsp, uint64_t rbx, uint64_t r12,
-                             uint64_t r13, uint64_t r14, uint64_t r15) {
+void pf_register_panic_frame(uint64_t raw_rsp) {
     uint64_t *raw = (uint64_t *)(uintptr_t)raw_rsp;
     struct panic_frame f;
 
     if (!raw || (raw_rsp & 7) != 0) return;
 
-    f.r11 = raw[0];
-    f.r10 = raw[1];
-    f.r9  = raw[2];
-    f.r8  = raw[3];
+    memset(&f, 0, sizeof(f));
+    f.rax = raw[0];
+    f.rcx = raw[1];
+    f.rdx = raw[2];
+    f.rsi = raw[3];
     f.rdi = raw[4];
-    f.rsi = raw[5];
-    f.rdx = raw[6];
-    f.rcx = raw[7];
-    f.rax = raw[8];
-    f.rbp = raw[9];
+    f.r8  = raw[5];
+    f.r9  = raw[6];
+    f.r10 = raw[7];
+    f.r11 = raw[8];
+    f.r12 = raw[9];
+    f.r13 = raw[10];
+    f.r14 = raw[11];
+    f.r15 = raw[12];
+    f.rbx = raw[13];
+    f.rbp = raw[14];
 
-    /* Not spilled by the stub; passed in registers while they still hold
-     * the fault-time values (they were preserved by pf_handler_c's
-     * prologue up to the point the stub re-loaded the C arguments). */
-    f.rbx = rbx;
-    f.r12 = r12;
-    f.r13 = r13;
-    f.r14 = r14;
-    f.r15 = r15;
-
-    f.vector     = 14;
-    f.error_code = raw[10];
-    f.rip        = raw[11];
-    f.cs         = raw[12];
-    f.rflags     = raw[13];
+    f.vector     = raw[15];
+    f.error_code = raw[16];
+    f.rip        = raw[17];
+    f.cs         = raw[18];
+    f.rflags     = raw[19];
     if ((f.cs & 3) == 3) {
-        f.rsp = raw[14];
-        f.ss  = raw[15];
+        f.rsp = raw[20];
+        f.ss  = raw[21];
     } else {
         /* Same-privilege #PF: only RIP/CS/RFLAGS were pushed.  The
          * fault-time RSP is the address just above RFLAGS. */
-        f.rsp = (uint64_t)(uintptr_t)&raw[14];
+        f.rsp = (uint64_t)(uintptr_t)&raw[20];
         f.ss  = 0;
     }
 

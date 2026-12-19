@@ -1744,6 +1744,8 @@ int udp_recvfrom(uint16_t port, void *buf, int max_len,
 #define TCP_KEEPALIVE_IDLE_MS      7200000ULL
 #define TCP_KEEPALIVE_INTERVAL_MS  75000ULL
 #define TCP_KEEPALIVE_PROBES       9
+/* FIXED (v4.15.0): P3-19 — zero-window persist probe interval. */
+#define TCP_PERSIST_INTERVAL_MS    500ULL
 
 /* Out-of-order segment store (receive side of SACK / RFC 2018).  We only
  * advertise SACK blocks for data we actually keep here, never for data we
@@ -1793,6 +1795,9 @@ struct tcp_socket {
     uint64_t keepalive_due_ms; /* next probe deadline, 0 = idle timer armed */
     int      keepalive_probes; /* unanswered probes in the current idle period */
     int      need_keepalive;   /* set by the IRQ timer, serviced by net_poll() */
+    /* FIXED (v4.15.0): P3-19 — zero-window persist timer (RFC 1122 4.2.2.17). */
+    uint64_t persist_due_ms;   /* next persist probe deadline, 0 = disarmed */
+    int      need_persist;     /* set by the IRQ timer, serviced by net_poll() */
     uint16_t peer_window;      /* FIXED (v4.6.0): RPT-§11.4 — peer's advertised window */
     uint16_t peer_mss;         /* FIXED (v4.6.0): RPT-§11.4 — negotiated peer MSS */
     uint32_t last_peer_ack;    /* last ACK number from the peer (dup-ACK detection) */
@@ -4826,6 +4831,22 @@ static void process_eth_frame(struct net_device *netdev,
     const uint8_t *payload = data + sizeof(struct eth_hdr);
     int payload_len = len - (int)sizeof(struct eth_hdr);
 
+    /*
+     * FIXED (v4.15.0): P2-12 — 802.1Q / 802.1ad VLAN demux.  Tagged frames
+     * reach the driver intact (RX buffers are 1522 bytes); the tag is
+     * stripped here so ARP / IPv4 / IPv6 / DHCP above see the inner
+     * ethertype, instead of the whole VLAN class being silently dropped.
+     * Up to two stacked tags (QinQ) are accepted, then the tag stack ends.
+     */
+    for (int tags = 0; tags < 2; tags++) {
+        if (ethertype != 0x8100 && ethertype != 0x88A8) break;
+        if (payload_len < 4) return;      /* truncated tag: drop */
+        uint16_t inner = (uint16_t)(((uint16_t)payload[2] << 8) | payload[3]);
+        payload += 4;
+        payload_len -= 4;
+        ethertype = inner;
+    }
+
     switch (ethertype) {
     case ETH_ARP:
         arp_handle_packet(payload, payload_len);
@@ -4874,6 +4895,30 @@ static void tcp_keepalive_tick(struct tcp_socket *s, uint64_t now_ticks) {
     }
 }
 
+/*
+ * FIXED (v4.15.0): P3-19 — zero-window persist timer.
+ *
+ * When the peer advertises a zero receive window, send() returns EAGAIN and
+ * the connection waits for a window-update ACK.  If that ACK is lost, the
+ * old code never sent a probe: the socket stayed blocked until the 60 s
+ * state reaper.  RFC 1122 §4.2.2.17 requires periodic zero-window probes so
+ * the peer re-announces its current window.  Caller holds tcp_lock.
+ */
+static void tcp_persist_tick(struct tcp_socket *s, uint64_t now_ticks) {
+    if ((s->state != TCP_ESTABLISHED && s->state != TCP_CLOSE_WAIT) ||
+        s->peer_window != 0) {
+        s->persist_due_ms = 0;
+        return;
+    }
+    uint64_t now_ms = now_ticks * 10u;
+    if (s->persist_due_ms == 0) {
+        s->persist_due_ms = now_ms + TCP_PERSIST_INTERVAL_MS;
+    } else if (now_ms >= s->persist_due_ms) {
+        s->persist_due_ms = now_ms + TCP_PERSIST_INTERVAL_MS;
+        s->need_persist = 1;
+    }
+}
+
 void tcp_retransmit_timer(void) {
     /*
      * FIXED (v4.5.0): P3-TCP-RTO — previously this called
@@ -4916,6 +4961,7 @@ void tcp_retransmit_timer(void) {
         /* FIXED (v4.11.0): §6.B — keepalive scheduling is independent of the
          * retransmit timer and also applies to a fully idle connection. */
         tcp_keepalive_tick(s, now);
+        tcp_persist_tick(s, now);
 
         /* Cheap eligibility test before touching congestion control. */
         int candidate = 0;
@@ -5154,6 +5200,25 @@ static void tcp_service_retransmits(void) {
                 /* Traffic resumed: re-arm the idle timer. */
                 s->keepalive_due_ms = 0;
                 s->keepalive_probes = 0;
+            }
+        }
+
+        /*
+         * FIXED (v4.15.0): P3-19 — send the zero-window probe.  A bare ACK
+         * at SND.UNA-1 (a segment the peer has already acknowledged) makes
+         * the peer answer with its current window without consuming
+         * sequence space; when snd_una is 0 there is nothing to re-ack, so
+         * probe at snd_una itself.
+         */
+        if (s->need_persist) {
+            s->need_persist = 0;
+            if ((s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT) &&
+                s->peer_window == 0) {
+                uint32_t probe_seq = (s->snd_una != 0) ? (s->snd_una - 1)
+                                                       : s->snd_una;
+                tcp_xmit(s, probe_seq, TCP_ACK, NULL, 0, 0);
+            } else {
+                s->persist_due_ms = 0;
             }
         }
 

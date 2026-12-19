@@ -280,9 +280,15 @@ int user_page_present(uint64_t vaddr);
  * @error_code: CPU error code from #PF exception.
  * @fault_rip:  faulting instruction pointer (FIXED v4.5.0: P1-PF-RIP).
  * @fault_rsp:  stack pointer at fault time (caller-RA probe).
+ * @saved_rax:  saved-RAX slot of the interrupt frame (user-copy fixup).
+ * @saved_rip:  saved-RIP slot of the interrupt frame (user-copy fixup).
  * Called from arch/x86_64/pf_handler.S.
+ * Returns 1 when the fault was resolved (the instruction may be retried, or
+ * a copy primitive resumes at its fixup label with RAX = -1), 0 when it was
+ * not (pf_handler_tail terminates the task).  FIXED (v4.15.0): P0-1/P1-G.
  */
-void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp);
+int pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp,
+                 uint64_t *saved_rax, uint64_t *saved_rip);
 
 /*
  * FIXED (v4.1.4): VMA management for guard page protection.

@@ -52,6 +52,7 @@
 #define ETIMEDOUT 110  /* Connection timed out */
 #define EADDRNOTAVAIL 99 /* Cannot assign requested address */
 #define ENOTEMPTY 39   /* Directory not empty */
+#define ELOOP    40    /* FIXED (v4.15.0): P3-4 — too many symbolic links */
 #define EROFS    30    /* Read-only file system */
 #define EXDEV    18    /* Cross-device link */
 #define ENODATA  61    /* No data available */

@@ -85,7 +85,11 @@ build_file_list() {
 # FIXED (v4.6.0): RPT-§16.2/§16.3 — drop generated sources from the raw
 # grep-based checks as well (they are not hand-written style targets).
 filter_generated() {
-    grep -vE '^kernel/(embedded_files|ext2_image)\.c$' || true
+    # FIXED (v4.15.0): P1-E — make recipe lines REQUIRE a leading tab, so
+    # userspace/Makefile and userspace/ld-so/Makefile are not style targets;
+    # grepping the whole SRC_DIRS tree flagged them as hard tab violations
+    # and made the v4.14.0 release commit fail its own CI style gate.
+    grep -vE '^kernel/(embedded_files|ext2_image)\.c$|(^|/)Makefile([^/]*)$|\.mk$' || true
 }
 
 echo "=============================================="

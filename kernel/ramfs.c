@@ -281,24 +281,33 @@ static ssize_t ramfs_write(struct file *filp, const void *buf, size_t count,
     struct ramfs_node *n = (struct ramfs_node *)filp->inode->priv;
     if (!n || !buf || !offset) return -1;
 
-    /* Guard against negative offset */
-    if (*offset < 0) return -1;
-
     /* No-op write */
     if (count == 0) return 0;
 
+    /*
+     * FIXED (v4.15.0): P1-B — O_APPEND is resolved under the filesystem
+     * lock, together with the write itself.  The syscall layer used to set
+     * filp->offset = inode->size before vfs_write() took any lock, so two
+     * appenders could sample the same end and the second overwrote the
+     * first.  (A sole-appender fast path is not enough: POSIX makes the
+     * offset fix-up atomic with respect to OTHER writers.)
+     */
+    spin_lock(&ramfs_lock);
+    if (filp->flags & O_APPEND) *offset = (off_t)n->inode.size;
+
+    /* Guard against negative offset */
+    if (*offset < 0) { spin_unlock(&ramfs_lock); return -1; }
+
     /* Check for integer overflow: (size_t)(*offset) + count */
-    if ((size_t)(*offset) > SIZE_MAX - count) return -1;
+    if ((size_t)(*offset) > SIZE_MAX - count) { spin_unlock(&ramfs_lock); return -1; }
     size_t new_size = (size_t)(*offset) + count;
 
     /*
-     * FIXED (v4.11.0): P1-22 — reject an impossible file size before taking
-     * the lock and before any allocation.  Without this a sparse write at a
-     * huge offset reached kmalloc(huge), draining/failing the kernel heap.
+     * FIXED (v4.11.0): P1-22 — reject an impossible file size before any
+     * allocation.  Without this a sparse write at a huge offset reached
+     * kmalloc(huge), draining/failing the kernel heap.
      */
-    if (new_size > RAMFS_MAX_FILE_BYTES) return -EFBIG;
-
-    spin_lock(&ramfs_lock);
+    if (new_size > RAMFS_MAX_FILE_BYTES) { spin_unlock(&ramfs_lock); return -EFBIG; }
 
     if (new_size > n->capacity) {
         /*

@@ -900,6 +900,74 @@ int fd_dup_from(struct task_struct *t, int oldfd, int minfd) {
  * mutations now form one fd_create_lock critical section and the replaced
  * entry is released afterwards, outside the lock.
  */
+/*
+ * FIXED (v4.15.0): P2-7 — duplicate @entry straight into slot @destfd while
+ * fd_create_lock is held; the displaced entry is returned in *replaced_out
+ * for the caller to release after unlocking.  Unlike fd_dup_entry_locked()
+ * this needs no scratch slot, so dup2() no longer has a two-phase window in
+ * which a CLONE_FILES sibling could close the scratch descriptor.
+ */
+static int fd_dup_into_locked(struct task_struct *t, uintptr_t entry,
+                              uint32_t flags, int destfd,
+                              uintptr_t *replaced_out) {
+    uintptr_t new_entry = entry;
+
+    switch (FD_ENTRY_GET_TYPE(entry)) {
+    case FD_ENTRY_FILE: {
+        struct file *filp = (struct file *)(uintptr_t)FD_ENTRY_GET_PAYLOAD(entry);
+        if (!filp) return -1;
+        vfs_file_dup(filp);
+        break;
+    }
+    case FD_ENTRY_CAP: {
+        struct cap_entry *ce = fd_entry_cap(FD_ENTRY_GET_PAYLOAD(entry));
+        if (!ce || !ce->file) return -1;
+        struct cap_entry *dup = (struct cap_entry *)kmalloc(sizeof(*dup));
+        if (!dup) return -1;
+        dup->magic = CAP_ENTRY_MAGIC;
+        dup->file  = ce->file;
+        dup->caps  = ce->caps;
+        vfs_file_dup((struct file *)ce->file);
+        new_entry = fd_entry_make(FD_ENTRY_CAP, (uintptr_t)dup);
+        break;
+    }
+    case FD_ENTRY_CONSOLE:
+        break;
+    case FD_ENTRY_UNIX: {
+        struct unix_sock *sk = fd_entry_unix(entry);
+        if (!sk) return -1;
+        if (unix_socket_fork(sk) != 0) return -1;
+        break;
+    }
+    case FD_ENTRY_UDP:
+    case FD_ENTRY_TCP: {
+        int kind, id;
+        if (FD_ENTRY_GET_TYPE(entry) == FD_ENTRY_UDP) {
+            kind = FD_SOCKREF_UDP;
+            id   = FD_UDP_SLOT_OF(FD_ENTRY_GET_PAYLOAD(entry));
+        } else {
+            kind = FD_SOCKREF_TCP;
+            id   = (int)FD_ENTRY_GET_PAYLOAD(entry);
+        }
+        if (fd_sockref_get(kind, id) != 0) return -1;
+        break;
+    }
+    case FD_ENTRY_EPOLL: {
+        int idx = (int)FD_ENTRY_GET_PAYLOAD(entry);
+        if (fd_sockref_get(FD_SOCKREF_EPOLL, idx) != 0) return -1;
+        break;
+    }
+    default:
+        return -1;
+    }
+
+    *replaced_out = t->fd_table[destfd];
+    t->fd_table[destfd] = new_entry;
+    /* FIXED (v4.13.0): P3 #16 — POSIX dup2() clears FD_CLOEXEC on the new fd. */
+    t->fd_flags[destfd] = flags & ~(uint32_t)FD_CLOEXEC;
+    return 0;
+}
+
 int fd_dup2(struct task_struct *t, int oldfd, int newfd) {
     if (!t) return -1;
     if (oldfd < 0 || oldfd >= MAX_FDS) return -1;
@@ -911,21 +979,31 @@ int fd_dup2(struct task_struct *t, int oldfd, int newfd) {
         return (oldfd <= 2) ? newfd : -1;
     }
 
-    /* Validate oldfd first (POSIX: on failure newfd must stay untouched),
-     * then release whatever currently occupies newfd. */
-    int dupfd = fd_dup(t, oldfd);
-    if (dupfd < 0) return -1;
-    if (dupfd == newfd) return newfd;   /* dup() already landed on the target */
-
-    uintptr_t replaced;
+    /*
+     * FIXED (v4.15.0): P2-7 — the duplicate and the slot replacement are ONE
+     * fd_create_lock critical section.  The old implementation called
+     * fd_dup() (allocate a scratch slot, unlock), then re-locked to move
+     * t->fd_table[dupfd] into newfd: a CLONE_FILES sibling closing dupfd in
+     * between left newfd pointing at a FREE slot while the duplicated
+     * struct file reference leaked forever (or, if the slot was reused,
+     * dup2 moved an unrelated descriptor).
+     */
     spin_lock(&fd_create_lock);
-    replaced = t->fd_table[newfd];
-    t->fd_table[newfd] = t->fd_table[dupfd];
-    /* FIXED (v4.13.0): P3 #16 — POSIX dup2() clears FD_CLOEXEC on the new fd. */
-    t->fd_flags[newfd] = t->fd_flags[dupfd] & ~(uint32_t)FD_CLOEXEC;
-    t->fd_table[dupfd] = FD_ENTRY_FREE;
-    t->fd_flags[dupfd] = 0;
+    uintptr_t entry = t->fd_table[oldfd];
+    uint32_t  flags = t->fd_flags[oldfd];
+    if (entry == FD_ENTRY_FREE) {
+        if (oldfd > 2) {
+            spin_unlock(&fd_create_lock);
+            return -1;
+        }
+        /* implicit console on 0/1/2 (see fd_dup/fd_console_install). */
+        entry = FD_CONSOLE_MAKE(oldfd);
+        flags = 0;
+    }
+    uintptr_t replaced = FD_ENTRY_FREE;
+    int rc = fd_dup_into_locked(t, entry, flags, newfd, &replaced);
     spin_unlock(&fd_create_lock);
+    if (rc != 0) return -1;
 
     if (replaced != FD_ENTRY_FREE) fd_release_entry(replaced);
     return newfd;

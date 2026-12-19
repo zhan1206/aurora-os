@@ -328,6 +328,48 @@ int main(int argc, char **argv) {
     }
 
     /*
+     * --- P0-1 regression (v4.15.0): fork + kernel backfill into a
+     *     pre-fork-touched user buffer ---
+     *
+     * After fork() both address spaces run with PTE_RW cleared (COW) on every
+     * shared page.  A read() by the parent back-fills cbuf[] from kernel mode;
+     * under the old #PF handler that present+write fault with U/S=0 was
+     * misread as a SMAP violation and the process was killed with SIGSEGV.
+     * cbuf is written (touched) before fork so its page is present, and the
+     * child sleeps briefly so both processes really share the page when the
+     * parent faults on it.
+     */
+    {
+        int pp[2];
+        char cbuf[64];
+        for (int i = 0; i < (int)sizeof(cbuf); i++) cbuf[i] = 0;   /* touch pre-fork */
+        int pr = pipe(pp);
+        CHECK("P0-1 regression: pipe setup", pr == 0);
+        if (pr == 0) {
+            int fp = fork();
+            if (fp == 0) {
+                /* child: keep the stack page COW-shared for a moment */
+                usleep(20000);
+                close(pp[0]);
+                close(pp[1]);
+                exit(0);
+            }
+            if (fp > 0) {
+                (void)write(pp[1], "AB", 2);
+                ssize_t rr = read(pp[0], cbuf, 2);
+                CHECK("P0-1 regression: read() back-fill after fork",
+                      rr == 2 && cbuf[0] == 'A' && cbuf[1] == 'B');
+                int st = -1;
+                (void)waitpid(fp, &st, 0);
+            } else {
+                CHECK("P0-1 regression: fork", 0);
+            }
+            close(pp[0]);
+            close(pp[1]);
+        }
+    }
+
+    /*
      * --- seccomp: ABI nr offset, verdict mapping, fork inheritance ---
      *     (FIXED (v4.12.0): §8 #14)
      *

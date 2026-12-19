@@ -359,13 +359,21 @@ int main(int argc, char **argv) {
     for (;;) {
         struct gui_event ev;
         int r = gui_poll(wid, &ev);
-        if (r <= 0) {
+        /*
+         * FIXED (v4.15.0): P3-11 — the old order tested r <= 0 first and
+         * then `if (r < 0) break`, which was dead code: a persistent error
+         * (window destroyed, syscall failure) was treated as "no event" and
+         * spun the event loop at ~125 Hz forever.  Distinguish the three
+         * outcomes: error -> quit, nothing pending -> short sleep, event ->
+         * handle it.
+         */
+        if (r < 0) break;
+        if (r == 0) {
             /* Nothing pending: sleep briefly so the kernel's idle loop can
              * run (it is what polls the keyboard into the compositor). */
             usleep(8000);
             continue;
         }
-        if (r < 0) break;
 
         if (ev.type == GUI_EV_CLOSE) break;
         if (ev.type != GUI_EV_KEY) continue;

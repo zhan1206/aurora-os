@@ -329,6 +329,31 @@ jobs:
           echo "iso_size=${ISO_SIZE}" >> "$GITHUB_OUTPUT"
           echo "::endgroup::"
 
+      # ── ISO Reproducibility Gate ────────────────────────────────
+      # FIXED (v4.15.0): P2-17 — the release hashes rely on fixed_time.so +
+      # normalize_iso.py + the fixed-time squashfs/iso staging, but nothing
+      # regression-tested that machinery: the Reproducible build check above
+      # only compares kernel.elf.  Build the ISO twice from clean trees with
+      # the same SOURCE_DATE_EPOCH and require byte equality of os.iso (and
+      # build/aurora.sqfs).  This is the gate the release hashes depend on.
+      - name: ISO reproducibility check (fixed_time + normalize_iso)
+        run: |
+          export SOURCE_DATE_EPOCH=0
+          cp os.iso os.iso.first
+          cp build/aurora.sqfs aurora.sqfs.first
+          make clean
+          make -j"$(nproc)"
+          make iso
+          sha256sum os.iso.first os.iso aurora.sqfs.first build/aurora.sqfs
+          rc=0
+          cmp os.iso.first os.iso || rc=1
+          cmp aurora.sqfs.first build/aurora.sqfs || rc=1
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::ISO/squashfs is not byte-reproducible across two clean builds"
+            exit 1
+          fi
+          echo "PASS: os.iso and aurora.sqfs are byte-identical across two clean builds"
+
       # FIXED (v4.6.0): RPT-§16.1 — the former clang-tidy step invoked a
       # tool the dependency step never installed, produced a log that
       # nothing consumed, and had no failure criterion (advisory-only in
@@ -541,8 +566,7 @@ jobs:
             "README.md"
             "LICENSE"
             "CHANGELOG.md"
-            "CONTRIBUTING.md"
-            "CONTRIBUTING.md"  # v4.9.3: contributor guide merged into CONTRIBUTING (was docs/first-contributions.md)
+            "CONTRIBUTING.md"  # v4.9.3: contributor guide merged into CONTRIBUTING
             "Makefile"
             "linker.ld"
             ".gitignore"

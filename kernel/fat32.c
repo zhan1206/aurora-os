@@ -1976,6 +1976,10 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
      * spinlock, so every other CPU spun for the duration of the transfer. */
     fat32_inode_io_lock(info);
 
+    /* FIXED (v4.15.0): P1-B — O_APPEND offset fix-up under the inode I/O
+     * lock, atomic with the write (see ext2/ramfs/tmpfs). */
+    if (filp->flags & O_APPEND) *offset = (off_t)info->file_size;
+
     /* FIXED (v4.6.0): RPT-§10.5 — a file created by another FAT
      * implementation can have first_cluster==0.  Allocate its first cluster
      * and store it in the directory entry before the transfer (the data

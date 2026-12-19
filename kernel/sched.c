@@ -2430,7 +2430,17 @@ void task_wakeup(struct task_struct *t) {
  * Callers must call schedule() themselves afterwards (a blocking syscall
  * does so directly; other paths return to a reschedule point).
  */
-void task_block_current(void) {
+/*
+ * FIXED (v4.15.0): P2-4 — @killable_only selects the wakeup-blocking rule of
+ * the Dekker re-test below.  task_block_current() (killable_only == 0) refuses
+ * to sleep when any deliverable signal is pending; that is right for syscall
+ * waits (EINTR) but wrong for kernel-mutex waiters, which must sleep through
+ * ordinary signals and be terminated only by SIGKILL.  The old code used the
+ * syscall rule there, so a waiter behind a stuck holder that had received a
+ * catchable / default-fatal non-SIGKILL signal re-blocked, was immediately
+ * re-queued as runnable, and spun at 100% CPU in the kernel.
+ */
+static void task_block_current_mode(int killable_only) {
     struct task_struct *t = current;
     if (!t) return;
     int cpu = current_cpu_id();
@@ -2451,19 +2461,33 @@ void task_block_current(void) {
          * never checked again.  Re-test the deliverable-signal condition
          * under rq->lock after publishing BLOCKED; the sender stores pending
          * (with a barrier in signal_post) before checking our state, so the
-         * Dekker pattern guarantees one side sees the other.  If a signal is
-         * deliverable, do not sleep at all: the caller's loop (or the
-         * syscall-return check_signals()) observes it and reports EINTR /
-         * terminates the task.
+         * Dekker pattern guarantees one side sees the other.
          */
         __sync_synchronize();
-        if (signal_would_deliver(t)) {
+        int sig_blocks = killable_only ? signal_kill_pending(t)
+                                       : signal_would_deliver(t);
+        if (sig_blocks) {
             t->state = prev_state;
             rq_tree_insert(rq, t);
         }
     }
     spin_unlock(&rq->lock);
     irq_restore(flags);
+}
+
+void task_block_current(void) {
+    task_block_current_mode(0);
+}
+
+/*
+ * FIXED (v4.15.0): P2-4 — uninterruptible-except-SIGKILL block, used by
+ * sleep_mutex.  A pending non-SIGKILL signal does not keep the task runnable;
+ * signal_post() still wakes it once (spurious wake), after which the waiter
+ * parks again until ownership is handed over, and the signal is delivered on
+ * the normal return-to-user path.
+ */
+void task_block_current_killable(void) {
+    task_block_current_mode(1);
 }
 
 /*

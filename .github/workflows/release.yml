@@ -3,8 +3,18 @@
 #  ─────────────────────────────────────────────────────────────────────
 #  Trigger: Push of a tag matching 'v*' (e.g. v3.0.0)
 #  Jobs:    Build release kernel + ISO, UEFI bootloader, kernel modules,
-#           generate release notes from CHANGELOG.md, create GitHub Release.
-#  ─────────────────────────────────────────────────────────────────────
+#           run the QA gates, stage the release assets, generate release
+#           notes from CHANGELOG.md, create the GitHub Release.
+#
+#  FIXED (v4.15.0): P1-D1 / P1-J — this workflow used to be unusable as a
+#  release pipeline: it attached the UNSIGNED build/modules/mod_hello.ko
+#  (which the kernel's fail-closed verifier rejects), never generated
+#  SHA256SUMS, ran no tests/QA at all on a tag, and used different asset
+#  names than the manual release/ bundle (so automated and manual releases
+#  were two different sets of bytes).  The asset set now matches the manual
+#  layout: AuroraOS-<tag>.iso, -BOOTX64.EFI, -mod_hello.ko, -src.tar.gz and
+#  SHA256SUMS, all built with a pinned SOURCE_DATE_EPOCH.
+# ─────────────────────────────────────────────────────────────────────
 
 name: Release
 
@@ -47,13 +57,18 @@ jobs:
   build:
     name: 'Build Release Artifacts'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
+    env:
+      # FIXED (v4.15.0): P1-D3 — release builds pin the build clock so the
+      # same tag produces byte-identical artifacts (kernel BUILD_DATE/TIME
+      # and ISO/squashfs dates).  Documented epoch: 2026-01-01 01:01:01 UTC.
+      SOURCE_DATE_EPOCH: '1767229261'
 
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
-          fetch-depth: 0  # Full history for changelog parsing
+          fetch-depth: 0  # Full history for changelog parsing and git archive
 
       # ── Determine tag ────────────────────────────────────────────
       # FIXED (v4.6.0): RPT-§16.1 — a workflow_dispatch tag was interpolated
@@ -92,9 +107,11 @@ jobs:
             grub-pc-bin \
             grub-efi-amd64-bin \
             mtools \
+            e2fsprogs \
             qemu-system-x86 \
             qemu-utils \
             python3 \
+            pyyaml \
             squashfs-tools
 
       # ── Build Userspace ──────────────────────────────────────────
@@ -118,7 +135,7 @@ jobs:
       - name: Build release kernel
         run: |
           echo "::group::Build kernel"
-          make
+          make WERROR=1
           echo "::endgroup::"
 
       # ── Build UEFI Bootloader ────────────────────────────────────
@@ -141,20 +158,23 @@ jobs:
           echo "::group::ISO generation"
           make iso
           ls -lh os.iso
+          ls -lh build/BOOTX64.EFI
           ls -lh build/kernel.elf
-          ls -lh iso/EFI/BOOT/BOOTX64.EFI 2>/dev/null || echo "UEFI not in ISO dir"
-          ls -lh build/modules/mod_hello.ko 2>/dev/null || echo "Module not built"
+          ls -lh build/modules/signed/mod_hello.ko
           echo "::endgroup::"
 
       # ── Verify artifacts exist ───────────────────────────────────
       # FIXED (v4.6.0): RPT-§4.22 — missing artifacts only produced a
       # warning, so a release with no ISO/UEFI/module could still be
       # published.  Required artifacts now fail the job.
+      # FIXED (v4.15.0): P1-D1 — the module asset is the SIGNED one
+      # (build/modules/signed/mod_hello.ko); build/modules/mod_hello.ko is
+      # the unsigned intermediate and is rejected by the fail-closed kernel.
       - name: Verify artifacts
         run: |
           echo "::group::Artifact verification"
           FAIL=0
-          for f in os.iso iso/EFI/BOOT/BOOTX64.EFI build/modules/mod_hello.ko; do
+          for f in os.iso build/BOOTX64.EFI build/modules/signed/mod_hello.ko; do
             if [ -f "$f" ]; then
               echo "  [OK] $f ($(du -h "$f" | cut -f1))"
             else
@@ -167,6 +187,75 @@ jobs:
             echo "::error::$FAIL required release artifact(s) missing"
             exit 1
           fi
+          # The kernel verifier must accept the module we are about to ship.
+          python3 tools/module_chain.py --keydir tools/keys audit \
+            --header tools/keys/module_pubkey.h --signed-dir build/modules/signed
+
+      # ── QA gates on the release tree ─────────────────────────────
+      # FIXED (v4.15.0): P1-J — a tag used to publish without running any
+      # check at all.  The static gates and the selftest boot now run here,
+      # on the exact tree and artifacts being released.
+      - name: Static gates
+        run: |
+          python3 scripts/check_syscall_abi.py
+          bash scripts/audit_changelog.sh
+          bash scripts/check_eol.sh
+          bash scripts/check_nested_comments.sh
+          bash scripts/check_static_vs_header.sh
+          bash scripts/check_header_includes.sh
+          bash scripts/audit_self_developed.sh
+          python3 scripts/rfc6979_check.py
+          python3 scripts/solinas_mirror_check.py
+          python3 scripts/reduce_host_test.py
+          bash scripts/syntax_sweep.sh
+          bash .github/workflows/checkstyle.sh
+          python3 scripts/verify_workflow.py
+
+      - name: Selftest smoke test (QEMU)
+        run: |
+          test -f os.iso || { echo "::error::os.iso missing"; exit 1; }
+          rm -f qemu_serial.log
+          qemu-system-x86_64 -cdrom os.iso -m 256M -smp 4 -cpu max -no-reboot \
+            -serial file:qemu_serial.log -display none &
+          QEMU_PID=$!
+          BOOTED=0
+          for i in $(seq 1 90); do
+            if grep -q "All Tests Passed" qemu_serial.log 2>/dev/null; then
+              BOOTED=1
+              break
+            fi
+            if grep -qE "KERNEL PANIC|Selftest FAILED|Selftest record INCOMPLETE" qemu_serial.log 2>/dev/null; then
+              echo "::error::kernel reported a panic/failed selftest"
+              break
+            fi
+            if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          kill "$QEMU_PID" 2>/dev/null || true
+          wait "$QEMU_PID" 2>/dev/null || true
+          tail -40 qemu_serial.log || true
+          if [ "$BOOTED" -ne 1 ]; then
+            echo "::error::release ISO did not pass the kernel selftest"
+            exit 1
+          fi
+          LINE=$(grep -o "All Tests Passed ([0-9]* executed, [0-9]* recorded, 0 failed)" qemu_serial.log | tail -1)
+          echo "selftest: $LINE"
+
+      # ── Stage release assets (manual-release naming parity) ──────
+      - name: Stage release assets
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p release
+          cp os.iso "release/AuroraOS-${TAG}.iso"
+          cp build/BOOTX64.EFI "release/AuroraOS-${TAG}-BOOTX64.EFI"
+          cp build/modules/signed/mod_hello.ko "release/AuroraOS-${TAG}-mod_hello.ko"
+          git archive --format=tar.gz --prefix="aurora-os-${TAG}/" \
+            -o "release/AuroraOS-${TAG}-src.tar.gz" "${TAG}"
+          ( cd release && sha256sum AuroraOS-"${TAG}"-* > SHA256SUMS )
+          cat release/SHA256SUMS
 
       # ── Generate Release Notes from CHANGELOG.md ─────────────────
       # FIXED (v4.6.0): RPT-§16.1 — the quoted heredoc wrote the literal
@@ -237,10 +326,12 @@ jobs:
             --title "AuroraOS $TAG" \
             --notes-file release_notes.md \
             $PRERELEASE_FLAG \
-            os.iso \
-            iso/EFI/BOOT/BOOTX64.EFI \
-            build/modules/mod_hello.ko
-          echo "Release ${TAG} created with 3 asset(s)."
+            "release/AuroraOS-${TAG}.iso" \
+            "release/AuroraOS-${TAG}-BOOTX64.EFI" \
+            "release/AuroraOS-${TAG}-mod_hello.ko" \
+            "release/AuroraOS-${TAG}-src.tar.gz" \
+            "release/SHA256SUMS"
+          echo "Release ${TAG} created with 5 asset(s)."
 
       # ── Release Summary ──────────────────────────────────────────
       - name: Release summary
@@ -253,23 +344,19 @@ jobs:
           echo "| Asset | Status |" >> "$GITHUB_STEP_SUMMARY"
           echo "|-------|--------|" >> "$GITHUB_STEP_SUMMARY"
 
-          if [ -f os.iso ]; then
-            echo "| os.iso | :white_check_mark: $(du -h os.iso | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
+          for a in "AuroraOS-${TAG}.iso" "AuroraOS-${TAG}-BOOTX64.EFI" \
+                   "AuroraOS-${TAG}-mod_hello.ko" "AuroraOS-${TAG}-src.tar.gz"; do
+            if [ -f "release/$a" ]; then
+              echo "| $a | :white_check_mark: $(du -h "release/$a" | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $a | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ -f release/SHA256SUMS ]; then
+            echo "| SHA256SUMS | :white_check_mark: $(wc -l < release/SHA256SUMS) hashes |" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "| os.iso | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          if [ -f iso/EFI/BOOT/BOOTX64.EFI ]; then
-            echo "| BOOTX64.EFI | :white_check_mark: $(du -h iso/EFI/BOOT/BOOTX64.EFI | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "| BOOTX64.EFI | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          if [ -f build/modules/mod_hello.ko ]; then
-            echo "| mod_hello.ko | :white_check_mark: $(du -h build/modules/mod_hello.ko | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "| mod_hello.ko | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| SHA256SUMS | :x: Missing |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo ":rocket: **Release ${TAG} created** — [View Release](https://github.com/\${{ github.repository }}/releases/tag/${TAG})" >> "$GITHUB_STEP_SUMMARY"
+          echo ":rocket: **Release ${TAG} created** — [View Release](https://github.com/${{ github.repository }}/releases/tag/${TAG})" >> "$GITHUB_STEP_SUMMARY"

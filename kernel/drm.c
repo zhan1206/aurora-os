@@ -1415,13 +1415,24 @@ struct drm_window *drm_window_create(int x, int y, int w, int h, const char *tit
 
     /* Allocate client framebuffer (32bpp) and paint its background before
      * publishing the window: both are long operations and must not run with
-     * the compositor lock held. */
-    win->framebuffer = kmalloc(fb_size);
+     * the compositor lock held.
+     *
+     * FIXED (v4.15.0): P2-14 — allocate whole pages, zero ALL of them, and
+     * force the page-allocator path (> PAGE_SIZE) so the buffer is page
+     * aligned.  GUI_MAP maps the buffer to user space page-rounded from
+     * its page-aligned base: a kmalloc(fb_size) left the tail of the last
+     * page (and, for slab-sized buffers, the head of the first page)
+     * unmapped-but-readable stale heap contents to any unprivileged GUI
+     * client. */
+    size_t fb_alloc = (fb_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    if (fb_alloc <= PAGE_SIZE) fb_alloc += PAGE_SIZE;   /* page-aligned path */
+    if (fb_alloc < fb_size) { kfree(win); return NULL; }
+    win->framebuffer = kmalloc(fb_alloc);
     if (!win->framebuffer) {
         kfree(win);
         return NULL;
     }
-    memset(win->framebuffer, 0, fb_size);
+    memset(win->framebuffer, 0, fb_alloc);
     gui_fill_rect(win->framebuffer, w * 4, w, h, 0, 0, w, h,
                   GUI_COLOR_SURFACE, NULL);
 
@@ -1519,9 +1530,14 @@ void drm_window_resize(struct drm_window *window, int w, int h) {
     size_t new_size = (size_t)w * (size_t)h * 4;
     if (new_size / (size_t)4 / (size_t)w != (size_t)h) return;
 
-    void *new_fb = kmalloc(new_size);
+    /* FIXED (v4.15.0): P2-14 — page-rounded, page-aligned, fully zeroed
+     * (same reasoning as drm_window_create: GUI_MAP exposes whole pages). */
+    size_t new_alloc = (new_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    if (new_alloc <= PAGE_SIZE) new_alloc += PAGE_SIZE;
+    if (new_alloc < new_size) return;
+    void *new_fb = kmalloc(new_alloc);
     if (!new_fb) return;
-    memset(new_fb, 0, new_size);
+    memset(new_fb, 0, new_alloc);
 
     void *old_fb = NULL;
     int retire_failed = 0;

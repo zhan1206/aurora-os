@@ -1,6 +1,6 @@
 # AuroraOS Changelog
 
-> **本文件只保留最新一版的详细记载**（当前 v4.14.0）。全部历史版本在
+> **本文件只保留最新一版的详细记载**（当前 v4.15.0）。全部历史版本在
 > [`docs/release-notes/CHANGELOG-archive.md`](docs/release-notes/CHANGELOG-archive.md)，
 > 按时间倒序、格式相同；`git log` 与 release tag 是第二份备份。
 > 统一格式：`## 版本号 (日期) — 标题`，正文按「新增 / 修复 / 改进」分类列出关键项。
@@ -13,6 +13,127 @@
 ---
 
 ---
+
+## v4.15.0 (2026-12-19) — v4.14.0 终极发布审查全量修复（P0×3、P1×11、P2×19、P3×24、发布工程）
+
+输入是 2026-12-19 的《AuroraOS v4.14.0 首发正式版 · 终极发布审查报告》（审查对象
+`ce05360` / tag `v4.14.0`；结论 NO-GO：3 个 P0、11 个 P1、19 个 P2、24 个 P3 与
+发布工件/流水线硬伤）。本批按严重度逐条真实修复，源码标注统一为
+`FIXED (v4.15.0)`。**自检基线与 v4.14.0 相同**：BIOS 单核 324 / BIOS 4 核 326 /
+UEFI loader 单核 325 / UEFI loader 四核 327（`make doc-check` 实测 32 OK /
+0 FAIL，由构建产物反查；P2-9 的 fsuid 切换曾让 `test_sysfs_write` 意外由 SKIP
+变为 PASS，同一批把 setuid/setreuid/setresuid 系同步更新 fsuid/fsgid 后恢复
+原基线——这也消除了"降权后 fsuid 仍为 0"的潜在越权）；ring3 `syscall_test`
+52 项断言（50 + 新增 2 项 P0-1 fork+read 回归断言）。
+
+### P0（发布阻塞）
+
+- **P0-1 COW/SMAP 误判**：`#PF` 重写（`arch/x86_64/pf_handler.S`、
+  `kernel/pagetable.c`、`kernel/exception.c`、`kernel/panic.c`）——
+  `present && write` 分支不再要求 `U/S=1`：内核态（U/S=0）写故障只有在叶子
+  「present + PTE_USER + PTE_RW 已清」时才按 COW 解析（与用户态同一套
+  `cow_try_resolve_*` 流程），已是可写用户页的内核写仍走 SMAP 违例；fork 后
+  `read()/fstat()/getcwd()` 向 fork 前触碰过的缓冲回填不再杀进程。
+- **P0-2 ext2 目录遍历死循环**：`ext2_find_dir_entry` / `ext2_remove_dir_entry` /
+  `ext2_dir_is_empty` 三处外层循环补上"块内非法目录项 → 跳过本块剩余部分"的
+  前进保证（与 fsck P2-8 同款），损坏镜像不再以持 `ext2_lock` 的无限循环楔死
+  整个文件系统。
+- **P0-3 ext2_create 回滚在 journal 卷上失效**：`ext2_create` 出错路径改为在
+  刚写入 journal 队列的**内存块拷贝**上撤回目录项并再次入队（旧码用
+  `ext2_read_data_block` 直读磁盘，读到的仍是创建前旧块，`de->inode == new_ino`
+  永远为假，回滚是空操作），WAL 卷不再提交"指向已释放 inode 的目录项"。
+
+### P1（随首发修复）
+
+- **P1-A journal 满环不可区分**：`advance_head` / `journal_begin` /
+  `journal_validate_transaction` 一律保留一个空闲槽（`used + n < usable`，
+  事务上限 `usable - 3`），`head == tail` 只表示空；满环时崩溃恢复不再重放 0 个
+  事务（含 P3-1 `journal_get_stats`）。
+- **P1-B `O_APPEND` 非原子**：`syscall.c` 不再提前采样 `inode->size`；四个写路径
+  （ext2/ramfs/tmpfs/fat32）各自在持有文件系统锁后、写之前设置追加偏移。
+- **P1-C `mknod()` 绕过父目录 DAC**：`k_mknod` 增加 `vfs_dir_writable(dir)` 检查
+  （无权限返回 EACCES）。
+- **P1-D 发布工件三项**：`lead_package.sh` 与 `release.yml` 改用已签名模块
+  `build/modules/signed/mod_hello.ko`（并在打包前跑 `module_chain.py audit`）；
+  `RELEASE-NOTES` 的 `disk.img` 哈希按当前脚本输出重测；README「可复现构建范围」
+  删去"同一 UTC 日期"这个不成立的充分条件，改为必须显式导出
+  `SOURCE_DATE_EPOCH`（发布固定 `1767229261`）。
+- **P1-E CI checkstyle 红**：`checkstyle.sh` 的制表符/混合缩进检查排除
+  `Makefile*` 与 `*.mk`（make 配方语法要求制表符），发布提交可通过自己的硬门禁。
+- **P1-F `syslog(2)` 无凭据检查**：READ/READ_ALL/READ_CLEAR 要求 euid 0
+  （与 `/proc/kmsg` 0400 同口径），guest 不能再经 `syslog` 读回含 `%p` 内核
+  指针的日志环。
+- **P1-G 内核向"VMA 已注册未落页"地址写返回 EFAULT**：未命中路径对内核态（U/S=0）
+  故障与用户态走同一套 VMA 权限校验与按需分配；不能再按需分配时（不在 VMA /
+  权限不符）才走 user-copy 异常表 fixup 返回 `-EFAULT`（或非拷贝路径 panic）。
+- **P1-H 先 mount 后 journal 恢复**：ramdisk ext2 启动次序改为 裸超级块读几何
+  → `journal_init`（脏卷回放）→ `fsck_run` → `ext2_mount` → `vfs_mount_root`，
+  恢复后的目录项/位图对内存缓存可见。
+- **P1-I `pthread_cond_wait` 取消不重持锁**：新增不带取消检查的
+  `futex_wait_raw`/`futex_wait_abs_raw`；条件变量等待在取消生效前先
+  `pthread_mutex_lock(m)` 再 `pthread_testcancel()`（取消被禁用时解锁继续等），
+  cleanup 中解锁他人互斥锁的经典问题消除。
+- **P1-J `release.yml` 不可用**：新增静态门禁步骤（12 项脚本 + checkstyle +
+  workflow 校验）与 QEMU 自检冒烟；资产改与手工 `release/` 同名
+  （`AuroraOS-<tag>.iso/-BOOTX64.EFI/-mod_hello.ko/-src.tar.gz` +
+  `SHA256SUMS`），构建固定 `SOURCE_DATE_EPOCH`。
+
+### P2（19 项）
+
+- 核心：`sigreturn` 损坏帧回退同步写 `tf->rcx`（SYSRET RIP）；`mmap(MAP_FIXED)`
+  的 `phys_pages` 分配提前到页表校验/拆除之前并在校验循环中响应挂起信号；
+  `current->sig` 惰性分配合并进 `sig_lock`（`signal_ensure_locked`，消除与
+  `signal_post` 的竞态）；`sleep_mutex` 等待者改用
+  `task_block_current_killable()`（只对 SIGKILL 拒绝睡眠，非 SIGKILL 信号不再
+  内核忙等）；`#PF` 恢复用户 `sigaction(SIGSEGV)` 派发（#PF stub 改为与
+  `exc_common` 相同的 15-GPR raw frame，`pf_handler_tail` 调用
+  `exception_user_dispatch`）。
+- ext2/journal/VFS：`ext2_write_sb` 改为经 WAL 的块读改写（2K/4K 块为块 0，
+  1K 块为块 1）；`fd_dup2` 在单个 `fd_create_lock` 临界区内直接复制到目标槽
+  （`fd_dup_into_locked`，不再经临时槽）；`sys_open`/`k_mknod` 用
+  `vfs_lookup_ref` + `vfs_iput` 固定父 inode；VFS DAC 改用 `fsuid/fsgid`；
+  `fstat`/`stat` 的 `st_ino` 改报 `inode->ino`（不再泄露 inode 堆地址）。
+- 驱动/网络/GUI：xHCI 事件 TRB 在 `xhci_event_lock` 内拷贝；virtio-net 缓冲
+  1522 字节并增加 802.1Q/802.1ad 标签剥离；AF_UNIX bind 校验父目录写权限
+  （`vfs_dir_writable`）、connect/sendto 按 owner/mode DAC 检查；GUI 窗口
+  帧缓冲按页取整、整块清零并以页分配路径保证页对齐；NVMe 使能超时与 probe
+  失败拆除前先 fence（`CC.EN=0` 等 `CSTS.RDY=0`），fence 未确认则判 dead 并
+  泄漏队列而不再回收可能仍被 DMA 的内存。
+- 发布工程/CI/文档：两处 workflow 的 `\${{ github.repository }}` 转义损坏
+  修正；`build.yml` 新增"两次 clean 构建 os.iso/sqfs 逐字节一致"门禁；
+  `sb/` 三把 UEFI 平台私钥与模块测试私钥的公开/已泄露性质写入 README 与
+  RELEASE-NOTES 并给出换钥告警；README 增补随 ISO 分发的 GRUB(GPLv3) 许可与
+  源码获取途径声明。
+
+### P3（24 项）
+
+- journal 满环统计/`ext2` 容量日志（实报 `journal_active_capacity()`）、
+  `O_CREAT` 竞争改为接管胜者（不再报 ENOSPC）、符号链接成环返回 `ELOOP`
+  （新增 errno 40）、elfloader 拒绝重叠 PT_LOAD、删除死旗 `-DMODULE_SIGN_CHECK`
+  （Makefile/注释/syntax_sweep）、pthread 栈大小越界返回 EINVAL、主线程槽移出
+  `PTHREAD_MAX` 池（8 个可创建线程名副其实）、`pthread_join` 仅在 `waitpid`
+  真正回收到 tid 时释放槽（非创建者 join 不再误报成功/留僵尸）、
+  `userspace/Makefile` 补齐 fault_test/stub_test/mstress/pthread_test 与
+  check/clean、`edit.c` 修正 `r<0` 死分支与 gui_poll 持续错误忙等、
+  `shell.c` stdin EOF 退出（不再 `sched_yield` 空转）、`libc` printf 支持整数
+  精度与 `*` 宽度/精度、kgdb RX 环取模比较与文本命令地址校验、
+  RTC 世纪寄存器(0x32)、IPv6 非首片/待重组分片丢弃、`::1` 仅本地回环路径
+  接受、TCP 零窗口 persist 探测、DHCP 接收缓冲 1500 字节并告警截断、
+  `run.sh` 失败时显示 make 日志尾部、`build.yml` 去重 CONTRIBUTING、
+  `.dockerignore` 的 `*.txt` 收窄到草稿目录、README 行数徽章重计
+  （实测 129,275）。P3-21（ASLR 熵源一次播种、`/dev/random` 与 urandom 同源）
+  在 LIMITATIONS 登记保留。
+
+### 发布工程与验证
+
+- 版本口径：`version.h`、README 徽章与 `kernel_version=`、CHANGELOG 头部统一
+  **v4.15.0**；`release/` 产物（iso/loader/已签名模块/源码包/SHA256SUMS/
+  RELEASE-NOTES）按新树重建。
+- 回归测试：`userspace/syscall_test.c` 增加 P0-1 回归（fork 后父进程 `read()`
+  回填 fork 前触碰过的栈缓冲，子进程短暂保活以保持页面共享；2 条断言，
+  实测 guest 下 `[PASS] P0-1 regression: read() back-fill after fork`）。
+- `setuid`/`setreuid`/`setresuid`（及 gid 族）在修改 effective id 时同步
+  `fsuid`/`fsgid`，与 P2-9 的 fsuid DAC 配套、与 Linux `set_user()` 语义一致。
 
 ## v4.14.0 (2026-12-19) — 首发拦路缺陷全量修复批次（终极审查报告 P0/P1/P2）
 

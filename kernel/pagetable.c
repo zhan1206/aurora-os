@@ -34,6 +34,8 @@
 #include "perf.h"
 #include "vfs.h"       /* FIXED (v4.5.1): P1-MMAP-FILE — vfs_close/vfs_file_dup */
 #include "swap.h"      /* FIXED (v4.5.1): P2-SWAP — swap-in on page fault */
+#include "user_copy.h" /* FIXED (v4.15.0): P0-1/P1-G — kernel copy-primitive fixup */
+#include "include/userspace.h" /* USER_ADDR_MAX (P1-G lazy-alloc bound) */
 #include <stdint.h>
 #include <string.h>
 
@@ -3221,7 +3223,33 @@ static void pf_raw_report(uint64_t cr2, uint64_t rip, uint64_t err) {
     pf_raw_char('\n');
 }
 
-void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
+/*
+ * FIXED (v4.15.0): P0-1 / P1-G — kernel-mode faults on user mappings.
+ *
+ * The #PF error code's U/S bit describes the privilege of the ACCESS (CPL),
+ * not the page.  A kernel copy under STAC therefore raises:
+ *   - present+write, U/S=0 when it touches a COW-protected leaf (the PTE is
+ *     present, user, and read-only after fork/clone);
+ *   - not-present, U/S=0 when it touches a VMA-registered page that has not
+ *     been materialised yet (mmap()+read()).
+ * Both are legitimate accesses to a user mapping.  pf_handler_c() resolves
+ * them exactly like the user-mode variants (COW copy / demand allocation);
+ * when that is impossible the copy primitive gets -EFAULT through its
+ * exception-table entry.  pf_kernel_fixup() performs that rewrite on the
+ * saved interrupt frame: RAX = -1, RIP = fixup label.
+ */
+static int pf_kernel_fixup(uint64_t fault_rip, uint64_t *saved_rax,
+                           uint64_t *saved_rip) {
+    uint64_t fixup = 0;
+    if (!saved_rax || !saved_rip) return 0;
+    if (!user_copy_fault_fixup(fault_rip, &fixup)) return 0;
+    *saved_rip = fixup;
+    *saved_rax = (uint64_t)-1;
+    return 1;
+}
+
+int pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp,
+                 uint64_t *saved_rax, uint64_t *saved_rip) {
     uint64_t cr2;
     asm volatile ("mov %%cr2, %0" : "=r"(cr2));
     if (PF_RAW_DIAG) pf_raw_report(cr2, fault_rip, error_code);
@@ -3275,7 +3303,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             uint64_t entry = pagetable_get_pte(read_cr3(), cr2);
             if (swap_pte_is_swap(entry)) {
                 if (swap_in(cr2) == 0)
-                    return;
+                    return 1;
                 /*
                  * FIXED (v4.7.0): a failed swap-in (OOM) must NOT fall
                  * through to lazy allocation.  Doing so replaced the swap
@@ -3288,22 +3316,64 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                            "pf: swap-in failed at %p (out of memory), delivering SIGSEGV\n",
                            (void *)cr2);
                 if (current) do_sys_kill(current->pid, SIGSEGV);
-                return;
+                return 0;
             } else if (entry & PTE_PRESENT) {
                 /* Raced with another CPU that installed the mapping: just
                  * let the faulting instruction retry. */
-                return;
+                return 1;
             }
         }
 
-        /* Lazy allocation: handle not-present faults in user space.
-         * Allocate a zero-filled page and map it at the faulting address.
-         * This is a standard optimization: pages are allocated on first
-         * access rather than at mmap/brk time. */
-        if (!user) {
-            /* Kernel-space not-present fault is a bug */
-            log_printf(LOG_LEVEL_ERR, "Page fault: kernel not-present at CR2=%p (code=0x%x) RIP=%p RSP=%p\n",
-                       (void *)cr2, (unsigned int)error_code, (void *)fault_rip, (void *)fault_rsp);
+        /*
+         * Lazy allocation: allocate a zero-filled page and map it at the
+         * faulting address on first access instead of at mmap/brk time.
+         *
+         * FIXED (v4.15.0): P1-G — the same demand-allocation path now also
+         * serves kernel-mode faults (U/S=0) raised inside the user-copy
+         * primitives.  A kernel read()/write() into a freshly mmap()ed page
+         * is a legitimate first touch: the VMA is the authority, exactly as
+         * in the user-mode case.  The address still has to be canonical
+         * user space, above the kernel identity region, belong to a VMA and
+         * satisfy that VMA's permissions; only the failure handling differs
+         * (user -> SIGSEGV, kernel -> EFAULT fixup for copy primitives,
+         * panic for anything else).
+         *
+         * FIXED (v4.1.4): (BUG 3.1) the VMA check stops lazy allocation from
+         * mapping any not-present page and bypassing guard pages.
+         * FIXED (v4.5.0): P1-VMA-WRITE — enforce the VMA's write permission.
+         * FIXED (v4.6.0): RPT-§5.2 — enforce EXEC for instruction fetches and
+         * honour read-only VMAs for data faults (W^X).
+         */
+        const char *lazy_reason = NULL;
+        uint64_t vma_flags = 0;
+        if (cr2 > USER_ADDR_MAX) {
+            lazy_reason = "address outside user range";
+        } else if (cr2 < KERNEL_PHYS_MAX) {
+            lazy_reason = "page inside the 0-1GiB kernel identity region";
+        } else if (!current) {
+            lazy_reason = "no current task";
+        } else {
+            vma_flags = vma_flags_at(current, cr2);
+            if (!vma_flags) lazy_reason = "address not in any VMA";
+            else if (write && !(vma_flags & VM_WRITE)) lazy_reason = "write to read-only VMA";
+            else if (!write && !(vma_flags & VM_READ)) lazy_reason = "read from non-readable VMA";
+            else if (instr && !(vma_flags & VM_EXEC)) lazy_reason = "instruction fetch from non-executable VMA";
+        }
+
+        if (lazy_reason) {
+            if (user) {
+                log_printf(LOG_LEVEL_ERR, "Lazy alloc: %s at %p, sending SIGSEGV\n",
+                           lazy_reason, (void *)cr2);
+                if (current) do_sys_kill(current->pid, SIGSEGV);
+                return 0;
+            }
+            /* Kernel-mode fault that cannot be satisfied from a VMA: a copy
+             * primitive returns -EFAULT; anything else is a kernel bug. */
+            if (pf_kernel_fixup(fault_rip, saved_rax, saved_rip)) return 1;
+            log_printf(LOG_LEVEL_ERR,
+                       "Page fault: kernel not-present at CR2=%p (code=0x%x) RIP=%p RSP=%p [%s]\n",
+                       (void *)cr2, (unsigned int)error_code, (void *)fault_rip,
+                       (void *)fault_rsp, lazy_reason);
             /*
              * FIXED (v4.6.0): RPT-§5.2 — the caller return address lives at
              * the faulting RSP, but that value is only meaningful (and only
@@ -3321,87 +3391,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             }
             pf_raw_report(cr2, fault_rip, error_code);
             panic("Kernel page fault: not-present at CR2=%p\n", (void *)cr2);
-            return;
-        }
-
-        /*
-         * Validate that the fault address falls within the canonical
-         * user-space range (NM2 fix). Addresses outside this range
-         * (e.g., non-canonical or kernel-space addresses passed by
-         * a malicious/buggy user program) should not trigger lazy
-         * allocation.
-         */
-        if (cr2 > 0x00007FFFFFFFFFFFULL) {
-            log_printf(LOG_LEVEL_ERR, "Lazy alloc: address %p outside user range, sending SIGSEGV\n",
-                       (void *)cr2);
-            if (current) do_sys_kill(current->pid, SIGSEGV);
-            return;
-        }
-
-        /*
-         * FIXED (v4.6.0): RPT-§4.1 — never lazily materialise a user page
-         * inside the low 1GiB kernel identity region.
-         */
-        if (cr2 < KERNEL_PHYS_MAX) {
-            log_printf(LOG_LEVEL_ERR,
-                       "Lazy alloc: refusing user page at %p inside the 0-1GiB kernel identity region\n",
-                       (void *)cr2);
-            if (current) do_sys_kill(current->pid, SIGSEGV);
-            return;
-        }
-
-        /*
-         * FIXED (v4.1.4): Check that the fault address falls within a
-         * registered VMA.  Without this check, lazy allocation would
-         * map any not-present page, bypassing guard pages for stack
-         * overflow protection.  (BUG 3.1)
-         *
-         * FIXED (v4.5.0): P1-VMA-WRITE — additionally enforce the VMA's
-         * write permission: a write fault on a VM_READ-only VMA gets
-         * SIGSEGV instead of silently mapping the page RW.
-         *
-         * FIXED (v4.6.0): RPT-§5.2 — enforce the EXEC permission for
-         * instruction fetches and honour read-only VMAs for data faults:
-         * the old code mapped every lazily allocated page RW and executable
-         * (no PTE_NX), i.e. user heaps/stacks were RWX and read-only VMAs
-         * became writable as soon as a page was touched.
-         */
-        uint64_t vma_flags = 0;
-        if (current) vma_flags = vma_flags_at(current, cr2);
-        if (!vma_flags) {
-            log_printf(LOG_LEVEL_ERR, "Lazy alloc: address %p not in any VMA, sending SIGSEGV\n",
-                       (void *)cr2);
-            if (current) do_sys_kill(current->pid, SIGSEGV);
-            return;
-        }
-        if (write && !(vma_flags & VM_WRITE)) {
-            log_printf(LOG_LEVEL_ERR, "Lazy alloc: write to read-only VMA at %p, sending SIGSEGV\n",
-                       (void *)cr2);
-            do_sys_kill(current->pid, SIGSEGV);
-            return;
-        }
-        if (!write && !(vma_flags & VM_READ)) {
-            log_printf(LOG_LEVEL_ERR, "Lazy alloc: read from non-readable VMA at %p, sending SIGSEGV\n",
-                       (void *)cr2);
-            do_sys_kill(current->pid, SIGSEGV);
-            return;
-        }
-        if (instr && !(vma_flags & VM_EXEC)) {
-            log_printf(LOG_LEVEL_ERR, "Lazy alloc: instruction fetch from non-executable VMA at %p, sending SIGSEGV\n",
-                       (void *)cr2);
-            do_sys_kill(current->pid, SIGSEGV);
-            return;
-        }
-
-        /*
-         * FIXED (v4.2.0): Add NULL check for current before lazy alloc.
-         * In kernel thread context, current may be NULL, and dereferencing
-         * current->cr3 at map_user_page() would cause a page fault.
-         * (BUG-MEM-M1)
-         */
-        if (!current) {
-            log_printf(LOG_LEVEL_ERR, "Lazy alloc: no current task, cannot map page\n");
-            return;
+            return 0;
         }
 
         /* Allocate a zero-filled physical page */
@@ -3417,7 +3407,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
             log_printf(LOG_LEVEL_ERR, "Lazy alloc: out of memory at CR2=%p, killing task\n",
                        (void *)cr2);
             do_sys_kill(current->pid, SIGKILL);
-            return;
+            return 0;
         }
 
         /* Map the page at the faulting address with the VMA's permissions:
@@ -3433,36 +3423,72 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                        (void *)cr2);
             free_page(new_page);
             if (current) do_sys_kill(current->pid, SIGSEGV);
-            return;
+            return 0;
         }
 
         log_printf(LOG_LEVEL_DEBUG, "Lazy alloc: mapped %p -> %p (vma_flags=0x%llx)\n",
                    (void *)page_addr, new_page, (unsigned long long)vma_flags);
-        return;
+        return 1;
     }
 
-    if (present && write && user) {
-        /*
-         * Protection fault: write to a present, user page.  This is the COW
-         * trigger (or an mprotect-protected page).
-         *
-         * FIXED (v4.6.0): RPT-§4.6 — the COW fast path used to make any
-         * present+write+user page writable when its reference count was 1,
-         * WITHOUT consulting the VMA.  A page made read-only by
-         * mprotect(PROT_READ) (or a read-only ELF segment) therefore became
-         * writable again on the first write fault, completely bypassing
-         * write protection.  The VMA is the authority on whether a write is
-         * allowed; only then may COW restore write permission.
-         */
+    /*
+     * FIXED (v4.15.0): P0-1 — protection fault on a write to a present
+     * page.  This is the COW trigger (or an mprotect-protected page).
+     *
+     * After fork/clone both the parent and the child run with PTE_RW
+     * cleared on every shared page.  A kernel copy_to_user() under STAC
+     * that writes into one of those pages faults with present=1, write=1,
+     * U/S=0 (the U/S bit is the CPL of the access, not the page).  The old
+     * code required `user` here, so such a fault fell through to the
+     * SMAP-violation branch and killed a perfectly healthy process with
+     * SIGSEGV (read()/fstat()/getcwd() back-filling a buffer that was
+     * touched before fork()).
+     *
+     * A kernel-mode write fault is treated as COW only when the leaf is
+     * genuinely COW-protected: present, PTE_USER, and PTE_RW **clear**.
+     * A write fault on an already-writable user page from CPL=0 is a real
+     * SMAP violation (kernel touched a user page without STAC) and still
+     * goes to the SMAP branch below.  Everything else about the resolution
+     * is identical to the user-mode path: the VMA owns write permission
+     * and cow_try_resolve_* performs the reference check / copy atomically.
+     *
+     * FIXED (v4.6.0): RPT-§4.6 — the COW fast path used to make any
+     * present+write+user page writable when its reference count was 1,
+     * WITHOUT consulting the VMA.  A page made read-only by
+     * mprotect(PROT_READ) (or a read-only ELF segment) therefore became
+     * writable again on the first write fault, completely bypassing
+     * write protection.  The VMA is the authority on whether a write is
+     * allowed; only then may COW restore write permission.
+     */
+    if (present && write) {
         if (!current) goto unhandled;
+
+        uint64_t cr3 = read_cr3();
+        uint64_t pte0 = pagetable_get_pte(cr3, cr2);
+
+        if (!user) {
+            /* Kernel-mode: only a present, user, read-only (COW) leaf is
+             * eligible.  A 2MB huge page carries PTE_RW on the PDE itself,
+             * which pagetable_peek_leaf() returns. */
+            uint64_t leaf = (pte0 & PTE_PRESENT) ? pte0
+                                                 : pagetable_peek_leaf(cr3, cr2);
+            if (!((leaf & PTE_PRESENT) && (leaf & PTE_USER) && !(leaf & PTE_RW)))
+                goto smap_check;
+        }
 
         uint64_t vma_flags = vma_flags_at(current, cr2);
         if (!vma_flags || !(vma_flags & VM_WRITE)) {
-            log_printf(LOG_LEVEL_ERR,
-                       "COW: write to read-only VMA at CR2=%p (vma_flags=0x%llx), sending SIGSEGV\n",
-                       (void *)cr2, (unsigned long long)vma_flags);
-            do_sys_kill(current->pid, SIGSEGV);
-            return;
+            if (user) {
+                log_printf(LOG_LEVEL_ERR,
+                           "COW: write to read-only VMA at CR2=%p (vma_flags=0x%llx), sending SIGSEGV\n",
+                           (void *)cr2, (unsigned long long)vma_flags);
+                do_sys_kill(current->pid, SIGSEGV);
+                return 0;
+            }
+            /* Kernel-mode write to a non-writable user VMA: copy primitives
+             * report EFAULT; anything else is a bug and goes to SMAP below. */
+            if (pf_kernel_fixup(fault_rip, saved_rax, saved_rip)) return 1;
+            goto smap_check;
         }
 
         /*
@@ -3472,24 +3498,21 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
          * unmap and other CPUs' COW.  Page allocation and the copy happen
          * outside the lock; the PTE is revalidated before committing.
          */
-        uint64_t cr3 = read_cr3();
-        uint64_t pte0 = pagetable_get_pte(cr3, cr2);
-
         if (swap_pte_is_swap(pte0)) {
             /* Raced with swap-out: let the instruction retry and take the
              * swap-in path above. */
-            return;
+            return 1;
         }
 
         if (pte0 & PTE_PRESENT) {
             int rc = cow_try_resolve_4k(cr3, cr2, 0, NULL);
-            if (rc < 0) { do_sys_kill(current->pid, SIGSEGV); return; }
+            if (rc < 0) { do_sys_kill(current->pid, SIGSEGV); return 0; }
             if (rc == 1) {
                 log_printf(LOG_LEVEL_DEBUG, "COW: single-ref page at %p, made writable\n",
                            (void *)cr2);
-                return;
+                return 1;
             }
-            if (rc == 0) return;    /* already resolved by another CPU */
+            if (rc == 0) return 1;    /* already resolved by another CPU */
 
             /* rc == 2: shared page, needs a private copy. */
             void *new_page = alloc_page();
@@ -3500,13 +3523,13 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 log_printf(LOG_LEVEL_ERR, "COW: out of memory at %p, killing task\n",
                            (void *)cr2);
                 do_sys_kill(current->pid, SIGKILL);
-                return;
+                return 0;
             }
             int rc3 = cow_try_resolve_4k(cr3, cr2, pte0, new_page);
             if (rc3 < 0) {
                 free_page(new_page);
                 do_sys_kill(current->pid, SIGSEGV);
-                return;
+                return 0;
             }
             if (rc3 == 1) {
                 /*
@@ -3525,7 +3548,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 /* Another CPU resolved the fault: release the unused copy. */
                 free_page(new_page);
             }
-            return;
+            return 1;
         }
 
         /* Not a 4KB leaf: the fault may be on a 2MB huge page. */
@@ -3533,9 +3556,9 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
         int rc2 = cow_try_resolve_2mb(cr3, cr2, NULL, &cow_pin);
         if (rc2 == 1) {
             perf_inc(PERF_COW_COUNT);
-            return;
+            return 1;
         }
-        if (rc2 == 0) return;
+        if (rc2 == 0) return 1;
         {
             /* rc2 == 2: the shared block is pinned for the out-of-lock copy
              * (FIXED (v4.11.0): P2-1). */
@@ -3548,7 +3571,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                            "COW: out of memory for 2MB page at %p, killing task\n",
                            (void *)cr2);
                 do_sys_kill(current->pid, SIGKILL);
-                return;
+                return 0;
             }
             if (cow_try_resolve_2mb(cr3, cr2, new_block, &cow_pin) == 1) {
                 /* FIXED (v4.7.2): same race as the 4 KiB path — release the
@@ -3562,7 +3585,7 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
                 free_pages(new_block, FORK_HUGE_PAGE_ORDER);
             }
         }
-        return;
+        return 1;
     }
 
     /*
@@ -3572,7 +3595,17 @@ void pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp) {
      * Log the error and kill the offending process if in user context,
      * or panic if in pure kernel context (no current task).
      */
+smap_check:
     if (present && !user) {
+        /*
+         * FIXED (v4.15.0): P0-1/P1-G — a kernel-mode protection fault whose
+         * RIP is one of the protected user-copy instructions is a copy
+         * primitive that hit a user mapping it may not write (read-only VMA,
+         * mprotected page, ...).  The primitive's exception-table entry turns
+         * it into -EFAULT, exactly as Linux does for copy_to_user() on a
+         * read-only mapping; it is not a SMAP bug.
+         */
+        if (pf_kernel_fixup(fault_rip, saved_rax, saved_rip)) return 1;
         /* Verify the page is actually a user page by checking the PTE.
          * Only the leaf PTE's USER bit is definitive (NM9 fix).
          * Intermediate PTEs (PML4, PDPT, PD) may or may not have
@@ -3638,10 +3671,11 @@ smap_violation:
                 "SMAP violation in process %s (pid=%d), sending SIGSEGV\n",
                 current->name, current->pid);
             do_sys_kill(current->pid, SIGSEGV);
-            return;
+            return 0;
         }
         pf_raw_report(cr2, fault_rip, error_code);
         panic("SMAP violation in kernel context at CR2=%p\n", (void *)cr2);
+        return 0;
     }
 
 unhandled:
@@ -3693,11 +3727,12 @@ unhandled:
                    "pf: user fault at CR2=%p (code=0x%x) rip=%p -> SIGSEGV\n",
                    (void *)cr2, (unsigned int)error_code, (void *)fault_rip);
         do_sys_kill(current->pid, SIGSEGV);
-        return;
+        return 0;
     }
 
     pf_raw_report(cr2, fault_rip, error_code);
     panic("Unhandled page fault at CR2=%p\n", (void *)cr2);
+    return 0;
 }
 
 /* ================================================================

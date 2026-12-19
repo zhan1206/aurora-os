@@ -394,11 +394,14 @@ long sys_write(int fd, const void *buf, size_t count) {
 
         struct file *filp = fd_get_file(current, fd);
         if (!filp) { current->t_errno = EBADF; return -1; }
-        /* FIXED (v4.5.1): P2-APPEND — O_APPEND: every write goes to the
-         * current end of the file (atomic with respect to this write). */
-        if ((filp->flags & O_APPEND) && filp->inode) {
-            filp->offset = (off_t)filp->inode->size;
-        }
+        /*
+         * FIXED (v4.15.0): P1-B — O_APPEND is no longer resolved here.
+         * Sampling inode->size before vfs_write() takes the filesystem lock
+         * made concurrent appends non-atomic (A sampled, B appended 1 MiB,
+         * A wrote at the stale offset and overwrote B).  Each filesystem's
+         * write callback now applies the append offset under its own lock;
+         * see ext2_file_write/ramfs_write/tmpfs_write/fat32_file_write.
+         */
         /* FIXED (v4.13.0): AUDIT-P2-15 — see sys_read (no wide STAC). */
         long wr = (long)vfs_write(filp, buf, count);
         /* FIXED (v4.13.0): AUDIT-P0-1 — drop the pinned reference. */
@@ -523,30 +526,50 @@ long sys_open(const char *path, int flags) {
             const char *name = last_slash + 1;
             if (*name == '\0') { current->t_errno = EINVAL; return -1; }
 
-            struct inode *parent = vfs_lookup(parent_path);
+            /*
+             * FIXED (v4.15.0): P2-8 — pin the parent inode across the
+             * create callback.  vfs_lookup() returns a borrowed pointer
+             * whose dentry binding can be evicted (and the inode freed) by
+             * a concurrent lookup storm while ->create() runs kmalloc/IO —
+             * the same UAF class fixed elsewhere with vfs_lookup_ref().
+             */
+            struct inode *parent = vfs_lookup_ref(parent_path);
             if (!parent || !parent->is_dir) {
+                if (parent) vfs_iput(parent);
                 current->t_errno = ENOENT; return -1;
             }
             /* FIXED (v4.13.0): AUDIT-P1-15 — creating an entry needs W|X on
              * the parent directory (enforced at the single O_CREAT path). */
             if (!vfs_dir_writable(parent)) {
+                vfs_iput(parent);
                 current->t_errno = EACCES; return -1;
             }
             if (!parent->ops || !parent->ops->create) {
+                vfs_iput(parent);
                 current->t_errno = EROFS; return -1;
             }
 
-            if (parent->ops->create(parent, name, flags) < 0) {
-                current->t_errno = ENOSPC; return -1;
-            }
-            /*
-             * FIXED (v4.7.7): honour umask.  The filesystem create op has no
-             * mode argument (it installs its default 0666/0777), so the mask
-             * is applied immediately afterwards — otherwise umask() stayed
-             * decorative (audit v4.7.5).  A failure to tighten is ignored:
-             * the file exists either way and the caller asked for success.
-             */
-            if (current->umask_value != 0) {
+            int create_rc = parent->ops->create(parent, name, flags);
+            vfs_iput(parent);
+            if (create_rc < 0) {
+                /*
+                 * FIXED (v4.15.0): P3-3 — a concurrent O_CREAT that lost the
+                 * creation race used to be reported as ENOSPC.  If the name
+                 * exists now, another task won the race: adopt its file and
+                 * open it (the POSIX outcome); only a creation that really
+                 * failed leaves the path absent and is ENOSPC.
+                 */
+                struct inode *winner = vfs_lookup_ref(kpath);
+                if (!winner) { current->t_errno = ENOSPC; return -1; }
+                vfs_iput(winner);
+            } else if (current->umask_value != 0) {
+                /*
+                 * FIXED (v4.7.7): honour umask.  The filesystem create op has
+                 * no mode argument (it installs its default 0666/0777), so
+                 * the mask is applied immediately afterwards — otherwise
+                 * umask() stayed decorative (audit v4.7.5).  A failure to
+                 * tighten is ignored: the file exists either way.
+                 */
                 (void)vfs_chmod(kpath, 0666 & ~(int)current->umask_value);
             }
 
@@ -718,7 +741,12 @@ long sys_fstat(int fd, struct kstat *statbuf) {
     struct kstat ks;
     memset(&ks, 0, sizeof(ks));
     ks.st_dev = 0;
-    ks.st_ino = (uint64_t)(uintptr_t)filp->inode;
+    /*
+     * FIXED (v4.15.0): P2-10 — st_ino was the struct inode heap address,
+     * i.e. a kernel pointer handed to user space (KASLR/heap layout leak).
+     * Report the filesystem's own inode number instead.
+     */
+    ks.st_ino = filp->inode ? (uint64_t)filp->inode->ino : 0;
     /* FIXED (v4.7.7): report the inode's real permission bits.  The old code
      * hard-coded 0755, so chmod/umask had no observable effect through
      * stat()/fstat() — one more reason umask looked decorative. */
@@ -913,6 +941,28 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
      * mapping stayed corrupted.  Order is now: reject the range, verify
      * every existing PTE is a 4KB user page, then unmap.
      */
+    /*
+     * FIXED (v4.15.0): P2-2 — materialise the page-pointer array BEFORE the
+     * MAP_FIXED validation/teardown walk.  The old order ran two
+     * num_pages-long loops (per-page pt_lock + batched TLB shootdowns) for a
+     * range whose backing array kmalloc() then rejected: a single
+     * mmap(MAP_FIXED, 0x7FF000000000, huge_len) pinned a CPU for minutes
+     * with no way out.  An allocation that cannot succeed now fails before
+     * any page-table work, and the validation loop aborts early when a
+     * signal is pending.
+     */
+    if (num_pages > SIZE_MAX / sizeof(void *)) {
+        if (backing) vfs_close(backing);
+        current->t_errno = ENOMEM;
+        return -1;
+    }
+    void **phys_pages = (void **)kmalloc(num_pages * sizeof(void *));
+    if (!phys_pages) {
+        if (backing) vfs_close(backing);
+        current->t_errno = ENOMEM;
+        return -1;
+    }
+
     if (flags & MAP_FIXED) {
         uint64_t target_va = (uint64_t)(uintptr_t)addr;
 
@@ -920,12 +970,19 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
             (target_va & (PAGE_SIZE - 1)) != 0 ||
             target_va + length < target_va ||
             target_va + length > 0x00007FFFFFFFFFFFULL) {
+            kfree(phys_pages);
             if (backing) vfs_close(backing);
             current->t_errno = EINVAL;
             return -1;
         }
 
         for (size_t i = 0; i < num_pages; i++) {
+            if ((i & 0xFFu) == 0xFFu && signal_would_deliver(current)) {
+                kfree(phys_pages);
+                if (backing) vfs_close(backing);
+                current->t_errno = EINTR;
+                return -1;
+            }
             uint64_t va = target_va + i * PAGE_SIZE;
             /*
              * FIXED (v4.14.0): P1-1 — use the huge-aware leaf peek here.
@@ -939,6 +996,7 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
             /* A kernel-only page or a huge-page leaf inside the user range
              * is not ours to destroy. */
             if (!(old & PTE_USER) || (old & PTE_PS)) {
+                kfree(phys_pages);
                 if (backing) vfs_close(backing);
                 log_printf(LOG_LEVEL_WARN,
                            "mmap: MAP_FIXED refuses non-user page at %p (pte=0x%llx)\n",
@@ -952,6 +1010,7 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
          * them, and leaving stale nodes made vma_flags_at()/munmap()/fork()
          * reason about a range that no longer exists. */
         if (vma_unmap_range(current, target_va, target_va + num_pages * PAGE_SIZE) != 0) {
+            kfree(phys_pages);
             if (backing) vfs_close(backing);
             current->t_errno = ENOMEM;
             return -1;
@@ -1013,6 +1072,7 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
         map_va = vma_find_gap(current, current->mmap_base,
                               num_pages * PAGE_SIZE, ASLR_MMAP_LIMIT);
         if (map_va == 0) {
+            kfree(phys_pages);
             if (backing) vfs_close(backing);
             current->t_errno = ENOMEM;
             return -1;
@@ -1023,18 +1083,14 @@ static long sys_mmap(void *addr, size_t length, int prot, int flags,
     /* Reject mappings that would overlap kernel space.
      * User space ends at 0x00007FFFFFFFFFFF; kernel space starts above that. */
     if (map_va + length < map_va || map_va + length > 0x00007FFFFFFFFFFFULL) {
+        kfree(phys_pages);
         if (backing) vfs_close(backing);
         current->t_errno = ENOMEM; return -1;
     }
 
-    /* FIXED (v4.1.4): Use dynamic allocation for phys_pages array
-     * instead of a hardcoded 64-page stack limit.  Large mmap calls
-     * (e.g., > 256KB) would fail with the old limit.  (BUG 4.10) */
-    void **phys_pages = (void **)kmalloc(num_pages * sizeof(void *));
-    if (!phys_pages) {
-        if (backing) vfs_close(backing);
-        current->t_errno = ENOMEM; return -1;
-    }
+    /* FIXED (v4.1.4): phys_pages was allocated before the MAP_FIXED walk
+     * (see P2-2 above); large mmap calls are no longer limited to the old
+     * 64-page stack array.  (BUG 4.10) */
     size_t alloced_count = 0;
 
     /* FIXED (v4.13.0): AUDIT-P1-21 — PROT_NONE (prot == 0) used to produce a
@@ -2370,7 +2426,8 @@ static long kstat_ext_fill(struct inode *inode, struct kstat_ext *statbuf) {
     struct kstat_ext ks;
     memset(&ks, 0, sizeof(ks));
     ks.st_dev = 0;
-    ks.st_ino = (uint64_t)(uintptr_t)inode;
+    /* FIXED (v4.15.0): P2-10 — never expose the inode's kernel address. */
+    ks.st_ino = inode ? (uint64_t)inode->ino : 0;
     {
         unsigned int perm = (unsigned int)(inode->mode & 07777u);
         ks.st_mode = inode->is_dir ? (0040000u | perm) : (0100000u | perm);
@@ -3370,14 +3427,31 @@ static long k_mknod(const char *kpath, int mode, unsigned int dev) {
     if (parent_len == 1) parent_path[0] = '/';
     const char *name = last_slash + 1;
 
-    struct inode *dir = vfs_lookup(parent_path);
+    /*
+     * FIXED (v4.15.0): P2-8 — hold a reference to the parent inode across
+     * ->create() (vfs_lookup() is borrowed; dentry eviction could free it).
+     */
+    struct inode *dir = vfs_lookup_ref(parent_path);
     if (!dir) { current->t_errno = ENOENT; return -1; }
     if (!dir->is_dir || !dir->ops || !dir->ops->create) {
+        vfs_iput(dir);
         current->t_errno = EPERM;
+        return -1;
+    }
+    /*
+     * FIXED (v4.15.0): P1-C — creating a node needs write+search permission
+     * on the containing directory, exactly like open(O_CREAT)/mkdir/unlink.
+     * The old code never consulted vfs_dir_writable(), so a zero-capability
+     * guest could create files inside a root-owned 0555 directory.
+     */
+    if (!vfs_dir_writable(dir)) {
+        vfs_iput(dir);
+        current->t_errno = EACCES;
         return -1;
     }
 
     int ret = dir->ops->create(dir, name, 0);
+    vfs_iput(dir);
     if (ret < 0) { current->t_errno = EPERM; return -1; }
 
     /* Apply the requested permission bits (default 0644 otherwise). */
@@ -4520,6 +4594,11 @@ long sys_setuid(int uid) {
     current->uid  = (uint32_t)uid;
     current->euid = (uint32_t)uid;
     current->suid = (uint32_t)uid;
+    /* FIXED (v4.15.0): P2-9 companion — changing euid also moves fsuid
+     * (Linux set_user()): otherwise a task that dropped to euid 42 would
+     * keep fsuid 0 and the fsuid-based DAC (vfs_access_bits) would still
+     * grant it root access. */
+    current->fsuid = current->euid;
     cap_drop_privileged(current);
     return 0;
 }
@@ -4540,6 +4619,7 @@ long sys_setgid(int gid) {
     current->gid  = (uint32_t)gid;
     current->egid = (uint32_t)gid;
     current->sgid = (uint32_t)gid;
+    current->fsgid = current->egid;   /* FIXED (v4.15.0): P2-9 companion */
     if (current->egid != 0) {
         current->cap_effective &= ~(1ULL << CAP_SETGID);
         current->cap_permitted &= ~(1ULL << CAP_SETGID);
@@ -6117,6 +6197,7 @@ long sys_setreuid(int ruid, int euid) {
     }
     if (ruid >= 0) current->uid  = (uint32_t)ruid;
     if (euid >= 0) current->euid = (uint32_t)euid;
+    current->fsuid = current->euid;   /* FIXED (v4.15.0): P2-9 companion */
     cap_drop_privileged(current);
     return 0;
 }
@@ -6135,6 +6216,7 @@ long sys_setregid(int rgid, int egid) {
     }
     if (rgid >= 0) current->gid  = (uint32_t)rgid;
     if (egid >= 0) current->egid = (uint32_t)egid;
+    current->fsgid = current->egid;   /* FIXED (v4.15.0): P2-9 companion */
     if (current->egid != 0) {
         current->cap_effective &= ~(1ULL << CAP_SETGID);
         current->cap_permitted &= ~(1ULL << CAP_SETGID);
@@ -6168,6 +6250,7 @@ long sys_setresuid(int ruid, int euid, int suid) {
     if (ruid >= 0) current->uid  = (uint32_t)ruid;
     if (euid >= 0) current->euid = (uint32_t)euid;
     if (suid >= 0) current->suid = (uint32_t)suid;
+    current->fsuid = current->euid;   /* FIXED (v4.15.0): P2-9 companion */
     cap_drop_privileged(current);
     return 0;
 }
@@ -6193,6 +6276,7 @@ long sys_setresgid(int rgid, int egid, int sgid) {
     if (rgid >= 0) current->gid  = (uint32_t)rgid;
     if (egid >= 0) current->egid = (uint32_t)egid;
     if (sgid >= 0) current->sgid = (uint32_t)sgid;
+    current->fsgid = current->egid;   /* FIXED (v4.15.0): P2-9 companion */
     if (current->egid != 0) {
         current->cap_effective &= ~(1ULL << CAP_SETGID);
         current->cap_permitted &= ~(1ULL << CAP_SETGID);
@@ -8095,6 +8179,19 @@ static int g_syslog_last_len;
 
 static long sys_syslog(int type, char *buf, int len) {
     extern int log_ring_read(char *buf, size_t size);
+
+    /*
+     * FIXED (v4.15.0): P1-F — reading the kernel log ring needs privilege,
+     * exactly like /proc/kmsg (mode 0400).  The ring carries %p kernel
+     * pointers (page-table / COW / scheduler traces) that defeat KASLR, and
+     * syslog(READ_ALL) used to hand the whole buffer to any uid with no
+     * credential check at all.  Same gate as /proc/kmsg: euid 0 only.
+     */
+    if ((type == 2 || type == 3 || type == 4) &&
+        (!current || current->euid != 0)) {
+        current->t_errno = EPERM;
+        return -1;
+    }
 
     switch (type) {
     case 2:   /* SYSLOG_ACTION_READ: drain */

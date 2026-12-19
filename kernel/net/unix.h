@@ -135,6 +135,18 @@ struct unix_sock {
      * fd_to_unix_sock() validates this magic before casting an fd entry
      * to struct unix_sock*, preventing arbitrary pointer dereference. */
     uint32_t         magic;
+
+    /*
+     * FIXED (v4.15.0): P2-13 — DAC identity of the bound path.  AF_UNIX
+     * sockets live in a string registry rather than as VFS inodes, so the
+     * owner/mode a filesystem socket would carry are kept here: bind
+     * records the caller's fsuid/fsgid and 0777&~umask, connect/sendto
+     * require write permission (root bypasses; owner/group/other classes
+     * as in the VFS).
+     */
+    uint32_t         owner_uid;
+    uint32_t         owner_gid;
+    uint16_t         sock_mode;
 };
 
 #define UNIX_SOCK_MAGIC  0x554E4958  /* "UNIX" */

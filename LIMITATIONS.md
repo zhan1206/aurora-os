@@ -382,7 +382,7 @@ The following items were reported as limitations but have been verified as fixed
   BIOS 下如实 `mode=off`
 - 动态链接器 ld-so: 自研 ~1350 行，自 v4.5.1 起完整接入 exec 链（PT_INTERP + DT_NEEDED + PLT 懒绑定）；v4.6.0 曾把 PLT 蹦床栈偏移写错（差 8 字节），v4.7.0 修复后 `exec /dynhello` 实测输出 `dynamic link OK (libdyn.so)`
 - 自研 libc: printf（%d/%s/%x/%p/%0Nd/%ll 等）/malloc(brk)/文件流（fopen 全模式）/errno/全套系统调用包装（mmap/munmap/msync/lseek/fstat/pipe/dup/getdents/uid/access/times/getcwd 等）；无 scanf、无 setjmp /* FIXED (v4.5.1) */
-- 用户态程序：hello、shell、syscall_test（50 项断言，含 P0-1/2/3/4 与 seccomp ABI/fork 继承回归）、fault_test（NULL 读/取指/MAP_FIXED 回归）、cat、echo、ls、dynhello + libdyn.so + ld.so /* FIXED (v4.7.0) */
+- 用户态程序：hello、shell、syscall_test（52 项断言，含 P0-1/2/3/4、seccomp ABI/fork 继承与 v4.15.0 fork+read 回填回归）、fault_test（NULL 读/取指/MAP_FIXED 回归）、cat、echo、ls、dynhello + libdyn.so + ld.so /* FIXED (v4.7.0) */
 
 ### 内核模块系统
 - mod load: 需要签名，签名为 ECDSA P-256 公钥验证 (v4.2.0) /* FIXED (v4.3.6) */
@@ -645,7 +645,8 @@ STALL 恢复——驱动无 EP0 控制传输 API）、P2-43/44（分发形态/�
   会把 `time(NULL)` 写进卷日期与时间戳 UUID（EFI core 内嵌 + `.disk/<uuid>.uuid`
   文件名）。**该垫片依赖 glibc 的 LD_PRELOAD（本项目支持的 Ubuntu/Debian/WSL
   构建环境）**；在其它 libc/静态 grub-mkrescue 环境下不保证 ISO 字节一致。此外
-  内核二进制必须未变（同一提交/工具链/UTC 日期或显式 SOURCE_DATE_EPOCH）。
+  内核二进制必须未变（同一提交/工具链，并**显式导出** `SOURCE_DATE_EPOCH`；
+  该条件在 v4.15.0 更正：原文"同一 UTC 日期"不成立，见下文 v4.15.0 小节）。
 - `scripts/normalize_iso.py`（v4.14.0 追加，仍是自写工具）：grub-mkrescue
   自己创建的 `/.disk/...`、`/System` 等目录的 mtime 取自构建时钟，且
   mformat/mcopy 生成的 `efi.img` 空闲簇与 ISO 中 `efi.img` 后的未引用填充
@@ -681,3 +682,65 @@ STALL 恢复——驱动无 EP0 控制传输 API）、P2-43/44（分发形态/�
   本批终极审查报告 §3/§4/§5 的 P0/P1/P2 清单，未在本批宣称关闭）；审查报告
   §6 的其余 P3 备忘（`tcp_close`、futex、W^X 恒等映射、ld.so/libc 细项等）同样
   继续登记为后续工作。
+
+---
+
+## v4.15.0（2026-12-19）状态登记（v4.14.0 终极发布审查报告修复后）
+
+输入：2026-12-19《AuroraOS v4.14.0 首发正式版 · 终极发布审查报告》(审查对象
+`ce05360` / `v4.14.0`)。全部 P0×3、P1×11、P2×19、P3×24 与发布工程项已按源码
+逐条修复（逐条说明见 CHANGELOG v4.15.0 与源码 `FIXED (v4.15.0)` 标注）；
+`make doc-check` 实测 32 OK / 0 FAIL / 0 WARN / 0 PENDING。
+
+### 已关闭（不再作为限制）
+
+- **P0-1 COW/SMAP**：#PF 的内核态写故障在「present + PTE_USER + PTE_RW 已清」
+  时按 COW 解析（与用户态同路径）；已是可写用户页的内核态写仍判 SMAP 违例。
+  新增 ring3 回归（fork 后 `read()` 回填 fork 前触碰过的缓冲，2 条断言）。
+- **P0-2 / P0-3**：ext2 三个目录遍历器有块级前进保证；`ext2_create` 出错回滚
+  作用于 journal 队列里的内存块拷贝（不再直读磁盘）。
+- **P1-A / P1-B / P1-C / P1-E / P1-F / P1-G / P1-H / P1-I / P1-J**：见 CHANGELOG。
+- **P2 全表 / P3 全表**：见 CHANGELOG；其中 P3-21 仅为"登记"项，见下。
+- **可复现构建条件（P1-D3）**：唯一成立的充分条件是显式导出
+  `SOURCE_DATE_EPOCH`（发布固定 `1767229261`）。未导出时 `BUILD_TIME` 回退
+  `__TIME__`，同一 UTC 日期的两次 clean 构建 `kernel.elf` 哈希不同（v4.14.0
+  README 写的"同一 UTC 日期或显式 SOURCE_DATE_EPOCH"已删除）。`build.yml`
+  新增门禁：两次 clean 构建的 `os.iso` 与 `build/aurora.sqfs` 必须逐字节一致。
+- **发布工件（P1-D1/D2）**：发布包内模块改为已签名
+  `build/modules/signed/mod_hello.ko`（`module_chain.py audit` 通过）；
+  `build/disk.img` 在当前环境（Ubuntu 24.04 / e2fsprogs mke2fs）实测 sha256 =
+  `37095a9d655eb37de189f7ba50092cae2a6a6b209fd049513b830f4ab9b61c56`，与 v4.14.0
+  RELEASE-NOTES 原值一致。外部审查报告中出现的 `9ceb5436…` 来自另一发行版的
+  mke2fs：**该哈希只对"同一脚本 + 同一 e2fsprogs 版本"可复现**，跨发行版
+  mke2fs 会改变空闲块/inode 表填充字节，脚本层面无法归一化；发布说明已如实
+  标注这一环境依赖，不再声称"跨环境确定性不变"。
+
+### P3-21 登记（未改行为）
+
+- 熵源一次性播种（`kernel/aslr.c`），`/dev/random` 与 `/dev/urandom` 同源同流；
+  ASLR/KASLR 与随机数只适合作为演示级熵，不构成密码学强度（与 KASLR ≤6 bit
+  上限一同保留在 LIMITATIONS）。
+
+### 已知限制 / 未覆盖验证条件（v4.15.0 最终清单；不是未修 P0/P1/P2）
+
+- **未新增实体机验证**：NVMe/USB/xHCI/物理网卡/实体 Secure Boot 只在 QEMU 覆盖；
+  本批新增的 NVMe fence-before-free、xHCI 锁内拷贝、virtio-net VLAN 解复用
+  仅在代码与静态门禁层面验证，无对应故障注入/硬件回归脚本。
+- **IPv6 无分片重组**：P3-17 之后非首片/待重组分片被明确丢弃（不再误当完整
+  报文交付）；完整重组仍未实现。
+- **TCP 零窗口 persist**：实现了 500 ms 周期的零窗口探测（纯 ACK，seq=SND.UNA-1）；
+  未实现指数退避（RFC 1122 允许 5 s..60 s 的增长曲线）。
+- **用户态 pthread**：`pthread_cond_wait` 取消会先重新持有互斥锁再执行清理；
+  `pthread_join` 对非创建者返回 ESRCH。主线程槽已移出 `PTHREAD_MAX` 池
+  （8 个可创建线程）。取消仍是延迟式（无异步取消）。
+- **AF_UNIX**：bind 对绝对路径检查父目录写+搜索权限（父目录不存在时按抽象
+  命名空间放行）；connect/sendto 按 owner/group/other 的写权限检查；不创建
+  真正的 socket inode，因此 `ls -l` 看不到 socket 文件。
+- **RTC 世纪寄存器**：仅当 0x32 读出 19..29 的合理值才采用，否则沿用 2000+。
+- **测试密钥**：`tools/keys/sb/PK.key|KEK.key|db.key`、`module_signing_key.hex`
+  与 `aurora_test_signing_key.json` 均为公开测试材料（等同已泄露），正式部署
+  必须整套换钥；仓库无法用 git 记录 0600 权限（检出后为 umask 结果），
+  `make module-audit` 会对过宽权限告警。
+- **既有长期项**仍按 v4.13.0/v4.14.0 小节原文保留（完整 W^X 恒等映射、KASLR
+  对照 E820/Multiboot2 内存地图、sticky 位在 unlink/rename 的强制、futex
+  50 ms 切片、ld.so/libc 细项等）。

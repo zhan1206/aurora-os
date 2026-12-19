@@ -1066,6 +1066,35 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
         return NULL;
     }
 
+    /*
+     * FIXED (v4.15.0): P3-5 — reject overlapping PT_LOAD segments.  The
+     * second pass maps each segment page by page; a later segment that
+     * overlaps an earlier one silently overwrote its mappings and leaked
+     * the earlier page (no memory-safety issue, but an invalid image was
+     * accepted and executed half-garbled).  Compare page-rounded ranges
+     * pairwise; the bounds themselves are validated per segment below.
+     */
+    for (int i = 0; i < phnum; ++i) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uint64_t ai_s = base + phdrs[i].p_vaddr;
+        if (ai_s < base || ai_s + phdrs[i].p_memsz < ai_s) continue; /* rejected below */
+        uint64_t a_s = ai_s & ~0xFFFULL;
+        uint64_t a_e = (ai_s + phdrs[i].p_memsz + 0xFFFULL) & ~0xFFFULL;
+        for (int j = i + 1; j < phnum; ++j) {
+            if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+            uint64_t bj_s = base + phdrs[j].p_vaddr;
+            if (bj_s < base || bj_s + phdrs[j].p_memsz < bj_s) continue;
+            uint64_t b_s = bj_s & ~0xFFFULL;
+            uint64_t b_e = (bj_s + phdrs[j].p_memsz + 0xFFFULL) & ~0xFFFULL;
+            if (a_s < b_e && b_s < a_e) {
+                kfree(phdrs); vfs_close(f);
+                log_printf(LOG_LEVEL_ERR,
+                           "elf_load: PT_LOAD segments %d and %d overlap\n", i, j);
+                return NULL;
+            }
+        }
+    }
+
     /* create a new PML4 for this program (kernel-only, fresh user space) */
     uint64_t new_pml4 = clone_kernel_pml4();
     if (!new_pml4 || new_pml4 == get_kernel_cr3()) {

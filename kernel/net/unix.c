@@ -232,6 +232,22 @@ static void unix_unlock_pair(struct unix_sock *a, struct unix_sock *b) {
     if (b && b != a) spin_unlock(&b->lock);
 }
 
+/*
+ * FIXED (v4.15.0): P2-13 — DAC check for connecting to a bound socket.
+ * Mirrors vfs_access_bits(): fsuid 0 bypasses; otherwise the owner, group
+ * or other class selected by fsuid/fsgid decides.  @want is a 3-bit rwx
+ * mask (connect/sendto require W = 2).
+ */
+static int unix_perm_ok(const struct unix_sock *sk, int want) {
+    if (!current) return 1;                       /* kernel-internal use */
+    if (current->fsuid == 0) return 1;
+    if ((uint32_t)current->fsuid == sk->owner_uid)
+        return ((sk->sock_mode >> 6) & want) == want;
+    if ((uint32_t)current->fsgid == sk->owner_gid)
+        return ((sk->sock_mode >> 3) & want) == want;
+    return (sk->sock_mode & want) == want;
+}
+
 /* Find a bound socket by path (caller must hold unix_global_lock) */
 static struct unix_sock *unix_find_bound(const char *path) {
     struct unix_sock *sk = unix_bound_list;
@@ -328,6 +344,35 @@ int unix_bind(struct unix_sock *sk, const struct sockaddr_un *addr) {
         return -EINVAL;
     }
 
+    /*
+     * FIXED (v4.15.0): P2-13 — bind performs the same directory check as
+     * creating a filesystem node: for an absolute path whose parent
+     * directory exists in the VFS, the caller needs write+search on that
+     * directory (root bypasses).  Without this a zero-capability guest
+     * could register a root service's path first (hijack) or bind inside
+     * a root-owned directory.  The check runs BEFORE any socket lock is
+     * taken, so VFS lookups never happen under unix_global_lock here.
+     * Paths whose parent does not exist stay usable (the registry doubles
+     * as an abstract namespace for this demo kernel).
+     */
+    if (addr->sun_path[0] == '/') {
+        char parent[UNIX_PATH_MAX];
+        size_t plen = path_len;
+        while (plen > 1 && addr->sun_path[plen - 1] != '/') plen--;
+        if (plen > 1) plen--;                    /* strip the trailing '/' */
+        if (plen == 0) plen = 1;
+        if (plen >= sizeof(parent)) return -EINVAL;
+        memcpy(parent, addr->sun_path, plen);
+        parent[plen] = '\0';
+        if (plen == 1) parent[0] = '/';
+        struct inode *pdir = vfs_lookup_ref(parent);
+        if (pdir) {
+            int ok = pdir->is_dir && vfs_dir_writable(pdir);
+            vfs_iput(pdir);
+            if (!ok) return -EACCES;
+        }
+    }
+
     /* Acquire global lock first to avoid AB-BA with unix_sendto */
     spin_lock(&unix_global_lock);
     spin_lock(&sk->lock);
@@ -348,6 +393,11 @@ int unix_bind(struct unix_sock *sk, const struct sockaddr_un *addr) {
     /* Copy path and add to global registry */
     memcpy(sk->path, addr->sun_path, path_len);
     sk->path[path_len] = '\0';
+
+    /* Ownership + mode, as a filesystem socket inode would carry. */
+    sk->owner_uid = current ? current->fsuid : 0;
+    sk->owner_gid = current ? current->fsgid : 0;
+    sk->sock_mode = (uint16_t)(0777u & ~(current ? (current->umask_value & 0777u) : 0u));
 
     /* Try to create a VFS inode for the socket path */
     sk->vnode = vfs_lookup(sk->path);
@@ -483,6 +533,12 @@ int unix_connect(struct unix_sock *sk, const struct sockaddr_un *addr) {
     if (!listener) {
         spin_unlock(&unix_global_lock);
         return -ECONNREFUSED;
+    }
+    /* FIXED (v4.15.0): P2-13 — connecting to a bound socket needs write
+     * permission on it (owner / group / other classes, root bypasses). */
+    if (!unix_perm_ok(listener, 2)) {
+        spin_unlock(&unix_global_lock);
+        return -EACCES;
     }
 
     /*
@@ -829,6 +885,11 @@ int unix_sendto(struct unix_sock *sk, const void *data, int len,
     if (!dest || dest->type != SOCK_DGRAM) {
         spin_unlock(&unix_global_lock);
         return -ECONNREFUSED;
+    }
+    /* FIXED (v4.15.0): P2-13 — datagram delivery obeys the same DAC. */
+    if (!unix_perm_ok(dest, 2)) {
+        spin_unlock(&unix_global_lock);
+        return -EACCES;
     }
 
     spin_lock(&dest->lock);

@@ -713,6 +713,25 @@ static int ipv6_walk_headers(uint8_t next_header,
         /* Validate: minimum size and must fit within remaining payload */
         if (ext_len < 2 || ext_len > *payload_len) return -1;
 
+        /*
+         * FIXED (v4.15.0): P3-17 — this stack has no fragment reassembly.
+         * An IPv6 Fragment header (44) is 8 bytes with the fragment offset
+         * (in 8-octet units) in the high 13 bits of bytes 2..3 and the
+         * M (more-fragments) flag in bit 0.  The old walk skipped the
+         * header and delivered every fragment as if it were a complete
+         * upper-layer packet.  Accept only a non-fragmented ("atomic")
+         * fragment header (offset 0, M=0) and drop anything that would
+         * need reassembly.
+         */
+        if (next_header == IPV6_EXT_FRAGMENT) {
+            if (ext_len != 8) return -1;
+            uint16_t off_flags = (uint16_t)(((uint16_t)(*payload)[2] << 8) |
+                                            (*payload)[3]);
+            if ((off_flags >> 3) != 0 || (off_flags & 0x0001u) != 0) {
+                return -1;      /* fragmented packet: no reassembly support */
+            }
+        }
+
         next_header = ext->next_header;
         *payload += ext_len;
         *payload_len -= ext_len;
@@ -876,10 +895,16 @@ static void ipv6_process_packet(struct net_device *netdev,
     /*
      * 1.0 S3: the loopback address ::1 is always local, whether or not an
      * interface exists (a NIC-less boot must still answer ping6 ::1).
+     *
+     * FIXED (v4.15.0): P3-18 — but ::1 is interface-scoped: it is local
+     * only on the loopback path (ipv6_input() passes netdev == NULL; the
+     * loopback device is named "lo").  A frame arriving on a physical NIC
+     * whose destination is ::1 must not be accepted for this host.
      */
     if (memcmp(ip6->dst_addr,
                "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01", 16) == 0) {
-        for_us = 1;
+        if (!netdev || strcmp(netdev->name, "lo") == 0)
+            for_us = 1;
     }
 
     for (i = 0; i < ipv6_iface_count; i++) {

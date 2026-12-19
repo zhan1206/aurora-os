@@ -383,6 +383,7 @@ static int exception_signal_for_vector(uint64_t vector) {
         case 11: return SIGSEGV;  /* #NP segment not present     */
         case 12: return SIGSEGV;  /* #SS stack-segment fault     */
         case 13: return SIGSEGV;  /* #GP general protection      */
+        case 14: return SIGSEGV;  /* #PF page fault              */
         case 17: return SIGSEGV;  /* #AC alignment check         */
         case 1:  return SIGTRAP;  /* #DB (kgdb owns the gate, kept for safety) */
         case 3:  return SIGTRAP;  /* #BP (kgdb owns the gate, kept for safety) */
@@ -495,83 +496,31 @@ uint64_t exception_user_dispatch(uint64_t vector, uint64_t error_code,
 }
 
 /* ================================================================
- * V-02: make an unrecoverable #PF terminate the faulting task
+ * V-02: #PF tail hook — user signal dispatch / task termination
  *
- * pf_handler_c() (kernel/pagetable.c) converts faults it cannot resolve
- * into a SIGSEGV for the current task and then RETURNS.  Signal delivery
- * only happens on the syscall return path (syscall_trap() -> check_signals()),
- * so the old #PF wrapper iretq'd straight back to the faulting instruction,
- * which faulted again — forever.  That is exactly the observed "SMAP
- * violation ... sending SIGSEGV" storm for `exec /shell; exec /hello`:
- * the process was signalled but never died.
- *
- * This hook runs on the return path of arch/x86_64/pf_handler.S, after
- * pf_handler_c() has returned and before the wrapper iretq's:
- *   - a same-privilege (kernel-mode) fault on a page that is still
- *     present means the kernel touched a user page without STAC/SMAP
- *     (pf_handler_c's "SMAP violation" branch).  It cannot succeed on
- *     retry, so terminate the faulting task.
- *   - a user-mode fault whose address is still unmapped means the handler
- *     could not resolve it (SIGSEGV was raised: no VMA, out of memory,
- *     guard page, ...).  Terminate instead of retrying.
- *   - anything else (COW resolved, lazy allocation, swap-in) returns
- *     normally to the faulting instruction as before.
- *
- * Delivering a *user-installed* SIGSEGV handler from #PF context is not
- * possible without a trapframe, and the kernel has no userspace SIGSEGV
- * handlers; default-action termination is the only correct outcome here.
+ * pf_handler_c() (kernel/pagetable.c) resolves or rejects a page fault and
+ * returns 1 when the fault was handled (COW, demand allocation, swap-in, or
+ * a user-copy EFAULT fixup).  When it returns 0 the fault is unrecoverable
+ * and this hook runs on the return path of arch/x86_64/pf_handler.S, before
+ * the wrapper iretq's:
+ *   - a user-mode fault is handed to the generic user-exception dispatcher
+ *     (exception_user_dispatch): a user-installed SIGSEGV handler really
+ *     runs now — the #PF stub builds the same 15-GPR raw frame as
+ *     exc_common, so the signal machinery can place a sigframe, redirect
+ *     the frame to the handler and sigreturn back to the faulting
+ *     instruction.  Without a handler the default action terminates the
+ *     task, exactly as before.  (FIXED (v4.15.0): P2-5.)
+ *   - a same-privilege (kernel-mode) fault on a page that is still present
+ *     means the kernel touched a user page without STAC/SMAP (pf_handler_c's
+ *     "SMAP violation" branch).  It cannot succeed on retry, so terminate
+ *     the faulting task.
+ *   - kernel-mode not-present faults never reach this hook: pf_handler_c()
+ *     resolves them from a VMA or applies the copy-primitive EFAULT fixup,
+ *     and panics otherwise.
  * ================================================================ */
-/*
- * pf_pt_virt: translate a page-table physical address, failing safely
- * instead of panicking.  pf_user_page_mapped() runs on every user #PF
- * return path; a concurrent unmap could transiently expose a garbage
- * address, and the fault path must never panic on that.
- */
-static uint64_t *pf_pt_virt(uint64_t pa) {
-    if (pa >= KERNEL_PHYS_MAX) return NULL;
-    return phys_to_virt(pa);
-}
-
-/*
- * pf_user_page_mapped: true if @vaddr is mapped in the current address
- * space AND the leaf PTE grants user access.
- *
- * Deliberately stricter than user_page_present(): the kernel identity map
- * covers 0..1GB with supervisor pages, and user_page_present() would report
- * those as "present", which would make the tail hook believe a failed user
- * fault had been resolved.  Every access here is to page-table pages that
- * are physical memory below KERNEL_PHYS_MAX, i.e. guaranteed mapped.
- */
-static int pf_user_page_mapped(uint64_t vaddr) {
-    if (vaddr > 0x00007FFFFFFFFFFFULL) return 0;
-
-    uint64_t cr3;
-    asm volatile ("mov %%cr3, %0" : "=r"(cr3));
-    uint64_t *pml4 = pf_pt_virt(cr3 & PTE_ADDR_MASK);
-    if (!pml4) return 0;
-    uint64_t i4 = (vaddr >> 39) & 0x1FF;
-    if (!(pml4[i4] & PTE_PRESENT)) return 0;
-
-    uint64_t *pdpt = pf_pt_virt(pml4[i4] & PTE_ADDR_MASK);
-    if (!pdpt) return 0;
-    uint64_t i3 = (vaddr >> 30) & 0x1FF;
-    if (!(pdpt[i3] & PTE_PRESENT)) return 0;
-    if (pdpt[i3] & PTE_PS) return (pdpt[i3] & PTE_USER) ? 1 : 0;
-
-    uint64_t *pd = pf_pt_virt(pdpt[i3] & PTE_ADDR_MASK);
-    if (!pd) return 0;
-    uint64_t i2 = (vaddr >> 21) & 0x1FF;
-    if (!(pd[i2] & PTE_PRESENT)) return 0;
-    if (pd[i2] & PTE_PS) return (pd[i2] & PTE_USER) ? 1 : 0;
-
-    uint64_t *pt = pf_pt_virt(pd[i2] & PTE_ADDR_MASK);
-    if (!pt) return 0;
-    uint64_t i1 = (vaddr >> 12) & 0x1FF;
-    if (!(pt[i1] & PTE_PRESENT)) return 0;
-    return (pt[i1] & PTE_USER) ? 1 : 0;
-}
-
-void pf_handler_tail(uint64_t error_code) {
+void pf_handler_tail(uint64_t *raw) {
+    if (!raw) return;
+    uint64_t error_code = raw[UEXC_RAW_ERROR];
     int present = (int)(error_code & 1);
     int user    = (int)(error_code & 4);
 
@@ -596,40 +545,36 @@ void pf_handler_tail(uint64_t error_code) {
         return;
     }
 
-    int fatal = 0;
-
-    if (!user) {
-        /* Kernel-mode fault that returned from pf_handler_c: the only
-         * path that returns is the SMAP-violation branch (a present user
-         * page accessed by the kernel without STAC), or a swap-in that
-         * resolved the fault.  P=1 means it is the SMAP case. */
-        if (present) fatal = 1;
-    } else {
-        /* User-mode fault: if the page is mapped now, the handler fixed
-         * it (COW/lazy allocation/swap-in) and the instruction can be
-         * safely retried.  If it is still unmapped, the handler raised
-         * SIGSEGV and returning would re-fault forever. */
-        uint64_t cr2;
-        asm volatile ("mov %%cr2, %0" : "=r"(cr2));
-        if (!pf_user_page_mapped(cr2)) fatal = 1;
-    }
-
-    if (!fatal) {
-        /* Fault resolved (COW/lazy allocation/swap-in): drop the V-07
-         * frame and return to the faulting instruction. */
-        panic_clear_frame();
-        return;
-    }
-
-    /* Never leave a stale frame behind for an unrelated later panic. */
-    panic_clear_frame();
-
     int sig = SIGSEGV;
     if (current->sig && (current->sig->pending & (1ULL << SIGKILL))) sig = SIGKILL;
 
+    if (user) {
+        /*
+         * FIXED (v4.15.0): P2-5 — deliver through the signal layer instead
+         * of jumping straight to the default action.  exception_user_dispatch
+         * copies the (possibly redirected) context back into @raw and
+         * returns 0 when a user handler was installed; the wrapper then
+         * iretq's to it.  Without a usable handler it terminates the task
+         * via do_exit_current() and never returns.
+         */
+        panic_clear_frame();
+        log_trace("pf: unrecoverable user fault pid=%d code=0x%x -> signal %d\n",
+                  current->pid, (unsigned long)error_code, sig);
+        if (exception_user_dispatch(14, error_code, raw) == 0)
+            return;
+        /* Dispatcher declined (no task context): fall through to default. */
+        do_signal_default(sig);
+        panic("pf: failed to terminate pid=%d after unrecoverable fault (code=%llx)\n",
+              current->pid, (unsigned long long)error_code);
+    }
+
+    /* Kernel-mode fault that returned from pf_handler_c: a present user
+     * page accessed by the kernel without STAC (SMAP violation). */
+    panic_clear_frame();
+
     /* Serial-only: this runs in fault context and must not take the
      * console lock. */
-    log_trace("pf: unrecoverable fault pid=%d code=0x%x -> delivering signal %d\n",
+    log_trace("pf: unrecoverable kernel fault pid=%d code=0x%x -> delivering signal %d\n",
               current->pid, (unsigned long)error_code, sig);
 
     do_signal_default(sig);        /* default action terminates the task */

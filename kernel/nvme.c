@@ -848,9 +848,25 @@ static int nvme_controller_init(struct nvme_controller *ctrl) {
                    (unsigned)nvme_read32(&bar[NVME_REG_AQA / 4]),
                    (unsigned)(ctrl->admin_sq.sq_phys & 0xFFFFFFFFu),
                    (unsigned)(ctrl->admin_cq.cq_phys & 0xFFFFFFFFu));
-        /* FIXED (v4.2.1): Free admin queues on failure.  (BUG-DRV-H4) */
-        nvme_queue_free(&ctrl->admin_sq);
-        nvme_queue_free(&ctrl->admin_cq);
+        /* FIXED (v4.2.1): Free admin queues on failure.  (BUG-DRV-H4)
+         * FIXED (v4.15.0): P2-15 — but only after the controller is fenced.
+         * CC.EN=1 was written just above and the enable timed out: the
+         * controller may still be reading ASQ/ACQ.  Clear CC.EN and wait for
+         * CSTS.RDY=0; if quiescence cannot be confirmed, mark the controller
+         * dead and leak the queues instead of freeing memory the device may
+         * still DMA into. */
+        {
+            int fenced = nvme_controller_fence(ctrl);
+            if (!fenced) {
+                log_printf(LOG_LEVEL_WARN,
+                           "nvme: enable-timeout fence unconfirmed; leaking admin "
+                           "queues (controller may still DMA)\n");
+                ctrl->dead = 1;
+            } else {
+                nvme_queue_free(&ctrl->admin_sq);
+                nvme_queue_free(&ctrl->admin_cq);
+            }
+        }
         return -1;
     }
 
@@ -1457,6 +1473,23 @@ static void nvme_release_controller(struct nvme_controller *ctrl) {
         log_printf(LOG_LEVEL_WARN,
                    "nvme: controller is dead; DMA queue memory intentionally leaked\n");
         return;
+    }
+    /*
+     * FIXED (v4.15.0): P2-15 — probe failures after nvme_controller_init()
+     * arrive here (identify / I/O-queue / block-device registration failed)
+     * with CC.EN still 1.  Fence the controller (clear CC.EN, wait for
+     * CSTS.RDY=0) before releasing its queues; when the fence cannot be
+     * confirmed the device may still DMA into the rings, so treat it as
+     * dead and leak them — the same policy the I/O timeout path uses.
+     */
+    if (ctrl->bar_addr) {
+        int fenced = nvme_controller_fence(ctrl);
+        if (!fenced) {
+            log_printf(LOG_LEVEL_WARN,
+                       "nvme: fence unconfirmed before teardown; leaking DMA queues\n");
+            ctrl->dead = 1;
+            return;
+        }
     }
     nvme_queue_free(&ctrl->admin_sq);
     nvme_queue_free(&ctrl->admin_cq);

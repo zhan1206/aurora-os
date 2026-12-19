@@ -25,7 +25,11 @@ qemu_output.log
 qemu_serial.log
 test-results.xml
 dbg_*
-*.txt
+# FIXED (v4.15.0): P3-23 — a global *.txt silently dropped any real .txt file
+# added to the tree (e.g. runtime data read by a script or a packaged file).
+# Only the scratch directories are ignored wholesale.
+/.ci/*.txt
+/.review/*.txt
 
 # Python bytecode
 __pycache__/

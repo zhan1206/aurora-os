@@ -71,6 +71,19 @@ struct signal_state *signal_alloc(void) {
     return s;
 }
 
+/*
+ * FIXED (v4.15.0): P2-3 — lazy allocation of task->sig must happen under
+ * signal_lock.  sys_sigaction() and signal_raise_current() used to allocate
+ * outside the lock while signal_post() on another CPU installed its own
+ * allocation under the lock: the loser's allocation leaked, the pending bit
+ * it had set (SIGKILL included) vanished with the replaced structure, and
+ * the task could miss the signal entirely.  Caller holds sig_lock.
+ */
+static struct signal_state *signal_ensure_locked(struct task_struct *t) {
+    if (!t->sig) t->sig = signal_alloc();
+    return t->sig;
+}
+
 /* ================================================================
  * FIXED (v4.11.0): P2-17 — read-only/executable signal trampoline page.
  *
@@ -188,16 +201,11 @@ static int signal_post(struct task_struct *target, int sig) {
 
     sig_lock();
 
-    if (target->sig) {
-        __atomic_fetch_or(&target->sig->pending, (uint64_t)(1ULL << sig), __ATOMIC_SEQ_CST);
-    } else {
-        target->sig = signal_alloc();
-        if (!target->sig) {
-            sig_unlock();
-            return -1;
-        }
-        target->sig->pending |= (1ULL << sig);
+    if (!signal_ensure_locked(target)) {
+        sig_unlock();
+        return -1;
     }
+    __atomic_fetch_or(&target->sig->pending, (uint64_t)(1ULL << sig), __ATOMIC_SEQ_CST);
     /* FIXED (v4.13.0): AUDIT-P1-10 — publish the pending bit before reading
      * target->state (Dekker pairing with task_block_current's re-test). */
     __sync_synchronize();
@@ -475,15 +483,13 @@ int do_sys_sigaction(int signo, const struct sigaction *act,
         have_new = 1;
     }
 
-    if (!current->sig) {
-        current->sig = signal_alloc();
-        if (!current->sig) {
-            current->t_errno = ENOMEM;
-            return -1;
-        }
-    }
-
+    /* FIXED (v4.15.0): P2-3 — allocate under signal_lock (see helper). */
     sig_lock();
+    if (!signal_ensure_locked(current)) {
+        sig_unlock();
+        current->t_errno = ENOMEM;
+        return -1;
+    }
     struct sigaction old = current->sig->actions[signo];
     if (have_new) current->sig->actions[signo] = newact;
     sig_unlock();
@@ -626,7 +632,16 @@ void do_sys_sigreturn(void) {
             current->current_tf->rbx = frame.rbx;
             current->current_tf->rbp = frame.rbp;
         } else {
-            /* Fallback: restore RIP/RSP from saved context only */
+            /*
+             * Fallback: restore RIP/RSP from saved context only.
+             * FIXED (v4.15.0): P2-1 — SYSRET takes the user RIP from RCX
+             * (syscall.S pops it from the trapframe), not from ->rip.  The
+             * old fallback left RCX holding the SYS_SIGRETURN argument, so
+             * the CPU returned to the sigreturn trampoline's tail (`00 00`
+             * = add %al,(%rax)) and the task died on a user-mode fault.
+             * Mirror the full-context path: rcx = RIP, rip = RIP.
+             */
+            current->current_tf->rcx = current->sig->saved_rip;
             current->current_tf->rip = current->sig->saved_rip;
             current->current_tf->rsp = current->sig->saved_rsp;
         }
@@ -689,6 +704,20 @@ int signal_would_deliver(const struct task_struct *t) {
         result = 1;
         break;
     }
+    sig_unlock();
+    return result;
+}
+
+/*
+ * FIXED (v4.15.0): P2-4 — SIGKILL-only pending test for uninterruptible waits
+ * (kernel mutexes).  Reads the pending mask under signal_lock; SIGKILL cannot
+ * be blocked, so no blocked-mask test is needed.
+ */
+int signal_kill_pending(const struct task_struct *t) {
+    if (!t || !t->sig) return 0;
+    int result;
+    sig_lock();
+    result = (t->sig->pending & (1ULL << SIGKILL)) != 0;
     sig_unlock();
     return result;
 }
@@ -1120,12 +1149,12 @@ int signal_raise_current(int signo) {
     if (!current) return -EINVAL;
     if (signo < 1 || signo >= NSIG) return -EINVAL;
 
-    if (!current->sig) {
-        current->sig = signal_alloc();
-        if (!current->sig) return -ENOMEM;
-    }
-
+    /* FIXED (v4.15.0): P2-3 — allocate under signal_lock (see helper). */
     sig_lock();
+    if (!signal_ensure_locked(current)) {
+        sig_unlock();
+        return -ENOMEM;
+    }
     current->sig->pending |= (1ULL << signo);
     int blocked = (current->sig->blocked & (1ULL << signo)) != 0;
     sighandler_t handler = current->sig->actions[signo].sa_handler;

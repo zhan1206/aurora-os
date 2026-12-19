@@ -160,8 +160,9 @@ int rtc_read_time(struct rtc_time *tm) {
     /* Read the registers again if an update started in between: CMOS
      * registers can be torn while UIP is set.  FIXED (v4.6.0): RPT-§11.3 */
     uint8_t second = 0, minute = 0, hour = 0, day = 0, month = 0, year = 0;
+    uint8_t century = 0;
     uint8_t status_b = 0;
-    uint8_t prev[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    uint8_t prev[7] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     int stable = 0;
 
     for (int attempt = 0; attempt < 4 && !stable; attempt++) {
@@ -175,23 +176,27 @@ int rtc_read_time(struct rtc_time *tm) {
         /* Read Status Register B to determine format */
         status_b = rtc_read_reg(0x0B);
 
-        uint8_t cur[6];
+        uint8_t cur[7];
         cur[0] = rtc_read_reg(0x00);  /* seconds */
         cur[1] = rtc_read_reg(0x02);  /* minutes */
         cur[2] = rtc_read_reg(0x04);  /* hours   */
         cur[3] = rtc_read_reg(0x07);  /* day     */
         cur[4] = rtc_read_reg(0x08);  /* month   */
         cur[5] = rtc_read_reg(0x09);  /* year    */
+        /* FIXED (v4.15.0): P3-16 — century register (ACPI/IBM PC spec
+         * defines it at 0x32 when present). */
+        cur[6] = rtc_read_reg(0x32);  /* century */
 
         stable = 1;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             if (cur[i] != prev[i]) { stable = 0; break; }
         }
-        for (int i = 0; i < 6; i++) prev[i] = cur[i];
+        for (int i = 0; i < 7; i++) prev[i] = cur[i];
 
         if (stable) {
             second = cur[0]; minute = cur[1]; hour = cur[2];
             day = cur[3]; month = cur[4]; year = cur[5];
+            century = cur[6];
         }
     }
     if (!stable) return -1;
@@ -219,6 +224,7 @@ int rtc_read_time(struct rtc_time *tm) {
         day    = bcd_to_bin(day);
         month  = bcd_to_bin(month);
         year   = bcd_to_bin(year);
+        century = bcd_to_bin(century);
     }
 
     if (!is_24h) {
@@ -246,7 +252,17 @@ int rtc_read_time(struct rtc_time *tm) {
     tm->hour   = hour;
     tm->day    = day;
     tm->month  = month;
-    tm->year   = (uint16_t)(year + 2000);  /* CMOS year is 0-99, assume 2000+ */
+    /*
+     * FIXED (v4.15.0): P3-16 — use the century register when it holds a
+     * plausible value (19..29); otherwise keep the historical 2000+ default.
+     * The old hard-coded +2000 would make the wall clock wrong by 100 years
+     * once the RTC rolls to 2100 on firmware that does expose the century
+     * byte (ACPI also defines a FADT century index; 0x32 is the common one).
+     */
+    if (century >= 19 && century <= 29)
+        tm->year = (uint16_t)(century * 100 + year);
+    else
+        tm->year = (uint16_t)(year + 2000);
 
     return 0;
 }

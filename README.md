@@ -5,15 +5,15 @@
 <!-- FIXED (v4.14.0): RPT-§16.4 — badges re-counted for this release.  The
      line count is the handwritten C/H/S total over kernel/arch/boot/
      userspace/modules/user excluding the generated kernel/embedded_files.c
-     and kernel/ext2_image.c (~128,400 lines at v4.14.0; measured 128,426).  The test badge is
+     and kernel/ext2_image.c (~129,300 lines at v4.15.0; measured 129,275).  The test badge is
      the BIOS single-core baseline assertion count (same value as bios_smp1
      in the DOC-NUMBERS block below); the other configurations differ by the
      SMP-only cases, and the boot banner's executed/recorded numbers are
      authoritative.  `make doc-check` re-derives the test badge and the
      version from the build artifacts and fails on drift. -->
-[![Lines of Code](https://img.shields.io/badge/code-~128,400%20lines-blue)](kernel/)
+[![Lines of Code](https://img.shields.io/badge/code-~129,300%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-324%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.14.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.15.0-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -28,7 +28,7 @@
 这是一个用于学习/研究目的的自研操作系统项目。
 
 **当前实现状态**：
-- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md；`scripts/check_syscall_abi.py` 由两个头文件交叉校验），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（BIOS 单核 324 / UEFI 325 是两条单核基线；v4.14.0 实测：BIOS 单核 324 项、BIOS 2/4 核 326 项、UEFI 单核 325 项、UEFI 四核 327 项——UEFI 走**自研 loader + FAT ESP**（`make uefi`）；同一 ISO 走 OVMF+GRUB 的用例集与 BIOS/GRUB 路径相同（以该次启动横幅为准）；**最终以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准**）+ 用户态 syscall_test（50 项断言，含 seccomp ABI/fork 继承回归）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
+- [x] 已实现：Multiboot1/2 引导（含 OVMF/GRUB multiboot2 路径）；伙伴系统物理页分配 + slab 内核堆；x86_64 四级分页（COW、用户态 ASLR、KASLR：PIE 内核 + `.rela.dyn` 重定位，v4.8.0 L1）；vruntime 公平调度（红黑树）+ 五状态进程模型 + fork/waitpid；**per-CPU 运行队列 + AP 任务调度**（v4.7.5：每个在线 CPU 独立调度，任务跨核放置/唤醒/窃取迁移，见下文 SMP 支持）；SYSCALL 系统调用机制（200 个 dispatch case / 192 个唯一编号（8 个同号别名；7 个编号与 Linux 同名不同号：34/46/47/257/319/320/325，见 docs/api.md；`scripts/check_syscall_abi.py` 由两个头文件交叉校验），含 epoll/System V IPC 等）；VFS + dentry 缓存 + RamFS/TMPFS/devtmpfs/procfs/sysfs + ext2（含 `root=ext2` 磁盘根与写路径）/FAT32/squashfs 读；PS/2 键盘、VGA/ANSI 控制台、串口、PIT/APIC 定时器；信号框架（18 种信号宏、用户态 handler + sigreturn）；匿名管道；ELF 静态/PIE/动态链接执行（自研 ld.so + libdyn.so）；libc（printf/malloc/文件流）；用户态 Shell；模块加载器 + ECDSA P-256 签名验证路径（v4.8.0 起注入发布测试公钥，镜像自带签名的 `/mod_hello.ko`，见安全机制）；内核自检（BIOS 单核 324 / UEFI 325 是两条单核基线；v4.14.0 实测：BIOS 单核 324 项、BIOS 2/4 核 326 项、UEFI 单核 325 项、UEFI 四核 327 项——UEFI 走**自研 loader + FAT ESP**（`make uefi`）；同一 ISO 走 OVMF+GRUB 的用例集与 BIOS/GRUB 路径相同（以该次启动横幅为准）；**最终以启动横幅 `All Tests Passed (N executed, M recorded, 0 failed)` 为准**）+ 用户态 syscall_test（52 项断言，含 seccomp ABI/fork 继承回归与 v4.15.0 P0-1 fork+read 回填回归）+ fault_test（用户态故障回归）；swap 换页子系统；SMP 多核启动与 AP 上线（2/8 核实测）；DHCP + TCP/UDP echo 端到端（QEMU virtio-net，宿主客户端实测，KVM/TCG）；**v4.8.0 清零 1.0 S 级差距（S1–S10）**——GUI 鼠标/点击聚焦接线、KGDB 远程调试（COM2 GDB RSP）、IPv6 收包 + `ping6 ::1`、生产密钥签名模块投递、ext2 磁盘根、squashfs 镜像挂载、时区感知 `date`（`/etc/localtime` TZif）、`/proc/efi`、用户态 Shell 32 命令、`make doc-check` 文档口径门禁
 - [ ] 待完善：GUI 上层应用生态（窗口/鼠标输入/合成器已真实接线，尚无应用）；USB 外设（键盘/鼠标之外）；真实物理网卡端到端；NUMA/实时优先级类
 - [x] 自研 EFI loader 启动链（v4.7.1，v4.7.9 增强）：`make uefi` → `build/BOOTX64.EFI` 在 OVMF + FAT ESP 下独立加载内核（多 ESP/多路径回退，实测到登录界面）；ISO 的 UEFI 启动仍走 GRUB→multiboot2→kernel，两条路径都可用
 - [x] UEFI 运行期服务（v4.7.9）：loader 在 `ExitBootServices` 后以恒等虚拟映射调用 `SetVirtualAddressMap()` 并交接 `EFI_RUNTIME_SERVICES`，内核 `kernel/efi_runtime.c` 用 ms_abi 调用层接管——`GetTime` 作 RTC 时间源、`GetVariable` 读固件变量、`ResetSystem` 接关机/重启；OVMF 实测虚拟模式生效（`set-virtual status 0x0`）
@@ -74,7 +74,7 @@
 # 1. 安装依赖
 #    squashfs-tools 提供 mksquashfs：make iso / make sqfs 打包 S6 演示镜像
 #    build/aurora.sqfs 时必需（缺失时 ISO 目标直接失败）。
-sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools squashfs-tools qemu-system-x86 python3
+sudo apt install -y build-essential xorriso grub-pc-bin grub-efi-amd64-bin mtools squashfs-tools e2fsprogs qemu-system-x86 python3
 
 # 2. 构建并运行
 git clone https://github.com/zhan1206/aurora-os.git
@@ -265,8 +265,16 @@ docker run --rm -v "$(pwd)":/output aurora-os
   写进 ISO 卷日期和“时间戳 UUID”（该 UUID 嵌在 EFI core 镜像里，也是
   `.disk/<uuid>.uuid` 的文件名），只设环境变量时两次 ISO 仍然不同；xorriso 与
   mtools 自身的 `SOURCE_DATE_EPOCH` 支持照常生效。在 glibc 构建机（本项目支持的
-  Ubuntu/Debian/WSL 环境）上，且内核二进制未变（同一提交、同一工具链、同一 UTC
-  日期或显式 `SOURCE_DATE_EPOCH`）时，两次 `make iso` 的 `os.iso` 字节一致。
+  Ubuntu/Debian/WSL 环境）上，且内核二进制未变（同一提交、同一工具链，
+  **并显式导出 `SOURCE_DATE_EPOCH`，使两次 `make clean && make` 得到字节一致的
+  `build/kernel.elf`**）时，两次 `make iso` 的 `os.iso` 字节一致。
+  > FIXED (v4.15.0): P1-D3 — 这里原先写"同一 UTC 日期或显式 `SOURCE_DATE_EPOCH`"
+  > 作为充分条件，实测不成立：未导出 `SOURCE_DATE_EPOCH` 时 `BUILD_TIME` 回退到
+  > `__TIME__`（`kernel/include/version.h`），同一 UTC 日期内两次 clean 构建的
+  > kernel.elf 哈希就不同（只有同一秒才可能相同）。唯一成立的充分条件是显式
+  > `export SOURCE_DATE_EPOCH=<epoch>`；发布流程固定使用
+  > `SOURCE_DATE_EPOCH=1767229261`（2026-01-01 01:01:01 UTC），`.github/workflows/build.yml`
+  > 另有一道"两次 clean 构建 os.iso/sqfs 逐字节一致"的回归门禁。
   grub-mkrescue 结束后，Makefile 还会运行自写的 `scripts/normalize_iso.py`：
   grub-mkrescue 内部创建的 `/.disk`、`/System` 等目录带有构建时刻的
   mtime（进入 ISO9660/Rock Ridge 日期记录），其 `efi.img` 的空闲 FAT 簇与
@@ -277,9 +285,10 @@ docker run --rm -v "$(pwd)":/output aurora-os
   ISO 仍在 OVMF+GRUB 下启动到 324/324 并取得 800x600 24bpp GOP 帧缓冲。
   是否生效可直接用两次构建的 `sha256sum build/aurora.sqfs os.iso` 核对。
 - 内核（`build/kernel.elf`）：`BUILD_DATE` / `BUILD_TIME` / `GIT_HASH` 会被编译
-  进镜像。`SOURCE_DATE_EPOCH=<epoch>` 固定 `BUILD_DATE`/`BUILD_TIME`；不设置时
-  `BUILD_DATE` 是构建当天的 UTC 日期，**跨日构建不再字节一致**（同一天内一致）。
-  `git` 不可用时 `GIT_HASH` 退化为 `unknown`。
+  进镜像。只有显式导出 `SOURCE_DATE_EPOCH=<epoch>` 才能固定
+  `BUILD_DATE`/`BUILD_TIME` 并得到逐字节一致的内核；不设置时二者分别回退到
+  编译器的 `__DATE__` 和 `__TIME__`，**两次构建（即使同一 UTC 日期、甚至同一分钟内）
+  也不保证一致**。`git` 不可用时 `GIT_HASH` 退化为 `unknown`。
 - **不保证**：不同编译器/链接器/binutils 版本、不同 squashfs-tools 版本（低于
   4.4 没有 `-mkfs-time`，脚本会以 `squashfs-tools >= 4.4` 的提示报错退出）、
   不同 grub-mkrescue/xorriso/mtools 版本、不同源码路径或 locale、以及不支持
@@ -711,7 +720,7 @@ uefi_smp1=325
 uefi_smp4=327
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.14.0
+kernel_version=v4.15.0
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes
@@ -999,6 +1008,23 @@ GitHub Actions 在每次 push 和 PR 时执行**真实门禁**（不是表演式
 ## 许可证
 
 MIT License — 详见 [LICENSE](LICENSE)
+
+### 随发布 ISO 分发的第三方组件与测试密钥声明（v4.15.0）
+
+- **GRUB2（GPLv3）**：`make iso` 用 `grub-mkrescue` 生成可引导 ISO，因此发布镜像
+  内含三个 GRUB 二进制副本（`efi.img` 中的 `BOOTX64.EFI`、`/EFI1/BOOT/BOOTX64.EFI`
+  与 `/System/Library/CoreServices/boot.efi`，合计约 630 KB）。项目**源代码**仅
+  MIT；随 ISO 分发的 GRUB 按其 **GNU GPLv3** 授权，对应源码以发行版软件包形式提供
+  （Ubuntu/Debian：`apt-get source grub2`），上游地址 <https://www.gnu.org/software/grub/>。
+  ISO 的 UEFI 启动路径走的是这份 GRUB，**不是**本项目的自研 loader；自研
+  `BOOTX64.EFI` 只作为独立构建产物（`make uefi`）发布。
+- **UEFI 平台测试密钥（`tools/keys/sb/PK.key`、`KEK.key`、`db.key`）与模块签名
+  测试私钥（`tools/keys/module_signing_key.hex`）**：均为仓库内**公开的测试材料，
+  等同已泄露**（详见 [tools/keys/README.md](tools/keys/README.md)），仅用于演示
+  Secure Boot 变量/签名链路，不构成任何信任边界。正式部署前必须整套换钥
+  （`make module-rotate`、`tools/secboot.py gen-platform` 等）并禁止私钥入库。
+  发行包内的私钥文件在类 Unix 检出后应 `chmod 600`（`make module-audit` 会对
+  过宽的权限告警）。
 
 ---
 

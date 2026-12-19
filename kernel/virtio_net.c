@@ -24,7 +24,13 @@
 
 #define VIRTIO_NET_RX_QUEUE        0
 #define VIRTIO_NET_TX_QUEUE        1
-#define VIRTIO_NET_MAX_PACKET      1514
+/*
+ * FIXED (v4.15.0): P2-12 — RX/TX bounce buffers are sized for a VLAN-tagged
+ * full-MTU frame (1514 + one 4-byte 802.1Q tag; 1522 allows QinQ as well).
+ * The old 1514-byte buffer could not hold a tagged full-MTU frame, and the
+ * device silently dropped those frames (no 0x8100 demux either).
+ */
+#define VIRTIO_NET_MAX_PACKET      1522
 /* FIXED (v4.7.0): the header size depends on the transport.
  *
  * Legacy (virtio 0.9.5): 10 bytes (num_buffers exists only with

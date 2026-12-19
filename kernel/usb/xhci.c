@@ -497,8 +497,19 @@ static uint64_t xhci_cmd_ring_enqueue_trb(struct xhci_transfer_ring *ring,
  * event is routed by type/slot/endpoint into a small pending queue instead
  * of being dropped by whichever polling loop happened to run first.
  * ================================================================ */
-static struct xhci_trb *xhci_event_ring_dequeue_raw(struct xhci_controller *hc) {
-    if (!hc || !hc->event_ring) return NULL;
+/*
+ * FIXED (v4.15.0): P2-11 — copy the TRB INTO @out while xhci_event_lock is
+ * still held.  The old version returned a bare pointer into the ring and the
+ * caller copied it after the unlock: with more than one consumer (BSP idle
+ * polling plus another CPU waiting on a completion) the other consumer could
+ * advance ERDP and the controller could reuse the slot before the copy,
+ * yielding a mismatched event or a duplicate completion for an in-flight TD
+ * (xhci_dma_free of a buffer still being DMA'd).  Returns 1 when an event was
+ * consumed, 0 when the ring had none.
+ */
+static int xhci_event_ring_dequeue_raw(struct xhci_controller *hc,
+                                       struct xhci_trb *out) {
+    if (!hc || !hc->event_ring || !out) return 0;
 
     uint64_t irq_flags = irq_save();
     spin_lock(&xhci_event_lock);
@@ -510,8 +521,13 @@ static struct xhci_trb *xhci_event_ring_dequeue_raw(struct xhci_controller *hc) 
     if ((evt->control & XHCI_TRB_C) != hc->event_ring_ccs) {
         spin_unlock(&xhci_event_lock);
         irq_restore(irq_flags);
-        return NULL;
+        return 0;
     }
+
+    /* Copy all 16 bytes under the lock (parameter/status/control). */
+    out->parameter = evt->parameter;
+    out->status    = evt->status;
+    out->control   = evt->control;
 
     hc->event_ring_dequeue = (idx + 1) % XHCI_EVENT_RING_SIZE;
     if (hc->event_ring_dequeue == 0) {
@@ -520,7 +536,7 @@ static struct xhci_trb *xhci_event_ring_dequeue_raw(struct xhci_controller *hc) 
 
     spin_unlock(&xhci_event_lock);
     irq_restore(irq_flags);
-    return evt;
+    return 1;
 }
 
 static void xhci_event_record_push(struct xhci_controller *hc, uint8_t type,
@@ -617,12 +633,10 @@ static void xhci_event_records_drop_slot(struct xhci_controller *hc,
 
 /* Consume the next event from the ring and route it. */
 static void xhci_event_dispatch(struct xhci_controller *hc) {
-    struct xhci_trb *ring_evt = xhci_event_ring_dequeue_raw(hc);
-    if (!ring_evt) {
+    struct xhci_trb evt;
+    if (!xhci_event_ring_dequeue_raw(hc, &evt)) {
         return;
     }
-
-    struct xhci_trb evt = *ring_evt;   /* copy before ERDP lets the HC reuse it */
     uint32_t type = (evt.control & XHCI_TRB_TYPE_MASK) >> XHCI_TRB_TYPE_SHIFT;
     uint32_t slot = (evt.control >> 24) & 0xFF;
     uint32_t cc   = (evt.status & XHCI_TRB_CC_MASK) >> XHCI_TRB_CC_SHIFT;

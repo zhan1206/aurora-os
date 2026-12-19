@@ -24,7 +24,7 @@ python3 scripts/gen_localtime.py --binary "$TZINC/localtime.tzif" \
 FLAGS="-ffreestanding -Wall -Wextra -Werror=comment -Werror=enum-conversion \
 -Werror=sign-compare -Werror=type-limits -fno-pic -fstack-protector-strong \
 -mno-sse -mgeneral-regs-only -mno-red-zone -Ikernel/include -I$TZINC \
--std=gnu17 -DMODULE_SIGN_CHECK -DBUILD_DATE=\"x\" -DGIT_HASH=\"x\" \
+-std=gnu17 -DBUILD_DATE=\"x\" -DGIT_HASH=\"x\" \
 -DBUILD_TYPE=\"release\""
 
 total=0
