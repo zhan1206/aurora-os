@@ -254,7 +254,7 @@ jobs:
           cp build/modules/signed/mod_hello.ko "release/AuroraOS-${TAG}-mod_hello.ko"
           git archive --format=tar.gz --prefix="aurora-os-${TAG}/" \
             -o "release/AuroraOS-${TAG}-src.tar.gz" "${TAG}"
-          ( cd release && sha256sum AuroraOS-"${TAG}"-* > SHA256SUMS )
+          ( cd release && sha256sum "AuroraOS-${TAG}.iso" AuroraOS-"${TAG}"-* > SHA256SUMS )
           cat release/SHA256SUMS
 
       # ── Generate Release Notes from CHANGELOG.md ─────────────────
