@@ -405,6 +405,13 @@ int sched_create_task_errno(void);
  * clone() to enforce MAX_THREADS_PER_GROUP so one process cannot monopolise
  * the global task table (which it shares with kernel threads). */
 int sched_thread_count(int tgid);
+/* FIXED (v4.15.1): P0-A — live (non-zombie) peers of @exclude_pid in the
+ * thread group @tgid.  exit() uses it to decide whether this task is the last
+ * live member of its thread group: only the last one tears down the
+ * process-wide resources (descriptor table, IPC attaches, VMAs) and the
+ * address space (task_free), so a group leader exiting before its workers
+ * can no longer free a page table that is still in use. */
+int sched_group_live_peers(int tgid, int exclude_pid);
 /* FIXED (v4.12.0): §8 #8 — per-thread-group ceiling.  The global task table
  * (256 slots) is shared by kernel worker threads and user processes, so a
  * single pthread-happy process could consume it entirely.  A quarter of it is

@@ -473,7 +473,7 @@ jobs:
       # ── Publish Test Report ─────────────────────────────────────
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac8346aee5186596b7bcd9efc5443  # v4.4.3
         with:
           name: test-results-linux-${{ matrix.build-type }}
           path: test-results.xml
@@ -482,7 +482,7 @@ jobs:
       # ── Upload Build Artifacts ──────────────────────────────────
       - name: Upload build artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac8346aee5186596b7bcd9efc5443  # v4.4.3
         with:
           name: build-${{ matrix.build-type }}
           path: |

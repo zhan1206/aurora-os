@@ -550,8 +550,28 @@ static void xhci_event_record_push(struct xhci_controller *hc, uint8_t type,
         if (!hc->pending[i].valid) { idx = i; break; }
     }
     if (idx == XHCI_PENDING_EVENTS) {
-        idx = 0;   /* overflow: drop the oldest slot */
-        log_printf(LOG_LEVEL_WARN, "xHCI: routed event queue full, dropping entry\n");
+        /*
+         * FIXED (v4.15.1): P3-28 — overflow overwrote slot 0 blindly.  If that
+         * slot held the in-flight COMMAND COMPLETE the waiting command timed
+         * out and the controller was declared dead.  Evict a non-command
+         * completion (port-status/transfer) instead; if every slot holds a
+         * pending command completion, drop the incoming event rather than
+         * lose a command result.
+         */
+        for (uint32_t i = 0; i < XHCI_PENDING_EVENTS; i++) {
+            if (hc->pending[i].type != XHCI_EVT_COMMAND_COMPLETE) { idx = i; break; }
+        }
+        if (idx == XHCI_PENDING_EVENTS) {
+            log_printf(LOG_LEVEL_WARN,
+                       "xHCI: routed event queue full of command completions, dropping incoming type=%u\n",
+                       (unsigned)type);
+            spin_unlock(&xhci_event_lock);
+            irq_restore(irq_flags);
+            return;
+        }
+        log_printf(LOG_LEVEL_WARN,
+                   "xHCI: routed event queue full, evicting non-command entry %u\n",
+                   (unsigned)idx);
     }
 
     hc->pending[idx].valid = 1;
@@ -1203,8 +1223,16 @@ int xhci_reset_port(struct xhci_controller *hc, uint32_t port_index) {
      * L2: give the device a moment after Address Device.  The first control
      * transfer right after the state transition is otherwise lost on this
      * controller (observed with usb-storage: the setup TD never completes).
+     * FIXED (v4.15.1): P3-27 — the wait was an iteration-count busy loop
+     * (2000000 pauses): milliseconds on a fast CPU, seconds on a slow/TCG
+     * one.  Use the same TSC wall-clock deadline helper as the port-reset
+     * wait (20 ms).
      */
-    for (volatile int i = 0; i < 2000000; i++) asm volatile ("pause" ::: "memory");
+    {
+        uint64_t addr_wait_start = xhci_rdtsc();
+        while (!xhci_deadline_expired(addr_wait_start, 20))
+            asm volatile ("pause" ::: "memory");
+    }
 
     return slot_id;
 }

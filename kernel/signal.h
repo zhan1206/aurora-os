@@ -131,4 +131,17 @@ void signal_reset_on_exec(struct task_struct *task);
 int signal_would_deliver(const struct task_struct *task);
 int signal_kill_pending(const struct task_struct *task);
 
+/*
+ * FIXED (v4.15.1): P1-A — sigprocmask's mask read/modify/write and the lazy
+ * allocation of current->sig run entirely under signal_lock inside signal.c.
+ * Doing the allocation or the mask update outside the lock raced with
+ * signal_post() on another CPU (a signal posted between the allocation and
+ * the install was lost, including SIGKILL).  @how: 0 BLOCK, 1 UNBLOCK,
+ * 2 SETMASK; @has_new == 0 leaves the mask untouched (query only).
+ * Returns 0 on success (previous mask stored in *@old_out when non-NULL),
+ * -1 on allocation failure.
+ */
+int signal_procmask_apply(int how, int has_new, uint64_t new_set,
+                          uint64_t *old_out);
+
 #endif /* SIGNAL_H */

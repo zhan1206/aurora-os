@@ -693,6 +693,13 @@ static int read_efi(char *buf, size_t size) {
     if (st.mode == EFI_RUNTIME_MODE_VIRTUAL)       mode = "virtual";
     else if (st.mode == EFI_RUNTIME_MODE_PHYSICAL) mode = "physical";
 
+    /*
+     * FIXED (v4.15.1): P3-6 — the runtime-services table address is a
+     * firmware physical pointer; expose it only to root (fsuid 0).  Other
+     * readers see table=0x0, keeping the line format but not the address.
+     */
+    uint64_t table_show = st.table_address;
+    if (current && current->fsuid != 0) table_show = 0;
     int len = snprintf(buf, size,
                        "mode=%s\n"
                        "regions=%u\n"
@@ -701,7 +708,7 @@ static int read_efi(char *buf, size_t size) {
                        mode,
                        (unsigned)st.region_count,
                        (unsigned long long)st.set_virtual_status,
-                       (unsigned long long)st.table_address,
+                       (unsigned long long)table_show,
                        (unsigned)(st.table_revision >> 16),
                        (unsigned)(st.table_revision & 0xFFFFu));
     if (len < 0) return -1;
@@ -834,13 +841,21 @@ int proc_efi_selftest(void) {
         const char *tab = proc_efi_line_value(buf, "table=");
         uint64_t regions = 0, set_virtual = 0, table = 0;
         int lines_ok = (reg && sv && tab);
+        /*
+         * FIXED (v4.15.1): P3-6 — a non-root reader (this selftest runs
+         * after the identity test lowered current's fsuid) sees table=0x0
+         * instead of the kernel physical pointer; root still sees the real
+         * value.  Expect the same projection the file applies.
+         */
+        uint64_t show_table = (current && current->fsuid != 0)
+                                  ? 0 : st.table_address;
         int values_ok = lines_ok &&
                         proc_efi_parse_uint(reg, 10, &regions) &&
                         proc_efi_parse_uint(sv, 16, &set_virtual) &&
                         proc_efi_parse_uint(tab, 16, &table) &&
                         regions == st.region_count &&
                         set_virtual == st.set_virtual_status &&
-                        table == st.table_address;
+                        table == show_table;
         if (lines_ok && !values_ok) {
             log_printf(LOG_LEVEL_ERR,
                        "proc-efi: content mismatch (regions=%llu want %u, "

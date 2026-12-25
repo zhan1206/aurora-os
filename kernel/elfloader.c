@@ -1005,7 +1005,7 @@ free_stack:
  * @envp:       envp array for stack setup (NULL for no envp)
  * Returns:     user virtual entry point, or NULL on failure.
  */
-static void *elf_load_core(const char *path, uint64_t *pml4_out,
+static void *elf_load_core_inner(const char *path, uint64_t *pml4_out,
                             uint64_t *stack_out,
                             char *const argv[], char *const envp[],
                             uint64_t interp_base) {
@@ -1390,6 +1390,38 @@ static void *elf_load_core(const char *path, uint64_t *pml4_out,
                path, (void *)(uintptr_t)entry, (void *)(uintptr_t)new_pml4,
                (void *)(uintptr_t)base);
     return (void *)(uintptr_t)entry;
+}
+
+/*
+ * FIXED (v4.15.1): P2-4 — VMA ownership around the loader.
+ *
+ * elf_load_core_inner() registers one VMA per PT_LOAD segment on `current`
+ * and the shell's static-ELF branch (sh_spawn) hands that list to the new
+ * task through create_user_task_from_entry().  When loading failed part-way
+ * (or the spawn afterwards failed) the already-registered VMAs stayed on the
+ * shell task for good: repeated `exec <broken ELF>` leaked one VMA list per
+ * attempt.  The wrapper detaches the caller's list before the load, frees the
+ * partial list and restores the caller's list on failure, and on success
+ * discards the caller's old list (the new image replaces it, exactly like
+ * exec_elf_replace()).
+ */
+static void *elf_load_core(const char *path, uint64_t *pml4_out,
+                           uint64_t *stack_out,
+                           char *const argv[], char *const envp[],
+                           uint64_t interp_base) {
+    struct vm_area *saved = current ? current->vm_areas : NULL;
+    if (current) current->vm_areas = NULL;
+
+    void *ret = elf_load_core_inner(path, pml4_out, stack_out, argv, envp,
+                                    interp_base);
+    if (!current) return ret;
+    if (!ret) {
+        elf_free_vma_list(current->vm_areas);
+        current->vm_areas = saved;
+    } else {
+        elf_free_vma_list(saved);
+    }
+    return ret;
 }
 
 /*

@@ -37,6 +37,7 @@
 #include "module.h"
 #include "block_dev.h"
 #include "fsck.h"      /* L7: fsck command dispatch */   /* M7: blktest/blkverify */
+#include "ext2.h"      /* FIXED (v4.15.1): P2-1 — mounted ext2 maintenance window */
 #include "rtc.h"
 #include "tz.h"              /* S7: local time / UTC formatting */
 #include "syscall.h"
@@ -846,6 +847,18 @@ static int sh_spawn_load(const char *path, char *const argv[],
         if (entry)
             pid = create_user_task_from_entry((void (*)(void))entry,
                                               pml4, stack);
+        /*
+         * FIXED (v4.15.1): P2-4 — if the spawn itself failed after a
+         * successful load, the new image's VMAs are still parked on the
+         * shell task (elf_load_pie handed them over; create_user_task_from_entry
+         * is the transfer point).  Drop them instead of accumulating one
+         * list per failed `exec`.  (On elf_load_pie failure the loader has
+         * already rolled its VMAs back.)
+         */
+        if (entry && pid < 0) {
+            extern void vma_free_all(struct task_struct *task);
+            vma_free_all(current);
+        }
     }
 
     if (pid >= 0) {
@@ -3601,6 +3614,14 @@ static struct block_device *blk_pick(const char *args) {
     char name[32];
     int n = 0;
     while (args && *args == ' ') args++;
+    /* FIXED (v4.15.1): P3-14 — the help text advertises `fsck /` for the
+     * mounted root, but "/" was stripped to an empty name and fell through
+     * to the default device.  Resolve it to the actual root bdev. */
+    if (args && args[0] == '/' && (args[1] == '\0' || args[1] == ' ')) {
+        extern struct block_device *fs_get_root_bdev(void);
+        struct block_device *rb = fs_get_root_bdev();
+        return rb;
+    }
     /* Accept /dev/sd0 as well as sd0: the device node path is what a user
      * sees in `ls /dev`, and making them retype it bare is a paper cut. */
     if (args && args[0] == '/') {
@@ -3697,9 +3718,21 @@ static void do_fsck_cmd(const char *args) {
     }
 
     if (is_ext2) {
+        /*
+         * FIXED (v4.15.1): P2-1 — fsck -FIX on a MOUNTED ext2 volume used to
+         * bypass ext2_lock and the driver's superblock/GD caches: the repair
+         * wrote directly to the device while a later ext2_write_sb() /
+         * write_inode_raw() from the stale cache could overwrite it.  When
+         * the device backs a mounted ext2 filesystem, take the maintenance
+         * window: caches flushed, ext2_lock held for the whole run, metadata
+         * reloaded from disk afterwards.
+         */
+        int mounted_maint = ext2_maintenance_begin(b);
         struct fsck_stats st;
         memset(&st, 0, sizeof(st));
         int rc = fsck_run(b, FSCK_FLAG_FIX | FSCK_FLAG_VERBOSE, &st);
+        if (mounted_maint) ext2_maintenance_end(b);
+        (void)mounted_maint;
         console_write("fsck: RESULT=");
         console_write(rc == FSCK_OK ? "ok" : (rc == FSCK_FATAL ? "fatal" : "fixed"));
         console_write(" fs=ext2 fixed=");

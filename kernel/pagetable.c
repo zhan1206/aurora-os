@@ -583,6 +583,23 @@ static void tlb_release_or_defer(uint64_t pa,
 }
 
 /*
+ * FIXED (v4.15.1): P3-19 — bulk release for the syscall layer's unmap
+ * batches.  When the batch's full-flush attempt failed (fail->mask != 0)
+ * syscall.c used to leak those pages; they now go through the same bounded
+ * deferred-release queue as every other path in this file, and retire once a
+ * later confirmed full flush covers the lagging CPUs.
+ */
+void pagetable_tlb_release_batch(uint64_t *pa, int count,
+                                 const struct tlb_flush_fail *fail) {
+    if (!pa || count <= 0) return;
+    if (!fail || fail->mask == 0) {
+        for (int i = 0; i < count; i++) (void)page_ref_dec(pa[i]);
+        return;
+    }
+    for (int i = 0; i < count; i++) tlb_release_or_defer(pa[i], fail);
+}
+
+/*
  * FIXED (v4.11.0): P1-4 — validate a physical address that is about to be
  * installed as a USER-accessible mapping.
  *
@@ -1581,7 +1598,7 @@ int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
  * pagetable_replace_pte().  smp_tlb_shootdown_all() flushes this CPU too.
  */
 int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
-                            uint64_t new_flags) {
+                            uint64_t new_flags, int allow_shared_rw) {
     if (!pml4_phys || start >= end) return 0;
 
     uint64_t va = start & ~(PAGE_SIZE - 1);
@@ -1600,6 +1617,22 @@ int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
      * and interrupts off.  When a level's entry is missing (or is a huge
      * page, which this function deliberately skips) the entire covered
      * range contains no 4KB leaf, so jump straight to its end.
+     *
+     * FIXED (v4.15.1): P1-I / P1-J —
+     *  - A 2MB huge page is no longer silently skipped: an exclusive (or
+     *    kernel) huge page is split into 4KB leaves with split_huge_page()
+     *    and then gets the requested protection on each 4KB leaf, so
+     *    mprotect(PROT_NONE) / mprotect(PROT_EXEC) really take effect.  A
+     *    shared user huge page (forked read-only, reference count > 1)
+     *    cannot be split; its PDE is rewritten in place keeping PTE_PS.
+     *  - Adding PTE_RW to a page whose physical page is still referenced by
+     *    more than one address space (COW-shared after fork) would make the
+     *    next store write the SHARED physical page and silently corrupt the
+     *    sibling process.  Such a leaf is kept read-only; the next store
+     *    takes a write fault, and because the VMA now carries VM_WRITE the
+     *    COW path makes the caller's private copy.  Shared-memory VMAs
+     *    (VM_SHM / MAP_SHARED, passed as allow_shared_rw) are exempt —
+     *    their sharing is intentional.
      */
     while (va < stop) {
         uint64_t e = pml4[(va >> 39) & 0x1FF];
@@ -1618,14 +1651,45 @@ int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
             continue;
         }
         uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
-        e = pd[(va >> 21) & 0x1FF];
-        if (!(e & PTE_PRESENT) || (e & PTE_PS)) {
+        uint32_t pde_idx = (uint32_t)((va >> 21) & 0x1FF);
+        uint64_t pde = pd[pde_idx];
+        if (!(pde & PTE_PRESENT)) {
             uint64_t next = (va & ~((1ULL << 21) - 1ULL)) + (1ULL << 21);
             if (next <= va) break;
             va = next;
             continue;
         }
-        uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+        if (pde & PTE_PS) {
+            uint64_t huge_base = pde & PTE_ADDR_MASK;
+            int is_user = (pde & PTE_USER) != 0;
+            if (!is_user || page_ref_count(huge_base) <= 1) {
+                /* Exclusive (or kernel) 2MB page: split and re-walk as 4KB
+                 * leaves so the per-page protection below applies. */
+                if (split_huge_page(pd, (int)pde_idx)) {
+                    changed++;
+                    continue;              /* same va, now a PT pointer */
+                }
+                /* split failed (e.g. table allocation OOM): fall through to
+                 * the in-place PDE update below. */
+            }
+            uint64_t nv = (pde & PTE_ADDR_MASK) | PTE_PRESENT | PTE_PS;
+            if (new_flags & PTE_USER) nv |= PTE_USER;
+            if (new_flags & PTE_NX)   nv |= PTE_NX;
+            if ((new_flags & PTE_RW) &&
+                ((pde & PTE_RW) || allow_shared_rw ||
+                 page_ref_count(huge_base) <= 1)) {
+                nv |= PTE_RW;
+            }
+            if (nv != pde) {
+                pd[pde_idx] = nv;
+                changed++;
+            }
+            uint64_t next = (va & ~((1ULL << 21) - 1ULL)) + (1ULL << 21);
+            if (next <= va) break;
+            va = next;
+            continue;
+        }
+        uint64_t *pt = phys_to_virt(pde & PTE_ADDR_MASK);
         uint64_t *slot = &pt[(va >> 12) & 0x1FF];
         uint64_t old = *slot;
         if (old & PTE_PRESENT) {
@@ -1636,6 +1700,14 @@ int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
             uint64_t nv = (old & (PTE_ADDR_MASK | PTE_ACCESSED | PTE_DIRTY |
                                   PTE_DONTCOPY)) |
                           new_flags;
+            /* FIXED (v4.15.1): P1-J — never restore PTE_RW on a COW-shared
+             * page (see the block comment above). */
+            if ((new_flags & PTE_RW) && !(old & PTE_RW)) {
+                uint64_t pa = old & PTE_ADDR_MASK;
+                if (pa && page_ref_count(pa) > 1 && !allow_shared_rw) {
+                    nv &= ~(uint64_t)PTE_RW;
+                }
+            }
             if (nv != old) {
                 *slot = nv;
                 changed++;
@@ -2453,6 +2525,30 @@ int vma_is_anonymous_at(struct task_struct *task, uint64_t addr) {
 }
 
 /*
+ * FIXED (v4.15.1): P1-J — 1 when @addr lies in a VMA whose pages are meant
+ * to be shared between mappings (System V shm attach or MAP_SHARED file
+ * mapping).  mprotect() passes this to pagetable_protect_range() so that
+ * granting PROT_WRITE on such a mapping really sets PTE_RW even though the
+ * physical page's reference count is > 1; for private VMAs the same
+ * condition means COW-shared (fork) and the leaf must stay read-only.
+ */
+int vma_shared_at(struct task_struct *task, uint64_t addr) {
+    if (!task) return 0;
+    int shared = 0;
+    spin_lock((spinlock_t *)&task->vma_lock);
+    struct vm_area *vma = task->vm_areas;
+    while (vma) {
+        if (addr >= vma->vm_start && addr < vma->vm_end) {
+            shared = ((vma->vm_flags & VM_SHM) != 0) || vma->vm_shared;
+            break;
+        }
+        vma = vma->next;
+    }
+    spin_unlock((spinlock_t *)&task->vma_lock);
+    return shared;
+}
+
+/*
  * vma_register: Register a new VMA for a task.  The range [start, end)
  * must be page-aligned and within user space.
  *
@@ -3152,19 +3248,41 @@ commit_abort:
 /* Is @va mapped in the current kernel page table?  Used only to decide
  * whether reading the faulting RSP for diagnostics would fault again. */
 static int kernel_va_mapped(uint64_t va) {
+    /*
+     * FIXED (v4.15.1): P3-18 — the diagnostic walk ran without pt_lock, so
+     * another CPU unmapping/forking could free an intermediate table while
+     * this CPU dereferenced it.  Take pt_lock; trylock only, because the
+     * panic path must never deadlock if the lock is already held (a
+     * faulting CPU that died inside the critical section, or a lock owned
+     * by the faulting context).  "Unknown" reports 0 and the caller falls
+     * back to printing "caller RA unavailable".
+     */
+    if (!spin_trylock(&pt_lock)) return 0;
+    uint64_t irq = irq_save();
+    int mapped = 0;
     uint64_t *pml4 = phys_to_virt(read_cr3());
     uint64_t e = pml4[(va >> 39) & 0x1FF];
-    if (!(e & PTE_PRESENT)) return 0;
-    uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
-    e = pdpt[(va >> 30) & 0x1FF];
-    if (!(e & PTE_PRESENT)) return 0;
-    if (e & PTE_PS) return 1;
-    uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
-    e = pd[(va >> 21) & 0x1FF];
-    if (!(e & PTE_PRESENT)) return 0;
-    if (e & PTE_PS) return 1;
-    uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
-    return (pt[(va >> 12) & 0x1FF] & PTE_PRESENT) ? 1 : 0;
+    if (e & PTE_PRESENT) {
+        uint64_t *pdpt = phys_to_virt(e & PTE_ADDR_MASK);
+        e = pdpt[(va >> 30) & 0x1FF];
+        if (e & PTE_PRESENT) {
+            if (e & PTE_PS) mapped = 1;
+            else {
+                uint64_t *pd = phys_to_virt(e & PTE_ADDR_MASK);
+                e = pd[(va >> 21) & 0x1FF];
+                if (e & PTE_PRESENT) {
+                    if (e & PTE_PS) mapped = 1;
+                    else {
+                        uint64_t *pt = phys_to_virt(e & PTE_ADDR_MASK);
+                        mapped = (pt[(va >> 12) & 0x1FF] & PTE_PRESENT) ? 1 : 0;
+                    }
+                }
+            }
+        }
+    }
+    irq_restore(irq);
+    spin_unlock(&pt_lock);
+    return mapped;
 }
 
 /*
@@ -3302,7 +3420,18 @@ int pf_handler_c(uint64_t error_code, uint64_t fault_rip, uint64_t fault_rsp,
         {
             uint64_t entry = pagetable_get_pte(read_cr3(), cr2);
             if (swap_pte_is_swap(entry)) {
-                if (swap_in(cr2) == 0)
+                int sret = swap_in(cr2);
+                if (sret == 0)
+                    return 1;
+                /*
+                 * FIXED (v4.15.1): P1-K — swap_in() returns -2 when it lost
+                 * the CAS race to another CPU (a CLONE_VM sibling faulting on
+                 * the same swapped-out page): the winner installed the page,
+                 * so this fault must simply retry.  The old code treated
+                 * every failure as OOM and killed the whole process with
+                 * SIGSEGV on a healthy retry.
+                 */
+                if (sret == -2)
                     return 1;
                 /*
                  * FIXED (v4.7.0): a failed swap-in (OOM) must NOT fall

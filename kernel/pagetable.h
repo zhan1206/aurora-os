@@ -223,14 +223,21 @@ int pagetable_replace_pte(uint64_t pml4_phys, uint64_t vaddr,
 /*
  * FIXED (1.0): MPROTECT-RACE — apply @new_flags to every present 4KB leaf
  * PTE in [start, end) under pt_lock, then flush the TLB on all CPUs with a
- * single broadcast.  Frame address and A/D bits are preserved; 2MB huge
- * pages are skipped.  Returns the number of PTEs actually changed.
+ * single broadcast.  Frame address and A/D bits are preserved.
+ *
+ * FIXED (v4.15.1): P1-I / P1-J — 2MB huge pages are no longer skipped: an
+ * exclusive huge page is split into 4KB leaves and protected per page; a
+ * shared read-only huge page is updated in place (PDE kept PS).  Granting
+ * PTE_RW on a leaf whose page is still COW-shared (page_ref > 1) keeps the
+ * leaf read-only so the next store faults into the COW path, unless
+ * @allow_shared_rw is non-zero (VM_SHM / MAP_SHARED VMA, where sharing is
+ * intentional).  Returns the number of PTEs actually changed.
  *
  * This is the only entry point mprotect() may use: writing leaf PTEs from
  * outside pagetable.c bypasses both the lock and the shootdown.
  */
 int pagetable_protect_range(uint64_t pml4_phys, uint64_t start, uint64_t end,
-                            uint64_t new_flags);
+                            uint64_t new_flags, int allow_shared_rw);
 
 /*
  * FIXED (v4.6.0): RPT-§5.3 — swap-out scanner support: find the next mapped
@@ -260,6 +267,12 @@ int map_range(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t size,
  * stay queued).
  */
 void pagetable_tlb_deferred_drain(void);
+
+/* FIXED (v4.15.1): P3-19 — release (or defer when the flush in @fail was not
+ * confirmed) a batch of unmapped page references. */
+struct tlb_flush_fail;
+void pagetable_tlb_release_batch(uint64_t *pa, int count,
+                                 const struct tlb_flush_fail *fail);
 
 /*
  * free_pagetable: COW-aware recursive free.
@@ -334,6 +347,7 @@ int vma_set_prot_range(struct task_struct *task, uint64_t start, uint64_t end,
 /* FIXED (v4.5.0): P1-VMA-WRITE — permission flags of the VMA covering addr (0 if none). */
 uint64_t vma_flags_at(struct task_struct *task, uint64_t addr);
 int vma_is_anonymous_at(struct task_struct *task, uint64_t addr); /* FIXED (v4.13.0): P1-7 */
+int vma_shared_at(struct task_struct *task, uint64_t addr); /* FIXED (v4.15.1): P1-J */
 /* FIXED (v4.5.0): P2-GUARD-PAGE — unmap the linker-reserved stack guard page. */
 void guard_page_unmap(void);
 

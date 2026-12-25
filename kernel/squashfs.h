@@ -231,6 +231,12 @@ struct squashfs_inode_info {
     /* Fragment info */
     uint32_t fragment_index;
     uint32_t fragment_offset;
+    /* FIXED (v4.15.1): P3-9 — on-disk ownership resolved through the id
+     * table (uid/gid indices as stored in the inode header). */
+    uint16_t uid_idx;
+    uint16_t gid_idx;
+    uint32_t uid;
+    uint32_t gid;
 };
 
 /* ================================================================

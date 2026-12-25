@@ -192,4 +192,19 @@ struct super_block;
  */
 struct super_block *ext2_mount(struct block_device *bdev);
 
+/*
+ * FIXED (v4.15.1): P2-1 — offline maintenance window for `fsck` on a mounted
+ * ext2 volume.  ext2_maintenance_begin() returns 1 (and holds ext2_lock with
+ * caches flushed) when @bdev backs a mounted ext2 filesystem, 0 otherwise;
+ * ext2_maintenance_end() reloads the superblock/group descriptors from disk
+ * and releases the lock.  Every successful begin must be paired with end.
+ */
+int  ext2_maintenance_begin(struct block_device *bdev);
+void ext2_maintenance_end(struct block_device *bdev);
+
+/* FIXED (v4.15.1): P3-15 — release a mounted ext2 instance (superblock, sbi,
+ * cached superblock/GD copies, root inode).  Used by the ext2 self-test so
+ * it no longer leaks one mount per boot. */
+void ext2_unmount(struct super_block *sb);
+
 #endif /* EXT2_H */

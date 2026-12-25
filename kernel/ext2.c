@@ -63,6 +63,25 @@ struct ext2_inode_info {
     uint32_t inode_num;                 /* inode number */
     struct ext2_sb_info *sbi;           /* pointer to fs-private data */
     struct ext2_inode_info *live_next;  /* FIXED (v4.14.0): P2-9 registry link */
+    /*
+     * FIXED (v4.15.1): P0-B — POSIX unlink-while-open.
+     *
+     * This driver frees an inode's data blocks and inode number in unlink().
+     * When an open file still holds the inode (the normal `fd = open(tmp);
+     * unlink(tmp);` pattern) that freed blocks under the open descriptor and
+     * let the next create() reuse the same inode number: the lingering fd
+     * then wrote into the NEW file's blocks and overwrote its on-disk inode
+     * with its stale cached copy (deterministic on-disk corruption).
+     *
+     * open_refs counts live open file objects on this inode (bumped in
+     * ext2_file_open, dropped in ext2_file_close); `unlinked` marks that the
+     * directory entry is gone (i_links_count == 0 on disk) while the inode
+     * and its blocks must stay allocated until the last close, which is where
+     * the deferred release happens.  All fields are serialized by ext2_lock().
+     */
+    int open_refs;                      /* live open file objects */
+    int unlinked;                       /* 1 = entry removed, free on last close */
+    struct inode *owner;                /* VFS inode bound to this instance */
 };
 
 /*
@@ -136,6 +155,24 @@ static void ext2_live_unregister_ino(struct ext2_sb_info *sbi, uint32_t ino) {
         }
     }
     spin_unlock(&sbi->live_lock);
+}
+
+/*
+ * FIXED (v4.15.1): P0-B — find the live inode instance for @ino, if any.
+ * Callers must hold ext2_lock() (all mutations of open_refs/unlinked and all
+ * registry changes that depend on them are serialized by it), so the
+ * returned instance cannot be released concurrently.
+ */
+static struct ext2_inode_info *ext2_live_find(struct ext2_sb_info *sbi,
+                                              uint32_t ino) {
+    if (!sbi || ino == 0) return NULL;
+    struct ext2_inode_info *found = NULL;
+    spin_lock(&sbi->live_lock);
+    for (struct ext2_inode_info *p = sbi->live_inodes; p; p = p->live_next) {
+        if (p->inode_num == ino) { found = p; break; }
+    }
+    spin_unlock(&sbi->live_lock);
+    return found;
 }
 
 /* FIXED (v4.14.0): P2-9 — unique device id per ext2 mount instance. */
@@ -1671,6 +1708,15 @@ static uint32_t ext2_alloc_block_indirect(struct ext2_sb_info *sbi,
 static int ext2_file_open(struct inode *inode, struct file *filp) {
     (void)filp;
     if (!inode || !inode->priv) return -EINVAL;
+    /*
+     * FIXED (v4.15.1): P0-B — track open file objects so unlink() can defer
+     * the block/inode release while the inode is still open (see
+     * struct ext2_inode_info::open_refs).
+     */
+    struct ext2_inode_info *info = (struct ext2_inode_info *)inode->priv;
+    ext2_lock();
+    info->open_refs++;
+    ext2_unlock();
     return 0;
 }
 
@@ -1853,7 +1899,40 @@ static ssize_t ext2_file_write(struct file *filp, const void *buf, size_t count,
 }
 
 static int ext2_file_close(struct inode *inode, struct file *filp) {
-    (void)inode; (void)filp;
+    (void)filp;
+    if (!inode || !inode->priv) return 0;
+    struct ext2_inode_info *info = (struct ext2_inode_info *)inode->priv;
+    struct ext2_sb_info *sbi = info->sbi;
+    if (!sbi) return 0;
+
+    /*
+     * FIXED (v4.15.1): P0-B — drop this open file's reference.  For an
+     * inode that was unlinked while open, the last close performs the
+     * deferred release: zero the on-disk inode, return its data blocks to
+     * the block bitmap, clear its inode-bitmap bit, and only then allow the
+     * number to be reused (unregister before free so a concurrent create is
+     * never refused as a duplicate).  Until this point the inode number and
+     * every block stayed allocated, so no other file could alias them.
+     */
+    ext2_lock();
+    if (info->open_refs > 0) info->open_refs--;
+    if (info->open_refs == 0 && info->unlinked && info->inode_num != 0) {
+        uint32_t ino = info->inode_num;
+        struct ext2_inode freed = info->raw;    /* current block map */
+        struct ext2_inode zero;
+        memset(&zero, 0, sizeof(zero));
+        zero.i_links_count = 0;
+        info->raw = zero;
+        info->unlinked = 0;
+        info->inode_num = 0;
+        if (info->owner) info->owner->nlink = 0;
+        info->owner = NULL;
+        (void)ext2_write_inode_raw(sbi, ino, &zero);
+        ext2_live_unregister(info);             /* number may be reused now */
+        ext2_free_inode_blocks(sbi, &freed);
+        ext2_free_inode(sbi, ino);
+    }
+    ext2_unlock();
     return 0;
 }
 
@@ -1873,10 +1952,19 @@ static void ext2_release_inode(struct inode *inode) {
      * FIXED (v4.14.0): P2-9 — the live-inode registry entry disappears
      * before the ext2_inode_info itself is freed, so the next lookup may
      * create a fresh instance for this (dev,ino) again.
+     * FIXED (v4.15.1): P0-B — unregister under ext2_lock: unlink()/close()
+     * look up live instances with ext2_live_find() while holding it, and an
+     * instance must not vanish between that lookup and its use.
      */
-    if (inode->priv) ext2_live_unregister((struct ext2_inode_info *)inode->priv);
+    if (inode->priv) {
+        struct ext2_inode_info *info = (struct ext2_inode_info *)inode->priv;
+        ext2_lock();
+        ext2_live_unregister(info);
+        ext2_unlock();
+        kfree(info);
+        inode->priv = NULL;
+    }
     if (inode->symlink_target) kfree(inode->symlink_target);
-    if (inode->priv) kfree(inode->priv);
     if (inode->name) kfree((void *)inode->name);
     if (inode->heap_allocated) kfree(inode);
 }
@@ -1885,7 +1973,62 @@ static void ext2_release_inode(struct inode *inode) {
 static struct file_ops ext2_file_ops;
 static struct file_ops ext2_dir_ops;
 
-static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
+/*
+ * FIXED (v4.15.1): P3-10 — i_dir_acl only holds the high 32 bits of the file
+ * size when the volume has the LARGE_FILE read-only-compatible feature
+ * (ro_compat bit 0x2).  Without it the field is a real ACL block pointer, and
+ * reading it as a size produced bogus multi-terabyte sizes.
+ */
+static int ext2_has_large_file(struct ext2_sb_info *sbi) {
+    return sbi && sbi->sb_raw &&
+           (sbi->sb_raw->s_feature_ro_compat & 0x0002u) != 0;
+}
+
+/*
+ * FIXED (v4.15.1): P3-11 — extract an ext2 symlink target.  A "fast" symlink
+ * (i_blocks == 0) stores the target bytes inline in i_block[]; a slow one
+ * stores them in data blocks.  Both are read into a NUL-terminated string
+ * for the VFS inode's symlink_target field.
+ */
+static char *ext2_read_symlink_target(struct ext2_sb_info *sbi,
+                                      const struct ext2_inode *raw) {
+    if (!sbi || !raw) return NULL;
+    uint32_t len = raw->i_size;
+    if (len == 0 || len > 65535u) return NULL;
+    char *t = (char *)kmalloc((size_t)len + 1);
+    if (!t) return NULL;
+    if (raw->i_blocks == 0) {
+        if (len > (uint32_t)sizeof(raw->i_block)) { kfree(t); return NULL; }
+        memcpy(t, (const uint8_t *)raw->i_block, len);
+    } else {
+        uint32_t bs = sbi->block_size, done = 0;
+        uint8_t *blk = (uint8_t *)kmalloc(bs);
+        if (!blk) { kfree(t); return NULL; }
+        while (done < len) {
+            uint32_t lb = done / bs;
+            uint32_t off = done % bs;
+            if (ext2_read_data_block(sbi, raw, lb, blk) < 0) {
+                kfree(blk); kfree(t); return NULL;
+            }
+            uint32_t chunk = bs - off;
+            if (chunk > len - done) chunk = len - done;
+            memcpy(t + done, blk + off, chunk);
+            done += chunk;
+        }
+        kfree(blk);
+    }
+    t[len] = '\0';
+    return t;
+}
+
+/*
+ * FIXED (v4.15.1): P2-2 — the lookup body runs under ext2_lock() through the
+ * wrapper below, so it can no longer race with a concurrent unlink() that
+ * removes the entry and frees/recycles the inode number between the directory
+ * scan and the live-instance registration (two live instances for one inode
+ * number, or a registry entry for an already-freed inode).
+ */
+static int ext2_dir_lookup_body(struct inode *dir, struct dentry *dentry) {
     if (!dir || !dir->priv || !dentry) return -EINVAL;
 
     struct ext2_inode_info *info = (struct ext2_inode_info *)dir->priv;
@@ -1992,6 +2135,7 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
 
                 child_inode->name  = name_copy;
                 child_inode->priv  = child_info;
+                child_info->owner  = child_inode;   /* FIXED (v4.15.1): P0-B */
                 child_inode->dentry = dentry;
                 /* FIXED (v4.6.0): RPT-§4.9 — creator reference; this inode is
                  * heap-allocated, so the VFS must own its release. */
@@ -2018,7 +2162,8 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
                  */
                 child_inode->size = (uint64_t)child_info->raw.i_size;
                 if (!child_inode->is_dir &&
-                    (child_info->raw.i_mode & EXT2_S_IFREG)) {
+                    (child_info->raw.i_mode & EXT2_S_IFREG) &&
+                    ext2_has_large_file(sbi)) {
                     child_inode->size |= ((uint64_t)child_info->raw.i_dir_acl << 32);
                 }
                 child_inode->mode = (int)(child_info->raw.i_mode & 0x0FFF);
@@ -2032,6 +2177,16 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
                 child_inode->gid = (int)child_info->raw.i_gid;
                 child_inode->dev = sbi->dev_id;
                 child_inode->ino = de->inode;
+                /* FIXED (v4.15.1): P3-11 — symlink target from the inode.
+                 * Compare the whole file-type nibble: EXT2_S_IFLNK (0xA000)
+                 * shares the 0x8000 bit with EXT2_S_IFREG, so a bitwise
+                 * `& EXT2_S_IFLNK` test also matched every regular file. */
+                if ((child_info->raw.i_mode & 0xF000u) == EXT2_S_IFLNK) {
+                    char *tgt = ext2_read_symlink_target(sbi, &child_info->raw);
+                    child_inode->symlink_target = tgt;
+                    child_inode->size = tgt ? strlen(tgt) : 0;
+                    child_inode->mode = 0777;
+                }
                 /*
                  * FIXED (v4.14.0): P2-9 — register this live instance before
                  * binding it to the dentry.  If the image already has a live
@@ -2062,6 +2217,17 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
     return -ENOENT;
 }
 
+/* FIXED (v4.15.1): P2-2 — serialized directory lookup (see body note). */
+static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
+    if (!dir || !dir->priv || !dentry) return -EINVAL;
+    struct ext2_inode_info *info = (struct ext2_inode_info *)dir->priv;
+    if (!info->sbi) return -EINVAL;
+    ext2_lock();
+    int rc = ext2_dir_lookup_body(dir, dentry);
+    ext2_unlock();
+    return rc;
+}
+
 /* ================================================================
  * VFS file operations tables
  * ================================================================ */
@@ -2078,6 +2244,183 @@ static int ext2_dir_lookup(struct inode *dir, struct dentry *dentry) {
  * back with an empty address space (i_dir_acl also carries the high 32 size
  * bits for regular files, so it must be cleared too).
  */
+/*
+ * FIXED (v4.15.1): P2-9 — real ext2 truncate to an arbitrary length.
+ *
+ * ftruncate(fd, len) with len != 0 used to fall through sys_ftruncate's
+ * generic branch and only rewrite inode->size in memory: stat() reported the
+ * fake size, reads still returned the old data, and the lie disappeared as
+ * soon as the dentry was evicted.  The helpers below implement the real
+ * thing:
+ *   - shrink: every data block with logical index >= ceil(len / block_size)
+ *     is removed from the block tree (empty indirect blocks are pruned too
+ *     and i_blocks is decremented accordingly), and the tail of the last
+ *     kept block beyond len is zeroed so a later growth cannot resurrect old
+ *     bytes;
+ *   - grow: only i_size is raised; reads of the new range hit holes, which
+ *     ext2_read_data_block() already zero-fills (sparse file semantics).
+ * All of it runs under ext2_lock and commits through the normal inode write
+ * (inside the journal when the volume has one).
+ */
+static uint32_t ext2_bmap(struct ext2_sb_info *sbi,
+                          const struct ext2_inode *raw,
+                          uint32_t logical_block);
+
+/* Free an entire subtree rooted at @blk (level 0 = data block, 1..3 =
+ * indirect) and return the number of blocks freed (data + indirect). */
+static uint32_t ext2_trim_free_tree(struct ext2_sb_info *sbi, uint32_t blk,
+                                    int level) {
+    if (blk == 0 || blk >= sbi->sb_raw->s_blocks_count) return 0;
+    if (level == 0) {
+        ext2_free_block(sbi, blk);
+        return 1;
+    }
+    uint32_t freed = 0;
+    uint32_t psize = sbi->block_size / 4;
+    uint32_t *buf = (uint32_t *)kmalloc(sbi->block_size);
+    if (!buf) {
+        log_printf(LOG_LEVEL_ERR,
+                   "ext2: truncate: out of memory walking indirect block %u (blocks leaked to fsck)\n",
+                   blk);
+        return 0;
+    }
+    if (read_block(sbi->bdev, sbi->block_size, blk, buf) < 0) {
+        kfree(buf);
+        return 0;
+    }
+    int dirty = 0;
+    for (uint32_t i = 0; i < psize; i++) {
+        if (buf[i]) {
+            freed += ext2_trim_free_tree(sbi, buf[i], level - 1);
+            buf[i] = 0;
+            dirty = 1;
+        }
+    }
+    if (dirty) (void)write_block(sbi->bdev, sbi->block_size, blk, buf);
+    kfree(buf);
+    ext2_free_block(sbi, blk);
+    return freed + 1;
+}
+
+/*
+ * Trim logical blocks >= @keep_from from the subtree referenced by *@slot.
+ * The subtree covers logical blocks [@base, @base + (block_size/4)^level).
+ * Returns the number of blocks freed; clears *@slot when the subtree became
+ * empty (including the pruned indirect block itself).
+ */
+static uint32_t ext2_trim_tree(struct ext2_sb_info *sbi, uint32_t *slot,
+                               int level, uint64_t base, uint64_t keep_from) {
+    if (*slot == 0) return 0;
+    uint32_t psize = sbi->block_size / 4;
+    uint64_t span = 1;
+    for (int i = 0; i < level; i++) span *= psize;
+    uint64_t end = base + span;
+    if (end <= keep_from) return 0;
+    if (base >= keep_from) {
+        uint32_t freed = ext2_trim_free_tree(sbi, *slot, level);
+        *slot = 0;
+        return freed;
+    }
+    if (level == 0) return 0;
+    uint32_t *buf = (uint32_t *)kmalloc(sbi->block_size);
+    if (!buf) return 0;
+    if (read_block(sbi->bdev, sbi->block_size, *slot, buf) < 0) {
+        kfree(buf);
+        return 0;
+    }
+    uint32_t freed = 0;
+    uint64_t cspan = span / psize;
+    int any_left = 0;
+    for (uint32_t i = 0; i < psize; i++) {
+        if (!buf[i]) continue;
+        uint64_t cbase = base + (uint64_t)i * cspan;
+        if (cbase + cspan <= keep_from) { any_left = 1; continue; }
+        freed += ext2_trim_tree(sbi, &buf[i], level - 1, cbase, keep_from);
+        if (buf[i]) any_left = 1;
+    }
+    if (any_left) {
+        (void)write_block(sbi->bdev, sbi->block_size, *slot, buf);
+    } else {
+        ext2_free_block(sbi, *slot);
+        *slot = 0;
+        freed += 1;
+    }
+    kfree(buf);
+    return freed;
+}
+
+static int ext2_file_truncate_size(struct inode *inode, size_t size) {
+    if (!inode || !inode->priv) return -EINVAL;
+    if (inode->is_dir) return -EISDIR;
+    if ((uint64_t)size > (uint64_t)UINT32_MAX) return -EFBIG;
+
+    struct ext2_inode_info *info = (struct ext2_inode_info *)inode->priv;
+    struct ext2_sb_info *sbi = info->sbi;
+    if (!sbi) return -EINVAL;
+
+    ext2_lock();
+    uint32_t old_size = info->raw.i_size;
+    uint32_t new_size = (uint32_t)size;
+    if (new_size < old_size) {
+        uint32_t bs = sbi->block_size;
+        uint32_t psize = bs / 4;
+        uint64_t old_blocks = ((uint64_t)old_size + bs - 1) / bs;
+        uint64_t keep_blocks = ((uint64_t)new_size + bs - 1) / bs;
+
+        if (keep_blocks < old_blocks) {
+            /*
+             * struct ext2_inode is packed, so &raw.i_block[i] is not an
+             * aligned pointer for the compiler's taste: trim a local aligned
+             * copy of the block map and copy it back afterwards.
+             */
+            uint32_t iblk[EXT2_N_BLOCKS];
+            memcpy(iblk, info->raw.i_block, sizeof(iblk));
+            uint32_t freed = 0;
+            for (int i = 0; i < EXT2_NDIR_BLOCKS; i++) {
+                freed += ext2_trim_tree(sbi, &iblk[i], 0,
+                                        (uint64_t)i, keep_blocks);
+            }
+            freed += ext2_trim_tree(sbi, &iblk[EXT2_IND_BLOCK], 1,
+                                    EXT2_NDIR_BLOCKS, keep_blocks);
+            freed += ext2_trim_tree(sbi, &iblk[EXT2_DIND_BLOCK], 2,
+                                    EXT2_NDIR_BLOCKS + psize, keep_blocks);
+            freed += ext2_trim_tree(sbi, &iblk[EXT2_TIND_BLOCK], 3,
+                                    EXT2_NDIR_BLOCKS + (uint64_t)psize +
+                                    (uint64_t)psize * psize, keep_blocks);
+            memcpy(info->raw.i_block, iblk, sizeof(iblk));
+            uint64_t sectors = (uint64_t)freed * (bs / 512);
+            if (info->raw.i_blocks >= sectors) info->raw.i_blocks -= (uint32_t)sectors;
+            else info->raw.i_blocks = 0;
+        }
+        /* Zero the tail of the last kept block so a later grow cannot expose
+         * old bytes beyond the new length. */
+        if ((new_size % bs) != 0) {
+            uint32_t lb = new_size / bs;
+            if (ext2_bmap(sbi, &info->raw, lb) != 0) {
+                uint8_t *buf = (uint8_t *)kmalloc(bs);
+                if (buf) {
+                    if (ext2_read_data_block(sbi, &info->raw, lb, buf) == 0) {
+                        memset(buf + (new_size % bs), 0, bs - (new_size % bs));
+                        (void)ext2_write_data_block(sbi, &info->raw, lb, buf);
+                    }
+                    kfree(buf);
+                }
+            }
+        }
+        if (new_size == 0) {
+            memset(info->raw.i_block, 0, sizeof(info->raw.i_block));
+            info->raw.i_blocks = 0;
+        }
+    }
+    /* grow: sparse — holes read as zero through ext2_read_data_block. */
+    info->raw.i_size = new_size;
+    info->raw.i_dir_acl = 0;
+    int ret = ext2_write_inode_raw(sbi, info->inode_num, &info->raw);
+    if (ret == 0) inode->size = (size_t)new_size;
+    ext2_unlock();
+    return ret < 0 ? -EIO : 0;
+}
+
 static int ext2_file_truncate(struct inode *inode) {
     if (!inode || !inode->priv) return -EINVAL;
     if (inode->is_dir) return -EISDIR;
@@ -2125,12 +2468,52 @@ static int ext2_file_truncate(struct inode *inode) {
     return 0;
 }
 
+/*
+ * FIXED (v4.15.1): P2-10 — persist chmod/chown to the on-disk inode.
+ * The VFS inode is rebuilt from disk after dentry eviction, so updating only
+ * inode->mode / inode->uid / inode->gid made the change revert on the next
+ * lookup.  Both callbacks run under ext2_lock and write the file's normal
+ * inode back (inside the journal when the volume has one).
+ */
+static int ext2_file_chmod(struct inode *inode, int mode) {
+    if (!inode || !inode->priv) return -EINVAL;
+    struct ext2_inode_info *info = (struct ext2_inode_info *)inode->priv;
+    struct ext2_sb_info *sbi = info->sbi;
+    if (!sbi || info->inode_num == 0) return -EINVAL;
+    ext2_lock();
+    info->raw.i_mode = (uint16_t)((info->raw.i_mode & ~0x0FFFu) | ((uint16_t)mode & 0x0FFFu));
+    int ret = ext2_write_inode_raw(sbi, info->inode_num, &info->raw);
+    if (ret == 0) inode->mode = (uint16_t)(info->raw.i_mode & 0x0FFFu);
+    ext2_unlock();
+    return ret < 0 ? -EIO : 0;
+}
+
+static int ext2_file_chown(struct inode *inode, int uid, int gid) {
+    if (!inode || !inode->priv) return -EINVAL;
+    struct ext2_inode_info *info = (struct ext2_inode_info *)inode->priv;
+    struct ext2_sb_info *sbi = info->sbi;
+    if (!sbi || info->inode_num == 0) return -EINVAL;
+    ext2_lock();
+    if (uid != -1) info->raw.i_uid = (uint16_t)uid;
+    if (gid != -1) info->raw.i_gid = (uint16_t)gid;
+    int ret = ext2_write_inode_raw(sbi, info->inode_num, &info->raw);
+    if (ret == 0) {
+        if (uid != -1) inode->uid = (int)info->raw.i_uid;
+        if (gid != -1) inode->gid = (int)info->raw.i_gid;
+    }
+    ext2_unlock();
+    return ret < 0 ? -EIO : 0;
+}
+
 static struct file_ops ext2_file_ops = {
     .open   = ext2_file_open,
     .read   = ext2_file_read,
     .write  = ext2_file_write,
     .close  = ext2_file_close,
     .truncate = ext2_file_truncate,
+    .truncate_size = ext2_file_truncate_size,   /* FIXED (v4.15.1): P2-9 */
+    .chmod  = ext2_file_chmod,                  /* FIXED (v4.15.1): P2-10 */
+    .chown  = ext2_file_chown,                  /* FIXED (v4.15.1): P2-10 */
     .lookup = NULL,
     .release_inode = ext2_release_inode,   /* FIXED (v4.11.0): P2-29 */
 };
@@ -2172,6 +2555,8 @@ static struct file_ops ext2_dir_ops = {
     .rmdir  = ext2_ops_rmdir,
     .unlink = ext2_ops_unlink,
     .rename = ext2_ops_rename,
+    .chmod  = ext2_file_chmod,             /* FIXED (v4.15.1): P2-10 */
+    .chown  = ext2_file_chown,             /* FIXED (v4.15.1): P2-10 */
     .release_inode = ext2_release_inode,   /* FIXED (v4.11.0): P2-29 */
 };
 
@@ -2210,6 +2595,7 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
 
     inode->name  = NULL;
     inode->priv  = info;
+    info->owner  = inode;   /* FIXED (v4.15.1): P0-B */
     inode->ops   = (info->raw.i_mode & EXT2_S_IFDIR) ? &ext2_dir_ops : &ext2_file_ops;
     inode->is_dir = (info->raw.i_mode & EXT2_S_IFDIR) ? 1 : 0;
     /*
@@ -2223,8 +2609,10 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
      * bits in i_dir_acl for regular files (ext2 rev >= 1).
      */
     inode->size = (uint64_t)info->raw.i_size;
-    if (!inode->is_dir && (info->raw.i_mode & EXT2_S_IFREG)) {
-        /* i_dir_acl doubles as the upper 32 bits of the file size. */
+    if (!inode->is_dir && (info->raw.i_mode & EXT2_S_IFREG) &&
+        ext2_has_large_file(sbi)) {
+        /* i_dir_acl doubles as the upper 32 bits of the file size only when
+         * LARGE_FILE is set (FIXED v4.15.1: P3-10). */
         inode->size |= ((uint64_t)info->raw.i_dir_acl << 32);
     }
     /* Permission bits: keep the low 12 bits (rwx + setuid/setgid/sticky)
@@ -2235,6 +2623,14 @@ static struct inode *ext2_read_inode_sbi(struct ext2_sb_info *sbi, uint32_t inum
     inode->gid = (int)info->raw.i_gid;
     inode->dev = sbi->dev_id;   /* FIXED (v4.14.0): P2-9 identity */
     inode->ino = inum;
+    /* FIXED (v4.15.1): P3-11 — symlink target from the inode (compare the
+     * full file-type nibble; 0xA000 shares 0x8000 with regular files). */
+    if ((info->raw.i_mode & 0xF000u) == EXT2_S_IFLNK) {
+        char *tgt = ext2_read_symlink_target(sbi, &info->raw);
+        inode->symlink_target = tgt;
+        inode->size = tgt ? strlen(tgt) : 0;
+        inode->mode = 0777;
+    }
 
     /* FIXED (v4.14.0): P2-9 — publish this live instance or refuse the
      * duplicate (same reasoning as ext2_dir_lookup).  A fresh inode number
@@ -2425,6 +2821,11 @@ static struct inode *ext2_create(struct inode *dir,
     int      de_committed = 0;
     uint32_t de_blk_idx = 0;
     uint32_t de_blk_off = 0;
+    /* FIXED (v4.15.1): P1-G — set once the parent's i_links_count was
+     * incremented for a new subdirectory; a later failure (e.g. the "." block
+     * allocation) must undo it, otherwise the parent keeps a phantom link
+     * (e2fsck "directory link count wrong") after the rollback. */
+    int      parent_nlink_bumped = 0;
 
     /* Allocate a new inode */
     new_ino = ext2_alloc_inode(sbi);
@@ -2595,6 +2996,7 @@ static struct inode *ext2_create(struct inode *dir,
 
     if (mode & EXT2_S_IFDIR) {
         dir_info->raw.i_links_count++;
+        parent_nlink_bumped = 1;
         ext2_write_inode_raw(sbi, dir_info->inode_num, &dir_info->raw);
 
         /*
@@ -2684,6 +3086,18 @@ out_free_inode:
             de->inode = 0;
             (void)ext2_write_data_block(sbi, &dir_info->raw, de_blk_idx, block_buf);
         }
+    }
+    /*
+     * FIXED (v4.15.1): P1-G — roll back the parent subdirectory link count
+     * that was already written to disk (it is part of this same journal
+     * transaction, so the corrected value is what gets committed).  Without
+     * this a failed mkdir after the bump left the parent with a permanent
+     * extra link.
+     */
+    if (parent_nlink_bumped) {
+        if (dir_info->raw.i_links_count > 0) dir_info->raw.i_links_count--;
+        (void)ext2_write_inode_raw(sbi, dir_info->inode_num, &dir_info->raw);
+        parent_nlink_bumped = 0;
     }
     /* FIXED (v4.2.7): BUG-EXT2-CREATE-PUT — ensure the newly allocated
      * inode is properly freed on all error paths.  ext2_free_inode()
@@ -3004,6 +3418,10 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
      * writes, which crash recovery could then overwrite with stale journaled
      * bitmap copies.  The frees now happen after the commit: a crash midway
      * leaks blocks (fsck reclaims) but never corrupts allocation metadata. */
+    /* FIXED (v4.15.1): P0-B — POSIX unlink-while-open. */
+    struct ext2_inode_info *live = ext2_live_find(sbi, ino);
+    int defer = (live && live->open_refs > 0);
+
     int txn = ext2_txn_begin(sbi, 8);
 
     uint32_t removed = ext2_remove_dir_entry(sbi, di, name);
@@ -3024,6 +3442,30 @@ static int ext2_ops_unlink(struct inode *dir, const char *name) {
             ext2_unlock();
             return -EIO;
         }
+        if (live) live->raw.i_links_count = raw.i_links_count;
+    } else if (defer) {
+        /*
+         * FIXED (v4.15.1): P0-B — the file is still open.  The old code
+         * zeroed the inode and immediately returned its blocks and inode
+         * number to the bitmaps.  The lingering descriptor then wrote into
+         * whoever reused those blocks, and its write-back of the cached
+         * inode overwrote the new file's on-disk inode — deterministic
+         * corruption for the standard `open(); unlink();` temporary-file
+         * idiom.  Now only i_links_count becomes 0; blocks and the inode
+         * number stay allocated, the cached raw copy is updated so later
+         * writes keep the link count at 0, and ext2_file_close() performs
+         * the real release when the last open file goes away.
+         */
+        raw.i_links_count = 0;
+        if (ext2_write_inode_raw(sbi, ino, &raw) < 0) {
+            ext2_txn_end(sbi, txn);
+            ext2_unlock();
+            return -EIO;
+        }
+        live->unlinked = 1;
+        live->raw.i_links_count = 0;
+        if (live->owner) live->owner->nlink = 0;
+        release = 0;
     } else {
         /* FIXED (v4.6.0): RPT-§10.4 — release the inode; the blocks follow
          * after the commit (see above). */
@@ -3089,6 +3531,11 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
         return -ENOTEMPTY;
     }
 
+    /* FIXED (v4.15.1): P0-B — a directory kept open (dirfd) is released on
+     * its last close, exactly like an unlinked regular file. */
+    struct ext2_inode_info *live = ext2_live_find(sbi, ino);
+    int defer = (live && live->open_refs > 0);
+
     /* FIXED (v4.6.0): RPT-§10.4 — transaction: entry removal + inode/block
      * freeing + parent link update.
      * FIXED (1.0): JOURNAL-SILENT-BYPASS — block release moved after the
@@ -3108,8 +3555,14 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
 
     /* FIXED (v4.6.0): RPT-§10.4 — clear the on-disk inode (the "."/".."
      * block and any other block it owns are released after the commit). */
-    memset(&raw, 0, sizeof(raw));
-    raw.i_links_count = 0;
+    if (defer) {
+        /* FIXED (v4.15.1): P0-B — keep the directory's blocks/inode number
+         * allocated until the last open dirfd is closed. */
+        raw.i_links_count = 0;
+    } else {
+        memset(&raw, 0, sizeof(raw));
+        raw.i_links_count = 0;
+    }
     /*
      * FIXED (v4.14.0): P2-13 — the clear write used to be ignored.  If it
      * failed, the code went on to free the inode bitmap and the block tree:
@@ -3124,6 +3577,11 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
         ext2_txn_abort(sbi, txn);
         ext2_unlock();
         return -EIO;
+    }
+    if (defer && live) {
+        live->unlinked = 1;
+        live->raw.i_links_count = 0;
+        if (live->owner) live->owner->nlink = 0;
     }
 
     /* Decrement the parent's subdirectory link count (the ".." backref).
@@ -3145,9 +3603,11 @@ static int ext2_ops_rmdir(struct inode *dir, const char *name) {
     ext2_txn_end(sbi, txn);
 
     /* FIXED (v4.14.0): P2-9 — see ext2_live_unregister_ino(). */
-    ext2_live_unregister_ino(sbi, ino);
-    ext2_free_inode_blocks(sbi, &released);
-    ext2_free_inode(sbi, ino);
+    if (!defer) {
+        ext2_live_unregister_ino(sbi, ino);
+        ext2_free_inode_blocks(sbi, &released);
+        ext2_free_inode(sbi, ino);
+    }
 
     ext2_unlock();
     return 0;
@@ -3159,6 +3619,121 @@ static int ext2_ops_rename(struct inode *olddir, const char *oldname,
     /* P1-EXT2-RENAME — cross-directory rename deferred (needs inode
      * migration + link/unlink under lock); safe ENOSYS fallback. */
     return -ENOSYS;
+}
+
+/* ================================================================
+ * FIXED (v4.15.1): P2-1 — offline maintenance window for a mounted volume.
+ *
+ * `fsck <dev>` in the shell used to run FSCK_FLAG_FIX directly on the
+ * mounted ext2 root: it bypassed ext2_lock, the cached superblock/group
+ * descriptors and the journal, so the driver's stale cache could overwrite
+ * what fsck had just repaired on disk.  The shell now brackets a fix-mode
+ * run with these helpers: ext2_maintenance_begin() finds the mounted ext2
+ * volume for @bdev, flushes the cached superblock and GD table, and takes
+ * ext2_lock for the duration (all ext2 file operations block until the run
+ * is over); ext2_maintenance_end() re-reads the superblock and GD table
+ * from disk and releases the lock.
+ * ================================================================ */
+#define EXT2_MAX_MOUNTS 8
+static struct ext2_sb_info *g_ext2_mounts[EXT2_MAX_MOUNTS];
+static struct ext2_sb_info *g_ext2_maint_sbi = NULL;
+
+/* Re-read the raw superblock and group descriptor table from @sbi->bdev. */
+static int ext2_reload_metadata(struct ext2_sb_info *sbi) {
+    if (!sbi || !sbi->bdev || !sbi->sb_raw || !sbi->gd) return -1;
+    struct block_device *bdev = sbi->bdev;
+    uint8_t *sb_buf = (uint8_t *)kmalloc(1024);
+    if (!sb_buf) return -1;
+    int rc = -1;
+    if (bdev->block_size <= 1024) {
+        uint64_t sec = 1024u / bdev->block_size;
+        int cnt = (int)(1024u / bdev->block_size);
+        rc = block_dev_read(bdev, sb_buf, sec, cnt, 1024);
+    } else {
+        uint8_t *s0 = (uint8_t *)kmalloc(bdev->block_size);
+        if (s0) {
+            rc = block_dev_read(bdev, s0, 0, 1, bdev->block_size);
+            if (rc == 0) memcpy(sb_buf, s0 + 1024, 1024);
+            kfree(s0);
+        }
+    }
+    if (rc == 0) memcpy(sbi->sb_raw, sb_buf, sizeof(*sbi->sb_raw));
+    kfree(sb_buf);
+    if (rc != 0) return -1;
+    for (uint32_t i = 0; i < sbi->gd_blocks; i++) {
+        if (read_block(bdev, sbi->block_size, sbi->gd_start + i,
+                       (uint8_t *)sbi->gd + (size_t)i * sbi->block_size) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int ext2_maintenance_begin(struct block_device *bdev) {
+    if (!bdev) return 0;
+    struct ext2_sb_info *found = NULL;
+    for (int i = 0; i < EXT2_MAX_MOUNTS; i++) {
+        if (g_ext2_mounts[i] && g_ext2_mounts[i]->bdev == bdev) {
+            found = g_ext2_mounts[i];
+            break;
+        }
+    }
+    if (!found) return 0;
+
+    ext2_lock();
+    /* Push everything the driver caches back to disk so fsck sees it. */
+    for (uint32_t g = 0; g < found->num_groups; g++) {
+        (void)ext2_write_gd(found, g);
+    }
+    (void)ext2_write_sb(found);
+    g_ext2_maint_sbi = found;
+    return 1;
+}
+
+void ext2_maintenance_end(struct block_device *bdev) {
+    (void)bdev;
+    struct ext2_sb_info *sbi = g_ext2_maint_sbi;
+    if (!sbi) return;
+    g_ext2_maint_sbi = NULL;
+    /* fsck may have changed free counts / bitmaps: reload the metadata
+     * caches before the filesystem is used again. */
+    (void)ext2_reload_metadata(sbi);
+    ext2_unlock();
+}
+
+/*
+ * FIXED (v4.15.1): P3-15 — release a mounted ext2 instance.  The ext2
+ * self-test mounted a private image on every boot and then only freed its
+ * raw buffer, leaking the super_block, sbi, superblock copy, group
+ * descriptor table and root inode (plus its registry entry) each time.
+ * vfs_iput(root) runs the normal release path for the root inode.
+ */
+void ext2_unmount(struct super_block *sb) {
+    if (!sb || !sb->sb_data) return;
+    struct ext2_sb_info *sbi = (struct ext2_sb_info *)sb->sb_data;
+    for (int i = 0; i < EXT2_MAX_MOUNTS; i++) {
+        if (g_ext2_mounts[i] == sbi) g_ext2_mounts[i] = NULL;
+    }
+    if (sb->root) {
+        struct inode *root = sb->root;
+        sb->root = NULL;
+        vfs_iput(root);
+    }
+    /* Any remaining registry entries (should be none): free defensively. */
+    spin_lock(&sbi->live_lock);
+    struct ext2_inode_info *p = sbi->live_inodes;
+    sbi->live_inodes = NULL;
+    spin_unlock(&sbi->live_lock);
+    while (p) {
+        struct ext2_inode_info *nx = p->live_next;
+        kfree(p);
+        p = nx;
+    }
+    if (sbi->gd) kfree(sbi->gd);
+    if (sbi->sb_raw) kfree(sbi->sb_raw);
+    kfree(sbi);
+    sb->sb_data = NULL;
+    kfree(sb);
 }
 
 /* ================================================================
@@ -3461,6 +4036,10 @@ struct super_block *ext2_mount(struct block_device *bdev) {
                "ext2: mounted (block_size=%u, inodes=%u, blocks=%u)\n",
                sbi->block_size, sbi->sb_raw->s_inodes_count,
                sbi->sb_raw->s_blocks_count);
+
+    for (int i = 0; i < EXT2_MAX_MOUNTS; i++) {
+        if (!g_ext2_mounts[i]) { g_ext2_mounts[i] = sbi; break; }
+    }
 
     return sb;
 

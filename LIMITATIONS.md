@@ -1,7 +1,24 @@
-# AuroraOS 已知限制 (v4.14.0)
+# AuroraOS 已知限制 (v4.15.1)
 
-> 最新一版（v4.14.0，2026-12-19）的边界登记在文末
-> [「v4.14.0 状态登记」](#v4140状态登记2026-12-19)；下面各节按时间倒序保留为历史记录。
+> 最新一版（v4.15.1，2026-12-25）的边界登记见下节「v4.15.1 状态登记」；
+> 更早的 v4.12.0/v4.11.0 等小节保留为历史记录，其中与 v4.15.1 冲突的陈述
+> （sticky 位未强制、ext2 不支持符号链接、非零 ftruncate 为仅内存改动等）
+> 已按 v4.15.1 的实际实现更新。
+
+## v4.15.1 状态登记（2026-12-25）
+
+v4.15.1 全量修复了 v4.15.0 发布版独立终审报告的 P0×2 / P1×11 / P2×12 / P3×30，
+详见 `CHANGELOG.md`。本节只列**本批之后仍成立或新明确的边界**：
+
+| 项 | 状态 |
+|---|---|
+| 线程组退出 (P0-A) | 已实现「最后一个存活组员才拆进程级资源」；`task_free()` 以 `sched_vm_users(cr3)==0` 判定地址空间释放。仍成立：`execve()` 遇到存活兄弟线程时仍保留旧地址空间（有意泄漏而非 UAF，见下文 exec × 线程组），POSIX 的"exec 终止同组其他线程"仍未实现 |
+| ext2 / FAT32 unlink-while-open (P0-B/P1-B) | 已实现 inode/簇链活引用计数与延迟释放（最后 close 才回收 inode/簇链）；open_refs=0 时仍立即释放。`ftruncate` 非零长度在 ext2/FAT32 上已是真实实现（ext2 裁剪块树并清零尾块；FAT32 裁剪/扩展簇链） |
+| VFS 权限 | sticky 位（01777 `/tmp`）已在 unlink/rmdir/rename 中强制（P3-20）；路径遍历中间目录检查 X 位（P1-F）；`chmod/chown/ftruncate` 属主判定改用 fsuid；ext2 的 chmod/chown 持久化到磁盘 inode |
+| /proc/efi (P3-6) | 非 root 读取时 `table=` 输出 `0x0`，仅 fsuid 0 可见真实固件表物理地址；S9 脚本已按此调整 guest 断言 |
+| FAT32 | 空文件不再预分配 1 簇；权限由属性位推导（只读属性去掉写位），chmod 持久化为 READ_ONLY 属性；FAT 无 uid/gid，属主恒为 root |
+| 已知残余（未在本批范围） | ext2 `rename()` 仍返回 ENOSYS；ext2 符号链接现可读（fast/slow 目标解析到 `symlink_target`），但 `symlink()` 创建仍受文件系统能力位限制；pthread 仍无 `__thread` TLS/异步取消；exec 线程组终止未实现；完整 W^X 恒等映射、KASLR 对照内存地图等历史项不变 |
+
 
 ## v4.12.0 修订说明（2026-12-13，v4.11.0 核验报告的收尾）
 
@@ -108,8 +125,8 @@
 |---|---|
 | exec × 线程组 | `execve()` 现在**不会**在还有 `CLONE_VM` 兄弟线程时释放旧地址空间（改为保留并告警，见 `kernel/elfloader.c` 的 `sched_vm_users()` 判定）——即 POSIX 要求的"exec 终止同组其他线程"仍未实现，代价是该地址空间被**有界泄漏**而不是被释放造成 UAF。彻底修好需要跨 CPU 的线程拆除握手（`sched.h` 里没有对应原语），属未完成项 |
 | futex 语义 | `was_woken`/`WAIT_BITSET`/`WAKE_BITSET` 已能正确区分唤醒与超时；**仍不**支持 `FUTEX_*_REQUEUE_PI`、优先级继承、`FUTEX_FD`，未知 op 仍返回 `ENOSYS` |
-| ext2 目录 | 目录枚举（`ext2_readdir` 接入 `dir_ops.read`）与 12 KiB 之后（间接块）的查找/删除/非空判断已修；**仍不**支持 ext2 符号链接、`rename()` 仍为 `ENOSYS`（`mv` 由 `sys_rename` 降级为 `EXDEV` 提示）、超级块 `s_state` 不置脏 |
-| ftruncate | 放大文件不再越界读（ramfs 用 `capacity` 记账，洞读为零）；**仍**不为放大预先分配块，ext2 上是稀疏文件 |
+| ext2 目录 | 目录枚举（`ext2_readdir` 接入 `dir_ops.read`）与 12 KiB 之后（间接块）的查找/删除/非空判断已修；**v4.15.1**：符号链接 inode 现解析 fast/slow 目标到 `symlink_target`（P3-11）；`rename()` 仍为 `ENOSYS`（`mv` 由 `sys_rename` 降级为 `EXDEV` 提示）、超级块 `s_state` 不置脏 |
+| ftruncate | 放大文件不再越界读（ramfs 用 `capacity` 记账，洞读为零）；v4.15.1 起 ext2/FAT32 的任意长度 `truncate_size` 为真实实现（ext2 扩容仍为稀疏文件，不预先分配块） |
 | AF_UNIX | dup/fork 后的引用计数与 `shutdown(2)` 半关闭已实现并接到 `sys_shutdown()`；**仍**不支持 `SO_PEERCRED`/SCM_RIGHTS 以外的 ancillary data 语义 |
 | KGDB | 用户态 `int3`/`#DB` 不再能劫持内核（改为投递 SIGTRAP）；**仍**不支持 vCont、硬件观察点、non-stop，gdb 必须接 COM2 |
 | 网络驱动 | IPv4 发送分片、RX 大帧、xHCI 速度表/DMA bounce、NVMe CAP.TO/cdw11、virtio-blk modern 探测已修；**仍**未经真实硬件验证（全部结论来自 QEMU），TCP 零窗口探测与 `CLOSING` 状态仍缺 |
@@ -586,10 +603,9 @@ STALL 恢复——驱动无 EP0 控制传输 API）、P2-43/44（分发形态/�
   判定。
 - 设备与 /proc 权限（v4.14.0）：`/dev/sd0`、`/dev/usb/kbd0`、`/dev/usb/mouse0`
   为 0600；其余伪设备 0666；`/proc/kmsg` 的读请求对 guest 返回权限拒绝。
-- **sticky 位尚未在 VFS 强制（v4.14.0 新登记）**：`/tmp` 的模式已是 01777，但
-  VFS 的 unlink/rename 尚未执行 sticky 位的“仅文件属主/目录属主/root 可删除”
-  限制，任意用户仍可能删除 `/tmp` 中他人的文件。单用户演示环境下影响有限，
-  登记为已知限制。
+- ~~**sticky 位尚未在 VFS 强制（v4.14.0 新登记）**~~ **已在 v4.15.1 修复（P3-20）**：
+  VFS 的 unlink/rmdir/rename 现在对 mode 含 01000 的目录执行“仅文件属主/目录属主/
+  root 可删除/改名”的限制。
 
 ### 模块签名与 Secure Boot 的演示性质（未变）
 
@@ -671,8 +687,8 @@ STALL 恢复——驱动无 EP0 控制传输 API）、P2-43/44（分发形态/�
   `pthread_testcancel`，N 线程锁竞争时存在周期性唤醒；取消路径可能泄漏
   `PTHREAD_MAX` 槽位。**用户态 pthread 由非 leader 线程创建线程的路径未完整
   验证**。
-- **sticky 位**：`/tmp` 的 01777 已设置，但 VFS 的 unlink/rename 尚未执行
-  sticky 的删除限制（见上「账号与权限边界」）。
+- ~~**sticky 位**：`/tmp` 的 01777 已设置，但 VFS 的 unlink/rename 尚未执行
+  sticky 的删除限制~~ → **v4.15.1 已强制（P3-20）**。
 - **真机 / 外设未覆盖**：除 QEMU（BIOS + OVMF）外，实体机、真实 NVMe/USB
   设备、实体网卡互传、实体主板固件与实体 Secure Boot 链、GUI 逐帧目视均未
   验证；NVMe 与 USB 存储只在 QEMU 模拟设备上回归。真实硬件上仍可能暴露
@@ -710,7 +726,10 @@ STALL 恢复——驱动无 EP0 控制传输 API）、P2-43/44（分发形态/�
   `build/modules/signed/mod_hello.ko`（`module_chain.py audit` 通过）；
   `build/disk.img` 在当前环境（Ubuntu 24.04 / e2fsprogs mke2fs）实测 sha256 =
   `37095a9d655eb37de189f7ba50092cae2a6a6b209fd049513b830f4ab9b61c56`，与 v4.14.0
-  RELEASE-NOTES 原值一致。外部审查报告中出现的 `9ceb5436…` 来自另一发行版的
+  RELEASE-NOTES 原值一致。**v4.15.1 复核（P2-6）**：从干净树重新 `make disk` 得到
+  的 `build/disk.img` 即为此哈希，且两次独立运行逐字节一致；v4.15.0 发布包中随附的
+  `disk.img`（`7f2fc239…`）是打包时带入的旧产物，v4.15.1 发布包已由两次 clean
+  构建重新生成并核对（见 `release/RELEASE-NOTES-v4.15.1.md`）。外部审查报告中出现的 `9ceb5436…` 来自另一发行版的
   mke2fs：**该哈希只对"同一脚本 + 同一 e2fsprogs 版本"可复现**，跨发行版
   mke2fs 会改变空闲块/inode 表填充字节，脚本层面无法归一化；发布说明已如实
   标注这一环境依赖，不再声称"跨环境确定性不变"。

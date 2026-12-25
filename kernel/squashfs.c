@@ -775,6 +775,37 @@ static int squashfs_read_superblock(struct squashfs_sb_info *sbi) {
  * metadata offset. The caller is responsible for knowing the correct
  * metadata offset for the inode.
  */
+/*
+ * FIXED (v4.15.1): P3-9 — resolve a squashfs uid/gid index through the id
+ * table (a sequence of metadata blocks holding little-endian u32 ids).
+ * Out-of-range indices fall back to root (0) instead of rejecting an image.
+ */
+static uint32_t squashfs_id_resolve(struct squashfs_sb_info *sbi,
+                                    uint16_t idx) {
+    if (!sbi) return 0;
+    if (idx >= sbi->sblk.no_ids) return 0;
+    uint64_t off = sbi->sblk.id_table_start;
+    uint32_t left = idx;
+    for (int guard = 0; guard < 4096; guard++) {
+        uint32_t usize = 0, dsize = 0;
+        uint8_t *meta = squashfs_read_metadata(sbi, off, &usize, &dsize);
+        if (!meta) break;
+        uint32_t cnt = usize / 4;
+        if (left < cnt) {
+            const uint8_t *p = meta + (size_t)left * 4;
+            uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            kfree(meta);
+            return v;
+        }
+        left -= cnt;
+        kfree(meta);
+        if (dsize == 0) break;
+        off += dsize;
+    }
+    return 0;
+}
+
 static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
                                    uint64_t inode_ref,
                                    struct squashfs_inode_info *info,
@@ -807,6 +838,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
                           ((uint16_t)inode_data[1] << 8);
     info->inode_type = inode_type;
     info->inode_ref = inode_ref;
+    info->uid_idx = 0;
+    info->gid_idx = 0;
 
     switch (inode_type) {
     case SQUASHFS_REG_TYPE: {
@@ -816,6 +849,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         }
         struct squashfs_reg_inode *ri = (struct squashfs_reg_inode *)inode_data;
         info->mode = ri->mode;
+        info->uid_idx = ri->uid;
+        info->gid_idx = ri->gid;
         info->inode_number = ri->inode_number;
         info->is_dir = 0;
         uint64_t fsize = ri->file_size;
@@ -882,6 +917,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         }
         struct squashfs_lreg_inode *lri = (struct squashfs_lreg_inode *)inode_data;
         info->mode = lri->mode;
+        info->uid_idx = lri->uid;
+        info->gid_idx = lri->gid;
         info->inode_number = lri->inode_number;
         info->is_dir = 0;
         /* FIXED (v4.6.0): RPT-§10.6 — parse the real 64-bit fields instead of
@@ -953,6 +990,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         }
         struct squashfs_dir_inode *di = (struct squashfs_dir_inode *)inode_data;
         info->mode = di->mode;
+        info->uid_idx = di->uid;
+        info->gid_idx = di->gid;
         info->inode_number = di->inode_number;
         info->start_block = di->start_block;
         info->file_size = di->file_size;
@@ -970,6 +1009,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         }
         struct squashfs_ldir_inode *ldi = (struct squashfs_ldir_inode *)inode_data;
         info->mode = ldi->mode;
+        info->uid_idx = ldi->uid;
+        info->gid_idx = ldi->gid;
         info->inode_number = ldi->inode_number;
         info->start_block = ldi->start_block;
         info->file_size = ldi->file_size;
@@ -998,6 +1039,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
             const struct squashfs_symlink_inode *si =
                 (const struct squashfs_symlink_inode *)inode_data;
             info->mode = si->base.mode;
+            info->uid_idx = si->base.uid;
+            info->gid_idx = si->base.gid;
             info->inode_number = si->base.inode_number;
             symlink_size = si->symlink_size;
             hdr_len = (uint32_t)sizeof(*si);
@@ -1009,6 +1052,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
             const struct squashfs_lsymlink_inode *lsi =
                 (const struct squashfs_lsymlink_inode *)inode_data;
             info->mode = lsi->base.mode;
+            info->uid_idx = lsi->base.uid;
+            info->gid_idx = lsi->base.gid;
             info->inode_number = lsi->base.inode_number;
             symlink_size = lsi->symlink_size;
             hdr_len = (uint32_t)sizeof(*lsi);
@@ -1062,6 +1107,8 @@ static int squashfs_read_inode_raw(struct squashfs_sb_info *sbi,
         break;
     }
 
+    info->uid = squashfs_id_resolve(sbi, info->uid_idx);
+    info->gid = squashfs_id_resolve(sbi, info->gid_idx);
     kfree(meta);
     return 0;
 }
@@ -1622,6 +1669,14 @@ static struct inode *squashfs_make_inode(struct squashfs_sb_info *sbi,
      * transferred to the inode; the VFS frees it through release_inode(). */
     inode->symlink_target = symlink_target;
     if (symlink_target) inode->size = strlen(symlink_target);
+    /*
+     * FIXED (v4.15.1): P3-9 — propagate the image's permission bits and
+     * ownership.  squashfs_make_inode left mode/uid/gid zero, so every file
+     * on a read-only volume looked like the VFS default 0644/0755 root-owned.
+     */
+    inode->mode = (int)(info->mode & 0x0FFFu);
+    inode->uid  = (int)info->uid;
+    inode->gid  = (int)info->gid;
 
     if (info->is_dir) {
         inode->ops    = &squashfs_dir_ops;

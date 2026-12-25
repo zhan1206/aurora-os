@@ -1562,17 +1562,20 @@ int module_unload(const char *name) {
                 m->deps[j] = m->deps[j + 1];
             }
             m->num_deps--;
-            /* Free the dep name if it exists */
+            /* Free the dep name if it exists.
+             * FIXED (v4.15.1): P3-2 — m->num_deps was already decremented,
+             * so the OLD last index is the NEW count (num_deps).  The shift
+             * loop must copy up to that last valid index (j < num_deps, NOT
+             * num_deps-1) and only then NULL the vacated slot at
+             * dep_names[num_deps].  The old code shifted one element short
+             * and wrote NULL over dep_names[num_deps-1] — the last valid
+             * name — so names were progressively lost after every unload. */
             if (m->dep_names && m->dep_names[i]) {
                 kfree(m->dep_names[i]);
-                /* Shift remaining dep_names: stop at num_deps-1 to avoid
-                 * reading dep_names[j+1] past the array. */
-                for (int j = i; j < m->num_deps - 1; j++) {
+                for (int j = i; j < m->num_deps; j++) {
                     m->dep_names[j] = m->dep_names[j + 1];
                 }
-                if (m->num_deps > 0) {
-                    m->dep_names[m->num_deps - 1] = NULL;
-                }
+                m->dep_names[m->num_deps] = NULL;
             }
             break;
         }

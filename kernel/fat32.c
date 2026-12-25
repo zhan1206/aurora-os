@@ -60,6 +60,13 @@ static struct file_ops fat32_dir_ops;
 /* Forward declaration needed by fat32_next_cluster_safe (defined below) */
 static uint32_t fat32_get_cluster(struct fat32_sb_info *sbi, uint32_t cluster);
 
+/* FIXED (v4.15.1): P1-B — live-inode registry helpers (defined below). */
+static void fat32_live_add(struct fat32_inode_info *info);
+static void fat32_live_remove(struct fat32_inode_info *info);
+static struct fat32_inode_info *fat32_live_find_slot(uint32_t entry_cluster,
+                                                     uint32_t entry_offset);
+static void fat32_unlinked_release_locked(struct fat32_inode_info *info);
+
 /*
  * FIXED (v4.1.8): Safe FAT chain traversal with loop counter.
  * Returns the next cluster, or FAT32_CLUSTER_EOC_MAX on error/end.
@@ -1740,6 +1747,20 @@ int fat32_rmdir(struct fat32_sb_info *sbi, uint32_t parent_cluster,
     }
     kfree(cluster_buf);
 
+    /* FIXED (v4.15.1): P1-B — POSIX unlink-while-open for directories: if a
+     * live inode object was loaded from this slot and is still open (an open
+     * dirfd), keep the chain allocated and let fat32_file_close() release it
+     * when the last descriptor goes away. */
+    {
+        struct fat32_inode_info *live =
+            fat32_live_find_slot(entry_cluster, entry_offset);
+        if (live) {
+            live->unlinked = 1;
+            if (live->owner) live->owner->nlink = 0;
+            if (live->open_refs > 0) return 0;   /* close releases the chain */
+        }
+    }
+
     /* Free the directory's cluster chain only after the entry is gone. */
     fat32_free_cluster_chain(sbi, found_cluster);
     return 0;
@@ -1754,6 +1775,71 @@ int fat32_rmdir(struct fat32_sb_info *sbi, uint32_t parent_cluster,
  */
 uint32_t fat32_alloc_cluster(struct fat32_sb_info *sbi) {
     return fat32_find_free_cluster(sbi);
+}
+
+/* ================================================================
+ * FIXED (v4.15.1): P1-B — live-inode registry for unlink-while-open.
+ *
+ * This driver has no inode cache: every lookup builds a fresh inode object.
+ * To find (under fat32_dir_lock) the inode that an open descriptor still
+ * holds when its directory entry is about to be removed, every live
+ * fat32_inode_info is linked here.  Matching is by the directory slot it was
+ * loaded from (parent_cluster = cluster holding the entry, dir_entry_offset =
+ * byte offset of the 8.3 record), which is unique for that entry.
+ * fat32_live_lock only guards the list links, open_refs and unlinked; it is
+ * never held across I/O.
+ * ================================================================ */
+static spinlock_t fat32_live_lock = { 0 };
+static struct fat32_inode_info *fat32_live_list = NULL;
+static int fat32_take_size_dirty(struct fat32_inode_info *info);
+
+static void fat32_live_add(struct fat32_inode_info *info) {
+    if (!info) return;
+    spin_lock(&fat32_live_lock);
+    info->live_next = fat32_live_list;
+    fat32_live_list = info;
+    spin_unlock(&fat32_live_lock);
+}
+
+static void fat32_live_remove(struct fat32_inode_info *info) {
+    if (!info) return;
+    spin_lock(&fat32_live_lock);
+    struct fat32_inode_info **pp = &fat32_live_list;
+    while (*pp) {
+        if (*pp == info) { *pp = info->live_next; info->live_next = NULL; break; }
+        pp = &(*pp)->live_next;
+    }
+    spin_unlock(&fat32_live_lock);
+}
+
+/* Find the live inode object loaded from directory slot (cluster, offset). */
+static struct fat32_inode_info *fat32_live_find_slot(uint32_t entry_cluster,
+                                                     uint32_t entry_offset) {
+    struct fat32_inode_info *found = NULL;
+    spin_lock(&fat32_live_lock);
+    for (struct fat32_inode_info *p = fat32_live_list; p; p = p->live_next) {
+        if (p->parent_cluster == entry_cluster &&
+            p->dir_entry_offset == entry_offset) { found = p; break; }
+    }
+    spin_unlock(&fat32_live_lock);
+    return found;
+}
+
+/*
+ * FIXED (v4.15.1): P1-B — perform the deferred release of an inode that was
+ * unlinked while open.  Called from fat32_file_close with fat32_dir_lock
+ * held, once the last open file object is gone.  Clears its dirty-size slot
+ * state implicitly (the inode is being deleted) and returns its cluster chain
+ * to the FAT.
+ */
+static void fat32_unlinked_release_locked(struct fat32_inode_info *info) {
+    if (!info || !info->sbi) return;
+    if (fat32_cluster_ok(info->sbi, info->first_cluster)) {
+        fat32_free_cluster_chain(info->sbi, info->first_cluster);
+    }
+    info->first_cluster = 0;
+    info->file_size = 0;
+    (void)fat32_take_size_dirty(info);
 }
 
 /* ================================================================
@@ -1807,6 +1893,19 @@ static struct inode *fat32_make_inode(struct fat32_sb_info *sbi,
     inode->priv   = info;
     inode->dentry = dentry;
     inode->size   = (size_t)file_size;
+    info->owner   = inode;             /* FIXED (v4.15.1): P1-B */
+    fat32_live_add(info);              /* FIXED (v4.15.1): P1-B */
+
+    /*
+     * FIXED (v4.15.1): P3-8 — derive permissions from the FAT attributes
+     * instead of leaving mode 0 (the VFS then applied 0644/0755 defaults to
+     * everything).  ATTR_READ_ONLY removes the write bits.  FAT stores no
+     * uid/gid, so ownership stays root (memset above). */
+    {
+        int base = is_dir ? 0755 : 0644;
+        if (attr & ATTR_READ_ONLY) base &= ~0222;
+        inode->mode = base;
+    }
 
     if (is_dir) {
         inode->ops    = &fat32_dir_ops;
@@ -1830,6 +1929,20 @@ static struct inode *fat32_make_inode(struct fat32_sb_info *sbi,
 static int fat32_file_open(struct inode *inode, struct file *filp) {
     (void)filp;
     if (!inode || !inode->priv) return -EINVAL;
+    /*
+     * FIXED (v4.15.1): P1-B — take an open reference under fat32_dir_lock so
+     * unlink() either sees it (and defers the chain release) or has already
+     * marked the inode unlinked (and this open fails with ENOENT instead of
+     * attaching to a deleted file whose clusters may be gone).
+     */
+    struct fat32_inode_info *info = (struct fat32_inode_info *)inode->priv;
+    fat32_dir_lock_acq();
+    if (info->unlinked) {
+        fat32_dir_lock_rel();
+        return -ENOENT;
+    }
+    info->open_refs++;
+    fat32_dir_lock_rel();
     return 0;
 }
 
@@ -1840,9 +1953,10 @@ static int fat32_file_open(struct inode *inode, struct file *filp) {
  * that returned an offset outside the cluster made file_write corrupt an
  * arbitrary sector inside the parent cluster.
  */
-static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
-                                 struct fat32_inode_info *info,
-                                 uint32_t file_size, uint32_t first_cluster) {
+static int fat32_store_dir_entry_ex(struct fat32_sb_info *sbi,
+                                    struct fat32_inode_info *info,
+                                    uint32_t file_size, uint32_t first_cluster,
+                                    int set_cluster) {
     if (!sbi || !info) return -EINVAL;
     if (!fat32_cluster_ok(sbi, info->parent_cluster)) return -EIO;
     uint32_t cluster_size = sbi->cluster_size;
@@ -1873,7 +1987,9 @@ static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
     }
 
     de->file_size = file_size;
-    if (first_cluster != 0) {
+    if (set_cluster) {
+        /* FIXED (v4.15.1): P1-H — callers that truncate must be able to
+         * write an EMPTY chain (first_cluster == 0) back into the entry. */
         de->first_cluster_high = (uint16_t)(first_cluster >> 16);
         de->first_cluster_low  = (uint16_t)(first_cluster & 0xFFFF);
     }
@@ -1882,6 +1998,15 @@ static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
     fat32_dir_lock_rel();
     kfree(dir_buf);
     return rc;
+}
+
+static int fat32_store_dir_entry(struct fat32_sb_info *sbi,
+                                 struct fat32_inode_info *info,
+                                 uint32_t file_size, uint32_t first_cluster) {
+    /* first_cluster == 0 means "keep the cluster field as it is" for the
+     * historical callers (size-only updates). */
+    return fat32_store_dir_entry_ex(sbi, info, file_size, first_cluster,
+                                    first_cluster != 0);
 }
 
 static ssize_t fat32_file_read(struct file *filp, void *buf, size_t count,
@@ -1990,7 +2115,11 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
             fat32_inode_io_unlock(info);
             return -ENOSPC;
         }
-        if (fat32_store_dir_entry(sbi, info, info->file_size, nc) < 0) {
+        /* FIXED (v4.15.1): P1-B — an unlinked-but-open file has no directory
+         * entry left to update; its new chain head lives only in the inode
+         * cache and is freed at the last close. */
+        if (!info->unlinked &&
+            fat32_store_dir_entry(sbi, info, info->file_size, nc) < 0) {
             fat32_free_cluster_chain(sbi, nc);
             fat32_inode_io_unlock(info);
             return -EIO;
@@ -2007,8 +2136,11 @@ static ssize_t fat32_file_write(struct file *filp, const void *buf, size_t count
         info->file_size = (uint32_t)new_size;
         filp->inode->size = (size_t)new_size;
 
-        /* Bug #20: Update the directory entry with the new file size. */
-        if (fat32_store_dir_entry(sbi, info, (uint32_t)new_size, 0) < 0) {
+        /* Bug #20: Update the directory entry with the new file size.
+         * FIXED (v4.15.1): P1-B — skipped for a file unlinked while open
+         * (the slot is erased; writing it would corrupt a reused slot). */
+        if (!info->unlinked &&
+            fat32_store_dir_entry(sbi, info, (uint32_t)new_size, 0) < 0) {
             /* FIXED (v4.11.0): P2-38 — do not lose this: retry at close. */
             log_printf(LOG_LEVEL_WARN,
                        "fat32: could not persist file size for inode (parent=%u off=%u); "
@@ -2025,10 +2157,25 @@ static int fat32_file_close(struct inode *inode, struct file *filp) {
     (void)filp;
     if (!inode || !inode->priv) return 0;
     struct fat32_inode_info *info = (struct fat32_inode_info *)inode->priv;
+    /*
+     * FIXED (v4.15.1): P1-B — drop this open file's reference.  If the file
+     * was unlinked while open, the LAST close releases its cluster chain
+     * (the directory entry is already deleted, so there is no size to
+     * persist and the retry below is skipped).
+     */
+    fat32_dir_lock_acq();
+    if (info->open_refs > 0) info->open_refs--;
+    if (info->unlinked && info->open_refs == 0) {
+        fat32_unlinked_release_locked(info);
+        fat32_dir_lock_rel();
+        return 0;
+    }
+    fat32_dir_lock_rel();
+
     /* FIXED (v4.11.0): P2-38 — retry the directory-entry size persist that a
      * previous write could not complete, so a transient I/O error does not
      * leave the on-disk size permanently stale. */
-    if (fat32_take_size_dirty(info)) {
+    if (!info->unlinked && fat32_take_size_dirty(info)) {
         if (fat32_store_dir_entry(info->sbi, info, info->file_size, 0) < 0) {
             log_printf(LOG_LEVEL_ERR,
                        "fat32: file size still not persisted at close "
@@ -2038,6 +2185,214 @@ static int fat32_file_close(struct inode *inode, struct file *filp) {
             return -EIO;
         }
     }
+    return 0;
+}
+
+/*
+ * FIXED (v4.15.1): P1-H — real truncate for FAT32.
+ *
+ * O_TRUNC (and ftruncate to 0) used to be silently ignored: sys_open only
+ * calls ->truncate when the filesystem provides one, and fat32_file_ops had
+ * none.  After `root=fat32` (or on a mounted FAT volume) `echo x > bigfile`
+ * therefore overwrote only the first bytes and left the old tail in place —
+ * wrong data plus information exposure.  The file's whole cluster chain is
+ * now returned to the FAT and the directory entry is rewritten with size 0
+ * and first_cluster 0 (entry first, chain second, so a crash in between
+ * leaks clusters instead of leaving a live entry pointing at freed data).
+ */
+static int fat32_file_truncate(struct inode *inode) {
+    if (!inode || !inode->priv) return -EINVAL;
+    if (inode->is_dir) return -EISDIR;
+    struct fat32_inode_info *info = (struct fat32_inode_info *)inode->priv;
+    struct fat32_sb_info *sbi = info->sbi;
+    if (!sbi) return -EINVAL;
+
+    fat32_inode_io_lock(info);
+    uint32_t old_first = info->first_cluster;
+    if (!info->unlinked) {
+        if (fat32_store_dir_entry_ex(sbi, info, 0, 0, 1) < 0) {
+            fat32_inode_io_unlock(info);
+            return -EIO;
+        }
+    }
+    info->first_cluster = 0;
+    info->file_size = 0;
+    inode->size = 0;
+    (void)fat32_take_size_dirty(info);
+    if (fat32_cluster_ok(sbi, old_first)) {
+        fat32_free_cluster_chain(sbi, old_first);
+    }
+    fat32_inode_io_unlock(info);
+    return 0;
+}
+
+/*
+ * FIXED (v4.15.1): P2-9 — real FAT32 truncate to an arbitrary length.
+ *
+ * Without a truncate_size op, ftruncate(fd, len) with len != 0 fell through
+ * sys_ftruncate's generic branch and only changed inode->size in memory
+ * (stat() lied, reads kept returning the old size/data until the dentry was
+ * evicted).  This implements the real resize:
+ *   - shrink: clusters past ceil(len / cluster_size) are returned to the
+ *     FAT, the new last cluster is terminated, and bytes beyond len within
+ *     that cluster are zeroed (so a later growth cannot expose old data);
+ *   - grow: the chain is extended with zero-filled clusters, and the
+ *     directory entry is rewritten with the new size and first cluster.
+ * Runs under the per-inode I/O lock; the directory entry is updated last.
+ */
+static int fat32_truncate_to(struct inode *inode, uint64_t size) {
+    if (!inode || !inode->priv) return -EINVAL;
+    if (inode->is_dir) return -EISDIR;
+    if (size > (uint64_t)UINT32_MAX) return -EFBIG;
+
+    struct fat32_inode_info *info = (struct fat32_inode_info *)inode->priv;
+    struct fat32_sb_info *sbi = info->sbi;
+    if (!sbi) return -EINVAL;
+    uint32_t cs = sbi->cluster_size;
+    uint32_t new_size = (uint32_t)size;
+
+    fat32_inode_io_lock(info);
+
+    /* Walk the current chain (bounded by the volume size). */
+    uint32_t nclusters = 0, last = 0;
+    if (fat32_cluster_ok(sbi, info->first_cluster)) {
+        uint32_t c = info->first_cluster;
+        while (fat32_cluster_ok(sbi, c) && nclusters <= sbi->total_clusters) {
+            last = c;
+            nclusters++;
+            uint32_t nx = fat32_get_cluster(sbi, c);
+            if (!fat32_cluster_ok(sbi, nx)) break;
+            c = nx;
+        }
+    }
+    uint32_t need = (new_size + cs - 1) / cs;
+
+    if (need < nclusters) {
+        /* Shrink: detach / free the tail [need, nclusters). */
+        uint32_t new_last = 0, tail_head = 0;
+        uint32_t c = info->first_cluster;
+        for (uint32_t i = 0; i < nclusters && fat32_cluster_ok(sbi, c); i++) {
+            if (i == need) tail_head = c;
+            if (i + 1 == need) new_last = c;
+            uint32_t nx = fat32_get_cluster(sbi, c);
+            if (!fat32_cluster_ok(sbi, nx)) break;
+            c = nx;
+        }
+        if (need == 0) {
+            tail_head = info->first_cluster;
+            info->first_cluster = 0;
+        } else if (new_last) {
+            fat32_set_cluster(sbi, new_last, FAT32_CLUSTER_EOC_MAX);
+        }
+        if (tail_head) fat32_free_cluster_chain(sbi, tail_head);
+    } else if (need > nclusters) {
+        /* Grow: extend with zero-filled clusters (sparse tail). */
+        uint32_t cur_last = last;
+        if (!fat32_cluster_ok(sbi, info->first_cluster)) {
+            uint32_t nc = fat32_find_free_cluster(sbi);
+            if (nc == 0) { fat32_inode_io_unlock(info); return -ENOSPC; }
+            uint8_t *zb = (uint8_t *)kmalloc(cs);
+            if (!zb) { fat32_free_cluster_chain(sbi, nc); fat32_inode_io_unlock(info); return -ENOMEM; }
+            memset(zb, 0, cs);
+            (void)write_cluster(sbi, nc, zb);
+            kfree(zb);
+            info->first_cluster = nc;
+            cur_last = nc;
+            nclusters = 1;
+        }
+        while (nclusters < need) {
+            uint32_t nc = fat32_append_cluster(sbi, cur_last);
+            if (nc == 0) {
+                /* Out of space: keep the clusters already linked (the file
+                 * size stays unchanged, so they are just unused slack). */
+                fat32_inode_io_unlock(info);
+                return -ENOSPC;
+            }
+            uint8_t *zb = (uint8_t *)kmalloc(cs);
+            if (zb) {
+                memset(zb, 0, cs);
+                (void)write_cluster(sbi, nc, zb);
+                kfree(zb);
+            }
+            cur_last = nc;
+            nclusters++;
+        }
+    }
+
+    /* Zero bytes beyond new_size in the last cluster (if partial). */
+    if (need > 0 && (new_size % cs) != 0) {
+        uint32_t c = info->first_cluster;
+        for (uint32_t i = 0; i + 1 < need && fat32_cluster_ok(sbi, c); i++) {
+            uint32_t nx = fat32_get_cluster(sbi, c);
+            if (!fat32_cluster_ok(sbi, nx)) { c = 0; break; }
+            c = nx;
+        }
+        if (fat32_cluster_ok(sbi, c)) {
+            uint8_t *buf = (uint8_t *)kmalloc(cs);
+            if (buf) {
+                if (read_cluster(sbi, c, buf) == 0) {
+                    uint32_t off = new_size % cs;
+                    memset(buf + off, 0, cs - off);
+                    (void)write_cluster(sbi, c, buf);
+                }
+                kfree(buf);
+            }
+        }
+    }
+
+    info->file_size = new_size;
+    inode->size = (size_t)new_size;
+    (void)fat32_take_size_dirty(info);
+    if (!info->unlinked) {
+        if (fat32_store_dir_entry_ex(sbi, info, new_size,
+                                     info->first_cluster, 1) < 0) {
+            fat32_inode_io_unlock(info);
+            return -EIO;
+        }
+    }
+    fat32_inode_io_unlock(info);
+    return 0;
+}
+
+/* FIXED (v4.15.1): P3-8 — persist chmod on FAT as the READ_ONLY attribute
+ * (FAT has no permission bits; clearing all write bits maps to ATTR_READ_ONLY,
+ * any write bit clears it).  Ownership has no on-disk representation. */
+static int fat32_file_chmod(struct inode *inode, int mode) {
+    if (!inode || !inode->priv) return -EINVAL;
+    struct fat32_inode_info *info = (struct fat32_inode_info *)inode->priv;
+    struct fat32_sb_info *sbi = info->sbi;
+    if (!sbi) return -EINVAL;
+    int ro = ((mode & 0222) == 0) ? 1 : 0;
+    if (!info->unlinked) {
+        uint32_t cs = sbi->cluster_size;
+        if (!fat32_cluster_ok(sbi, info->parent_cluster) ||
+            info->dir_entry_offset > cs - sizeof(struct fat32_dir_entry))
+            return -EIO;
+        int rc = -ENOMEM;
+        uint8_t *buf = (uint8_t *)kmalloc(cs);
+        if (buf) {
+            fat32_dir_lock_acq();
+            if (read_cluster(sbi, info->parent_cluster, buf) < 0) {
+                rc = -EIO;
+            } else {
+                struct fat32_dir_entry *de =
+                    (struct fat32_dir_entry *)(buf + info->dir_entry_offset);
+                if (de->name[0] == 0x00 || de->name[0] == 0xE5 ||
+                    de->attr == ATTR_LFN) {
+                    rc = -EIO;
+                } else {
+                    if (ro) de->attr |= ATTR_READ_ONLY;
+                    else    de->attr &= (uint8_t)~ATTR_READ_ONLY;
+                    rc = write_cluster(sbi, info->parent_cluster, buf) < 0 ? -EIO : 0;
+                    if (rc == 0) info->attributes = de->attr;
+                }
+            }
+            fat32_dir_lock_rel();
+            kfree(buf);
+        }
+        if (rc < 0) return rc;
+    }
+    inode->mode = mode & 0777;
     return 0;
 }
 
@@ -2124,17 +2479,18 @@ static int fat32_dir_create(struct inode *dir, const char *name, int flags) {
         return -EEXIST;
     }
 
-    /* Allocate a new cluster for the file */
-    uint32_t new_cluster = fat32_find_free_cluster(sbi);
-    if (new_cluster == 0) {
-        fat32_dir_lock_rel();
-        return -ENOSPC;
-    }
+    /*
+     * FIXED (v4.15.1): P3-7 — a freshly created EMPTY file must have
+     * first_cluster == 0.  The old code always allocated one cluster up
+     * front, so every zero-byte file wasted a cluster and failed fsck.fat
+     * ("size is 0 but cluster is not free/zero").  The first write path
+     * (fat32_file_write) allocates the initial cluster on demand.
+     */
+    /* new_cluster stays 0: no cluster is allocated for an empty file. */
 
     /* Find a free slot in the directory */
     int entries_needed = fat32_entries_for_name(name);
     if (entries_needed < 1) {
-        fat32_free_cluster_chain(sbi, new_cluster);
         fat32_dir_lock_rel();
         return -ENAMETOOLONG;
     }
@@ -2143,17 +2499,15 @@ static int fat32_dir_create(struct inode *dir, const char *name, int flags) {
                                (uint32_t)entries_needed,
                                &target_cluster, &target_offset);
     if (ret < 0) {
-        fat32_free_cluster_chain(sbi, new_cluster);
         fat32_dir_lock_rel();
         return ret;
     }
 
-    /* Write the LFN + 8.3 entry */
+    /* Write the LFN + 8.3 entry (first_cluster = 0: empty file) */
     uint8_t entry_attr = ATTR_ARCHIVE;
     ret = fat32_write_lfn(sbi, target_cluster, target_offset, name,
-                          entry_attr, new_cluster, 0);
+                          entry_attr, 0, 0);
     if (ret < 0) {
-        fat32_free_cluster_chain(sbi, new_cluster);
         fat32_dir_lock_rel();
         return ret;
     }
@@ -2269,6 +2623,28 @@ static int fat32_dir_unlink(struct inode *dir, const char *name) {
         return -EIO;
     }
     kfree(cluster_buf);
+
+    /* FIXED (v4.15.1): P1-B — POSIX unlink-while-open: never return the
+     * cluster chain to the FAT while an open descriptor still references the
+     * file.  The old code freed it unconditionally, so the next create()
+     * reused the clusters and the lingering fd's I/O crossed into the new
+     * file (and its directory-entry size updates hit the deleted slot).
+     * With a live open inode we only mark it unlinked; the chain is freed in
+     * fat32_file_close() when the last open goes away.  An inode object that
+     * exists but is closed is marked too (so a racing open fails with
+     * ENOENT) and the chain can be freed right away. */
+    {
+        struct fat32_inode_info *live =
+            fat32_live_find_slot(entry_cluster, entry_offset);
+        if (live) {
+            live->unlinked = 1;
+            if (live->owner) live->owner->nlink = 0;
+            if (live->open_refs > 0) {
+                fat32_dir_lock_rel();
+                return 0;
+            }
+        }
+    }
 
     /* Free the data chain only after the directory entry is gone. */
     fat32_free_cluster_chain(sbi, found_cluster);
@@ -2422,16 +2798,38 @@ static ssize_t fat32_dir_read(struct file *filp, void *buf, size_t count,
     return (ssize_t)used;
 }
 
+/*
+ * FIXED (v4.15.1): P1-B — container release for FAT32 inodes (mirrors what
+ * the VFS generic fallback did, plus taking the inode out of the live
+ * registry).  Called by vfs_iput() when the last reference is gone.
+ */
+static void fat32_release_inode(struct inode *inode) {
+    if (!inode) return;
+    if (inode->priv) {
+        struct fat32_inode_info *info = (struct fat32_inode_info *)inode->priv;
+        fat32_live_remove(info);
+        kfree(info);
+        inode->priv = NULL;
+    }
+    if (inode->symlink_target) kfree(inode->symlink_target);
+    if (inode->name) kfree((void *)inode->name);
+    if (inode->heap_allocated) kfree(inode);
+}
+
 static struct file_ops fat32_file_ops = {
     .open   = fat32_file_open,
     .read   = fat32_file_read,
     .write  = fat32_file_write,
     .close  = fat32_file_close,
+    .truncate = fat32_file_truncate,   /* FIXED (v4.15.1): P1-H */
+    .truncate_size = fat32_truncate_to, /* FIXED (v4.15.1): P2-9 */
+    .chmod  = fat32_file_chmod,        /* FIXED (v4.15.1): P3-8 */
     .lookup = NULL,
     .create = NULL,
     .mkdir  = NULL,
     .rmdir  = NULL,
     .unlink = NULL,
+    .release_inode = fat32_release_inode,
 };
 
 static struct file_ops fat32_dir_ops = {
@@ -2444,6 +2842,8 @@ static struct file_ops fat32_dir_ops = {
     .mkdir  = fat32_dir_mkdir,
     .rmdir  = fat32_dir_rmdir,
     .unlink = fat32_dir_unlink,
+    .chmod  = fat32_file_chmod,        /* FIXED (v4.15.1): P3-8 */
+    .release_inode = fat32_release_inode,
 };
 
 /* ================================================================

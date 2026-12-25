@@ -175,6 +175,23 @@ struct fat32_inode_info {
      * still turned contention into a busy spin.  sleep_mutex_t parks the
      * writer in the scheduler instead. */
     sleep_mutex_t write_lock;
+    /*
+     * FIXED (v4.15.1): P1-B — POSIX unlink-while-open (see ext2.c P0-B for
+     * the same class).  unlink()/rmdir() used to return the file's whole
+     * cluster chain to the FAT immediately even while an open descriptor
+     * still pointed at it; the next create() then reused those clusters and
+     * the lingering fd's writes/reads crossed into the new file.  open_refs
+     * counts live open file objects (bumped in fat32_file_open, dropped in
+     * fat32_file_close); `unlinked` marks an entry whose directory slot is
+     * already deleted (0xE5) while its chain stays allocated until the last
+     * close releases it.  The live registry (`live_next`) lets unlink find
+     * the inode object for a directory slot, because this driver builds a
+     * fresh inode per lookup and keeps no (dev,ino) cache.
+     */
+    int open_refs;
+    int unlinked;
+    struct inode *owner;
+    struct fat32_inode_info *live_next;
 };
 
 /* ================================================================

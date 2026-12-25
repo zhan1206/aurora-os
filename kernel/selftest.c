@@ -2870,6 +2870,9 @@ static void test_ext2_write(void) {
         else TEST_FAIL("ext2: rmdir testdir");
     } else TEST_FAIL("ext2: no rmdir op");
 
+    /* FIXED (v4.15.1): P3-15 — unmount the private test filesystem instead
+     * of leaking its super_block/sbi/root inode on every boot. */
+    ext2_unmount(sb);
     kfree(priv);
     kfree(bdev);
     kfree(buf);

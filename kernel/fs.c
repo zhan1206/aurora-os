@@ -160,6 +160,27 @@ static void fs_mount_pseudo_fs(const char *root_label) {
     }
 }
 
+/*
+ * FIXED (v4.15.1): P3-14 — resolve "/" to the block device backing the
+ * mounted root filesystem (ext2 and fat32 roots only; a ramfs root has no
+ * device).  ext2_sb_info / fat32_sb_info both store their bdev pointer; the
+ * fat32 copy is reached through include/fat32.h, the ext2 one through the
+ * root sb_data layout defined in ext2.c (bdev is the first member). */
+struct block_device *fs_get_root_bdev(void) {
+    if (g_ext2_root_bdev) return g_ext2_root_bdev;
+    struct super_block *root = vfs_get_root_sb();
+    if (!root || !root->sb_data || !root->fs_name) return NULL;
+    if (strcmp(root->fs_name, "fat32") == 0) {
+        struct fat32_sb_info *f = (struct fat32_sb_info *)root->sb_data;
+        return f ? f->bdev : NULL;
+    }
+    if (strcmp(root->fs_name, "ext2") == 0) {
+        /* struct ext2_sb_info begins with struct block_device *bdev. */
+        return *(struct block_device **)root->sb_data;
+    }
+    return NULL;
+}
+
 /* ================================================================
  * S5: mount the ext2 root disk (root=ext2).
  *

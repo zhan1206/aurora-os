@@ -179,7 +179,7 @@ jobs:
       # ── Upload ISO artifact (14-day retention) ───────────────────
       - name: Upload ISO artifact
         if: ${{ success() && github.event.inputs.upload-artifacts != 'false' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac8346aee5186596b7bcd9efc5443  # v4.4.3
         with:
           name: aurora-os-daily-${{ matrix.build-type }}-${{ steps.date.outputs.date }}
           path: os.iso
@@ -187,7 +187,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac8346aee5186596b7bcd9efc5443  # v4.4.3
         with:
           name: test-results-daily-${{ matrix.build-type }}-${{ steps.date.outputs.date }}
           path: test-results.xml
@@ -195,7 +195,7 @@ jobs:
 
       - name: Upload QEMU output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac8346aee5186596b7bcd9efc5443  # v4.4.3
         with:
           name: qemu-output-daily-${{ matrix.build-type }}-${{ steps.date.outputs.date }}
           path: qemu_output.log

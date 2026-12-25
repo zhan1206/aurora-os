@@ -255,9 +255,17 @@ static int ipv4_fragment_and_send(struct net_if *iface, uint8_t *packet,
         /* Copy fragment data */
         memcpy(frag_pkt + hdr_len, packet + hdr_len + offset, frag_len);
 
-        /* Send fragment */
-        ipv4_send_raw(iface, frag_pkt, hdr_len + frag_len, dst_ip, proto);
+        /*
+         * Send fragment.  FIXED (v4.15.1): P3-29 — the send result used to be
+         * discarded and the function always returned 0, so a full ARP
+         * pending queue (or transmit failure) silently lost fragments while
+         * the caller believed the datagram was sent.  Stop at the first
+         * failure and report it; earlier fragments may already be on the
+         * wire, which the peer drops at reassembly timeout.
+         */
+        int src = ipv4_send_raw(iface, frag_pkt, hdr_len + frag_len, dst_ip, proto);
         kfree(frag_pkt);
+        if (src < 0) return src;
         offset += frag_len;
     }
     return 0;

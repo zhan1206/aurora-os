@@ -254,6 +254,16 @@ long sys_read(int fd, void *buf, size_t count) {
         /* FIXED (v4.13.0): AUDIT-P0-1 — drop the reference taken by
          * fd_get_file() (pairs with the slot lookup under fd_create_lock). */
         fd_put_file(filp);
+        /*
+         * FIXED (v4.15.1): P3-5 — vfs_read() reports plain -1 for several
+         * failures without setting t_errno, and returning it raw left the
+         * previous syscall's errno in place for user space.  Normalise every
+         * failure to the kernel's -1 + t_errno convention.
+         */
+        if (r < 0) {
+            current->t_errno = (r < -1) ? (int)(-r) : EIO;
+            return -1;
+        }
         return r;
     }
 
@@ -406,6 +416,12 @@ long sys_write(int fd, const void *buf, size_t count) {
         long wr = (long)vfs_write(filp, buf, count);
         /* FIXED (v4.13.0): AUDIT-P0-1 — drop the pinned reference. */
         fd_put_file(filp);
+        /* FIXED (v4.15.1): P3-5 — see sys_read: normalise -1 / -errno and
+         * always set t_errno so user space cannot observe a stale errno. */
+        if (wr < 0) {
+            current->t_errno = (wr < -1) ? (int)(-wr) : EIO;
+            return -1;
+        }
         return wr;
     }
 
@@ -1339,12 +1355,18 @@ static void tlb_confirm_and_release(uint64_t *pa, int *count) {
         return;
     }
 
+    /*
+     * FIXED (v4.15.1): P3-19 — a still-unconfirmed batch is queued in the
+     * page-table layer's deferred-release queue (the same one map/unmap/COW
+     * use) instead of being leaked outright.  If the lagging CPUs never
+     * confirm, the queue's own bounded overflow policy still leaks safely.
+     */
+    pagetable_tlb_release_batch(pa, n, &fail);
     tlb_release_leaks += (uint64_t)n;
     if (tlb_release_leaks <= 4 || (tlb_release_leaks & 0x3F) == 0) {
         log_printf(LOG_LEVEL_WARN,
-                   "munmap: TLB full flush unconfirmed (mask=0x%x); leaking "
-                   "%d page(s) instead of freeing them below a live remote "
-                   "translation (total leaked=%llu)\n",
+                   "munmap: TLB full flush unconfirmed (mask=0x%x); queued "
+                   "%d page(s) for deferred release (total deferred=%llu)\n",
                    (unsigned)fail.mask, n,
                    (unsigned long long)tlb_release_leaks);
     }
@@ -1555,7 +1577,12 @@ static long sys_mprotect(void *addr, size_t length, int prot) {
         return -1;
     }
 
-    (void)pagetable_protect_range(current->cr3, va, va_end, new_flags);
+    /* FIXED (v4.15.1): P1-I/J — pass whether this mapping is intentionally
+     * shared (VM_SHM / MAP_SHARED) so pagetable_protect_range() knows whether
+     * granting PROT_WRITE on a multi-referenced page is legitimate or a COW
+     * break that must stay read-only until the write fault copies it. */
+    (void)pagetable_protect_range(current->cr3, va, va_end, new_flags,
+                                  vma_shared_at(current, va));
     return 0;
 }
 
@@ -1779,6 +1806,17 @@ static long sys_execve(const char *path, char *const argv[], char *const envp[])
      * child already has cr3_owned == 1 (both clone their page tables), so
      * setting it again is a no-op there. */
     current->cr3_owned = 1;
+
+    /*
+     * FIXED (v4.15.1): P3-16 — POSIX execve starts the new image with fresh
+     * process memory layout state.  The old break and mmap cursor used to
+     * survive exec: the new program inherited a brk pointing into the dead
+     * image's heap (its first sbrk/malloc operated on garbage layout) and a
+     * stale mmap_base.  Reset to the defaults create_task() uses; the newly
+     * loaded ELF's VMAs are already in place.
+     */
+    current->brk = 0x70000000ULL;
+    current->mmap_base = 0;
 
     /* FIXED (v4.11.0): §6.A — rename the process only now that the new image
      * is actually loaded.  The old code set current->name from argv[0] before
@@ -3770,22 +3808,19 @@ static long sys_poll(struct pollfd *fds, int nfds, int timeout) {
             kfds[i].revents = 0;
             if (kfds[i].fd < 0) continue;
 
-            /* fd 0 (stdin): check if console has input */
-            if (kfds[i].fd == 0) {
-                extern int console_has_input(void);
-                if (console_has_input()) {
-                    kfds[i].revents |= POLLIN;
-                    ready++;
-                }
-            } else if (kfds[i].fd > 0) {
-                /* M1: one shared probe for AF_UNIX, TCP, UDP and files, so
-                 * poll() and epoll_wait() can never disagree about a
-                 * descriptor's readiness. */
-                short rev = fd_poll_probe(kfds[i].fd, kfds[i].events);
-                if (rev) {
-                    kfds[i].revents |= rev;
-                    ready++;
-                }
+            /*
+             * FIXED (v4.15.1): P2-5 — fd 0 used to be unconditional console
+             * probing.  That ignored dup2(2) redirection: after
+             * `prog < file` (slot 0 holds a real struct file) poll([0])
+             * still reported console keyboard state instead of the file's
+             * readability.  fd_poll_probe() already special-cases slot 0 only
+             * when its entry is FD_ENTRY_FREE, so every descriptor goes
+             * through the shared probe (same rule as epoll_wait).
+             */
+            short rev = fd_poll_probe(kfds[i].fd, kfds[i].events);
+            if (rev) {
+                kfds[i].revents |= rev;
+                ready++;
             }
         }
 
@@ -4308,8 +4343,10 @@ static long sys_fchmod(int fd, int mode) {
     struct file *filp = fd_get_file(current, fd);
     if (!filp) { current->t_errno = EBADF; return -1; }
     if (!filp->inode) { fd_put_file(filp); current->t_errno = EBADF; return -1; }
-    /* FIXED (v4.13.0): AUDIT-P1-15 — owner-or-root only, like vfs_chmod(). */
-    if (current->euid != 0 && (int)current->euid != filp->inode->uid) {
+    /* FIXED (v4.13.0): AUDIT-P1-15 — owner-or-root only, like vfs_chmod().
+     * FIXED (v4.15.1): P2-10 — the filesystem identity (fsuid), not euid, is
+     * what POSIX uses for file permission decisions. */
+    if (current->fsuid != 0 && (int)current->fsuid != filp->inode->uid) {
         fd_put_file(filp);
         current->t_errno = EPERM;
         return -1;
@@ -4346,9 +4383,18 @@ static long sys_fchown(int fd, int uid, int gid) {
     }
 
     /* FIXED (v4.5.1): P0-CHOWN — actually update ownership on the fd's
-     * inode (was a no-op). */
+     * inode (was a no-op).
+     * FIXED (v4.15.1): P2-10 — persist through the filesystem callback when
+     * it has one (ext2), so the change survives dentry eviction. */
     if (uid != -1) filp->inode->uid = uid;
     if (gid != -1) filp->inode->gid = gid;
+    if (filp->inode->ops && filp->inode->ops->chown) {
+        if (filp->inode->ops->chown(filp->inode, uid, gid) < 0) {
+            fd_put_file(filp);
+            current->t_errno = EIO;
+            return -1;
+        }
+    }
     fd_put_file(filp);
     return 0;
 }
@@ -4398,9 +4444,10 @@ static long sys_ftruncate(int fd, off_t length) {
 
     /* Only root, the file owner, or CAP_CHOWN may change file contents
      * this way (this kernel has no CAP_FOWNER bit; CAP_CHOWN is the
-     * ownership authority). */
-    if (current->euid != 0 &&
-        (uint32_t)filp->inode->uid != current->euid &&
+     * ownership authority).
+     * FIXED (v4.15.1): P2-10 — owner test uses fsuid like the rest of DAC. */
+    if (current->fsuid != 0 &&
+        (uint32_t)filp->inode->uid != current->fsuid &&
         !cap_has_capability(CAP_CHOWN)) {
         fd_put_file(filp);
         current->t_errno = EACCES;
@@ -4430,6 +4477,15 @@ static long sys_ftruncate(int fd, off_t length) {
             current->t_errno = EIO;
             return -1;
         }
+    } else if (filp->inode->ops && filp->inode->ops->truncate && !filp->inode->ops->truncate_size) {
+        /* FIXED (v4.15.1): P2-9 — a filesystem that has a real truncate but
+         * no arbitrary-length resize must not silently get the memory-only
+         * size rewrite below (stat would lie and reads ignore it).  Every
+         * writable filesystem now implements truncate_size, so this is a
+         * fail-closed guard for future ones. */
+        fd_put_file(filp);
+        current->t_errno = EINVAL;
+        return -1;
     } else {
         filp->inode->size = (size_t)length;
     }
@@ -4792,6 +4848,16 @@ static long sys_brk(void *addr) {
             }
         }
         tlb_confirm_and_release(rel_pa, &rel_n);
+        /*
+         * FIXED (v4.15.1): P2-3 — trim the heap VMA on shrink like sys_sbrk
+         * does.  sys_brk used to call only vma_register_brk(), which never
+         * shrinks the node: the released tail stayed registered and could be
+         * lazily re-allocated by a later page fault, so brk() shrink did not
+         * really release the range.  Unmap the tail VMA range, then let
+         * vma_register_brk() re-extend the node to the (possibly mid-page)
+         * new break.
+         */
+        vma_unmap_range(current, unmap_start, unmap_end);
         vma_register_brk(current, new_brk, VM_READ | VM_WRITE);
     }
 
@@ -5229,7 +5295,18 @@ static long sys_fcntl(int fd, int cmd, long arg) {
             rc = filp->flags;
             break;
         case 4: /* F_SETFL — set file status flags */
-            filp->flags = (int)arg;
+            /*
+             * FIXED (v4.15.1): P1-C — only the changeable status flags may
+             * be modified.  The old code assigned the raw argument, so a
+             * descriptor opened O_RDONLY could be rewritten to O_RDWR.
+             * write() was still stopped by the fd layer's capability check,
+             * but mmap(MAP_SHARED) trusts filp->flags to decide whether a
+             * mapping may write back — so fcntl(F_SETFL, O_RDWR) +
+             * mmap(PROT_WRITE, MAP_SHARED) + munmap wrote arbitrary data
+             * into a file the caller had no write permission on (DAC
+             * bypass).  The access mode is frozen at open time.
+             */
+            filp->flags = (filp->flags & ~O_APPEND) | (int)((unsigned long)arg & O_APPEND);
             rc = 0;
             break;
         default:
@@ -5263,9 +5340,18 @@ static long k_chown(const char *kpath, int uid, int gid) {
 
     /* FIXED (v4.5.1): P0-CHOWN — actually update ownership.  -1 keeps
      * the current value (POSIX semantics); the permission checks above
-     * already ran. */
+     * already ran.
+     * FIXED (v4.15.1): P2-10 — persist through the filesystem callback
+     * (ext2 writes the on-disk i_uid/i_gid) so dentry eviction cannot
+     * revert the ownership change. */
     if (uid != -1) inode->uid = uid;
     if (gid != -1) inode->gid = gid;
+    if (inode->ops && inode->ops->chown) {
+        if (inode->ops->chown(inode, uid, gid) < 0) {
+            current->t_errno = EIO;
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -5403,6 +5489,25 @@ static long sys_setrlimit(int resource, const struct rlimit *rlim) {
         return -1;
     }
 
+    /*
+     * FIXED (v4.15.1): P3-3 — only a privileged caller may raise the hard
+     * limit (or set the soft limit above the current hard limit).  Without
+     * this check any unprivileged process could lift its own ceiling, so a
+     * lowered hard limit was no restriction at all (deviation from POSIX
+     * CAP_SYS_RESOURCE).  An unprivileged task may still lower its own
+     * hard/soft limits irreversibly.
+     */
+    {
+        int privileged = (current->euid == 0) ||
+                         cap_has_capability(CAP_CHOWN);
+        if (!privileged &&
+            (rl.rlim_max > current->rlimit_max[resource] ||
+             rl.rlim_cur > current->rlimit_max[resource])) {
+            current->t_errno = EPERM;
+            return -1;
+        }
+    }
+
     current->rlimit_cur[resource] = rl.rlim_cur;
     current->rlimit_max[resource] = rl.rlim_max;
 
@@ -5453,47 +5558,39 @@ static long sys_getrandom(void *buf, size_t buflen, unsigned int flags) {
  * ================================================================ */
 /* FIXED (v4.3.7): BUG-04 — removed 'static' to match syscall.h declaration */
 long sys_sigprocmask(int how, const uint64_t *set, uint64_t *oldset) {
+    /* FIXED (v4.15.1): P1-A — never allocate/read current->sig outside
+     * signal_lock.  The old code lazily allocated current->sig here; a
+     * signal_post() on another CPU that allocated and set a pending bit in
+     * between was overwritten by this CPU's allocation, silently dropping
+     * the signal (SIGKILL included).  User copies happen first; the mask
+     * update then runs atomically inside signal_procmask_apply(). */
     if (how < 0 || how > 2) { current->t_errno = EINVAL; return -1; }
-    if (!current->sig) {
-        current->sig = signal_alloc();
-        if (!current->sig) { current->t_errno = ENOMEM; return -1; }
-    }
 
-    uint64_t old = current->sig->blocked;
-
-    if (oldset) {
-        if (!user_addr_range_ok(oldset, sizeof(uint64_t))) {
-            current->t_errno = EFAULT; return -1;
-        }
-        if (safe_copy_to_user(oldset, &old, sizeof(uint64_t)) != 0) {
-            current->t_errno = EFAULT; return -1;
-        }
-    }
-
+    uint64_t new_set = 0;
+    int has_new = 0;
     if (set) {
-        uint64_t new_set;
         if (!user_addr_range_ok((void *)set, sizeof(uint64_t))) {
             current->t_errno = EFAULT; return -1;
         }
         if (safe_copy_from_user(&new_set, set, sizeof(uint64_t)) != 0) {
             current->t_errno = EFAULT; return -1;
         }
-
-        switch (how) {
-        case 0: /* SIG_BLOCK */
-            current->sig->blocked |= new_set;
-            break;
-        case 1: /* SIG_UNBLOCK */
-            current->sig->blocked &= ~new_set;
-            break;
-        case 2: /* SIG_SETMASK */
-            current->sig->blocked = new_set;
-            break;
-        }
-        /* SIGKILL and SIGSTOP cannot be blocked (POSIX requirement) */
-        current->sig->blocked &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
+        has_new = 1;
+    }
+    if (oldset && !user_addr_range_ok(oldset, sizeof(uint64_t))) {
+        current->t_errno = EFAULT; return -1;
     }
 
+    uint64_t old = 0;
+    if (signal_procmask_apply(how, has_new, new_set, &old) != 0) {
+        current->t_errno = ENOMEM; return -1;
+    }
+
+    if (oldset) {
+        if (safe_copy_to_user(oldset, &old, sizeof(uint64_t)) != 0) {
+            current->t_errno = EFAULT; return -1;
+        }
+    }
     return 0;
 }
 
@@ -5624,15 +5721,29 @@ long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
     int ready = 0;
 
     /* FIXED (v4.2.8): BUG-SELECT-TIMEOUT — Spin-wait with re-scan on timeout */
-    int waited = 0;
-    int timeout_ms = 0;
+    /*
+     * FIXED (v4.15.1): P2-12 — the timeout used to be a 32-bit int computed
+     * as tv_sec*1000: a timeout of tv_sec >= ~2.2e6 s overflowed to a
+     * negative number and select() returned 0 (no descriptors ready)
+     * immediately.  Use 64-bit arithmetic with a saturating clamp, and
+     * reject a negative timeval (EINVAL, POSIX).
+     */
+    int64_t waited = 0;
+    int64_t timeout_ms = 0;
     int timeout_neg = 0;
     if (timeout) {
         struct timeval tv;
         if (safe_copy_from_user(&tv, timeout, sizeof(tv)) != 0) {
             current->t_errno = EFAULT; return -1;
         }
-        timeout_ms = (int)(tv.tv_sec * 1000 + tv.tv_usec / 1000);
+        if (tv.tv_usec >= 1000000) {
+            current->t_errno = EINVAL; return -1;
+        }
+        if (tv.tv_sec > (0x7FFFFFFFFFFFFFFFULL / 2000)) {
+            timeout_ms = 0x7FFFFFFFFFFFFFFFLL;
+        } else {
+            timeout_ms = (int64_t)tv.tv_sec * 1000 + (int64_t)(tv.tv_usec / 1000);
+        }
     } else {
         timeout_neg = 1; /* NULL timeout means block indefinitely */
     }
@@ -5673,7 +5784,7 @@ long sys_select(int nfds, fd_set *readfds, fd_set *writefds,
             }
         }
 
-        if (ready > 0 || timeout_ms == 0) break;
+        if (ready > 0 || (timeout_ms == 0 && !timeout_neg)) break;
 
         if (timeout_neg || waited < timeout_ms) {
             /* Yield and retry after a short delay
@@ -7226,6 +7337,16 @@ static long sys_prlimit64(int pid, int resource,
         if (rl.rlim_cur > rl.rlim_max) {
             current->t_errno = EINVAL; return -1;
         }
+        /* FIXED (v4.15.1): P3-3 — same privilege rule as sys_setrlimit(). */
+        {
+            int privileged = (current->euid == 0) ||
+                             cap_has_capability(CAP_CHOWN);
+            if (!privileged &&
+                (rl.rlim_max > current->rlimit_max[resource] ||
+                 rl.rlim_cur > current->rlimit_max[resource])) {
+                current->t_errno = EPERM; return -1;
+            }
+        }
         current->rlimit_cur[resource] = rl.rlim_cur;
         current->rlimit_max[resource] = rl.rlim_max;
     }
@@ -7958,12 +8079,24 @@ static long sys_mincore(void *addr, size_t len, unsigned char *vec) {
         current->t_errno = EFAULT; return -1;
     }
     for (size_t off = 0; off < len; off += PAGE_SIZE) {
-        unsigned char one = 1;
-        size_t n = (len - off < PAGE_SIZE) ? (len - off) : PAGE_SIZE;
+        /*
+         * FIXED (v4.15.1): P3-17 — report real residency: 1 only for a
+         * present, user-accessible 4KB leaf PTE; 0 for swapped-out or
+         * lazily-unallocated pages; ENOMEM (POSIX) when the range touches
+         * an address not covered by any VMA.  The old stub wrote 1 for
+         * every page, telling callers that untouched mmap/brk pages and
+         * swapped-out pages were resident.
+         */
+        uint64_t va = (uint64_t)(uintptr_t)addr + off;
+        if (!vma_find(current, va)) {
+            current->t_errno = ENOMEM;
+            return -1;
+        }
+        uint64_t pte = pagetable_get_pte(current->cr3, va);
+        unsigned char one = ((pte & PTE_PRESENT) && (pte & PTE_USER)) ? 1 : 0;
         if (safe_copy_to_user(vec + off, &one, 1) != 0) {
             current->t_errno = EFAULT; return -1;
         }
-        (void)n;
     }
     return 0;
 }
@@ -8187,10 +8320,14 @@ static long sys_syslog(int type, char *buf, int len) {
      * syslog(READ_ALL) used to hand the whole buffer to any uid with no
      * credential check at all.  Same gate as /proc/kmsg: euid 0 only.
      */
-    if ((type == 2 || type == 3 || type == 4) &&
-        (!current || current->euid != 0)) {
-        current->t_errno = EPERM;
-        return -1;
+    if (type == 2 || type == 3 || type == 4) {
+        /* FIXED (v4.15.1): P3-22 — the combined guard dereferenced
+         * current->t_errno even when current was NULL. */
+        if (!current) return -1;
+        if (current->euid != 0) {
+            current->t_errno = EPERM;
+            return -1;
+        }
     }
 
     switch (type) {

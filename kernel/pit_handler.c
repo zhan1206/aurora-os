@@ -260,3 +260,81 @@ void pit_irq_c_handler(void *rsp) {
         tcp_retransmit_timer();
     }
 }
+
+/*
+ * FIXED (v4.15.1): P1-D — user-mode return checkpoint, called from
+ * irq0_handler (arch: kernel/irq_handler.S) right before the register pops
+ * and iretq, only when the interrupted context was ring 3.
+ *
+ * @f points at the saved GPR block of the IRQ frame; layout (low to high):
+ *   f[0..14]  r15 r14 r13 r12 r11 r10 r9 r8 rbp rdi rsi rdx rcx rbx rax
+ *   f[15]     RIP        f[16] CS        f[17] RFLAGS
+ *   f[18]     RSP        f[19] SS
+ *
+ * The kernel's only other signal/preemption checkpoint is the tail of
+ * syscall_trap(), which a task spinning in user space never reaches.  Here
+ * the IRQ frame is published as current->current_tf so check_signals() can
+ * do its normal work (default action = termination through
+ * do_exit_current(); a user handler redirects RIP/RSP/RDI in the copy,
+ * which is written back into the real iret frame).  Afterwards a pending
+ * reschedule is honoured; schedule() switches stacks and, when this task
+ * is resumed later, returns into this hook and the iretq completes
+ * normally.  Interrupts are disabled throughout (interrupt gate), which is
+ * the state schedule() saves and restores per task.
+ */
+void pit_user_return_hook(uint64_t *f) {
+    if (!current || !f) return;
+    if (current->state != TASK_RUNNING) return;
+
+    struct trapframe tf;
+    tf.rsp = f[18];
+    tf.rip = f[15];
+    tf.rax = f[14];
+    tf.rcx = f[15];          /* syscall convention: rcx mirrors rip */
+    tf.rdx = f[11];
+    tf.rdi = f[9];
+    tf.rsi = f[10];
+    tf.r8  = f[7];
+    tf.r9  = f[6];
+    tf.r10 = f[5];
+    tf.r11 = f[17];          /* syscall convention: r11 mirrors RFLAGS */
+    tf.r12 = f[3];
+    tf.r13 = f[2];
+    tf.r14 = f[1];
+    tf.r15 = f[0];
+    tf.rbx = f[13];
+    tf.rbp = f[8];
+
+    struct trapframe *saved_tf = current->current_tf;
+    current->current_tf = &tf;
+    check_signals();
+    /* Reaching here means the task survived signal delivery (termination
+     * switched away inside do_exit_current and never returns). */
+    current->current_tf = saved_tf;
+
+    /* Write the (possibly redirected) context back into the iret frame. */
+    f[0]  = tf.r15;
+    f[1]  = tf.r14;
+    f[2]  = tf.r13;
+    f[3]  = tf.r12;
+    /* f[4] holds the user R11 GPR, which the syscall-convention tf.r11 slot
+     * was borrowed for RFLAGS; leave it untouched. */
+    f[5]  = tf.r10;
+    f[6]  = tf.r9;
+    f[7]  = tf.r8;
+    f[8]  = tf.rbp;
+    f[9]  = tf.rdi;
+    f[10] = tf.rsi;
+    f[11] = tf.rdx;
+    f[12] = tf.rcx;
+    f[13] = tf.rbx;
+    f[14] = tf.rax;
+    f[15] = tf.rip;
+    f[17] = (tf.r11 & 0x3F0CF7ULL) | 0x200ULL;   /* clean IOPL/NT/TF/AC, IF=1 */
+    f[18] = tf.rsp;
+
+    /* Preemption checkpoint: the timer tick set need_resched on this CPU. */
+    if (current->preempt_count == 0) {
+        check_resched();
+    }
+}

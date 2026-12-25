@@ -115,4 +115,5 @@ check:
 
 clean:
 	rm -f hello shell syscall_test fault_test stub_test mstress pthread_test \
-	      libdyn.so dynhello cat echo ls ld-so/ld.so ld-so/ld-so.o
+	      libdyn.so dynhello cat echo ls edit \
+	      ld-so/ld.so ld-so/ld-so.o

@@ -70,7 +70,7 @@ mformat -F -C -i "$IMG" -T 1048576 -c 64 :: >"$WORK/mformat.log" 2>&1 || {
 info "booting and writing 200 MiB, then killing QEMU (power loss)"
 python3 scripts/interactive_shell_test.py \
     --accel "$SHELL_ACCEL" --boot-timeout "$TIMEOUT" --cmd-timeout "$TIMEOUT" \
-    --total-timeout "$TIMEOUT" \
+    --total-timeout "$TIMEOUT" --user root --password aurora \
     --qemu-arg=-boot --qemu-arg=order=d \
     --drive "file=$IMG,format=raw,if=virtio,cache=none" \
     --cmd "bigwrite /BIG.BIN 200" \
@@ -97,7 +97,7 @@ grep -aq "matches the bigwrite pattern" "$WORK/fsck.log" \
 info "rebooting the image and reading the file back inside the guest"
 python3 scripts/interactive_shell_test.py \
     --accel "$SHELL_ACCEL" --boot-timeout "$TIMEOUT" --cmd-timeout "$TIMEOUT" \
-    --total-timeout "$TIMEOUT" \
+    --total-timeout "$TIMEOUT" --user root --password aurora \
     --qemu-arg=-boot --qemu-arg=order=d \
     --drive "file=$IMG,format=raw,if=virtio,cache=none" \
     --cmd "bigread /BIG.BIN 200" \

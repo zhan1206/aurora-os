@@ -58,13 +58,19 @@ def main():
         lines.append('\n};\n')
         arrays.append(''.join(lines))
 
+        # FIXED (v4.15.1): P3-12 — only log success when the file really
+        # landed in the root ramfs.  On a disk root (ext2/fat32/squashfs)
+        # ramfs_add_file_data() fails for every entry; the old unconditional
+        # "into ramfs" line claimed a success that never happened.
         calls.append(
-            '    ramfs_add_file_data("/%s", %s_data, sizeof(%s_data));\n'
-            % (name, varname, varname))
-        calls.append(
-            '    log_printf(2, "Embedded file /%s into ramfs '
-            '(size=%d)\\n", "%s", (int)sizeof(%s_data));\n'
-            % (name, len(data), name, varname))
+            '    if (ramfs_add_file_data("/%s", %s_data, sizeof(%s_data)) == 0) {\n'
+            '        log_printf(2, "Embedded file /%s into ramfs '
+            '(size=%%d)\\n", "%s", (int)sizeof(%s_data));\n'
+            '    } else {\n'
+            '        log_printf(1, "Embedded file /%s NOT installed: root is not '
+            'ramfs (size=%%d)\\n", "%s", (int)sizeof(%s_data));\n'
+            '    }\n'
+            % (name, varname, varname, name, name, varname, name, name, varname))
 
         lookups.append(
             '    if (strcmp(path, "/%s") == 0) {\n'

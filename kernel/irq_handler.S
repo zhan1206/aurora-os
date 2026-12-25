@@ -68,6 +68,27 @@ irq0_handler:
     mov $0x20, %al
     outb %al, $0x20
 
+    /*
+     * FIXED (v4.15.1): P1-D — user-mode return checkpoint.
+     *
+     * A task spinning in user space never returns through the syscall exit
+     * path, so the only reschedule/signal checkpoint in the kernel (the tail
+     * of syscall_trap) was never reached for it: a pure `for(;;);` user loop
+     * could not be preempted on a uniprocessor and could not be killed even
+     * by root (SIGKILL stayed pending forever).  When the interrupted
+     * context is ring 3 (CS RPL == 3), hand the saved register frame to
+     * pit_user_return_hook(), which delivers pending signals (termination,
+     * STOP/CONT or a user handler redirected through the same frame the
+     * iretq will restore) and honours a pending reschedule.  The frame
+     * pointer is at offset 16*8 = 128 from RSP (15 pushed GPRs + RIP
+     * precede CS).  RSP is 16-byte aligned here, as the C ABI requires.
+     */
+    testb $3, 128(%rsp)
+    jz 1f
+    mov %rsp, %rdi
+    call pit_user_return_hook
+1:
+
     /* Restore registers (true interrupted-context values) */
     pop %r15
     pop %r14

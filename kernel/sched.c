@@ -497,6 +497,30 @@ int sched_thread_count(int tgid) {
     return n;
 }
 
+/*
+ * FIXED (v4.15.1): P0-A — live peers of this task in its thread group.
+ *
+ * `exit()` of a CLONE_VM thread must not tear down process-wide resources
+ * (fd table, IPC attaches, VMAs, address space) while any sibling thread is
+ * still alive.  This counts the other tasks of @tgid that are still
+ * non-zombie/non-dead (an already-exited zombie no longer executes nor
+ * needs resources; its task_free only drops references).  pid_lock keeps
+ * the count consistent with task_free's removal of the pid_table slot.
+ */
+int sched_group_live_peers(int tgid, int exclude_pid) {
+    int n = 0;
+    pid_lock_acq();
+    for (int pid = 0; pid < MAX_PID; pid++) {
+        struct task_struct *t = pid_table[pid];
+        if (!t || t->pid == exclude_pid) continue;
+        if (t->tgid != tgid) continue;
+        if (t->state == TASK_DEAD || t->state == TASK_ZOMBIE) continue;
+        n++;
+    }
+    pid_lock_rel();
+    return n;
+}
+
 static inline void pid_set_bit(int pid) {
     pid_bitmap[pid / 64] |= (1ULL << (pid % 64));
 }
@@ -731,11 +755,14 @@ void task_free(struct task_struct *t) {
     /* 1. Close all file descriptors.
      *
      * FIXED (1.0): CLONE_FILES — a thread's descriptors belong to the whole
-     * process: do_exit_current() already skips fd_close_all() for threads,
-     * and task_free() must skip it too, otherwise the last reference to a
-     * thread would close the shared table out from under its siblings.  Only
-     * the table reference is dropped here. */
-    if (!t->is_thread) fd_close_all(t);
+     * process.
+     * FIXED (v4.15.1): P0-A — closing them is the job of the LAST member of
+     * the thread group (this task has already been removed from pid_table,
+     * so peers == 0 means nobody else is left).  A leader reaped while its
+     * threads are still alive must leave the shared descriptors open; a task
+     * with a private (unshared) table can always close its own.  The table
+     * reference is dropped by every task. */
+    if (sched_group_live_peers(t->tgid, t->pid) == 0 || !t->fd_shared) fd_close_all(t);
     fd_table_release(t);
 
     /* 2. Free all VMAs */
@@ -783,8 +810,18 @@ void task_free(struct task_struct *t) {
     t->user_stack_phys = NULL;
     t->stack_phys2 = NULL;
 
-    /* 5. Free page tables (only if this task OWNS the address space) */
-    if (t->cr3 && t->cr3_owned && t->cr3 != get_kernel_cr3()) {
+    /* 5. Free page tables.
+     * FIXED (v4.15.1): P0-A — the old rule "free only when cr3_owned" broke a
+     * thread group whose LEADER exits first: the leader owned the PML4, the
+     * surviving CLONE_VM threads still run on it with cr3_owned = 0, and
+     * freeing it here handed the page-table pages back to the buddy allocator
+     * under live threads (kernel UAF).  Ownership is now decided by actual
+     * use: release the address space when no other task in pid_table
+     * references this CR3 (the leader was already unlinked at the top of this
+     * function, so sched_vm_users sees the survivors).  A CLONE_VM thread
+     * that happens to be the last one out frees the group's PML4 here even
+     * though cr3_owned is 0.  The kernel CR3 is never freed. */
+    if (t->cr3 && t->cr3 != get_kernel_cr3() && sched_vm_users(t->cr3, t->pid) == 0) {
         extern void free_pagetable(uint64_t pml4_phys);
         free_pagetable(t->cr3);
     }
@@ -2584,12 +2621,6 @@ void do_exit_current(int code) {
     extern void explain_exit(int pid, int code, int signal);
     explain_exit(current->pid, code, 0);
 
-    /* L3: tear down every window this task owns before its address space
-     * (and the mapped client buffers) disappears. */
-    {
-        extern void gui_release_pid(int pid);
-        gui_release_pid(current->pid);
-    }
 
     /*
      * L8 (v4.9.0): join 契约 —— 在地址空间可能消失之前把 set_tid_address() /
@@ -2602,26 +2633,43 @@ void do_exit_current(int code) {
     }
 
     /*
-     * L8 (v4.9.0)：线程退出**不得**拆除进程级资源。
+     * L8 (v4.9.0): 线程退出**不得**拆除进程级资源。
      *
-     * 旧代码对所有任务都执行 fd_close_all() / sysv_ipc_exit() /
-     * vma_free_all() / reparent_children_to_init() / signal_child_event()。
-     * 对一个 CLONE_VM 线程来说这几项都是"进程的东西"，语义上不该由线程拆。
+     * FIXED (v4.15.1): P0-A — the old code gated this on `!current->is_thread`
+     * only.  A thread GROUP LEADER that returns from main() while worker
+     * threads are still alive therefore closed the shared fd table, freed the
+     * process VMAs, detached shared memory and freed the address space
+     * (task_free) under its live siblings: the workers resumed on a CR3 whose
+     * page-table pages were back in the buddy allocator (kernel UAF / panic).
      *
-     * 诚实说明：**今天**它们对线程恰好是空操作 —— 本内核的 clone 不复制 VMA
-     * 表，子任务的 fd 表也是空的（sys_fork 根本没有复制 fd 表），所以既没有
-     * 地址空间可拆、也没有 fd 可关。也就是说这一条**不是**在修一个已经观察到的
-     * 崩溃（把旧行为还原后 pthread_test 仍然全过），而是把语义写对：
-     *   - 线程不拥有子进程，POSIX 也不会为线程向父进程发 SIGCHLD；
-     *   - 一旦后续补上 fd 继承 / CLONE_FILES 真共享，旧代码立刻会变成真 bug。
+     * POSIX/Linux semantics: process-wide teardown happens exactly once, when
+     * the LAST live task of the thread group exits.  The leader's exit with
+     * surviving threads just makes the leader a zombie (its task_struct is
+     * reaped by the parent; task_free drops references and does not close
+     * shared descriptors or free a still-referenced PML4).  The last surviving
+     * thread — whatever its is_thread flag — performs the teardown below.
+     *
+     * Children are ALWAYS reparented to init on any task exit (FIXED
+     * (v4.15.1): P1-E): a thread may have forked a child; when the thread is
+     * freed, that child's parent pointer must not dangle (its exit would
+     * dereference freed memory), and the orphan must be reapable by init.
      */
-    if (!current->is_thread) {
+    int group_last = (sched_group_live_peers(current->tgid, current->pid) == 0);
+    if (group_last) {
+        /* L3: tear down every window this process created before its address
+         * space (and the mapped client buffers) disappears.  FIXED (v4.15.1):
+         * P0-A/P3-30 — only the last member of the thread group releases the
+         * group's windows (matched by tgid, the stored owner id). */
+        {
+            extern void gui_release_pid(int pid);
+            gui_release_pid(current->tgid);
+        }
+
         /* Close all fds */
         fd_close_all(current);
 
         /* FIXED (1.0): CLONE_FILES — drop the table reference after the
-         * descriptors are closed.  Threads skip both: their table is the
-         * process's, and the last thread out releases it in task_free(). */
+         * descriptors are closed. */
         fd_table_release(current);
 
         /* System V IPC cleanup: drop shared-memory attaches (v4.5.1).
@@ -2632,11 +2680,16 @@ void do_exit_current(int code) {
 
         /* FIXED (v4.1.4): Free all VMAs on exit (BUG 3.1) */
         vma_free_all(current);
+    } else if (!current->fd_shared) {
+        /* Not sharing the descriptor table with anyone: safe to close now. */
+        fd_close_all(current);
+    }
 
-        /* Reparent children to init */
-        reparent_children_to_init(current);
+    /* Reparent children to init (always, see P1-E note above) */
+    reparent_children_to_init(current);
 
-        /* Notify parent via SIGCHLD */
+    /* Notify parent via SIGCHLD only when the whole group is gone. */
+    if (group_last) {
         extern void signal_child_event(struct task_struct *child, int event);
         signal_child_event(current, 0);
     }

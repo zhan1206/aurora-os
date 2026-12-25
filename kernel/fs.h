@@ -43,6 +43,14 @@ struct file_ops {
     int (*rename)(struct inode *olddir, const char *oldname,
                   struct inode *newdir, const char *newname);
     int (*chmod)(struct inode *inode, int mode);
+    /* FIXED (v4.15.1): P2-10 — persist an ownership change to the backing
+     * store.  Without it chown()/fchown() only updated the transient VFS
+     * inode; for a disk filesystem (ext2) the change was lost as soon as the
+     * dentry was evicted and a fresh inode was read from disk.  @uid / @gid
+     * are -1 when unchanged.  NULL = ownership lives only in the VFS inode
+     * (ramfs/tmpfs keep the inode embedded and persistent; FAT has no
+     * on-disk owner at all). */
+    int (*chown)(struct inode *inode, int uid, int gid);
     int (*ioctl)(struct inode *inode, int request, void *arg);
     /* FIXED (v4.6.0): RPT-§4.9 — container release for filesystems that
      * embed struct inode in a larger object (ramfs/tmpfs).  Called by
@@ -190,6 +198,12 @@ struct super_block *ramfs_create(void);
 int ramfs_add_file(const char *name, const char *content);
 void embed_init(void);
 void fs_init(void);
+
+/* FIXED (v4.15.1): P3-14 — block device backing the mounted root
+ * filesystem (NULL when the root is in-memory ramfs).  Used by the shell so
+ * `fsck /` checks the real root device instead of falling back to a default. */
+struct block_device;
+struct block_device *fs_get_root_bdev(void);
 
 /* Superblock: mounted filesystem */
 struct super_block {

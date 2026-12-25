@@ -84,6 +84,41 @@ static struct signal_state *signal_ensure_locked(struct task_struct *t) {
     return t->sig;
 }
 
+/*
+ * FIXED (v4.15.1): P1-A — atomic sigprocmask support for syscall.c.
+ * The v4.15.0 fix routed sigaction() and signal_raise_current() through
+ * signal_ensure_locked(), but sys_sigprocmask() still allocated current->sig
+ * outside the lock: a signal posted on another CPU in that window was stored
+ * into an allocation this CPU then replaced, losing the pending bit (SIGKILL
+ * included) and leaking the old structure.  The allocation AND the mask
+ * update now happen under the same signal_lock that signal_post() takes.
+ */
+int signal_procmask_apply(int how, int has_new, uint64_t new_set,
+                          uint64_t *old_out) {
+    if (!current) return -1;
+    sig_lock();
+    if (!signal_ensure_locked(current)) {
+        sig_unlock();
+        return -1;
+    }
+    uint64_t old = current->sig->blocked;
+    if (has_new) {
+        uint64_t nb = old;
+        switch (how) {
+        case 0: nb |= new_set; break;        /* SIG_BLOCK */
+        case 1: nb &= ~new_set; break;       /* SIG_UNBLOCK */
+        case 2: nb = new_set; break;         /* SIG_SETMASK */
+        default: break;
+        }
+        /* SIGKILL and SIGSTOP cannot be blocked (POSIX). */
+        nb &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
+        current->sig->blocked = nb;
+    }
+    sig_unlock();
+    if (old_out) *old_out = old;
+    return 0;
+}
+
 /* ================================================================
  * FIXED (v4.11.0): P2-17 — read-only/executable signal trampoline page.
  *
@@ -307,17 +342,33 @@ int do_sys_kill(int pid, int sig) {
              * Only group LEADERS (pid == tgid) are targeted so the per-thread
              * fan-out inside do_sys_kill() does not post the same signal once
              * per thread of a group. */
-            int found = 0, delivered = 0, denied = 0;
+            int found = 0, delivered = 0, denied = 0, orphan_live = 0;
             for (int p = 2; p < 8192; p++) {
                 struct task_struct *t = task_get_by_pid(p);
                 if (!t) continue;
                 int is_leader = (t->pid == t->tgid);
+                /* FIXED (v4.15.1): P3-4 — zombies are dead for signalling
+                 * purposes: a group of reaped-but-not-yet-waited tasks used
+                 * to count as found/delivered, so kill(-pgid) reported
+                 * success for a group with no live process left. */
+                int dead = (t->state == TASK_ZOMBIE || t->state == TASK_DEAD);
                 task_put(t);
-                if (!is_leader) continue;
+                if (dead) continue;
+                if (!is_leader) { if (!orphan_live) orphan_live = p; continue; }
                 found++;
                 if (sig == 0) continue;      /* liveness probe: no delivery */
                 if (!cap_can_kill(current, p)) { denied++; continue; }
                 if (do_sys_kill(p, sig) == 0) delivered++;
+            }
+            /* A thread group whose leader already exited but whose threads
+             * are still alive: deliver through a live member (its tgid
+             * fan-out reaches the group). */
+            if (found == 0 && orphan_live) {
+                found = 1;
+                if (sig != 0) {
+                    if (!cap_can_kill(current, orphan_live)) denied++;
+                    else if (do_sys_kill(orphan_live, sig) == 0) delivered++;
+                }
             }
             if (found == 0) {
                 if (current) current->t_errno = ESRCH;
@@ -336,19 +387,32 @@ int do_sys_kill(int pid, int sig) {
         /* FIXED (v4.13.0): AUDIT §7 #1 — per-group leader scan with no fixed
          * 64-entry buffer: a process group with more than 64 leaders used to
          * be silently truncated while kill() still returned 0. */
-        int found = 0, delivered = 0, denied = 0;
+        int found = 0, delivered = 0, denied = 0, orphan_live = 0;
         for (int p = 2; p < 8192; p++) {
             struct task_struct *t = task_get_by_pid(p);
             if (!t) continue;
-            int is_leader = (t->pid == t->tgid && t->pgid == pgid);
+            int member = (t->pgid == pgid);
+            int is_leader = (t->pid == t->tgid && member);
+            /* FIXED (v4.15.1): P3-4 — skip zombies (dead, awaiting reap). */
+            int dead = (t->state == TASK_ZOMBIE || t->state == TASK_DEAD);
             task_put(t);
-            if (!is_leader) continue;
+            if (dead || !member) continue;
+            if (!is_leader) { if (!orphan_live) orphan_live = p; continue; }
             found++;
             if (sig == 0) continue;
             /* Same per-target authority check the single-pid path gets from
              * wrap_sys_kill(); without it a group kill would bypass euid. */
             if (!cap_can_kill(current, p)) { denied++; continue; }
             if (do_sys_kill(p, sig) == 0) delivered++;
+        }
+        /* Live threads of a group whose leader already exited (zombie/reaped):
+         * still part of the group — deliver through a live member. */
+        if (found == 0 && orphan_live) {
+            found = 1;
+            if (sig != 0) {
+                if (!cap_can_kill(current, orphan_live)) denied++;
+                else if (do_sys_kill(orphan_live, sig) == 0) delivered++;
+            }
         }
         if (found == 0) {
             if (current) current->t_errno = ESRCH;

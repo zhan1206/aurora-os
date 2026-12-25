@@ -734,6 +734,10 @@ static void vfs_set_errno(int err) {
     if (current) current->t_errno = err;
 }
 
+/* FIXED (v4.15.1): P1-F — forward declaration for the search-permission
+ * check in vfs_lookup_common (defined below with the other DAC helpers). */
+static int vfs_access_bits(const struct inode *inode);
+
 /*
  * vfs_lookup_common:
  * @path:        absolute path to resolve
@@ -795,6 +799,24 @@ restart_path:
                 log_printf(LOG_LEVEL_WARN, "VFS: path has more than %d components\n",
                            VFS_MAX_COMPONENTS);
                 vfs_set_errno(ENAMETOOLONG);
+                goto fail;
+            }
+
+            /*
+             * FIXED (v4.15.1): P1-F — POSIX search (X) permission on every
+             * directory traversed during path resolution.  The walk used to
+             * check permissions only on the final node (vfs_open) and W|X of
+             * the parent for mutations, never X on intermediate directories:
+             * open("/home/alice/public.txt") succeeded straight through a
+             * 0700 /home/alice owned by someone else.  Here `cur` is the
+             * directory whose entry is about to be looked up; it must be
+             * searchable by the caller's filesystem identity (root/fsuid 0
+             * bypasses via vfs_access_bits).  "." and ".." are checked too:
+             * resolving either requires search permission on the directory.
+             */
+            if (cur->inode && cur->inode->is_dir &&
+                !(vfs_access_bits(cur->inode) & 1)) {
+                vfs_set_errno(EACCES);
                 goto fail;
             }
 
@@ -1132,6 +1154,16 @@ struct file *vfs_open(const char *path, int flags) {
             (bits & 2) == 0) {
             vfs_iput(inode);
             vfs_set_errno(EACCES);
+            return NULL;
+        }
+        /* FIXED (v4.15.1): P3-13 — POSIX: opening a directory for writing
+         * fails with EISDIR; O_RDONLY stays allowed.  Previously a directory
+         * could be opened O_WRONLY (only write() failed later, with whatever
+         * stale errno was left) and O_CREAT/O_TRUNC paths did not check the
+         * type here either. */
+        if (inode->is_dir && (access_mode == O_WRONLY || access_mode == O_RDWR)) {
+            vfs_iput(inode);
+            vfs_set_errno(EISDIR);
             return NULL;
         }
     }
@@ -1594,6 +1626,9 @@ int vfs_symlink(const char *target, int tlen, const char *linkpath) {
 /* ================================================================
  * vfs_rmdir — Remove an empty directory
  * ================================================================ */
+/* FIXED (v4.15.1): P3-20 — defined below, used by rmdir/unlink/rename. */
+static int vfs_sticky_denied(struct inode *dir, const char *target_path);
+
 int vfs_rmdir(const char *path) {
     if (!root_sb || !root_dentry || !path || path[0] != '/') return -1;
 
@@ -1630,6 +1665,8 @@ int vfs_rmdir(const char *path) {
         vfs_set_errno(ENOTDIR);
     } else if (!vfs_dir_writable(parent)) {
         vfs_set_errno(EACCES);      /* FIXED (v4.13.0): AUDIT-P1-15 */
+    } else if (vfs_sticky_denied(parent, path)) {
+        vfs_set_errno(EPERM);       /* FIXED (v4.15.1): P3-20 */
     } else if (!parent->ops || !parent->ops->rmdir) {
         vfs_set_errno(EROFS);
     } else {
@@ -1651,6 +1688,25 @@ int vfs_rmdir(const char *path) {
 /* ================================================================
  * vfs_unlink — Remove a file (not a directory)
  * ================================================================ */
+/*
+ * FIXED (v4.15.1): P3-20 — POSIX sticky-bit enforcement (S_ISVTX, 01000).
+ * In a sticky directory (e.g. /tmp mode 01777) only the file owner, the
+ * directory owner or root may unlink/rmdir/rename an entry.  The mode bit
+ * was stored and displayed but never enforced, so any guest could delete
+ * another user's files in /tmp.
+ */
+static int vfs_sticky_denied(struct inode *dir, const char *target_path) {
+    if (!dir || !(dir->mode & 01000)) return 0;
+    if (!current || target_path == NULL) return 0;
+    if (current->fsuid == 0) return 0;
+    if ((uint32_t)dir->uid == current->fsuid) return 0;
+    struct inode *target = vfs_lookup_ref(target_path);
+    if (!target) return 0;          /* absent: the op reports ENOENT itself */
+    int ok = ((uint32_t)target->uid == current->fsuid);
+    vfs_iput(target);
+    return ok ? 0 : 1;
+}
+
 int vfs_unlink(const char *path) {
     if (!root_sb || !root_dentry || !path || path[0] != '/') return -1;
 
@@ -1680,6 +1736,8 @@ int vfs_unlink(const char *path) {
         vfs_set_errno(ENOTDIR);
     } else if (!vfs_dir_writable(parent)) {
         vfs_set_errno(EACCES);      /* FIXED (v4.13.0): AUDIT-P1-15 */
+    } else if (vfs_sticky_denied(parent, path)) {
+        vfs_set_errno(EPERM);       /* FIXED (v4.15.1): P3-20 */
     } else if (!parent->ops || !parent->ops->unlink) {
         vfs_set_errno(EROFS);
     } else {
@@ -1768,6 +1826,16 @@ int vfs_rename(const char *oldpath, const char *newpath) {
     if (vfs_split_path(newpath, new_parent_path, sizeof(new_parent_path), &newname) != 0)
         return -1;
 
+    /* FIXED (v4.15.1): P2-11 — neither side may be "." or "..".  The target
+     * check was missing: rename("a", "..") created a node literally named
+     * ".." (two ".." entries, broken getdents, unlink/rmdir then refused to
+     * remove it).  POSIX requires EINVAL (EBUSY for ".." targets). */
+    if (strcmp(oldname, ".") == 0 || strcmp(oldname, "..") == 0 ||
+        strcmp(newname, ".") == 0 || strcmp(newname, "..") == 0) {
+        vfs_set_errno(EINVAL);
+        return -1;
+    }
+
     struct inode *olddir = vfs_lookup_ref(old_parent_path);
     if (!olddir) { vfs_set_errno(ENOENT); return -1; }
     struct inode *newdir = vfs_lookup_ref(new_parent_path);
@@ -1788,6 +1856,9 @@ int vfs_rename(const char *oldpath, const char *newpath) {
         vfs_set_errno(ENOTDIR);
     } else if (!vfs_dir_writable(olddir) || !vfs_dir_writable(newdir)) {
         vfs_set_errno(EACCES);      /* FIXED (v4.13.0): AUDIT-P1-15 */
+    } else if (vfs_sticky_denied(olddir, oldpath) ||
+               vfs_sticky_denied(newdir, newpath)) {
+        vfs_set_errno(EPERM);       /* FIXED (v4.15.1): P3-20 */
     } else if (!olddir->ops || !olddir->ops->rename) {
         vfs_set_errno(EROFS);
     } else {
@@ -1821,8 +1892,9 @@ int vfs_chmod(const char *path, int mode) {
         return -1;
     }
     /* FIXED (v4.13.0): AUDIT-P1-15 — only root or the file owner may change
-     * a file's mode; vfs_chmod had no check at all. */
-    if (current && current->euid != 0 && (int)current->euid != inode->uid) {
+     * a file's mode; vfs_chmod had no check at all.
+     * FIXED (v4.15.1): P2-10 — owner check uses fsuid (filesystem identity). */
+    if (current && current->fsuid != 0 && (int)current->fsuid != inode->uid) {
         vfs_iput(inode);
         vfs_set_errno(EPERM);
         return -1;

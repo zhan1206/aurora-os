@@ -101,11 +101,17 @@ static struct gui_win *gui_find_by_wid_locked(int wid) {
     return g;
 }
 
-/* Only the owning task may touch a window. */
+/*
+ * Only the owning PROCESS may touch a window.
+ * FIXED (v4.15.1): P3-30 — ownership compared pid (task id), so a pthread
+ * sibling of the creating thread could neither use nor destroy the process's
+ * windows (main creates the window, worker draws → EPERM).  Ownership is
+ * per thread group: store and compare tgid.
+ */
 static struct gui_win *gui_find_owned_locked(int wid) {
     struct gui_win *g = gui_find_by_wid_locked(wid);
     if (!g) return NULL;
-    if (!current || g->pid != current->pid) return NULL;
+    if (!current || g->pid != current->tgid) return NULL;
     return g;
 }
 
@@ -168,7 +174,7 @@ static long sys_gui_create(int x, int y, int w, int h,
     memset(g, 0, sizeof(*g));
     g->used = 1;                 /* reserved until drm_window_create returns */
     g->wid = slot + 1;
-    g->pid = current->pid;
+    g->pid = current->tgid;   /* FIXED (v4.15.1): P3-30 — owning thread group */
     int wid = g->wid;
     gui_unlock(flags);
 
@@ -619,7 +625,7 @@ int gui_selftest(void) {
         memset(g, 0, sizeof(*g));
         g->used = 1;
         g->wid  = slot + 1;              /* wid space is 1..GUI_MAX_WINDOWS */
-        g->pid  = current ? current->pid : 0;
+        g->pid  = current ? current->tgid : 0;   /* FIXED (v4.15.1): P3-30 */
         g->win  = w;
     }
     gui_unlock(flags);

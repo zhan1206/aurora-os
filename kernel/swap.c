@@ -244,12 +244,20 @@ int swap_out_any(void) {
 
 /* -------------------------------------------------------------- swap in */
 
+/*
+ * FIXED (v4.15.1): P1-K — return codes:
+ *   0  page paged in by this call
+ *  -2  lost a race: the PTE is no longer the swap entry we read (another CPU
+ *      paged it in first, or it was unmapped/modified).  This is NOT an OOM
+ *      and the faulting instruction must simply retry.
+ *  -1  genuine failure (OOM / corrupt swap metadata).
+ */
 int swap_in(uint64_t vaddr) {
     if (!swap_base || !current || !current->cr3) return -1;
     vaddr &= ~(uint64_t)(PAGE_SIZE - 1);
 
     uint64_t pte = pagetable_get_pte(current->cr3, vaddr);
-    if (!swap_pte_is_swap(pte)) return -1;
+    if (!swap_pte_is_swap(pte)) return -2;   /* raced: already resolved */
 
     uint64_t slot = (pte & PTE_SWAP_INDEX_MASK) >> PTE_SWAP_SLOT_SHIFT;
     if (slot >= SWAP_SLOTS) return -1;
@@ -285,11 +293,11 @@ int swap_in(uint64_t vaddr) {
     swap_unlock_irqrestore(irq);
 
     if (!pagetable_replace_pte(current->cr3, vaddr, pte, new_pte)) {
-        /* Somebody else paged this address in first.  Our copy is unused and
-         * the slot is still owned by the swap entry they consumed; leave it
-         * to them (they free it on success). */
+        /* Somebody else paged this address in first (CLONE_VM sibling or a
+         * concurrent fault on another CPU).  Our copy is unused and the slot
+         * was released by the winner; report "retry", not OOM. */
         free_page(new_page);
-        return -1;
+        return -2;
     }
 
     /* We consumed the swap entry: release its slot. */
