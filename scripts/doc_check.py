@@ -892,6 +892,21 @@ class ArtifactProbe:
             return "PENDING: no ext2 disk image artifact found " \
                    "(looked for %s or $DOC_CHECK_EXT2_DISK)" \
                    % ", ".join(self.EXT2_DISK_CANDIDATES)
+        # FIXED (v4.15.1): P2-6 — booting root=ext2 mounts the disk read-write
+        # and the ext2 root's timezone init writes /etc/localtime into it.
+        # Attaching build/disk.img directly therefore mutated the deterministic
+        # build artifact during doc-check: its sha256 changed from 37095a9d...
+        # to 7f2fc239... — exactly the unexplained hash mismatch the v4.15.0
+        # final review reported (the release bundle had packaged the
+        # post-doc-check image).  Boot a private copy so the artifact stays
+        # byte-reproducible.
+        disk_copy = os.path.join(self.cache_dir, "ext2_root_disk.img")
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            shutil.copyfile(disk, disk_copy)
+        except OSError as exc:
+            return "PENDING: could not copy ext2 disk image (%s)" % exc
+        disk = disk_copy
         if not shutil.which("grub-mkrescue"):
             return "PENDING: grub-mkrescue not available to build a " \
                    "root=ext2 test ISO"

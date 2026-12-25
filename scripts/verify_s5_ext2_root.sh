@@ -149,8 +149,14 @@ else
 fi
 
 # --------------------------------------------- boot 1: root=ext2 + disk
-info "booting $ISO with -drive file=$DISK,format=raw,if=virtio (root=ext2)"
-if boot_and_poll "$BOOT_LOG" -cdrom "$ISO" -drive "file=$DISK,format=raw,if=virtio"; then
+# FIXED (v4.15.1): P2-6 — booting root=ext2 mounts the image read-write and
+# its timezone init writes /etc/localtime; attach a private copy so the
+# deterministic build/disk.img artifact (sha256 37095a9d...) is never
+# mutated by the acceptance run.
+BOOT_DISK="$WORK/disk-boot.img"
+cp "$DISK" "$BOOT_DISK" || { echo "RESULT: FAIL (cannot copy $DISK)"; exit 1; }
+info "booting $ISO with -drive file=$BOOT_DISK,format=raw,if=virtio (root=ext2)"
+if boot_and_poll "$BOOT_LOG" -cdrom "$ISO" -drive "file=$BOOT_DISK,format=raw,if=virtio"; then
     VERDICT=$(grep -aE 'All Tests Passed|Selftest FAILED|KERNEL PANIC' "$BOOT_LOG" | tail -1)
     info "verdict: $VERDICT"
     case "$VERDICT" in
@@ -191,7 +197,7 @@ info "driving the serial shell on the ext2-root boot (cat from the disk)"
 python3 scripts/interactive_shell_test.py \
     --accel "$SHELL_ACCEL" \
     --boot-timeout "$TIMEOUT" --total-timeout "$TIMEOUT" \
-    --drive "file=$DISK,format=raw,if=virtio" \
+    --drive "file=$BOOT_DISK,format=raw,if=virtio" \
     --cmd "cat /etc/hostname" --cmd "cat /hello.txt" \
     --log "$SHELL_LOG" --raw-log "$SHELL_RAW" \
     >"$WORK/shell.out" 2>&1
