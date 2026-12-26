@@ -683,7 +683,7 @@ AuroraOS
 
 ## 1.0 差距清单（S1–S10）完成情况
 
-`docs/ROADMAP.md` 的 10 项 S 级差距（"实现了但没接线/文档口径漂移"）
+1.0 差距清单的 10 项 S 级差距（"实现了但没接线/文档口径漂移"）
 已在 v4.8.0 全部落地。每项都有**可复跑的验收脚本** + **真实 QEMU 启动日志/截图/
 gdb transcript** 证据（`docs/evidence/S*.md`），不是只改文档声称：
 
@@ -866,9 +866,8 @@ AuroraOS/
 │   ├── developer_guide.md # 开发者指南
 │   ├── modules.md        # 模块功能说明
 │   ├── user_manual.md    # 用户手册
-│   ├── ROADMAP.md        # 路线图 + 1.0 差距清单（附录）
 │   ├── evidence/         # 验收证据（ACCEPTANCE-LOG / S-SERIES / M-SERIES / 性能与基线）
-│   ├── release-notes/    # 各版本说明（v4.1.6 / v4.1.7 / v4.8.0 / v4.9.3）
+│   ├── release-notes/    # 当前版本说明（v0.0.1）
 │   └── archive/          # 历史快照（v2.5–v4.6 的审查/调研/调试记录）+ 修复报告索引
 ├── scripts/              # 构建辅助脚本
 │   ├── wsl-setup.sh      # WSL 环境安装

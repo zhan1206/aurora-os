@@ -1,7 +1,7 @@
 #!/bin/bash
 # ================================================================
 # verify_s4_modules.sh - acceptance test for S4 "module delivery with a
-# production signing key" (docs/ROADMAP.md（1.0 差距清单） S4).
+# production signing key" (1.0 差距清单 S4).
 #
 # Acceptance criteria checked:
 #   1. the ISO/kernel image carries the SIGNED sample module as

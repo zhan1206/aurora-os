@@ -23,8 +23,7 @@
 
 ## 相关文档
 
-- 已知限制：[../LIMITATIONS.md](../../LIMITATIONS.md)（V49-x 系列，每条给了影响与复现方式）
-- 路线与 1.0 阻塞项：[../ROADMAP.md](../ROADMAP.md)
+- 已知限制：[../LIMITATIONS.md](../../LIMITATIONS.md)（当前版本仍成立的部分）
 - 文档口径门禁：`make doc-check`（从构建产物反查 README/LIMITATIONS 的数字）
 
 ## 复核时的三个陷阱

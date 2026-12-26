@@ -2,7 +2,7 @@
 # ================================================================
 # verify_l8_pthread.sh - acceptance for L8 (self-developed pthread)
 #
-#   docs/ROADMAP.md（1.0 差距清单） 的 L8 要求"能直接跑真实 pthread 程序"。
+#   1.0 差距清单 的 L8 要求"能直接跑真实 pthread 程序"。
 #   这一项在本仓库里的落地形态是**自研**的 pthread 层（userspace/pthread.c，
 #   不依赖任何第三方库），内核侧补齐了 clone 的 tid/tls 参数与线程退出语义。
 #

@@ -122,15 +122,9 @@ fi
 if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
     GIT_TAGS=$(git tag -l 'v*' | wc -l | tr -d ' ')
     CHANGELOG_VERSIONS=$(grep -cE '^## v[0-9]+\.' "$CHANGELOG" || true)
-    # v4.9.3: the main file keeps only the newest release; the rest lives in
-    # the archive, so count both or the note reads as "1 release ever".
-    ARCHIVE="$(dirname "$CHANGELOG")/docs/release-notes/CHANGELOG-archive.md"
-    if [ -f "$ARCHIVE" ]; then
-        ARCHIVE_VERSIONS=$(grep -cE '^## v[0-9]+\.' "$ARCHIVE" || true)
-        echo "  NOTE: git tags: ${GIT_TAGS}, CHANGELOG sections: ${CHANGELOG_VERSIONS} current + ${ARCHIVE_VERSIONS} archived"
-    else
-        echo "  NOTE: git tags: ${GIT_TAGS}, CHANGELOG release sections: ${CHANGELOG_VERSIONS}"
-    fi
+    # v0.0.1: all history was merged (condensed) into CHANGELOG.md; the separate
+    # archive file no longer exists.
+    echo "  NOTE: git tags: ${GIT_TAGS}, CHANGELOG release sections: ${CHANGELOG_VERSIONS}"
 fi
 
 if [ "$ISSUES" -ne 0 ]; then

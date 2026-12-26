@@ -1,7 +1,7 @@
 #!/bin/bash
 # ================================================================
 # verify_s5_ext2_root.sh - acceptance test for S5 "ext2 root disk"
-# (docs/ROADMAP.md（1.0 差距清单） S5).
+# (1.0 差距清单 S5).
 #
 # Acceptance criteria checked:
 #   1. `make disk` produces a valid, deterministic ext2 disk.img carrying

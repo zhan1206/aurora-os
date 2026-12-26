@@ -3,7 +3,7 @@
 # device is registered for it so the existing fs.c mount branch runs, and
 # files can be read from it.
 #
-# Acceptance (docs/ROADMAP.md（1.0 差距清单） S6):
+# Acceptance (1.0 差距清单 S6):
 #   - provide a .sqfs image            -> build/aurora.sqfs, shipped on the ISO
 #                                         at /boot/aurora.sqfs
 #   - register a block device          -> "squashfs0" (Multiboot2 module

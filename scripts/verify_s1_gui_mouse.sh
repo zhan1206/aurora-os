@@ -1,5 +1,5 @@
 #!/bin/bash
-# S1 acceptance: "GUI mouse wiring" (docs/ROADMAP.md（1.0 差距清单） S1).
+# S1 acceptance: "GUI mouse wiring" (1.0 差距清单 S1).
 #
 # Proves, end to end and on the real UEFI/GOP boot path:
 #   1. the compositor's 12x19 cursor bitmap is visible in QMP screendumps and

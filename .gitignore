@@ -60,8 +60,6 @@ userspace/fault_test
 __pycache__/
 tools/__pycache__/
 
-# WorkBuddy project data
-.workbuddy/
 
 # QEMU runtime artifacts (run.sh)
 /ovmf_vars.fd

@@ -18,5 +18,5 @@
 
 ## 现行报告
 
-- **v4.9.3**：见 `docs/release-notes/v4.9.3.md`（外部审计确认缺陷修复批次，当前版本）。
+- v4.9.3 及以后：见 `CHANGELOG.md` 对应条目（当前版本 v0.0.1）。
 - v4.9.2 及更早：见 `CHANGELOG.md` 对应段落，验收结论见 `docs/evidence/ACCEPTANCE-LOG.md`。
