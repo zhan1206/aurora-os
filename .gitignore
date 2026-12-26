@@ -98,3 +98,14 @@ userspace/pthread_test
 # showed up as untracked noise): worktrees/notes and QMP screendumps.
 /.wt/
 /.screenshots/
+
+# FIXED (v0.0.1): the local release bundle (built ISO/EFI/ko/src/SHA256SUMS that
+# are attached to a GitHub Release) used to be hidden only by .git/info/exclude,
+# which does not travel with a clone: on another machine they showed up as
+# untracked files.  Ignore /release/ here, and track the evidence logs that the
+# release notes point at (the `*.log` rule above used to swallow them).
+/release/
+
+# Evidence logs ship with the repository (docs/evidence/**/*.log are cited by
+# docs/evidence/v4.15.1/README.md).
+!docs/evidence/**/*.log

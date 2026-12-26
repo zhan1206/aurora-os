@@ -1,0 +1,80 @@
+================================================================
+ AuroraOS doc-check (S8) - documentation vs build artifacts
+ root      : /mnt/d/自制操作系统
+ cache     : /mnt/d/自制操作系统/build/doc_check
+ accel     : kvm   boot timeout: 240s
+================================================================
+doc-check: boots (this is the artifact ground truth)
+  [boot ] bios_smp1  bios smp=1 (live probes) ...
+  [boot ] bios_smp1  done in 15.3s: All Tests Passed (324 executed, 324 recorded, 0 failed)
+  [boot ] bios_smp4  bios smp=4 ...
+  [boot ] bios_smp4  done in 9.4s: All Tests Passed (326 executed, 326 recorded, 0 failed)
+  [boot ] uefi_smp1  uefi smp=1 ...
+  [boot ] uefi_smp1  done in 15.0s: All Tests Passed (325 executed, 325 recorded, 0 failed)
+  [boot ] uefi_smp4  uefi smp=4 ...
+  [boot ] uefi_smp4  done in 14.2s: All Tests Passed (327 executed, 327 recorded, 0 failed)
+  [boot ] ext2_root  bios smp=1 with root=ext2 + ext2_root_disk.img ...
+  [boot ] ext2_root  done in 11.5s: yes
+
+----------------------------------------------------------------
+ Artifact ground truth (derived from the built system, not sources)
+----------------------------------------------------------------
+  bios_smp1        All Tests Passed (324 executed, 324 recorded, 0 failed)
+  bios_smp4        All Tests Passed (326 executed, 326 recorded, 0 failed)
+  uefi_smp1        All Tests Passed (325 executed, 325 recorded, 0 failed)
+  uefi_smp4        All Tests Passed (327 executed, 327 recorded, 0 failed)
+  kernel_shell_cmds    50
+  kernel_help_entries  39
+  ushell_cmds          32
+  kernel_version       v4.15.1
+  embedded_file_count  15
+  embedded_files       hello, shell, syscall_test, cat, echo, ls, edit, fault_test, stub_test, mstress, pthread_test, dynhello...
+  embedded_mod_hello   yes
+  proc_efi             yes
+  ipv6_loopback        yes
+  squashfs             yes
+  ext2_root            yes
+  embedded_log_files   hello, shell, syscall_test, cat, echo, ls, edit, fault_test, stub_test, mstress, pthread_test, dynhello... (from the live boot log)
+
+Documentation claims (machine-readable block)
+  [OK   ] README.md DOC-NUMBERS block              found 1 block(s), 12 claim(s)
+  [OK   ] LIMITATIONS.md DOC-NUMBERS block         found 1 block(s), 2 claim(s)
+  [OK   ] README.md:717 bios_smp1                  doc=324 artifact=324
+  [OK   ] README.md:718 bios_smp4                  doc=326 artifact=326
+  [OK   ] README.md:724 embedded_mod_hello         doc=yes artifact=yes
+  [OK   ] README.md:728 ext2_root                  doc=yes artifact=yes
+  [OK   ] README.md:726 ipv6_loopback              doc=yes artifact=yes
+  [OK   ] README.md:721 kernel_shell_cmds          doc=50 artifact=50
+  [OK   ] README.md:723 kernel_version             doc=v4.15.1 artifact=v4.15.1
+  [OK   ] README.md:725 proc_efi                   doc=yes artifact=yes
+  [OK   ] README.md:727 squashfs                   doc=yes artifact=True
+  [OK   ] README.md:719 uefi_smp1                  doc=325 artifact=325
+  [OK   ] README.md:720 uefi_smp4                  doc=327 artifact=327
+  [OK   ] README.md:722 ushell_cmds                doc=32 artifact=32
+  [OK   ] LIMITATIONS.md:467 bios_smp1             doc=324 artifact=324
+  [OK   ] LIMITATIONS.md:468 uefi_smp1             doc=325 artifact=325
+
+Version consistency
+  [OK   ] README.md version badge                  doc=v4.15.1 artifact=v4.15.1
+  [OK   ] CHANGELOG.md heading                     doc=v4.15.1 artifact=v4.15.1
+
+Prose claims (secondary net: WARN unless it contradicts the block)
+  [OK   ] README.md:15 bios_smp1                   prose=324 artifact=324
+  [OK   ] README.md:31 bios_smp1                   prose=324 artifact=324
+  [OK   ] README.md:31 uefi_smp1                   prose=325 artifact=325
+  [OK   ] README.md:31 bios_smp1                   prose=324 artifact=324
+  [OK   ] README.md:31 uefi_smp1                   prose=325 artifact=325
+  [OK   ] README.md:43 uefi_smp1                   prose says uefi_smp1=301, artifact says 325 (historical reference v4.8.0; exempt from the current-artifact check)
+  [OK   ] README.md:391 uefi_smp1                  prose says uefi_smp1=240, artifact says 325 (historical reference v4.7.9; exempt from the current-artifact check)
+  [OK   ] README.md:16 kernel_version              prose=v4.15.1 artifact=v4.15.1
+  [OK   ] LIMITATIONS.md:222 bios_smp1             prose=324 artifact=324
+  [OK   ] LIMITATIONS.md:225 uefi_smp1             prose=325 artifact=325
+  [OK   ] LIMITATIONS.md:266 kernel_shell_cmds     prose=50 artifact=50
+  [OK   ] LIMITATIONS.md:232 kernel_shell_cmds     prose=50 artifact=50
+  [OK   ] LIMITATIONS.md:389 kernel_shell_cmds     prose=50 artifact=50
+  [OK   ] LIMITATIONS.md:390 ushell_cmds           prose=32 artifact=32
+
+----------------------------------------------------------------
+ Summary: 32 OK, 0 FAIL, 0 WARN, 0 PENDING, 32 row(s) checked
+
+RESULT: PASS (all enforced documentation claims match the build artifacts)

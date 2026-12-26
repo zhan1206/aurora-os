@@ -10,8 +10,8 @@
 #ifndef VERSION_H
 #define VERSION_H
 
-#define AURORAOS_MAJOR      4
-#define AURORAOS_MINOR      15
+#define AURORAOS_MAJOR      0
+#define AURORAOS_MINOR      0
 #define AURORAOS_PATCH      1
 
 /* Version is the single source of truth for the boot banner, uname and
@@ -173,8 +173,16 @@
  * sticky-bit enforcement, selftest VMA/ext2-mount leaks, xHCI event queue
  * and wait fixes, IPv4 fragment send errors, GUI ownership by thread group,
  * and release/CI/doc evidence repairs.  Source annotations for this batch
- * read "FIXED (v4.15.1)". */
-#define AURORAOS_VERSION    "AuroraOS v4.15.1"
+ * read "FIXED (v4.15.1)".
+ * v0.0.1 (2026-12-26) is the first public official release.  Its code is
+ * the v4.15.1 tree; the version number restarts for the public release and
+ * the v4.x line stays as the internal development numbering, so the source
+ * annotations up to v4.15.1 are legacy and the changelog archive keeps
+ * every v4.x entry.  No kernel behaviour changed in this batch: the
+ * evidence logs are tracked with the tree, the release notes carry the
+ * hardware/key/performance declarations, and the reproducible build was
+ * re-run on the tagged commit. */
+#define AURORAOS_VERSION    "AuroraOS v0.0.1"
 
 /* These are set by the Makefile via -D flags */
 #ifndef BUILD_DATE

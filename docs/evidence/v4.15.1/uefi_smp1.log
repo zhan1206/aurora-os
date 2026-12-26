@@ -1,0 +1,916 @@
+BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)
+
+BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)
+
+
+
+LDR:start
+
+LDR:enableSB status= 0x0000000000000000
+
+Secure Boot: enable flag written, reboot to enter Setup Mode
+
+LDR:setupvar status= 0x800000000000000e
+
+LDR:pk status= 0x800000000000000e
+
+LDR:rt= 0x000000000f9ecb98 setvar= 0x000000000fad7f82 setup= 0x0000000000000001
+
+Secure Boot: Setup Mode - provisioning platform keys
+
+    (no PK.auth on the ESP)
+
+    (no KEK.auth on the ESP)
+
+    (no db.auth on the ESP)
+
+Secure Boot: enrollment done (dbx applied on next boot if present)
+
+Secure Boot: reboot to boot with enforcement active
+
+
+
+Kernel: loaded from own ESP: \boot\kernel.elf
+
+LDR:sbstate=absent
+
+SECBOOT: firmware exposes no SecureBoot variable (platform does not implement UEFI Secure Boot)
+
+
+
+SECBOOT: firmware secure boot=0, enforcement=off, signature=absent, verified=no
+
+KASLR: loader slide=0x0000000005400000
+
+KASLR: relocations applied=0x00000000000001fc, skipped=0x0000000000000000
+
+
+
+Kernel: GOP framebuffer will be mapped into the kernel half (PML4[256])
+
+
+
+ACPI: RSDP at 0x000000000fb7e014 (used in place, MADT found)
+
+RT: runtime services at 0x000000000f9ecb98, regions=0x0000000000000004 (all inside the 0-1GiB kernel identity window)
+
+FB: mapped physical 0x0000000080000000 -> kernel VA 0xffff800000000000
+
+W^X: boot stub page marked NX
+
+Stack protector: canary initialised (boot entropy, one global canary; per-task canary deferred)
+
+mb2: no Multiboot2 module list on this boot path (squashfs delivery not applicable)
+
+kernel cmdline: auroraos console=tty0 root=/dev/ram0 quiet
+
+fb: console on 1280x800 32bpp (pitch=5120, UEFI GOP)
+
+console: framebuffer 1280x800 32bpp pitch=5120 fmt=1 (R8@16 G8@8 B8@0), 160x50 text cells
+
+drm: subsystem initialized
+
+drm: GOP framebuffer 1280x800 32bpp initialized
+
+drm: compositor initialized (1280x800, 32bpp GOP layout, direct scanout)
+
+gui: window syscalls ready (16 client slots, keys/mouse routed)
+
+drm: input subsystem initialized
+
+
+
+
+
+
+................................................................................
+
+                  .  *  ~  .  *  ~  .  *  ~  .  *  ~  .  *  ~  .
+                *                                               *
+                ~         A   U   R   O   R   A   O  S          ~
+                *                                               *
+                  ~  *  .  ~  *  .  ~  *  .  ~  *  .  ~  *  .  ~
+                                        
+                        A Self-Built x86_64 Operating System
+
+                                AuroraOS v4.15.1
+                    AuroraOS v4.15.1 (release, Jan  1 2026)
+                 (c) 2026 AuroraOS Contributors — MIT License
+
+................................................................................
+
+
+
+   .  *  ~  .  *  ~  .  *  ~  .  *  ~  .  *  ~  .
+
+  *                                               *
+
+ ~         A   U   R   O   R   A   O  S          ~
+
+  *                                               *
+
+   ~  *  .  ~  *  .  ~  *  .  ~  *  .  ~  *  .  ~
+
+AuroraOS v4.15.1
+
+AuroraOS v4.15.1 (release, Jan  1 2026)
+
+
+
+                             Initializing system...
+[  OK  ] Serial port (COM1 115200 8N1)
+[#.......................................] 3%
+phys_mem_uefi: total RAM = 254 MiB, 64887 pages
+
+phys_mem: reserving relocated kernel 0x7400000-0x7c5f000 (slide 0x5400000)
+
+phys_mem: kernel image pfn 29440..31583 fully reserved
+
+phys_mem_uefi: buddy system initialized, free pages = 45292
+
+[  OK  ] Physical memory: 176 MiB
+[##......................................] 6%
+slab: initialized 8 caches (32..4096 bytes)
+
+[  OK  ] Slab allocator (8 size classes)
+[####....................................] 10%
+swap: 64 slots ready (256 KiB RAM-backed, NOT a disk swap)
+
+[  OK  ] Swap (64 slots, 256 KiB backing store)
+[#####...................................] 13%
+ASLR: ChaCha20 seeded from RTC/TSC-delta/PIT/CPUID+RDRAND (best-effort boot entropy)
+
+[  OK  ] ASLR initialized (ChaCha20 PRNG)
+[######..................................] 16%
+KASLR: applied — slide=0x5400000, runtime base 0x7400000 (link 0x2000000), 508 relative relocations applied, 0 skipped
+
+KASLR: kernel physical range 0x7400000-0x7c5f000, image 8572 KiB, .rela.dyn honoured
+
+[  OK  ] KASLR: PIE kernel relocated to a randomized base
+[########................................] 20%
+pagetable: kernel page tables initialized
+
+pagetable: SMEP enabled
+
+pagetable: SMAP enabled
+
+pagetable: SMEP+SMAP configured (CR4=0x300668)
+
+pagetable: runtime window 0xffff808000000000..0xffff808100000000 mapped (2048 x 2MiB)
+
+[  OK  ] Page tables (4-level, NX enabled)
+[#########...............................] 23%
+efi-rt: runtime services virtual at 0xffff80800f9ecb98 (4 regions, table rev 2.70, set-virtual status 0x0)
+
+uefi: secureboot=0 policy=0 kernel_sig=0 reason=1
+
+[  OK  ] GDT (user segments + TSS + IST)
+[##########..............................] 26%
+driver: initializing ACPI...
+
+acpi: initializing ACPI subsystem...
+
+acpi: no RSDP in the legacy BIOS areas (another boot channel may supply one)
+
+uefi: boot_info v3 (136 mmap entries)
+
+acpi: adopted RSDP, MADT at 0xfb79000, LAPIC base=0xfee00000
+
+acpi: adopted the loader RSDP (payload=in place, madt=found)
+
+driver: ACPI ready
+
+[  OK  ] ACPI (MADT + FADT parsed)
+[############............................] 30%
+scheduler_init...
+sched: init task created pid=1
+scheduler_init done
+[  OK  ] Scheduler (vruntime RB + idle task + PID bitmap)
+[#############...........................] 33%
+syscall_init...
+syscall: MSRs configured (GS bases set)
+syscall_init done
+[  OK  ] SYSCALL/SYSRET MSRs configured
+[##############..........................] 36%
+irq_init...
+keyboard: initialized (modifier keys + E0 prefix support)
+IRQ/IDT initialized
+apic: LAPIC mapped at 0xffff8000fee00000, CPU ID=0, version=0x14
+apic: LAPIC enabled (SVR=0x1ff)
+apic: timer calibrated: 627581 ticks in 10 ms (~62758 ticks/ms)
+apic: LAPIC timer started at 100 Hz (init_count=627580, divisor=16)
+irq_init done
+[  OK  ] IDT + PIC remap + keyboard driver
+[################........................] 40%
+smp_init...
+smp: initializing SMP...
+smp: MADT at 0xfb79000, LAPIC base=0xfee00000
+smp: found CPU 0 (LAPIC id=0, flags=0x1)
+smp: found IOAPIC id=0 at 0xfec00000
+smp: detected 1 CPU(s)
+apic: IOAPIC at 0xfec00000, version=0x170011, max_redir=23
+apic: IRQ1 (PS/2 keyboard) routed via IOAPIC
+apic: IOAPIC initialized, legacy PIC disabled
+smp_init done
+[  OK  ] SMP (detected CPUs)
+[#################.......................] 43%
+console: COM1 RX interrupt IRQ4 routed via I/O APIC (vector 0x24)
+[  OK  ] Console RX interrupt (COM1/IRQ4)
+[##################......................] 46%
+rodata_protect...
+pagetable: protecting rodata 0x74db000-0x75f8d50
+pagetable: rodata protection enabled
+rodata_protect done
+[  OK  ] Read-only data segment
+[####################....................] 50%
+guard_page_unmap...
+pagetable: guard page unmapped at 0x7c1e000
+guard_page_unmap done
+[  OK  ] Stack guard page unmapped
+[#####################...................] 53%
+
+[KGDB] Kernel debugger initialized
+[  OK  ] KGDB (breakpoints, single-step, backtrace)
+[######################..................] 56%
+[  OK  ] PIT timer (100 Hz)
+[########################................] 60%
+rtc: CMOS RTC detected (24h, BCD)
+rtc: time source = UEFI runtime services (2026-12-25 15:29:31, epoch 1798212571)
+[  OK  ] CMOS RTC driver
+[#########################...............] 63%
+perf: TSC PIT(ch2) calibration: 3020 MHz (3 samples)
+perf: TSC calibrated at 3020 MHz
+perf: performance counters initialized
+[  OK  ] Performance counters
+[##########################..............] 66%
+sysctl: 12 entries registered
+[  OK  ] Sysctl interface
+[############################............] 70%
+driver: initializing PCI...
+PCI: initializing bus...
+PCI: 00:00.0 [8086:1237] class=06.00 irq=255
+PCI: 00:01.0 [8086:7000] class=06.01 irq=255
+PCI: 00:01.1 [8086:7010] class=01.01 irq=255
+PCI: 00:01.3 [8086:7113] class=06.80 irq=10
+PCI: 00:02.0 [1234:1111] class=03.00 irq=255
+PCI: 00:03.0 [8086:100e] class=02.00 irq=11
+PCI: scan complete
+PCI: 6 device(s) enumerated
+driver: PCI ready
+[  OK  ] PCI bus enumeration
+[#############################...........] 73%
+driver: initializing NVMe...
+nvme: probing for NVMe controllers...
+nvme: no NVMe controller present on the PCI bus
+nvme: 0 controller(s) initialized
+driver: NVMe absent (no matching hardware)
+[ WARN ] NVMe: no controller present
+[##############################..........] 76%
+driver: initializing virtio-blk...
+virtio-blk: probing for devices...
+virtio-blk: no virtio block device present on the PCI bus
+virtio-blk: 0 device(s) registered
+driver: virtio-blk absent (no matching hardware)
+[ WARN ] virtio-blk: no block device present
+[################################........] 80%
+driver: initializing xHCI USB...
+xHCI: scanning for USB controllers...
+xHCI: no USB 3.0 controllers found
+driver: xHCI USB absent (no matching hardware)
+[ WARN ] xHCI: no USB 3.0 controller present
+[#################################.......] 83%
+driver: initializing HID...
+HID: initializing USB HID subsystem...
+HID: no HID devices found
+driver: HID absent (no matching hardware)
+[ WARN ] USB HID: no USB device present
+[##################################......] 86%
+block: registered 'ramdisk0' (2048 sectors of 512 bytes)
+ramdisk: registered 'ramdisk0' (1024 KiB, 2048 sectors)
+fs: cmdline root='/dev/ram0 quiet'
+fs: ramdisk0 carries no ext2 image, using ramfs root
+VFS: mounted root fs 'ramfs'
+fs: RamFS mounted
+VFS: mounted 'proc' at '/proc'
+procfs: mounted at /proc
+VFS: mounted 'devtmpfs' at '/dev'
+devtmpfs: mounted at /dev
+devtmpfs: /dev/usb/kbd0 and /dev/usb/mouse0 device nodes are virtual (materialised on lookup)
+VFS: mounted 'sysfs' at '/sys'
+sysfs: mounted at /sys
+VFS: mounted 'tmpfs' at '/tmp'
+tmpfs: mounted at /tmp
+Embedded file /hello into ramfs (size=122627958)
+Embedded file /shell into ramfs (size=122648004)
+Embedded file /syscall_test into ramfs (size=122627972)
+Embedded file /cat into ramfs (size=122627986)
+Embedded file /echo into ramfs (size=122627991)
+Embedded file /ls into ramfs (size=122627997)
+Embedded file /edit into ramfs (size=122628001)
+Embedded file /fault_test into ramfs (size=122628007)
+Embedded file /stub_test into ramfs (size=122628019)
+Embedded file /mstress into ramfs (size=122628030)
+Embedded file /pthread_test into ramfs (size=122628039)
+Embedded file /dynhello into ramfs (size=122628053)
+Embedded file /libdyn.so into ramfs (size=122628063)
+Embedded file /ld.so into ramfs (size=122628074)
+Embedded file /mod_hello.ko into ramfs (size=122628081)
+tz: installed /etc/localtime (115-byte TZif v2, Asia/Shanghai, POSIX "CST-8")
+fs: Found /hello in ramfs, attempting exec
+elf_setup_user_stack: argc=1 envc=0 rsp=0x7fffffffef70 stack_top=0x7ffffffff000
+elf_load: loaded /hello entry=0x40001e70 pml4=0xbfbc000 base=0x0
+Created user task pid=2 entry=0x40001e70 cr3=0xbfbc000
+Hello from userspace!
+Task pid=2 exiting with code=0
+fs: exec_elf returned pid=2
+[  OK  ] VFS + RamFS mounted
+[####################################....] 90%
+[ WARN ] USB mass storage: no medium present
+[#####################################...] 93%
+module_sign: release ECDSA P-256 public key active (Qx[3]=0xb7a14a1eb078eaa6 Qy[3]=0x8ffcf5769a1a43ca)
+module: subsystem initialized, 20 kernel symbols exported
+[  OK  ] Module loader (kernel symbol table)
+[######################################..] 96%
+driver: initializing virtio-net...
+virtio-net: probing for devices...
+driver: virtio-net absent (no matching hardware)
+[ WARN ] virtio-net: no virtio NIC present
+[########################################] 100%
+net: initializing TCP/IP stack
+tcp_cong: TCP Reno congestion control initialized
+unix: AF_UNIX domain socket subsystem initialised
+net: registered 'lo' (mac=00:00:00:00:00:00 mtu=65536)
+net: loopback interface initialized
+net: initialized 1 interface(s)
+dhcp: client initialized (xid=0xd1caa185)
+dhcp: starting async discovery
+dhcp: DISCOVER sent (xid=0x817e52b6)
+ipv6: initializing IPv6 stack
+ipv6: initialized 0 interface(s)
+[  OK  ] TCP/IP network stack (ARP/IPv4/ICMP/UDP/TCP)
+dhcp: OFFER timeout, retry 1/3
+dhcp: DISCOVER sent (xid=0x817e52b6)
+dhcp: OFFER timeout, retry 2/3
+dhcp: DISCOVER sent (xid=0x817e52b6)
+dhcp: OFFER timeout, retry 3/3
+dhcp: DISCOVER sent (xid=0x817e52b6)
+dhcp: no OFFER after 3 retries
+dhcp: retrying after error (1/2)
+dhcp: starting async discovery
+dhcp: DISCOVER sent (xid=0xece49c4c)
+dhcp: OFFER timeout, retry 1/3
+dhcp: DISCOVER sent (xid=0xece49c4c)
+dhcp: OFFER timeout, retry 2/3
+dhcp: DISCOVER sent (xid=0xece49c4c)
+dhcp: OFFER timeout, retry 3/3
+dhcp: DISCOVER sent (xid=0xece49c4c)
+dhcp: no OFFER after 3 retries
+dhcp: retrying after error (2/2)
+dhcp: starting async discovery
+dhcp: DISCOVER sent (xid=0xd9b1cd8)
+dhcp: OFFER timeout, retry 1/3
+dhcp: DISCOVER sent (xid=0xd9b1cd8)
+dhcp: OFFER timeout, retry 2/3
+dhcp: DISCOVER sent (xid=0xd9b1cd8)
+dhcp: OFFER timeout, retry 3/3
+dhcp: DISCOVER sent (xid=0xd9b1cd8)
+dhcp: no OFFER after 3 retries
+dhcp: no DHCP server after 3 attempts, giving up (leaving static/default addressing)
+[ WARN ] DHCP not bound; continuing boot (uptime ticks frozen?)
+[########################################] 100%
+fat32: mounting from 'ramdisk0'
+[ WARN ] FAT32 mount skipped (not a FAT32 image)
+[########################################] 100%
+driver: init complete (2 ready, 5 absent, 0 failed)
+
+                                [ System Ready ]
+
+--------------------------------------------------------------------------------
+
+ps2: mouse ready (IRQ12 -> vector 0x2c, 3-byte packets)
+echo: server starting on port 7 (TCP+UDP)
+
+======== Kernel Self-Test ========
+--- Buddy Allocator Tests ---
+  [PASS] alloc_page/free_page single page
+  [PASS] alloc_pages(1)/free_pages
+  [PASS] stress alloc: 200 pages, all freed
+  [PASS] re-alloc after stress
+--- Slab Allocator Tests ---
+  [PASS] kmalloc/kfree all size classes
+  [PASS] kfree immediate reuse
+  [PASS] kmalloc(0) rejected
+--- Memory Stress Tests ---
+  [PASS] memory stress: allocated 100 blocks
+  [PASS] memory stress: freed all blocks
+  [PASS] memory stress: re-alloc after bulk free
+  [PASS] memory stress: zero-size kmalloc rejected
+  [PASS] memory stress: large alloc (4096 bytes)
+--- Page Table Tests ---
+  [PASS] get_kernel_cr3
+  [PASS] map_user_page + readback
+  [PASS] clone_current_pml4 (COW deep copy)
+mem: page_ref_dec underflow at 0xe275000 (stale mapping freed twice?)
+mem: page_ref_dec underflow at 0xe276000 (stale mapping freed twice?)
+  [PASS] free_pagetable (COW-aware)
+  [PASS] pagetable: kernel identity guard keeps rest of 2MB mapped
+--- Journal (WAL) Tests ---
+journal: created new journal
+  [PASS] journal_init
+  [PASS] journal_begin
+  [PASS] journal_write
+  [PASS] journal_commit
+  [PASS] journal_is_clean after commit
+  [PASS] journal_rollback
+  [PASS] journal_begin reentry rejection
+  [PASS] journal_get_stats
+  [INFO] journal: 4/128 blocks used, 1 transactions
+journal: running fault injection test
+journal: scanning for transactions (tail=1, head=5)
+journal: replaying transaction 1 (2 blocks)
+journal: recovered 1 transactions
+journal: fault injection test PASSED
+journal: crash recovery test...
+journal: crash recovery test PASSED
+journal: found existing journal (seq=3, head=8, tail=1, dirty=1)
+journal: dirty — attempting recovery
+journal: scanning for transactions (tail=1, head=8)
+journal: replaying transaction 1 (2 blocks)
+journal: replaying transaction 2 (1 blocks)
+journal: recovered 2 transactions
+journal: recovery complete
+journal: dirty-boot recovery test PASSED
+  [PASS] journal dirty-boot recovery replays the committed transaction
+--- Fsck Tests ---
+  [SKIP] fsck quick check (no ext2 on ramdisk)
+--- VFS / RamFS Tests ---
+  [PASS] root filesystem mounted
+  [PASS] vfs_lookup(/)
+  [PASS] vfs_lookup nonexistent returns NULL
+  [SKIP] /test.txt not found
+  [PASS] vfs_write + vfs_read roundtrip
+--- Pipe Tests ---
+  [PASS] pipe: create (kernel-internal)
+  [PASS] pipe write + read roundtrip
+--- String Operations Tests ---
+  [PASS] strlen
+  [PASS] strcmp
+  [PASS] strncmp
+  [PASS] memcpy/memset
+  [PASS] memcmp
+--- RTC Format Tests ---
+  [PASS] rtc_format_time
+  [PASS] rtc_format_date
+  [PASS] rtc_format error handling
+--- Inode Size Tests ---
+  [PASS] inode.size field access
+  [PASS] ramfs inode.size matches bytes written
+--- Dentry Cache Tests ---
+  [PASS] root dentry exists
+  [PASS] dentry stats (total=11, evicted=0)
+--- Signal Kill Edge Case Tests ---
+  [PASS] kill invalid args rejected
+  [PASS] kill sig=0 liveness probe + process-group delivery
+  [INFO] kill(1, SIGUSR1) returned error (expected)
+  [PASS] kill nonexistent pid -> ESRCH
+--- Scheduler Tests ---
+  [PASS] current task exists
+  [PASS] create_task
+Task pid=5 exiting with code=42
+waitpid: collected pid=5 exit_code=42
+  [PASS] waitpid + exit code collection
+--- Process Performance Counter Tests ---
+  [PASS] perf: syscall_count counts 8 real syscall dispatches
+  [PASS] perf: PERF_SYSCALL_COUNT counts the same 8 dispatches
+  [PASS] perf: cpu_ticks charged by a real schedule_tick()
+  [PASS] perf: cswitch_count counts a voluntary yield()
+  [PASS] perf: counters monotonic across real accounting work
+--- Preempt Count Tests ---
+  [PASS] preempt_disable
+  [PASS] nested preempt_disable
+  [PASS] preempt_enable from nested
+  [PASS] preempt_enable restore
+selftest: concurrent stress test (4 tasks x 100 iters, 1 CPU(s))...
+Task pid=9 exiting with code=0
+Task pid=8 exiting with code=0
+Task pid=7 exiting with code=0
+Task pid=6 exiting with code=0
+waitpid: collected pid=6 exit_code=0
+waitpid: collected pid=7 exit_code=0
+waitpid: collected pid=8 exit_code=0
+waitpid: collected pid=9 exit_code=0
+  [PASS] concurrent stress: all workers completed and were reaped
+  [PASS] concurrent stress: every worker executed all iterations
+--- Fault Injection Tests ---
+  [PASS] fault injection: invalid syscall returns -ENOSYS
+  [PASS] fault injection: invalid fd close returns -EBADF
+  [PASS] fault injection: open empty path rejected
+  [PASS] fault injection: write to invalid fd returns -EBADF
+  [PASS] fault injection: read from invalid fd returns -EBADF
+--- Extended Fault Injection Tests ---
+  [PASS] fault: open nonexistent dir
+  [PASS] fault: read invalid fd
+  [PASS] fault: write invalid fd
+  [PASS] fault: lseek invalid fd
+  [PASS] fault: fstat invalid fd
+  [PASS] fault: fstat NULL
+--- Regression Tests ---
+  [PASS] regression: waitpid WNOHANG (BUG-NEW-01)
+  [PASS] regression: kill(1, SIGKILL) rejected (BUG-NEW-03)
+  [PASS] regression: vfs_lookup nonexistent (BUG-NEW-05)
+  [PASS] regression: rtc_format_date length (BUG-NEW-06)
+  [PASS] regression: stac/clac safe (SMAP enabled)
+  [PASS] regression: stack canary intact (BUG-001)
+  [PASS] regression: errno values correct
+--- SMP Multi-Core Stress Tests ---
+  [SKIP] Only 1 CPU(s), SMP stress test requires >=2
+--- FS Path Boundary Tests ---
+  [PASS] fs: trailing slash (stripped, resolves /tmp)
+  [PASS] fs: double slash (expected)
+  [PASS] fs: path traversal (expected)
+  [PASS] fs: long path (expected)
+  [PASS] fs: NULL path (expected)
+  [PASS] fs: empty path (expected)
+--- Syscall Boundary Tests ---
+  [PASS] syscall: invalid number
+  [PASS] syscall: NULL buffer read
+  [PASS] syscall: NULL buffer write
+--- Memory Boundary Tests ---
+  [PASS] mem: kmalloc(0) returns NULL
+  [PASS] mem: kmalloc(2GB) fails
+  [PASS] mem: kfree(NULL) ok
+  [PASS] mem: alloc_page/free_page
+--- Identity Syscall Tests ---
+  [PASS] identity: init starts as root
+  [PASS] identity: setresgid stored + getters follow
+  [PASS] identity: setresuid stored + getters follow
+  [PASS] identity: getresuid NULL query
+  [PASS] identity: getresuid copies to user memory
+  [PASS] identity: setreuid -1 wildcard
+  [PASS] identity: setreuid updates saved id
+  [PASS] identity: unprivileged setuid(0) -> EPERM
+  [PASS] identity: unprivileged setreuid(0,0) -> EPERM
+  [PASS] identity: unprivileged setresuid -> EPERM
+  [PASS] identity: unprivileged setresgid -> EPERM
+  [PASS] identity: setresgid stored + getters follow
+  [PASS] identity: getresgid copies to user memory
+  [PASS] identity: setregid -1/-1 wildcard
+--- Futex Operation Tests ---
+  [PASS] futex: WAIT value mismatch -> EAGAIN
+  [PASS] futex: zero timeout -> ETIMEDOUT
+  [PASS] futex: BITSET val3=0 -> EINVAL
+  [PASS] futex: NULL uaddr -> EFAULT
+  [PASS] futex: short WAIT times out -> ETIMEDOUT
+--- Epoll Operation Tests ---
+  [PASS] epoll: create returns epfd
+  [PASS] epoll: ctl invalid epfd -> EBADF
+  [PASS] epoll: ctl NULL event -> EFAULT
+  [PASS] epoll: ctl ADD fd3
+  [PASS] epoll: ctl duplicate ADD -> EEXIST
+  [PASS] epoll: ctl MOD unregistered -> ENOENT
+  [PASS] epoll: ctl MOD fd3
+  [PASS] epoll: wait invalid epfd -> EBADF
+  [PASS] epoll: wait NULL events -> EINVAL
+  [PASS] epoll: wait zero-timeout returns cleanly
+  [PASS] epoll: ctl DEL fd3
+  [PASS] epoll: ctl DEL again -> ENOENT
+--- ext2 Write-Path Tests ---
+ext2: mounting from 'ext2test0'
+ext2: mounted (block_size=1024, inodes=32, blocks=512)
+  [PASS] ext2: mount test image
+  [PASS] ext2: mkdir testdir
+  [PASS] ext2: lookup testdir (dir)
+  [PASS] ext2: create testfile
+  [PASS] ext2: lookup testfile
+  [PASS] ext2: unlink testfile
+  [PASS] ext2: unlinked file gone
+  [PASS] ext2: rmdir testdir
+--- Swap Tests ---
+  [PASS] swap: backing store available
+  [PASS] swap: page-out
+  [PASS] swap: slot allocated
+  dbg swap-pre: va=0x70006a93000 pa=0x70006a93000
+  dbg swap: match=1 bad=-1 bytes=53 57 41 50
+  [PASS] swap: page-in restores content
+  [PASS] swap: slot freed after page-in
+--- System V IPC Tests ---
+  [PASS] shm: shmget returns shmid
+  [PASS] shm: shmat returns va
+  dbg shm: va=0x70006a94000 cr3=0xe271000 cur_cr3=0xe271000 p4=6f p8=61 p16=6f p19=00
+strcmp: bad pointer a=0x70006a94000 b=0x74f55ec caller=0x74826c7 (not dereferenced)
+  dbg cmp2: strcmp=1 manual=1
+  [PASS] shm: write/read roundtrip
+  [PASS] shm: IPC_STAT segsz
+  [PASS] shm: shmdt
+  [PASS] shm: shmat invalid id -> EINVAL
+  [PASS] shm: IPC_RMID
+  [PASS] sem: semget returns semid
+  [PASS] sem: semop V (+1)
+  [PASS] sem: GETVAL == 1 after V
+  [PASS] sem: semop P (-1)
+  [PASS] sem: GETVAL == 0 after P
+  [PASS] sem: SETVAL 5
+  [PASS] sem: GETVAL == 5 after SETVAL
+  [PASS] sem: semop P NOWAIT (5->4)
+  [PASS] sem: semop underflow -> EAGAIN
+  [PASS] sem: IPC_RMID
+  [PASS] msg: msgget returns msqid
+  [PASS] msg: msgsnd
+  [PASS] msg: msgrcv returns 8
+  [PASS] msg: msgrcv type + content
+  [PASS] msg: msgrcv empty -> ENOMSG
+  [PASS] msg: IPC_RMID
+--- Signal Edge Case Tests ---
+  [PASS] signal: kill invalid PID -> ESRCH
+  [PASS] signal: kill invalid sig -> EINVAL
+  [PASS] signal: sigprocmask query (user buffer)
+--- Pipe Edge Case Tests ---
+  [PASS] pipe: create
+  [PASS] pipe: write to read end
+  [PASS] pipe: read from write end
+--- Network Edge Case Tests ---
+  [PASS] net: invalid domain socket
+  [PASS] net: bind NULL addr
+  [PASS] net: listen invalid fd
+  [PASS] net: accept invalid fd
+--- Environmental Tests ---
+  [PASS] env: cwd populated
+  [PASS] env: chdir rejects kernel pointer
+  [PASS] env: getcwd rejects kernel pointer
+  [PASS] user_page_present: rejects kernel identity map, accepts user page
+Task pid=10 exiting with code=0
+waitpid: collected pid=10 exit_code=0
+  [PASS] create_task: new task has no caps, init keeps full set
+  [PASS] signal delivery: trapframe rcx = handler (SYSRET contract)
+  [PASS] sigreturn: rbx/rbp restored from the sigframe
+  [PASS] page_ref: 1->2->1->0 -> page returned to buddy
+  [PASS] seccomp: wrapped BPF_ABS offset rejected (no OOB read)
+Task pid=11 exiting with code=0
+waitpid: collected pid=11 exit_code=0
+  [PASS] block/wakeup: block, idempotent wake, scheduled and exited
+Created: /credprobe_root
+Error: rm: permission denied
+  Hint: /credprobe_root
+Error: touch: permission denied
+  Hint: /credprobe_g
+Error: mkdir: permission denied
+  Hint: /credprobe_d
+Error: cannot create output (permission denied)
+  Hint: /credprobe_out
+Removed: /credprobe_root
+  [PASS] credentials: guest builtins denied by VFS DAC, root session can manage root-owned files
+elf_setup_user_stack: argc=1 envc=0 rsp=0x7fffffffef70 stack_top=0x7ffffffff000
+elf_load: loaded /hello entry=0x40001e70 pml4=0xfe5b000 base=0x0
+Created user task pid=12 entry=0x40001e70 cr3=0xfe5b000
+Hello from userspace!
+Task pid=12 exiting with code=0
+waitpid: collected pid=12 exit_code=0
+elf_setup_user_stack: argc=1 envc=0 rsp=0x7ffff4a5bf70 stack_top=0x7ffff4a5c000
+elf_load: loaded /hello entry=0x40001e70 pml4=0xfe5b000 base=0x0
+Created user task pid=13 entry=0x40001e70 cr3=0xfe5b000
+Hello from userspace!
+Task pid=13 exiting with code=0
+waitpid: collected pid=13 exit_code=0
+  [PASS] credentials: guest-spawned ELF task is uid/euid=1000, caps=0; root spawn stays 0
+Created: /tmp/.credprobe_g
+Removed: /tmp/.credprobe_g
+Created directory: /tmp/.credprobe_d
+Removed directory: /tmp/.credprobe_d
+Created: /tmp/.credprobe_r
+Removed: /tmp/.credprobe_r
+  [PASS] credentials: 01777 /tmp lets guest create/own/remove files; root session intact
+--- PIE Loading Tests ---
+  [PASS] ELF header sizes
+  [PASS] PIE ELF header validation
+  [PASS] PIE default base address
+--- DHCP Packet Tests ---
+  [PASS] DHCP header size
+  [PASS] DHCP DISCOVER packet
+  [PASS] DHCP option constants
+--- DNS Query Tests ---
+  [PASS] DNS header size
+  [PASS] DNS query header
+  [PASS] DNS constants
+--- HTTP Parse Tests ---
+  [PASS] HTTP default port
+  [PASS] HTTP NULL URL rejected
+dns: timeout for example.com
+http: DNS lookup failed for example.com
+  [PASS] HTTP GET without network fails cleanly
+--- FAT32 LFN Tests ---
+  [PASS] FAT32 LFN checksum matches spec formula
+  [PASS] FAT32 LFN checksum deterministic
+  [PASS] FAT32 LFN entry size
+--- FAT32 Shortname Tests ---
+  [PASS] FAT32 shortname simple name
+  [PASS] FAT32 shortname tilde shortening
+  [PASS] FAT32 dir entry size
+--- Red-Black Tree Insert Tests ---
+  [PASS] rbtree insert 8 nodes
+  [PASS] rbtree find all inserted nodes
+  [PASS] rbtree find non-existent key
+--- Red-Black Tree Erase Tests ---
+  [PASS] rbtree erase middle node
+  [PASS] rbtree non-erased nodes intact
+  [PASS] rbtree erase root node
+--- Red-Black Tree Find Min Tests ---
+  [PASS] rbtree find_min
+  [PASS] rbtree rb_first == find_min
+  [PASS] rbtree in-order traversal
+--- Sysfs Entry Tests ---
+  [PASS] sysfs mounted at /sys
+  [PASS] sysfs version read
+  [PASS] sysfs ostype read
+  [SKIP] /sys/kernel/hostname not found
+--- Module Export Tests ---
+  [PASS] module_register_symbol
+  [PASS] module_lookup_symbol
+  [PASS] module_lookup_symbol non-existent
+  [INFO] kernel_main not in symbol table
+  [PASS] module_sign RFC6979 A.2.5 vector
+  [PASS] fb: 32bpp BGRX descriptor valid
+  [PASS] fb: 32bpp BGRX derives 8:8:8 masks
+  [PASS] fb: 32bpp BGRX packs B,G,R at bits 0/8/16
+  [PASS] fb: 32bpp BGRX round-trip decode
+  [PASS] fb: 32bpp RGBX packs R,G,B at bits 0/8/16
+  [PASS] fb: 32bpp RGBX round-trip decode
+  [PASS] fb: 24bpp BGR descriptor valid
+  [PASS] fb: 24bpp BGR writes 3 bytes B,G,R
+  [PASS] fb: 24bpp BGR round-trip decode
+  [PASS] fb: 24bpp RGB writes 3 bytes R,G,B
+  [PASS] fb: 24bpp fill_rect honours pitch and clips
+  [PASS] fb: 24bpp 8x16 glyph bitmap bytes match the bits
+  [PASS] fb: 24bpp console scroll moves rows and clears last line
+  [PASS] fb: 16bpp RGB565 descriptor valid
+  [PASS] fb: 16bpp RGB565 red is 0xF800
+  [PASS] fb: 16bpp RGB565 green is 0x07E0
+  [PASS] fb: 16bpp RGB565 round-trip green
+  [PASS] fb: 15bpp XRGB1555 descriptor valid (2-byte pixels)
+  [PASS] fb: 15bpp XRGB1555 red packs to 0x7C00
+  [PASS] fb: 15bpp XRGB1555 round-trip green
+  [PASS] fb: 10:10:10:2 white fills all channel bits
+  [PASS] fb: 10:10:10:2 mid color round-trips exactly
+  [PASS] fb: padded pitch honoured
+  [PASS] fb: out-of-range writes are clipped
+  [PASS] fb: overflowing rectangle clipped (no 32-bit wrap)
+  [PASS] fb: fb_blit_32bpp converts 32bpp BGRX to 24bpp BGR
+  [PASS] fb: fb_format_default 32bpp is the legacy BGRX word
+  [PASS] fb: invalid descriptors rejected
+  [PASS] fb: loader kernel-VA framebuffer descriptor accepted
+  [PASS] fb: BltOnly descriptor rejected
+  [PASS] efi-rt: runtime table header valid
+  [PASS] efi-rt: runtime handoff consistent
+efi-rt: GetTime success: 2026-12-25 15:29:40 (timezone=2047, daylight=0)
+  [PASS] efi-rt: GetTime plausible date/time
+efi-rt: GetVariable("SecureBoot") not provisioned (Secure Boot absent); probing platform variables
+efi-rt: GetVariable("PlatformLang") success: 3 bytes, attrs=0x7
+  [PASS] efi-rt: GetVariable firmware read
+  [PASS] drm-input: cursor follows HID motion and clamps to screen
+drm: window "selftest-a" created (200x120) at (40,40)
+drm: window "selftest-b" created (200x120) at (300,160)
+drm: focus changed to "selftest-b"
+drm: focus changed to "selftest-a"
+drm: window "selftest-a" destroyed
+drm: window "selftest-b" destroyed
+  [PASS] drm-input: click focuses the window under the cursor and raises it
+  [PASS] kgdb: RSP checksum (OK=0x9a, S05=0xb8)
+  [PASS] kgdb: RSP hex nibble encode/decode
+  [PASS] kgdb: RSP '?' reply is +$S05#b8
+  [PASS] kgdb: RSP bad checksum NAKed
+  [PASS] kgdb: RSP 'g' = 24-reg legacy amd64 packet (164 bytes)
+  [PASS] kgdb: RSP 'G' round-trips the register file
+  [PASS] kgdb: RSP short 'G' packet rejected without writes
+  [PASS] kgdb: RSP 'p' single-register read
+  [PASS] kgdb: RSP 'Z0'/'z0' write+restore INT3
+  [PASS] kgdb: RSP qSupported reports PacketSize
+  [PASS] ipv6: ICMPv6 checksum ::1 known vector (0xF7E4)
+  [PASS] ipv6: ICMPv6 checksum link-local known vector (0xFAE1)
+  [PASS] ipv6: checksum verify accepts valid, rejects corrupt
+  [PASS] ipv6: injected Echo Request entered ipv6_input path
+  [PASS] ipv6: Echo Reply generated and transmitted
+  [PASS] ipv6: Echo Reply delivered to ipv6_recv()
+  [PASS] ipv6: ping6 ::1 loopback round trip (replies >= 1)
+  [PASS] ipv6: ping6 ::1 transmits and receives 4/4
+  [PASS] ipv6: parses compressed/full address forms
+  [PASS] ipv6: rejects malformed addresses
+  [PASS] ipv6: from_str/to_str/from_str round trip
+  [PASS] module_embed: signed /mod_hello.ko is embedded in the kernel image
+  [PASS] module_embed: embedded /mod_hello.ko is an x86-64 relocatable ELF
+  [PASS] module_embed: /mod_hello.ko carries a valid ECDSASIG v2 header
+  [PASS] module_embed: production module-signing public key active (not the 0xDEADBEEF dev key)
+module_sign: ECDSA P-256 signature verified
+  [PASS] module_embed: ECDSA P-256 signature of /mod_hello.ko verifies
+module_sign: ECDSA signature verification failed
+  [PASS] module_embed: tampered /mod_hello.ko is rejected (fail-closed)
+module_sign: bad magic 0x0
+  [PASS] module_embed: unsigned module (no ECDSASIG header) is rejected (fail-closed)
+  [PASS] module_embed: /mod_hello.ko is visible in the VFS root for `mod load`
+  [PASS] ext2_root: SKIP (root=ext2 not requested; boot root is the in-memory ramfs)
+  [PASS] squashfs: not applicable (no sqfs image delivered on this boot path)
+  [PASS] tz: epoch 0 formats as 1970-01-01 00:00:00 UTC
+  [PASS] tz: known epochs convert to the right UTC civil time
+  [PASS] tz: POSIX TZ CST-8 shifts epoch 0 to 08:00:00 +08:00
+tz: loaded /etc/localtime (TZif v2, 1 type(s), 0 transition(s), abbr CST, UTC+08:00)
+  [PASS] tz: /etc/localtime parses to CST (UTC+08:00)
+  [PASS] tz: date and date -u differ by exactly the zone offset
+  [PASS] proc-efi: /proc/efi readable through the VFS
+  [PASS] proc-efi: exactly one mode= line
+  [PASS] proc-efi: mode= agrees with efi_runtime state
+  [PASS] proc-efi: regions/set_virtual/table match runtime state
+  [PASS] proc-efi: mode matches the boot path (off on BIOS, virtual on UEFI)
+  [PASS] kaslr: slide is 2 MiB aligned
+  [PASS] kaslr: .rela.dyn was processed (entries applied > 0)
+  [PASS] kaslr: no relocation entry was skipped
+  [PASS] kaslr: relocated data pointers address the moved image
+  [PASS] kaslr: relocated image stays inside the 0..1 GiB window
+  [PASS] usb-storage: BOT/SCSI driver linked and enumerated
+drm: window "selftest-gui" created (200x120) at (10,10)
+  [PASS] gui: window creation through the compositor
+  [PASS] gui: text blit changes pixels
+  [PASS] gui: input events are queued per window
+drm: window "selftest-gui" destroyed
+  [PASS] M1: install established test TCP socket
+  [PASS] M1: epoll_ctl ADD on TCP fd
+  [PASS] M1: idle TCP socket not reported ready
+  [PASS] M1: epoll_wait(timeout) sleeps instead of spinning
+  [PASS] M1: TCP data makes epoll report POLLIN
+  [PASS] M4: FUTEX_WAIT with mismatched value -> EAGAIN
+  [PASS] M4: FUTEX_WAIT enqueues and times out
+  [PASS] M4: FUTEX_WAKE with no waiter returns 0
+  [PASS] M2: out-of-window RST does not reset the connection
+  [PASS] M2: in-window RST still resets the connection
+  m3: 5000/100000
+  m3: 10000/100000
+  m3: 15000/100000
+  m3: 20000/100000
+  m3: 25000/100000
+  m3: 30000/100000
+  m3: 35000/100000
+  m3: 40000/100000
+  m3: 45000/100000
+  m3: 50000/100000
+  m3: 55000/100000
+  m3: 60000/100000
+  m3: 65000/100000
+  m3: 70000/100000
+  m3: 75000/100000
+  m3: 80000/100000
+  m3: 85000/100000
+  m3: 90000/100000
+  m3: 95000/100000
+  m3: 100000/100000
+  [PASS] M3: 100000 AF_UNIX socketpair create/close cycles
+  ....  pipe churn 10000/100000
+  ....  pipe churn 20000/100000
+  ....  pipe churn 30000/100000
+  ....  pipe churn 40000/100000
+  ....  pipe churn 50000/100000
+  ....  pipe churn 60000/100000
+  ....  pipe churn 70000/100000
+  ....  pipe churn 80000/100000
+  ....  pipe churn 90000/100000
+  ....  pipe churn 100000/100000
+  [PASS] M5: 100000 pipe create/destroy cycles
+  [PASS] M5: data intact after pipe churn
+  [PASS] P2-1: bind+listen accepts any local address (INADDR_ANY)
+tcpdiag: tx frame len=28 sp=57344 dp=47200 seq=2552838441 ack=0 fl=02 q=0
+tcpdiag: rx sp=57344 dp=47200 seq=2552838441 ack=0 fl=02 plen=0
+tcpdiag: no socket match for segment
+tcpdiag: tx frame len=28 sp=47200 dp=57344 seq=3370760951 ack=2552838442 fl=12 q=0
+tcpdiag: rx sp=47200 dp=57344 seq=3370760951 ack=2552838442 fl=12 plen=0
+tcpdiag: match sock=6 state=2 rcv_nxt=0 snd_una=2552838441
+tcpdiag: tx frame len=20 sp=57344 dp=47200 seq=2552838442 ack=3370760952 fl=10 q=0
+tcpdiag: rx sp=57344 dp=47200 seq=2552838442 ack=3370760952 fl=10 plen=0
+tcpdiag: match sock=7 state=3 rcv_nxt=2552838442 snd_una=3370760951
+tcpdiag: accept sock=5 -> child=7
+tcpdiag: hs loop 0 srv=7 cs_state=4 np_active=0
+  [PASS] P2-1: guest TCP loopback handshake to 127.0.0.1
+  [PASS] P2-1: accepted socket is bound to the reached address (127.0.0.1:port)
+  [PASS] P2-1: server sees the loopback peer (127.0.0.1:ephemeral)
+tcpdiag: send sock=6 req=15 took=15 snd_buf_len=15
+tcpdiag: tx frame len=35 sp=57344 dp=47200 seq=2552838442 ack=3370760952 fl=18 q=0
+tcpdiag: rx sp=57344 dp=47200 seq=2552838442 ack=3370760952 fl=18 plen=15
+tcpdiag: match sock=7 state=4 rcv_nxt=2552838442 snd_una=3370760952
+tcpdiag: in-order data sock=7 len=15 delivered=15 rx_len=15 rcv_nxt=2552838457
+tcpdiag: tx frame len=20 sp=47200 dp=57344 seq=3370760952 ack=2552838457 fl=10 q=0
+tcpdiag: rx sp=47200 dp=57344 seq=3370760952 ack=2552838457 fl=10 plen=0
+tcpdiag: match sock=6 state=4 rcv_nxt=3370760952 snd_una=2552838442
+tcpdiag: recv sock=7 got=15
+tcpdiag: data loop 0 got=15 np_active=0 lo_q=0
+  [PASS] P2-1: client bytes arrive intact at the loopback server
+tcpdiag: send sock=7 req=15 took=15 snd_buf_len=15
+tcpdiag: tx frame len=35 sp=47200 dp=57344 seq=3370760952 ack=2552838457 fl=18 q=0
+tcpdiag: rx sp=47200 dp=57344 seq=3370760952 ack=2552838457 fl=18 plen=15
+tcpdiag: match sock=6 state=4 rcv_nxt=3370760952 snd_una=2552838457
+tcpdiag: in-order data sock=6 len=15 delivered=15 rx_len=15 rcv_nxt=3370760967
+tcpdiag: tx frame len=20 sp=57344 dp=47200 seq=2552838457 ack=3370760967 fl=10 q=0
+tcpdiag: rx sp=57344 dp=47200 seq=2552838457 ack=3370760967 fl=10 plen=0
+tcpdiag: match sock=7 state=4 rcv_nxt=2552838457 snd_una=3370760952
+tcpdiag: recv sock=6 got=15
+tcpdiag: echo loop 0 got=15 np_active=0 lo_q=0
+  [PASS] P2-1: loopback echo returns to the client intact
+  [PASS] P0-6: panic frame decode matches exception entry layout
+  [PASS] P2-15: user-copy exception-table fixup (kernel #PF -> EFAULT)
+  [PASS] P1-4: multi-page kmalloc buffer maps page-by-page as user
+  [PASS] P1-20: sleep mutex protocol (held/transfer/FIFO)
+======== All Tests Passed (325 executed, 325 recorded, 0 failed)

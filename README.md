@@ -13,7 +13,7 @@
      version from the build artifacts and fails on drift. -->
 [![Lines of Code](https://img.shields.io/badge/code-~129,300%20lines-blue)](kernel/)
 [![Self Tests](https://img.shields.io/badge/tests-324%20baseline-brightgreen)](kernel/selftest.c)
-[![Version](https://img.shields.io/badge/version-v4.15.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.0.1-blue)](CHANGELOG.md)
 
 **独立编写** | 无 Linux/Minix/xv6 内核代码 | 设计理念参考公开教材与规范
 
@@ -720,7 +720,7 @@ uefi_smp1=325
 uefi_smp4=327
 kernel_shell_cmds=50
 ushell_cmds=32
-kernel_version=v4.15.1
+kernel_version=v0.0.1
 embedded_mod_hello=yes
 proc_efi=yes
 ipv6_loopback=yes

@@ -73,7 +73,17 @@ else
 fi
 
 # 4. No source annotation may claim a version newer than version.h.
+#
+# v0.0.1 is the first public release and restarts the numbering: the
+# development series ended at v4.15.1, and its "FIXED (v4.x)" annotations
+# stay in the source as history.  So the rule is per series now:
+#   - an annotation whose major equals the current major must be <= current;
+#   - an annotation from the frozen development series (major 4) must be
+#     <= the last development version (v4.15.1);
+#   - any other major is an unknown series and fails.
 CURRENT_NUM="${VERSION#v}"
+CURRENT_MAJOR="${CURRENT_NUM%%.*}"
+LEGACY_ANNOTATION_MAX="4.15.1"
 ANNOTATION_VERSIONS=$(grep -rhoE 'FIXED \(v[0-9]+\.[0-9]+\.[0-9]+\)' \
     kernel arch boot userspace modules 2>/dev/null \
     | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -uV || true)
@@ -81,22 +91,42 @@ if [ -z "$ANNOTATION_VERSIONS" ]; then
     echo "  NOTE: no FIXED (vX.Y.Z) annotations found"
 else
     NEWEST=$(printf '%s\n' "$ANNOTATION_VERSIONS" | tail -1)
-    if [ "$(printf '%s\n%s\n' "$CURRENT_NUM" "${NEWEST#v}" | sort -V | tail -1)" != "$CURRENT_NUM" ]; then
-        fail "source annotations claim newer version $NEWEST than version.h $VERSION"
+    ANNOTATION_PROBLEM=""
+    while IFS= read -r ann; do
+        [ -z "$ann" ] && continue
+        num="${ann#v}"
+        major="${num%%.*}"
+        if [ "$major" = "$CURRENT_MAJOR" ]; then
+            if [ "$(printf '%s\n%s\n' "$CURRENT_NUM" "$num" | sort -V | tail -1)" != "$CURRENT_NUM" ]; then
+                ANNOTATION_PROBLEM="source annotation $ann is newer than version.h $VERSION"
+                break
+            fi
+        elif [ "$major" = "4" ]; then
+            if [ "$(printf '%s\n%s\n' "$LEGACY_ANNOTATION_MAX" "$num" | sort -V | tail -1)" != "$LEGACY_ANNOTATION_MAX" ]; then
+                ANNOTATION_PROBLEM="development-series annotation $ann is newer than the frozen v$LEGACY_ANNOTATION_MAX"
+                break
+            fi
+        else
+            ANNOTATION_PROBLEM="source annotation $ann belongs to an unknown series (current major $CURRENT_MAJOR)"
+            break
+        fi
+    done <<< "$ANNOTATION_VERSIONS"
+    if [ -n "$ANNOTATION_PROBLEM" ]; then
+        fail "$ANNOTATION_PROBLEM"
     else
-        ok "newest source annotation: $NEWEST (<= $VERSION)"
+        ok "source annotations within bounds: newest $NEWEST (current $VERSION, frozen dev series <= v$LEGACY_ANNOTATION_MAX)"
     fi
 fi
 
 # Informational: tags vs recorded releases.
 if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
-    GIT_TAGS=$(git tag -l 'v4.*' | wc -l | tr -d ' ')
-    CHANGELOG_VERSIONS=$(grep -cE '^## v4\.' "$CHANGELOG" || true)
+    GIT_TAGS=$(git tag -l 'v*' | wc -l | tr -d ' ')
+    CHANGELOG_VERSIONS=$(grep -cE '^## v[0-9]+\.' "$CHANGELOG" || true)
     # v4.9.3: the main file keeps only the newest release; the rest lives in
     # the archive, so count both or the note reads as "1 release ever".
     ARCHIVE="$(dirname "$CHANGELOG")/docs/release-notes/CHANGELOG-archive.md"
     if [ -f "$ARCHIVE" ]; then
-        ARCHIVE_VERSIONS=$(grep -cE '^## v4\.' "$ARCHIVE" || true)
+        ARCHIVE_VERSIONS=$(grep -cE '^## v[0-9]+\.' "$ARCHIVE" || true)
         echo "  NOTE: git tags: ${GIT_TAGS}, CHANGELOG sections: ${CHANGELOG_VERSIONS} current + ${ARCHIVE_VERSIONS} archived"
     else
         echo "  NOTE: git tags: ${GIT_TAGS}, CHANGELOG release sections: ${CHANGELOG_VERSIONS}"
