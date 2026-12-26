@@ -415,7 +415,7 @@ VRC=$?
 KCMD=$(grep -c '^    { ' kernel/shell.c 2>/dev/null || echo 0)
 UCMD=$(grep -c '^    { "' userspace/shell.c 2>/dev/null || echo 0)
 if [ "${KCMD:-0}" -ge 45 ]; then
-    ok "kernel shell command table: 45 commands (44 + ping6, S3)"
+    ok "kernel shell command table: $KCMD commands (>= 45, includes ping6 S3)"
 else
     bad "kernel shell command table has $KCMD commands, expected >= 45"
 fi
